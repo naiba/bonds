@@ -206,8 +206,19 @@ function renderVaultSettings(vaultId = "1") {
 function mockLoadedVaultSettings(carddavFilter?: {
   match: string;
   fields: string[];
+  label_id?: number;
+  sync_fields?: string[];
 }): void {
   mockUseQuery.mockImplementation((opts: { queryKey: unknown[] }) => {
+    if (Array.isArray(opts.queryKey) && opts.queryKey[2] === "labels") {
+      return {
+        data: [
+          { id: 7, name: "Phone Sync" },
+          { id: 8, name: "Work" },
+        ],
+        isLoading: false,
+      };
+    }
     if (Array.isArray(opts.queryKey) && opts.queryKey[0] === "vault") {
       return {
         data: {
@@ -769,7 +780,11 @@ describe("VaultSettings", () => {
 
   it("renders Vault contact layouts without personal name-order controls", async () => {
     mockUseQuery.mockImplementation((opts: { queryKey: unknown[] }) => {
-      if (Array.isArray(opts.queryKey) && opts.queryKey[0] === "vault") {
+      if (
+        Array.isArray(opts.queryKey) &&
+        opts.queryKey[0] === "vault" &&
+        opts.queryKey[2] !== "labels"
+      ) {
         return {
           data: {
             name: "My Vault",
@@ -806,7 +821,11 @@ describe("VaultSettings", () => {
 
   it("renders tabs when loaded", () => {
     mockUseQuery.mockImplementation((opts: { queryKey: unknown[] }) => {
-      if (Array.isArray(opts.queryKey) && opts.queryKey[0] === "vault") {
+      if (
+        Array.isArray(opts.queryKey) &&
+        opts.queryKey[0] === "vault" &&
+        opts.queryKey[2] !== "labels"
+      ) {
         return {
           data: {
             name: "My Vault",
@@ -927,6 +946,44 @@ describe("VaultSettings", () => {
       name: "My Vault",
       description: "desc",
       carddav_filter: { match: "any", fields: ["phone", "last_name"] },
+    });
+  });
+
+  it("loads and sends the CardDAV label and synchronized fields", async () => {
+    mockLoadedVaultSettings({
+      match: "all",
+      fields: [],
+      label_id: 7,
+      sync_fields: ["birthday"],
+    });
+    const saved = createPendingInvalidation();
+    apiMocks.settingsUpdate.mockResolvedValue({ data: undefined });
+    queryClientMock.invalidateQueries.mockImplementation(() => {
+      saved.resolve();
+      return Promise.resolve();
+    });
+    const user = userEvent.setup();
+    const { container } = renderVaultSettings();
+    expect(screen.getByText("Phone Sync")).toBeVisible();
+    expect(screen.getByText("Birthday")).toBeVisible();
+    await user.click(screen.getByLabelText("Synchronized fields"));
+    await user.click(screen.getByText("Postal addresses"));
+    const save = container.querySelector('button[type="submit"]');
+    if (!(save instanceof HTMLButtonElement))
+      throw new Error("missing settings submit");
+    await act(async () => {
+      fireEvent.click(save);
+      await saved.promise;
+    });
+    expect(apiMocks.settingsUpdate).toHaveBeenCalledWith("1", {
+      name: "My Vault",
+      description: "desc",
+      carddav_filter: {
+        match: "all",
+        fields: [],
+        label_id: 7,
+        sync_fields: ["birthday", "address"],
+      },
     });
   });
 
@@ -1550,7 +1607,11 @@ describe("VaultSettings", () => {
   it("does not offer visibility controls for tabs that are no longer in the top navigation", async () => {
     const user = userEvent.setup();
     mockUseQuery.mockImplementation((opts: { queryKey: unknown[] }) => {
-      if (Array.isArray(opts.queryKey) && opts.queryKey[0] === "vault") {
+      if (
+        Array.isArray(opts.queryKey) &&
+        opts.queryKey[0] === "vault" &&
+        opts.queryKey[2] !== "labels"
+      ) {
         return {
           data: {
             name: "My Vault",
@@ -1604,7 +1665,11 @@ describe("VaultSettings", () => {
           isLoading: false,
         };
       }
-      if (Array.isArray(opts.queryKey) && opts.queryKey[0] === "vault") {
+      if (
+        Array.isArray(opts.queryKey) &&
+        opts.queryKey[0] === "vault" &&
+        opts.queryKey[2] !== "labels"
+      ) {
         return {
           data: {
             name: "My Vault",
@@ -1657,7 +1722,11 @@ describe("VaultSettings", () => {
           isLoading: false,
         };
       }
-      if (Array.isArray(opts.queryKey) && opts.queryKey[0] === "vault") {
+      if (
+        Array.isArray(opts.queryKey) &&
+        opts.queryKey[0] === "vault" &&
+        opts.queryKey[2] !== "labels"
+      ) {
         return {
           data: {
             name: "My Vault",

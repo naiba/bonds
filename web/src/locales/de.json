@@ -1786,6 +1786,24 @@
         "organization": "Firma",
         "job_title": "Berufsbezeichnung",
         "address": "Postanschrift"
+      },
+      "label": "Nur Kontakte mit Label",
+      "label_placeholder": "Beliebiges Label",
+      "label_help": "Durch Hinzufügen oder Entfernen dieses Labels wird der Kontakt ins Adressbuch aufgenommen oder daraus entfernt; der Kontakt bleibt in Bonds. Auf einem Gerät erstellte Kontakte erhalten dieses Label.",
+      "sync_fields": "Synchronisierte Felder",
+      "sync_fields_placeholder": "Alle Felder",
+      "sync_fields_help": "Namen werden immer synchronisiert. Nicht ausgewählte Felder sind auf Geräten verborgen und werden durch Änderungen auf Geräten nie geändert oder gelöscht.",
+      "sync_field": {
+        "nickname": "Spitzname",
+        "organization": "Firma und Position",
+        "birthday": "Geburtstag",
+        "anniversary": "Jahrestag",
+        "phone": "Telefonnummern",
+        "email": "E-Mail-Adressen",
+        "address": "Postanschriften",
+        "social": "Soziale Profile",
+        "note": "Notizen",
+        "photo": "Foto"
       }
     }
   },

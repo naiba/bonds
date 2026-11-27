@@ -88,7 +88,7 @@ func (h *VaultSettingsHandler) Get(c *echo.Context) error {
 // Update godoc
 //
 //	@Summary		Update vault settings
-//	@Description	Update name, description and CardDAV presence filters for a vault
+//	@Description	Update name, description and CardDAV filters (field presence, label, synchronized fields) for a vault
 //	@Tags			vault-settings
 //	@Accept			json
 //	@Produce		json

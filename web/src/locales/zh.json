@@ -1786,6 +1786,24 @@
         "organization": "公司",
         "job_title": "职位",
         "address": "邮寄地址"
+      },
+      "label": "仅包含带此标签的联系人",
+      "label_placeholder": "不限标签",
+      "label_help": "为联系人添加或移除此标签，即可将其加入或移出通讯录；联系人仍保留在 Bonds 中。在设备上新建的联系人会自动带上此标签。",
+      "sync_fields": "同步字段",
+      "sync_fields_placeholder": "全部字段",
+      "sync_fields_help": "姓名始终同步。未选择的字段不会发送到设备，设备上的编辑也不会修改或删除它们。",
+      "sync_field": {
+        "nickname": "昵称",
+        "organization": "公司和职位",
+        "birthday": "生日",
+        "anniversary": "纪念日",
+        "phone": "电话号码",
+        "email": "邮箱地址",
+        "address": "邮寄地址",
+        "social": "社交账号",
+        "note": "备注",
+        "photo": "照片"
       }
     }
   },

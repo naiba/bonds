@@ -1786,6 +1786,24 @@
         "organization": "Empresa",
         "job_title": "Cargo",
         "address": "Morada postal"
+      },
+      "label": "Apenas contactos com a etiqueta",
+      "label_placeholder": "Qualquer etiqueta",
+      "label_help": "Adicionar ou remover esta etiqueta adiciona ou remove o contacto do livro de endereços; o contacto permanece no Bonds. Os contactos criados num dispositivo recebem esta etiqueta.",
+      "sync_fields": "Campos sincronizados",
+      "sync_fields_placeholder": "Todos os campos",
+      "sync_fields_help": "Os nomes são sempre sincronizados. Os campos não selecionados ficam ocultos nos dispositivos e nunca são alterados nem eliminados por edições feitas num dispositivo.",
+      "sync_field": {
+        "nickname": "Alcunha",
+        "organization": "Empresa e cargo",
+        "birthday": "Aniversário",
+        "anniversary": "Data comemorativa",
+        "phone": "Números de telefone",
+        "email": "Endereços de e-mail",
+        "address": "Moradas postais",
+        "social": "Perfis sociais",
+        "note": "Notas",
+        "photo": "Fotografia"
       }
     }
   },

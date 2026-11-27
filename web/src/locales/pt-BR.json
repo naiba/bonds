@@ -1786,6 +1786,24 @@
         "organization": "Empresa",
         "job_title": "Cargo",
         "address": "Endereço postal"
+      },
+      "label": "Somente contatos com a etiqueta",
+      "label_placeholder": "Qualquer etiqueta",
+      "label_help": "Adicionar ou remover esta etiqueta adiciona ou remove o contato do catálogo de endereços; o contato permanece no Bonds. Contatos criados em um dispositivo recebem esta etiqueta.",
+      "sync_fields": "Campos sincronizados",
+      "sync_fields_placeholder": "Todos os campos",
+      "sync_fields_help": "Os nomes são sempre sincronizados. Campos não selecionados ficam ocultos nos dispositivos e nunca são alterados ou excluídos por edições feitas em um dispositivo.",
+      "sync_field": {
+        "nickname": "Apelido",
+        "organization": "Empresa e cargo",
+        "birthday": "Aniversário",
+        "anniversary": "Data comemorativa",
+        "phone": "Telefones",
+        "email": "E-mails",
+        "address": "Endereços postais",
+        "social": "Perfis sociais",
+        "note": "Notas",
+        "photo": "Foto"
       }
     }
   },

@@ -1786,6 +1786,24 @@
         "organization": "Entreprise",
         "job_title": "Poste",
         "address": "Adresse postale"
+      },
+      "label": "Uniquement les contacts avec l’étiquette",
+      "label_placeholder": "Toute étiquette",
+      "label_help": "Ajouter ou retirer cette étiquette ajoute ou retire le contact du carnet d’adresses ; le contact reste dans Bonds. Les contacts créés sur un appareil reçoivent cette étiquette.",
+      "sync_fields": "Champs synchronisés",
+      "sync_fields_placeholder": "Tous les champs",
+      "sync_fields_help": "Les noms sont toujours synchronisés. Les champs non sélectionnés sont masqués sur les appareils et ne sont jamais modifiés ni supprimés par les modifications faites sur un appareil.",
+      "sync_field": {
+        "nickname": "Surnom",
+        "organization": "Entreprise et poste",
+        "birthday": "Anniversaire",
+        "anniversary": "Anniversaire de mariage",
+        "phone": "Numéros de téléphone",
+        "email": "Adresses e-mail",
+        "address": "Adresses postales",
+        "social": "Profils sociaux",
+        "note": "Notes",
+        "photo": "Photo"
       }
     }
   },

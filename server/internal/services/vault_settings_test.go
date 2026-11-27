@@ -131,3 +131,60 @@ func TestVaultSettingsCardDAVFilterPersistence(t *testing.T) {
 		t.Fatal("empty fields did not clear filter")
 	}
 }
+
+func TestVaultSettingsCardDAVLabelAndSyncFields(t *testing.T) {
+	svc, vaultID := setupVaultSettingsTest(t)
+	var vault models.Vault
+	if err := svc.db.First(&vault, "id = ?", vaultID).Error; err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewVaultService(svc.db).CreateVault(vault.AccountID, "", dto.CreateVaultRequest{Name: "Other"}, "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := NewVaultLabelService(svc.db)
+	own, err := labels.Create(vaultID, dto.CreateLabelRequest{Name: "Phone Sync"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := labels.Create(other.ID, dto.CreateLabelRequest{Name: "Phone Sync"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Label and field selection alone form a filter; presence match is optional.
+	filter := &models.CardDAVFilter{LabelID: &own.ID, SyncFields: []string{"birthday", "address"}}
+	if _, err := svc.Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Book", CardDAVFilter: filter}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Get(vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.CardDAVFilter, filter) {
+		t.Fatalf("filter not persisted: %+v", got.CardDAVFilter)
+	}
+	missing := uint(999999)
+	for _, invalid := range []models.CardDAVFilter{
+		{LabelID: &foreign.ID},
+		{LabelID: &missing},
+		{SyncFields: []string{"secret"}},
+		{SyncFields: []string{"phone", "phone"}},
+	} {
+		if _, err := svc.Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Invalid", CardDAVFilter: &invalid}); !errors.Is(err, ErrInvalidCardDAVFilter) {
+			t.Fatalf("invalid filter %+v accepted: %v", invalid, err)
+		}
+	}
+	got, err = svc.Get(vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Book" || !reflect.DeepEqual(got.CardDAVFilter, filter) {
+		t.Fatal("rejected update changed settings")
+	}
+	if _, err := svc.Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Book", CardDAVFilter: &models.CardDAVFilter{Match: "all"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = svc.Get(vaultID); err != nil || got.CardDAVFilter != nil {
+		t.Fatalf("empty filter did not clear label and fields: %+v %v", got, err)
+	}
+}

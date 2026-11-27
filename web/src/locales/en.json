@@ -1786,6 +1786,24 @@
         "organization": "Company",
         "job_title": "Job title",
         "address": "Postal address"
+      },
+      "label": "Only contacts with label",
+      "label_placeholder": "Any label",
+      "label_help": "Adding or removing this label adds or removes the contact from the address book; the contact stays in Bonds. Contacts created on a device receive this label.",
+      "sync_fields": "Synchronized fields",
+      "sync_fields_placeholder": "All fields",
+      "sync_fields_help": "Names are always synchronized. Unselected fields are hidden from devices and are never changed or deleted by device edits.",
+      "sync_field": {
+        "nickname": "Nickname",
+        "organization": "Company and job title",
+        "birthday": "Birthday",
+        "anniversary": "Anniversary",
+        "phone": "Phone numbers",
+        "email": "Email addresses",
+        "address": "Postal addresses",
+        "social": "Social profiles",
+        "note": "Notes",
+        "photo": "Photo"
       }
     }
   },
