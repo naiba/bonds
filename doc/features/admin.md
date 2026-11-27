@@ -21,7 +21,7 @@ Most configuration is stored in the database. The admin panel provides a web UI 
 | Category | Settings |
 |----------|----------|
 | **General** | Application name, URL, announcement banner |
-| **SMTP** | Mail server host, port, optional credentials, sender address. Empty username and password skip SMTP AUTH. |
+| **SMTP** | Optional. Mail server host, port, optional credentials, sender address. Empty username and password skip SMTP AUTH. Without SMTP, invitations and new users are still created and the link is shown instead (see below). |
 | **OAuth** | GitHub and Google OAuth client credentials |
 | **OIDC** | OpenID Connect provider for SSO |
 | **WebAuthn** | Relying Party ID, display name, allowed origins |
@@ -76,14 +76,20 @@ Some built-in items, like email and phone contact information types, cannot be d
 
 ## User Invitations
 
-Invite others to your account via email:
+Invite others to your account:
 
 1. Go to Settings, Invitations.
 2. Enter the recipient email and choose a permission level.
-3. An email is sent with an invitation link, valid for 7 days.
+3. An email is sent with an invitation link, valid for 7 days. If SMTP is not configured or sending fails, the invitation is still created and the link is shown with a warning. Pending invitations offer **Copy invite link** until they are accepted or expire.
 4. The recipient creates an account and is automatically linked to your account.
 
 Permission levels: **Manager** (100), **Editor** (200), **Viewer** (300).
+
+The invite link is a bearer token. It is only returned to the inviting manager or account administrator, never on the public invitation preview. Accepting it marks the email as verified, the same as accepting a mailed link.
+
+## Creating Users Without Email
+
+Admins create users from Admin, User Management. The new user always gets a separate, empty account and chooses their own password through a one-time link valid for one hour. When the setup email cannot be sent, the link is shown to the admin once so it can be handed over. Password resets and email changes for existing users remain email-only, because a link shown to the operator would allow taking over an account that already holds data.
 
 ## Backup System
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { App as AntApp, ConfigProvider } from "antd";
 import AdminUsers from "@/pages/admin/Users";
@@ -20,6 +20,7 @@ vi.mock("@/api", () => ({
       usersToggleUpdate: vi.fn(),
       usersAdminUpdate: vi.fn(),
       usersDelete: vi.fn(),
+      usersCreate: vi.fn(),
     },
   },
 }));
@@ -96,6 +97,51 @@ describe("AdminUsers", () => {
     mockUseQuery.mockReturnValue({ data: undefined, isLoading: true });
     renderAdminUsers();
     expect(document.querySelector(".ant-spin")).toBeInTheDocument();
+  });
+
+  async function submitCreateUser() {
+    fireEvent.click(screen.getByRole("button", { name: "Create user" }));
+    const dialog = await screen.findByRole("dialog");
+    const inputs = dialog.querySelectorAll("input");
+    fireEvent.change(inputs[0], { target: { value: "agent@example.test" } });
+    fireEvent.change(inputs[1], { target: { value: "Agent" } });
+    fireEvent.click(screen.getByRole("button", { name: "OK" }));
+    await waitFor(() =>
+      expect(api.admin.usersCreate).toHaveBeenCalledWith({
+        email: "agent@example.test",
+        first_name: "Agent",
+      }),
+    );
+  }
+
+  // Issue #306: without SMTP the one-time setup link is the only way to hand
+  // the account over, so it must be shown once with a copy action.
+  it("shows the one-time setup link when the email could not be sent", async () => {
+    mockUseQuery.mockReturnValue(mockUsersData([]));
+    const link = "https://bonds.example.test/set-password?token=abc123";
+    vi.mocked(api.admin.usersCreate).mockResolvedValue({
+      success: true,
+      data: { id: "new-user", email: "agent@example.test", email_sent: false, password_setup_link: link },
+    } as Awaited<ReturnType<typeof api.admin.usersCreate>>);
+    renderAdminUsers();
+    await submitCreateUser();
+    expect(await screen.findAllByText("User created, but the email could not be sent")).not.toHaveLength(0);
+    const linkText = screen.getByText(link);
+    expect(linkText.closest(".ant-typography")?.querySelector(".ant-typography-copy")).not.toBeNull();
+    expect(screen.queryByText("User created; password setup email sent")).not.toBeInTheDocument();
+  });
+
+  it("does not show a setup link when the email was sent", async () => {
+    mockUseQuery.mockReturnValue(mockUsersData([]));
+    vi.mocked(api.admin.usersCreate).mockResolvedValue({
+      success: true,
+      data: { id: "new-user", email: "agent@example.test", email_sent: true },
+    } as Awaited<ReturnType<typeof api.admin.usersCreate>>);
+    renderAdminUsers();
+    await submitCreateUser();
+    expect(await screen.findByText("User created; password setup email sent")).toBeInTheDocument();
+    expect(screen.queryByText("User created, but the email could not be sent")).not.toBeInTheDocument();
+    expect(screen.queryByText(/set-password\?token=/)).not.toBeInTheDocument();
   });
 
   it("renders empty table when no users", () => {

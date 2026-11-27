@@ -1558,7 +1558,10 @@
       "accepted": "Accepté"
     },
     "delete": "Annuler l'invitation",
-    "deleteConfirm": "Annuler cette invitation ?"
+    "deleteConfirm": "Annuler cette invitation ?",
+    "copy_link": "Copier le lien d'invitation",
+    "email_not_sent_title": "Invitation créée, mais l'e-mail n'a pas pu être envoyé",
+    "email_not_sent_hint": "Partagez ce lien avec la personne invitée. Il est valable 7 jours et peut être copié à nouveau depuis les invitations en attente."
   },
   "emailChange": {
     "title": "Confirmer le changement d'adresse e-mail",
@@ -1869,7 +1872,7 @@
     "users": {
       "title": "Gestion des utilisateurs",
       "create": "Créer un utilisateur",
-      "create_hint": "Un compte privé sera créé. L'utilisateur choisira son mot de passe grâce à un lien à usage unique. Configurez SMTP au préalable ; aucun accès aux coffres n'est accordé.",
+      "create_hint": "Un compte privé sera créé. L'utilisateur reçoit par e-mail un lien à usage unique pour choisir son propre mot de passe. Si l'e-mail ne peut pas être envoyé, le lien vous est affiché une seule fois à la place. Cela n'accorde aucun accès aux coffres.",
       "created_email": "Utilisateur créé ; e-mail de création du mot de passe envoyé",
       "first_name": "Prénom",
       "last_name": "Nom",
@@ -1910,7 +1913,9 @@
       "storage_limit_hint": "Définissez le quota de stockage pour cet utilisateur en Mo. Entrez 0 pour utiliser la limite par défaut de l'instance.",
       "storage_limit_placeholder": "0 = utiliser la valeur par défaut de l'instance",
       "unlimited": "Illimité",
-      "instance_default": "Valeur par défaut de l'instance"
+      "instance_default": "Valeur par défaut de l'instance",
+      "setup_link_title": "Utilisateur créé, mais l'e-mail n'a pas pu être envoyé",
+      "setup_link_hint": "Transmettez ce lien à usage unique à l'utilisateur pour qu'il choisisse son propre mot de passe. Il est valable une heure et n'est affiché qu'une seule fois."
     },
     "settings": {
       "title": "Paramètres système",

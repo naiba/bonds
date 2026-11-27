@@ -409,8 +409,20 @@ function UsersTab() {
   const inviteMutation = useMutation({
     mutationFn: (values: { email: string; permission: 100 | 200 | 300 }) =>
 	  api.invitations.settingsInvitationsCreate(String(vaultId), values),
-    onSuccess: () => {
-      message.success(t("invitations.status.pending"));
+    onSuccess: (res) => {
+      if (res.data?.email_sent === false && res.data.invite_link) {
+        modal.warning({
+          title: t("invitations.email_not_sent_title"),
+          content: (
+            <>
+              <Typography.Paragraph>{t("invitations.email_not_sent_hint")}</Typography.Paragraph>
+              <Typography.Paragraph copyable code>{res.data.invite_link}</Typography.Paragraph>
+            </>
+          ),
+        });
+      } else {
+        message.success(t("invitations.status.pending"));
+      }
       queryClient.invalidateQueries({
         queryKey: ["vault", vaultId, "invitations"],
       });
@@ -559,6 +571,11 @@ function UsersTab() {
           renderItem={(invitation) => (
             <List.Item
               actions={[
+                invitation.invite_link && (
+                  <Typography.Text key="copy" copyable={{ text: invitation.invite_link }}>
+                    {t("invitations.copy_link")}
+                  </Typography.Text>
+                ),
                 <Popconfirm key="cancel" title={t("invitations.deleteConfirm")}
                   onConfirm={() => invitation.id && cancelInvitation.mutate(invitation.id)}>
                   <Button danger type="link">{t("invitations.delete")}</Button>

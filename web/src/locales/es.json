@@ -1558,7 +1558,10 @@
       "accepted": "Aceptada"
     },
     "delete": "Cancelar invitación",
-    "deleteConfirm": "¿Cancelar esta invitación?"
+    "deleteConfirm": "¿Cancelar esta invitación?",
+    "copy_link": "Copiar enlace de invitación",
+    "email_not_sent_title": "Invitación creada, pero no se pudo enviar el correo",
+    "email_not_sent_hint": "Comparte este enlace con la persona invitada. Es válido durante 7 días y puede copiarse de nuevo desde las invitaciones pendientes."
   },
   "emailChange": {
     "title": "Confirmar cambio de correo",
@@ -1869,7 +1872,7 @@
     "users": {
       "title": "Gestión de usuarios",
       "create": "Crear usuario",
-      "create_hint": "Se creará una cuenta privada. El usuario elegirá su contraseña mediante un enlace de un solo uso. Configura SMTP primero; no se concede acceso a bóvedas.",
+      "create_hint": "Se creará una cuenta privada. El usuario recibirá un enlace de un solo uso por correo para elegir su propia contraseña. Si no se puede enviar el correo, el enlace se te mostrará una sola vez. Esto no concede acceso a ninguna bóveda.",
       "created_email": "Usuario creado; correo para establecer la contraseña enviado",
       "first_name": "Nombre",
       "last_name": "Apellido",
@@ -1910,7 +1913,9 @@
       "storage_limit_hint": "Establece la cuota de almacenamiento para este usuario en MB. Introduce 0 para usar el límite por defecto de la instancia.",
       "storage_limit_placeholder": "0 = usar defecto de la instancia",
       "unlimited": "Ilimitado",
-      "instance_default": "Defecto de la instancia"
+      "instance_default": "Defecto de la instancia",
+      "setup_link_title": "Usuario creado, pero no se pudo enviar el correo",
+      "setup_link_hint": "Entrega este enlace de un solo uso al usuario para que elija su propia contraseña. Es válido durante una hora y solo se muestra esta vez."
     },
     "settings": {
       "title": "Ajustes del sistema",

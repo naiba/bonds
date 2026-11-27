@@ -1558,7 +1558,10 @@
       "accepted": "Akzeptiert"
     },
     "delete": "Einladung zurückziehen",
-    "deleteConfirm": "Diese Einladung zurückziehen?"
+    "deleteConfirm": "Diese Einladung zurückziehen?",
+    "copy_link": "Einladungslink kopieren",
+    "email_not_sent_title": "Einladung erstellt, aber die E-Mail konnte nicht gesendet werden",
+    "email_not_sent_hint": "Teile diesen Link mit der eingeladenen Person. Er ist 7 Tage gültig und kann in den ausstehenden Einladungen erneut kopiert werden."
   },
   "emailChange": {
     "title": "E-Mail-Änderung bestätigen",
@@ -1869,7 +1872,7 @@
     "users": {
       "title": "Benutzerverwaltung",
       "create": "Benutzer anlegen",
-      "create_hint": "Ein privates Konto wird erstellt. Der Benutzer legt sein Passwort über einen einmaligen E-Mail-Link selbst fest. SMTP muss konfiguriert sein; es wird kein Tresorzugang gewährt.",
+      "create_hint": "Es wird ein privates Konto erstellt. Die Person erhält per E-Mail einen einmaligen Link, um ihr eigenes Passwort festzulegen. Kann die E-Mail nicht gesendet werden, wird dir der Link stattdessen einmalig angezeigt. Dies gewährt keinen Tresorzugriff.",
       "created_email": "Benutzer erstellt; E-Mail zur Passworteinrichtung gesendet",
       "first_name": "Vorname",
       "last_name": "Nachname",
@@ -1910,7 +1913,9 @@
       "storage_limit_hint": "Speicherkontingent für diesen Benutzer in MB festlegen. 0 eingeben, um das Instanzstandardlimit zu verwenden.",
       "storage_limit_placeholder": "0 = Instanzstandard verwenden",
       "unlimited": "Unbegrenzt",
-      "instance_default": "Instanzstandard"
+      "instance_default": "Instanzstandard",
+      "setup_link_title": "Benutzer erstellt, aber die E-Mail konnte nicht gesendet werden",
+      "setup_link_hint": "Gib diesen einmaligen Link an die Person weiter, damit sie ihr eigenes Passwort festlegen kann. Er ist eine Stunde gültig und wird nur dieses eine Mal angezeigt."
     },
     "settings": {
       "title": "Systemeinstellungen",

@@ -1558,7 +1558,10 @@
       "accepted": "Aceito"
     },
     "delete": "Cancelar Convite",
-    "deleteConfirm": "Cancelar este convite?"
+    "deleteConfirm": "Cancelar este convite?",
+    "copy_link": "Copiar link de convite",
+    "email_not_sent_title": "Convite criado, mas não foi possível enviar o e-mail",
+    "email_not_sent_hint": "Compartilhe este link com a pessoa convidada. Ele é válido por 7 dias e pode ser copiado novamente nos convites pendentes."
   },
   "emailChange": {
     "title": "Confirmar alteração de e-mail",
@@ -1869,7 +1872,7 @@
     "users": {
       "title": "Gerenciamento de Usuários",
       "create": "Criar usuário",
-      "create_hint": "Uma conta privada será criada. O usuário escolherá a própria senha por um link de uso único. Configure o SMTP antes; nenhum acesso a cofres será concedido.",
+      "create_hint": "Uma conta privada será criada. O usuário recebe por e-mail um link de uso único para escolher a própria senha. Se o e-mail não puder ser enviado, o link será mostrado a você uma única vez. Isso não concede acesso a cofres.",
       "created_email": "Usuário criado; e-mail de definição de senha enviado",
       "first_name": "Nome",
       "last_name": "Sobrenome",
@@ -1910,7 +1913,9 @@
       "storage_limit_hint": "Defina a cota de armazenamento para este usuário em MB. Digite 0 para usar o limite padrão da instância.",
       "storage_limit_placeholder": "0 = usar padrão da instância",
       "unlimited": "Ilimitado",
-      "instance_default": "Padrão da Instância"
+      "instance_default": "Padrão da Instância",
+      "setup_link_title": "Usuário criado, mas não foi possível enviar o e-mail",
+      "setup_link_hint": "Entregue este link de uso único ao usuário para que ele escolha a própria senha. Ele é válido por uma hora e só é mostrado desta vez."
     },
     "settings": {
       "title": "Configurações do Sistema",

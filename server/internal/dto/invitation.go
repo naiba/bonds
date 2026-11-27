@@ -33,4 +33,9 @@ type InvitationResponse struct {
 	ExpiresAt  time.Time  `json:"expires_at" example:"2026-01-15T10:30:00Z"`
 	AcceptedAt *time.Time `json:"accepted_at" example:"2026-01-15T10:30:00Z"`
 	CreatedAt  time.Time  `json:"created_at" example:"2026-01-15T10:30:00Z"`
+	// InviteLink is only returned to the inviting manager/administrator for a
+	// pending invitation, so it can be shared when email is unavailable.
+	InviteLink string `json:"invite_link,omitempty" example:"https://bonds.example.com/accept-invite?token=550e8400-e29b-41d4-a716-446655440000"`
+	// EmailSent is only set on creation and reports whether delivery succeeded.
+	EmailSent *bool `json:"email_sent,omitempty" example:"false"`
 }

@@ -11,6 +11,7 @@ import {
   Popconfirm,
   Spin,
   App,
+  Space,
 } from "antd";
 import { DeleteOutlined, SendOutlined } from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -27,7 +28,7 @@ export default function Invitations() {
   const [open, setOpen] = useState(false);
   const [form] = Form.useForm();
   const queryClient = useQueryClient();
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const { t } = useTranslation();
   const dateFormats = useDateFormat();
   const pagination = usePagination();
@@ -50,10 +51,21 @@ export default function Invitations() {
   const createMutation = useMutation({
     mutationFn: (values: { email: string }) =>
       api.invitations.invitationsCreate(values),
-    onSuccess: () => {
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: invalidateKey });
       setOpen(false);
       form.resetFields();
+      if (res.data?.email_sent === false && res.data.invite_link) {
+        modal.warning({
+          title: t("invitations.email_not_sent_title"),
+          content: (
+            <>
+              <Typography.Paragraph>{t("invitations.email_not_sent_hint")}</Typography.Paragraph>
+              <Typography.Paragraph copyable code>{res.data.invite_link}</Typography.Paragraph>
+            </>
+          ),
+        });
+      }
     },
     onError: (e: APIError) => message.error(e.message),
   });
@@ -103,17 +115,24 @@ export default function Invitations() {
       key: "actions",
       render: (_, record) =>
         !record.accepted_at ? (
-          <Popconfirm
-            title={t("invitations.deleteConfirm")}
-            onConfirm={() => deleteMutation.mutate(record.id!)}
-          >
-            <Button
-              type="text"
-              size="small"
-              danger
-              icon={<DeleteOutlined />}
-            />
-          </Popconfirm>
+          <Space>
+            {record.invite_link && (
+              <Text copyable={{ text: record.invite_link }}>
+                {t("invitations.copy_link")}
+              </Text>
+            )}
+            <Popconfirm
+              title={t("invitations.deleteConfirm")}
+              onConfirm={() => deleteMutation.mutate(record.id!)}
+            >
+              <Button
+                type="text"
+                size="small"
+                danger
+                icon={<DeleteOutlined />}
+              />
+            </Popconfirm>
+          </Space>
         ) : null,
     },
   ];

@@ -36,28 +36,54 @@ func (s *CredentialActionService) Send(tx *gorm.DB, user *models.User, purpose s
 	if s.mailer == nil {
 		return ErrMailerNotConfigured
 	}
+	raw, err := s.IssuePasswordAction(tx, user, purpose)
+	if err != nil {
+		return err
+	}
+	return s.SendPasswordLink(user, s.PasswordActionLink(raw))
+}
+
+// IssuePasswordAction replaces any pending password action of the user with a
+// fresh one-hour token and returns the raw token. Callers decide who may see
+// it: only a freshly created, still empty account may hand it to the admin.
+func (s *CredentialActionService) IssuePasswordAction(tx *gorm.DB, user *models.User, purpose string) (string, error) {
+	if purpose != "password_reset" && purpose != "password_setup" {
+		return "", ErrInvalidPasswordAction
+	}
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {
-		return err
+		return "", err
 	}
 	raw := hex.EncodeToString(bytes)
 	if err := tx.Where("user_id = ? AND purpose IN ? AND used_at IS NULL", user.ID, []string{"password_setup", "password_reset"}).
 		Delete(&models.AuthActionToken{}).Error; err != nil {
-		return err
+		return "", err
 	}
 	key := sha256.Sum256([]byte(raw))
 	if err := tx.Create(&models.AuthActionToken{
 		UserID: user.ID, TokenHash: hex.EncodeToString(key[:]), Purpose: purpose,
 		ExpiresAt: time.Now().Add(time.Hour),
 	}).Error; err != nil {
-		return err
+		return "", err
 	}
+	return raw, nil
+}
+
+// PasswordActionLink reads app.url through the main connection, so call it
+// after the token transaction commits: SQLite with one connection deadlocks.
+func (s *CredentialActionService) PasswordActionLink(raw string) string {
 	appURL := s.appURL
 	if s.settings != nil {
 		appURL = s.settings.GetWithDefault("app.url", appURL)
 	}
-	link := fmt.Sprintf("%s/set-password?token=%s", appURL, raw)
-	// Never include the token or URL in any operator-visible log or API result.
+	return fmt.Sprintf("%s/set-password?token=%s", appURL, raw)
+}
+
+// Never include the token or URL in any operator-visible log.
+func (s *CredentialActionService) SendPasswordLink(user *models.User, link string) error {
+	if s.mailer == nil {
+		return ErrMailerNotConfigured
+	}
 	return s.mailer.Send(user.Email, "Set your Bonds password", "Open this one-time link to set your password (valid for one hour): <a href=\""+html.EscapeString(link)+"\">Set password</a>")
 }
 

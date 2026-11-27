@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"time"
@@ -111,7 +112,7 @@ func (s *InvitationService) create(accountID string, vaultID *string, createdBy,
 		CreatedBy:  createdBy,
 	}
 
-	inviteLink := fmt.Sprintf("%s/accept-invite?token=%s", s.getAppURL(), token)
+	inviteLink := invitationAcceptLink(s.getAppURL(), token)
 	// Localize on the inviter's locale, not the invitee's: the invitee has no
 	// account yet so no stored preference exists. The inviter at least
 	// understands the language they themselves chose, and is the one who can
@@ -140,13 +141,22 @@ func (s *InvitationService) create(accountID string, vaultID *string, createdBy,
 		if err := tx.Create(&invitation).Error; err != nil {
 			return err
 		}
-		// Failure preserves any previous pending invitation and its link.
-		return s.mailer.Send(email, subject, body)
+		return nil
 	}); err != nil {
 		return nil, err
 	}
 
+	// Issue #306: sending used to run inside the transaction, so instances
+	// without (working) SMTP lost every invitation. Delivery is best-effort; the
+	// inviter gets the link to share manually when it fails.
+	emailSent := true
+	if sendErr := s.mailer.Send(email, subject, body); sendErr != nil {
+		log.Printf("[InvitationService] invitation email %d not sent: %v", invitation.ID, sendErr)
+		emailSent = false
+	}
 	resp := toInvitationResponse(&invitation)
+	resp.InviteLink = inviteLink
+	resp.EmailSent = &emailSent
 	return &resp, nil
 }
 
@@ -333,8 +343,13 @@ func (s *InvitationService) list(query *gorm.DB, page, perPage int) ([]dto.Invit
 		return nil, response.Meta{}, err
 	}
 	result := make([]dto.InvitationResponse, len(invitations))
+	appURL := s.getAppURL()
+	now := time.Now()
 	for i, inv := range invitations {
 		result[i] = toInvitationResponse(&inv)
+		if inv.AcceptedAt == nil && inv.ExpiresAt.After(now) {
+			result[i].InviteLink = invitationAcceptLink(appURL, inv.Token)
+		}
 	}
 
 	meta := response.Meta{
@@ -390,4 +405,8 @@ func toInvitationResponse(inv *models.Invitation) dto.InvitationResponse {
 		AcceptedAt: inv.AcceptedAt,
 		CreatedAt:  inv.CreatedAt,
 	}
+}
+
+func invitationAcceptLink(appURL, token string) string {
+	return fmt.Sprintf("%s/accept-invite?token=%s", appURL, token)
 }
