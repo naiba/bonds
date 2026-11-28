@@ -86,6 +86,11 @@ func (s *AdminService) CreateUser(req dto.AdminCreateUserRequest) (*dto.AdminCre
 	if sendErr := s.credentials.SendPasswordLink(&user, setupLink); sendErr != nil {
 		log.Printf("[AdminService] password setup email for user %s not sent: %v", user.ID, sendErr)
 		result.EmailSent = false
+		if err := s.credentials.DisclosePasswordSetup(setupToken); err != nil {
+			// Never hand out a link that would still count as proof of email ownership.
+			log.Printf("[AdminService] password setup link for user %s withheld: %v", user.ID, err)
+			return &result, nil
+		}
 		result.PasswordSetupLink = setupLink
 	}
 	return &result, nil

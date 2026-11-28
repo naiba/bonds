@@ -89,7 +89,7 @@ The invite link is a bearer token. It is only returned to the inviting manager o
 
 ## Creating Users Without Email
 
-Admins create users from Admin, User Management. The new user always gets a separate, empty account and chooses their own password through a one-time link valid for one hour. When the setup email cannot be sent, the link is shown to the admin once so it can be handed over. Password resets and email changes for existing users remain email-only, because a link shown to the operator would allow taking over an account that already holds data.
+Admins create users from Admin, User Management. The new user always gets a separate, empty account and chooses their own password through a one-time link valid for one hour. When the setup email cannot be sent, the link is shown to the admin once so it can be handed over. Because the admin could use that link to choose the password, setting a password through it does not prove the user owns the email address: a later GitHub/Google/OIDC sign-in with the same email is not linked automatically until the user signs in with their password and links the provider, or completes a password reset received by email. Password resets and email changes for existing users remain email-only, because a link shown to the operator would allow taking over an account that already holds data.
 
 ## Backup System
 

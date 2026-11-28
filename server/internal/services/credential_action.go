@@ -43,6 +43,13 @@ func (s *CredentialActionService) Send(tx *gorm.DB, user *models.User, purpose s
 	return s.SendPasswordLink(user, s.PasswordActionLink(raw))
 }
 
+// password_setup_disclosed marks a setup token whose link was shown to the
+// admin instead of being mailed. Completing it cannot prove the email belongs
+// to the new user, because the admin could have chosen the password.
+const passwordSetupDisclosedPurpose = "password_setup_disclosed"
+
+var passwordActionPurposes = []string{"password_setup", "password_reset", passwordSetupDisclosedPurpose}
+
 // IssuePasswordAction replaces any pending password action of the user with a
 // fresh one-hour token and returns the raw token. Callers decide who may see
 // it: only a freshly created, still empty account may hand it to the admin.
@@ -55,7 +62,7 @@ func (s *CredentialActionService) IssuePasswordAction(tx *gorm.DB, user *models.
 		return "", err
 	}
 	raw := hex.EncodeToString(bytes)
-	if err := tx.Where("user_id = ? AND purpose IN ? AND used_at IS NULL", user.ID, []string{"password_setup", "password_reset"}).
+	if err := tx.Where("user_id = ? AND purpose IN ? AND used_at IS NULL", user.ID, passwordActionPurposes).
 		Delete(&models.AuthActionToken{}).Error; err != nil {
 		return "", err
 	}
@@ -67,6 +74,23 @@ func (s *CredentialActionService) IssuePasswordAction(tx *gorm.DB, user *models.
 		return "", err
 	}
 	return raw, nil
+}
+
+// DisclosePasswordSetup records that the setup link is about to be handed to
+// the admin. Call it before returning the link: once disclosed, completing the
+// token leaves email ownership unproven (see User.EmailOwnershipUnproven).
+func (s *CredentialActionService) DisclosePasswordSetup(raw string) error {
+	key := sha256.Sum256([]byte(raw))
+	update := s.db.Model(&models.AuthActionToken{}).
+		Where("token_hash = ? AND purpose = ? AND used_at IS NULL", hex.EncodeToString(key[:]), "password_setup").
+		Update("purpose", passwordSetupDisclosedPurpose)
+	if update.Error != nil {
+		return update.Error
+	}
+	if update.RowsAffected != 1 {
+		return ErrInvalidPasswordAction
+	}
+	return nil
 }
 
 // PasswordActionLink reads app.url through the main connection, so call it
@@ -193,7 +217,7 @@ func (s *CredentialActionService) Complete(raw, password string) error {
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		var action models.AuthActionToken
-		if err := tx.Where("token_hash = ? AND purpose IN ? AND used_at IS NULL AND expires_at > ?", hex.EncodeToString(hash[:]), []string{"password_reset", "password_setup"}, time.Now()).First(&action).Error; err != nil {
+		if err := tx.Where("token_hash = ? AND purpose IN ? AND used_at IS NULL AND expires_at > ?", hex.EncodeToString(hash[:]), passwordActionPurposes, time.Now()).First(&action).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrInvalidPasswordAction
 			}
@@ -208,10 +232,13 @@ func (s *CredentialActionService) Complete(raw, password string) error {
 			return ErrInvalidPasswordAction
 		}
 		if err := tx.Model(&models.User{}).Where("id = ?", action.UserID).
-			Updates(map[string]interface{}{"password": string(hashed), "auth_version": gorm.Expr("auth_version + 1"), "email_verified_at": now, "email_ownership_unproven": false}).Error; err != nil {
+			Updates(map[string]interface{}{"password": string(hashed), "auth_version": gorm.Expr("auth_version + 1"), "email_verified_at": now,
+				// 只有经邮件送达的链接才证明邮箱归属。管理员拿到的设置链接由管理员
+				// 设密码，若标记为已证明，邮箱主人日后第三方登录会被自动绑定进这个账号（预劫持）。
+				"email_ownership_unproven": action.Purpose == passwordSetupDisclosedPurpose}).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("user_id = ? AND purpose IN ? AND used_at IS NULL", action.UserID, []string{"password_setup", "password_reset"}).Delete(&models.AuthActionToken{}).Error; err != nil {
+		if err := tx.Where("user_id = ? AND purpose IN ? AND used_at IS NULL", action.UserID, passwordActionPurposes).Delete(&models.AuthActionToken{}).Error; err != nil {
 			return err
 		}
 		return tx.Where("user_id = ?", action.UserID).Delete(&models.PersonalAccessToken{}).Error
