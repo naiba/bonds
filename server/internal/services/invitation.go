@@ -195,16 +195,20 @@ func (s *InvitationService) Accept(req dto.AcceptInvitationRequest, locale strin
 			homeAccountID = home.ID
 		}
 		user := models.User{
-			AccountID:              homeAccountID,
-			FirstName:              strPtrOrNil(req.FirstName),
-			LastName:               strPtrOrNil(req.LastName),
-			Email:                  invitation.Email,
-			Password:               &hashedStr,
-			Timezone:               &defaultTimezone,
-			Locale:                 locale,
-			InvitationCode:         &invitation.Token,
-			InvitationAcceptedAt:   &now,
-			EmailVerifiedAt:        &now,
+			AccountID:            homeAccountID,
+			FirstName:            strPtrOrNil(req.FirstName),
+			LastName:             strPtrOrNil(req.LastName),
+			Email:                invitation.Email,
+			Password:             &hashedStr,
+			Timezone:             &defaultTimezone,
+			Locale:               locale,
+			InvitationCode:       &invitation.Token,
+			InvitationAcceptedAt: &now,
+			EmailVerifiedAt:      &now,
+			// 邀请链接会返回给邀请人（创建响应和待处理列表），接受链接不能证明邮箱
+			// 归属。若按已证明处理，邀请人可替别人的邮箱设密码，再让真正的主人
+			// 第三方登录时被自动绑定进这个账号（预劫持），见 User.EmailOwnershipUnproven。
+			EmailOwnershipUnproven: true,
 			IsAccountAdministrator: invitation.VaultID != nil,
 		}
 		if err := tx.Create(&user).Error; err != nil {

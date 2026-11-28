@@ -85,7 +85,7 @@ Invite others to your account:
 
 Permission levels: **Manager** (100), **Editor** (200), **Viewer** (300).
 
-The invite link is a bearer token. It is only returned to the inviting manager or account administrator, never on the public invitation preview. Accepting it marks the email as verified, the same as accepting a mailed link.
+The invite link is a bearer token. It is only returned to the inviting manager or account administrator, never on the public invitation preview. Because the inviter can see the link, accepting it does not prove that the invitee owns the email address: the new account can use Bonds normally, but a later GitHub/Google/OIDC sign-in with the same email is not linked automatically. The invitee signs in with their password once and links the provider from their settings.
 
 ## Creating Users Without Email
 
