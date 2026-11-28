@@ -61,6 +61,7 @@ import {
   LayoutOutlined,
   CheckCircleOutlined,
   SettingOutlined,
+  LinkOutlined,
 } from "@ant-design/icons";
 import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
 import { api, httpClient } from "@/api";
@@ -75,6 +76,7 @@ import type {
   ContactLabel,
   LabelResponse,
   PersonalizeItem,
+  GithubComNaibaBondsInternalDtoContactActionLinkResponse as ContactActionLink,
 } from "@/api";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
@@ -784,6 +786,16 @@ export default function ContactDetail() {
     queryKey: ["vaults", vaultId],
     queryFn: async () => (await api.vaults.vaultsDetail(String(vaultId))).data!,
     enabled: !!vaultId,
+  });
+
+  // Account-defined link templates expanded by the server for this contact
+  // (issue #307). The browser opens them so custom URL schemes reach
+  // applications on the user's own device.
+  const { data: contactActionLinks = [] } = useQuery<ContactActionLink[]>({
+    queryKey: ["vaults", vaultId, "contacts", cId, "actions"],
+    queryFn: async () =>
+      (await api.contactActions.contactsActionsList(String(vaultId), String(cId))).data ?? [],
+    enabled: !!vaultId && !!cId,
   });
 
   const { data: vaults = [] } = useQuery({
@@ -1751,10 +1763,24 @@ export default function ContactDetail() {
             display: "flex",
             alignItems: "center",
             justifyContent: "flex-end",
+            flexWrap: "wrap",
             gap: 4,
             borderTop: `1px solid ${token.colorBorderSecondary}`,
           }}
         >
+          {contactActionLinks.map((link) => (
+            <Button
+              key={link.id}
+              icon={<LinkOutlined />}
+              type="text"
+              size="small"
+              href={link.url}
+              target={/^https?:/i.test(link.url ?? "") ? "_blank" : undefined}
+              rel="noopener noreferrer"
+            >
+              {link.label}
+            </Button>
+          ))}
           {currentVault?.current_user_permission === 100 && (
             <Button
               icon={<SettingOutlined />}

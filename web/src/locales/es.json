@@ -1442,7 +1442,12 @@
       "sync_translations_desc": "Traduce las etiquetas iniciales de la cuenta y las bóvedas a un idioma compartido elegido explícitamente.",
       "sync_success": "Traducciones sincronizadas",
       "sync_confirm": "Elige el idioma almacenado en las etiquetas compartidas de la cuenta y las bóvedas. No cambia el idioma personal de la interfaz y no afecta a las etiquetas personalizadas.",
-      "activity_categories": "Categorías de actividades"
+      "activity_categories": "Categorías de actividades",
+      "contact_actions": {
+        "title": "Acciones de contacto",
+        "url_template_placeholder": "Plantilla de URL, p. ej. myapp://compose?to={email}&name={name}",
+        "help": "Enlaces mostrados en cada página de contacto. Tu navegador los abre, así que los esquemas de URL personalizados pueden iniciar una aplicación en tu dispositivo. Marcadores disponibles (los valores se codifican para URL): {{placeholders}}"
+      }
     },
     "users": {
       "title": "Usuarios",

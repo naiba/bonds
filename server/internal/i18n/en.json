@@ -244,6 +244,8 @@
 
   "err.failed_to_list_templates": "Failed to list templates",
   "err.failed_to_list_modules": "Failed to list modules",
+  "err.contact_action_not_found": "Contact action not found",
+  "err.invalid_contact_action_url_template": "The URL template must start with a scheme such as mailto: or https:, and javascript:, vbscript: and data: are not allowed",
   "err.unknown_entity_type": "Unknown entity type",
   "err.currencies_not_editable": "Currencies cannot be created, edited, or deleted",
   "err.failed_to_list_entities": "Failed to list entities",

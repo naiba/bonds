@@ -244,6 +244,8 @@
 
   "err.failed_to_list_templates": "获取模板列表失败",
   "err.failed_to_list_modules": "获取模块列表失败",
+  "err.contact_action_not_found": "未找到联系人动作",
+  "err.invalid_contact_action_url_template": "URL 模板必须以 mailto:、https: 等协议开头，且不允许使用 javascript:、vbscript: 和 data:",
   "err.unknown_entity_type": "未知的实体类型",
   "err.currencies_not_editable": "货币不能创建、编辑或删除",
   "err.failed_to_list_entities": "获取实体列表失败",

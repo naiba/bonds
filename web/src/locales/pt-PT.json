@@ -1442,7 +1442,12 @@
       "sync_translations_desc": "Traduza as etiquetas iniciais da conta e dos cofres para um idioma partilhado escolhido explicitamente.",
       "sync_success": "Traduções sincronizadas",
       "sync_confirm": "Escolha o idioma armazenado nas etiquetas partilhadas da conta e dos cofres. Isto não altera o idioma pessoal da interface de ninguém nem afeta etiquetas personalizadas.",
-      "activity_categories": "Categorias de atividades"
+      "activity_categories": "Categorias de atividades",
+      "contact_actions": {
+        "title": "Ações de contacto",
+        "url_template_placeholder": "Modelo de URL, p. ex. myapp://compose?to={email}&name={name}",
+        "help": "Ligações mostradas em todas as páginas de contacto. O seu navegador abre-as, pelo que esquemas de URL personalizados podem iniciar uma aplicação no seu dispositivo. Marcadores disponíveis (valores codificados para URL): {{placeholders}}"
+      }
     },
     "users": {
       "title": "Utilizadores",

@@ -22,6 +22,7 @@ import { useTranslation } from "react-i18next";
 import { api } from "@/api";
 import type { PersonalizeItem, APIError, Currency } from "@/api";
 import { SUPPORTED_LANGUAGES } from "@/i18n";
+import ContactActionsPanel from "./ContactActionsPanel";
 
 const { Title, Text } = Typography;
 
@@ -31,6 +32,7 @@ const sectionKeys = [
   "currencies", "religions", "call-reasons",
   "gift-occasions", "gift-states", "post-templates", "group-types",
   "task-statuses",
+  "contact-actions",
 ];
 
 const sectionI18nMap: Record<string, string> = {
@@ -49,6 +51,7 @@ const sectionI18nMap: Record<string, string> = {
   "post-templates": "settings.personalize.post_templates",
   "group-types": "settings.personalize.group_types",
   "task-statuses": "settings.personalize.task_statuses",
+  "contact-actions": "settings.personalize.contact_actions.title",
 };
 
 const sortableTopLevelSections = new Set([
@@ -646,7 +649,10 @@ export default function Personalize() {
         label={t(sectionI18nMap[key])}
       />
     ),
-    children: key === "currencies" ? <CurrenciesPanel /> : <SectionPanel sectionKey={key} />,
+    children:
+      key === "currencies" ? <CurrenciesPanel />
+      : key === "contact-actions" ? <ContactActionsPanel />
+      : <SectionPanel sectionKey={key} />,
   }));
 
   return (

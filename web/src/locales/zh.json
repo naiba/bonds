@@ -1442,7 +1442,12 @@
       "sync_translations_desc": "将账户和保管库的种子标签翻译为明确选择的一种共享语言。",
       "sync_success": "翻译已同步",
       "sync_confirm": "请选择账户和保管库共享标签所使用的语言。此操作不会修改任何成员的个人界面语言，也不会影响自定义标签。",
-      "activity_categories": "活动类别"
+      "activity_categories": "活动类别",
+      "contact_actions": {
+        "title": "联系人动作",
+        "url_template_placeholder": "URL 模板，例如 myapp://compose?to={email}&name={name}",
+        "help": "显示在每个联系人页面上的链接，由浏览器打开，因此自定义 URL 协议可以启动你设备上的应用。可用占位符（值会进行 URL 编码）：{{placeholders}}"
+      }
     },
     "users": {
       "title": "用户",

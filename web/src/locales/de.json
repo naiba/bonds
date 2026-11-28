@@ -1442,7 +1442,12 @@
       "sync_translations_desc": "Vorbelegte Konto- und Tresorbezeichnungen in eine ausdrücklich gewählte gemeinsame Sprache übersetzen.",
       "sync_success": "Übersetzungen synchronisiert",
       "sync_confirm": "Wählen Sie die Sprache für gemeinsame Konto- und Tresorbezeichnungen. Die persönliche Oberflächensprache bleibt unverändert; benutzerdefinierte Bezeichnungen sind nicht betroffen.",
-      "activity_categories": "Aktivitätskategorien"
+      "activity_categories": "Aktivitätskategorien",
+      "contact_actions": {
+        "title": "Kontaktaktionen",
+        "url_template_placeholder": "URL-Vorlage, z. B. myapp://compose?to={email}&name={name}",
+        "help": "Links, die auf jeder Kontaktseite angezeigt werden. Dein Browser öffnet sie, sodass eigene URL-Schemata eine Anwendung auf deinem Gerät starten können. Verfügbare Platzhalter (Werte werden URL-kodiert): {{placeholders}}"
+      }
     },
     "users": {
       "title": "Benutzer",
