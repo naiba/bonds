@@ -1,6 +1,7 @@
 package services
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -567,5 +568,43 @@ func TestNotificationVerifySchedulesReminders(t *testing.T) {
 		Count(&scheduledCount)
 	if scheduledCount == 0 {
 		t.Error("Expected at least 1 scheduled reminder after Verify")
+	}
+}
+
+// PR #308 review: email_verified_at is also set when nobody proved the mailbox
+// (registration without required verification, inviter-visible invite links).
+// Such an account must not switch on its login address without the channel
+// verification mail, otherwise it can make this instance mail a stranger.
+func TestNotificationToggle_UnprovenLoginAddressNeedsVerification(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	authSvc := NewAuthService(db, testutil.TestJWTConfig())
+	if _, err := authSvc.Register(dto.RegisterRequest{FirstName: "First", Email: "first@example.test", Password: "password123"}, "en"); err != nil {
+		t.Fatal(err)
+	}
+	squatter, err := authSvc.Register(dto.RegisterRequest{FirstName: "Squatter", Email: "stranger@example.test", Password: "password123"}, "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user models.User
+	if err := db.First(&user, "id = ?", squatter.User.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if user.EmailVerifiedAt == nil || !user.EmailOwnershipUnproven {
+		t.Fatalf("precondition: verified=%v unproven=%v", user.EmailVerifiedAt, user.EmailOwnershipUnproven)
+	}
+	svc := NewNotificationService(db)
+	created, err := svc.Create(user.ID, dto.CreateNotificationChannelRequest{Type: "email", Content: "stranger@example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Toggle(created.ID, user.ID); !errors.Is(err, ErrNotificationChannelNotVerified) {
+		t.Fatalf("Toggle = %v, want ErrNotificationChannelNotVerified", err)
+	}
+	var stored models.UserNotificationChannel
+	if err := db.First(&stored, created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Active || stored.VerifiedAt != nil {
+		t.Fatalf("channel must stay inactive and unverified: active=%v verified=%v", stored.Active, stored.VerifiedAt)
 	}
 }

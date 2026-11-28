@@ -14,7 +14,7 @@ import (
 // Issue #306: mail delivery used to run inside the invitation transaction, so
 // an unconfigured or failing SMTP server rolled the invitation back and a
 // second user could never be added. Delivery is now best-effort and the
-// manager receives the accept link to share manually.
+// manager receives the accept link to share manually, only when delivery failed.
 func TestVaultInvitationSurvivesEveryMailerOutcome(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -51,12 +51,18 @@ func TestVaultInvitationSurvivesEveryMailerOutcome(t *testing.T) {
 			if err := db.First(&stored, created.ID).Error; err != nil {
 				t.Fatalf("invitation was not persisted: %v", err)
 			}
-			wantLink := "https://bonds.example.test/accept-invite?token=" + stored.Token
-			if created.InviteLink != wantLink {
-				t.Fatalf("invite_link = %q, want %q", created.InviteLink, wantLink)
-			}
-			if mailer.recipient != "agent@example.test" || !strings.Contains(mailer.body, wantLink) {
+			mailedLink := "https://bonds.example.test/accept-invite?token=" + stored.Token
+			if mailer.recipient != "agent@example.test" || !strings.Contains(mailer.body, mailedLink) {
 				t.Fatalf("mail attempt recipient=%q body=%q", mailer.recipient, mailer.body)
+			}
+			// A delivered link stays in the mailbox: showing it to the inviter would
+			// let them accept it in the invitee's name (PR #308 review).
+			wantLink := ""
+			if !tc.emailSent {
+				wantLink = mailedLink
+			}
+			if created.InviteLink != wantLink || (stored.LinkDisclosedAt != nil) != !tc.emailSent {
+				t.Fatalf("invite_link = %q disclosed=%v, want %q", created.InviteLink, stored.LinkDisclosedAt, wantLink)
 			}
 
 			pending, _, err := svc.ListVault(vault.ID, 1, 20)
@@ -85,6 +91,13 @@ func TestVaultInvitationSurvivesEveryMailerOutcome(t *testing.T) {
 			login, err := auth.Login(dto.LoginRequest{Email: "agent@example.test", Password: "password123"})
 			if err != nil {
 				t.Fatalf("invited user cannot log in: %v", err)
+			}
+			var invitee models.User
+			if err := db.First(&invitee, "id = ?", login.User.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if invitee.EmailVerifiedAt == nil || invitee.EmailOwnershipUnproven != !tc.emailSent {
+				t.Fatalf("verified=%v unproven=%v, want unproven=%v", invitee.EmailVerifiedAt, invitee.EmailOwnershipUnproven, !tc.emailSent)
 			}
 			var membership models.UserVault
 			if err := db.Where("vault_id = ? AND user_id = ?", vault.ID, login.User.ID).First(&membership).Error; err != nil || membership.Permission != models.PermissionEditor {

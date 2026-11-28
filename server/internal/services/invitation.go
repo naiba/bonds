@@ -32,6 +32,7 @@ type InvitationService struct {
 	mailer   Mailer
 	appURL   string
 	settings *SystemSettingService
+	auth     *AuthService
 }
 
 func NewInvitationService(db *gorm.DB, mailer Mailer, appURL string) *InvitationService {
@@ -40,6 +41,12 @@ func NewInvitationService(db *gorm.DB, mailer Mailer, appURL string) *Invitation
 
 func (s *InvitationService) SetSystemSettings(settings *SystemSettingService) {
 	s.settings = settings
+}
+
+// SetAuthService lets accepting an inviter-visible link follow the instance's
+// email verification rule, the same as self-registration.
+func (s *InvitationService) SetAuthService(auth *AuthService) {
+	s.auth = auth
 }
 
 func (s *InvitationService) getAppURL() string {
@@ -149,13 +156,19 @@ func (s *InvitationService) create(accountID string, vaultID *string, createdBy,
 	// Issue #306: sending used to run inside the transaction, so instances
 	// without (working) SMTP lost every invitation. Delivery is best-effort; the
 	// inviter gets the link to share manually when it fails.
+	// 只有投递失败时才把链接交给邀请人，并先记下“已披露”：邀请人拿到的链接被接受
+	// 不能证明邮箱归属，否则任何人都能借邀请给别人的邮箱建出已验证账号（PR #308）。
 	emailSent := true
+	resp := toInvitationResponse(&invitation)
 	if sendErr := s.mailer.Send(email, subject, body); sendErr != nil {
 		log.Printf("[InvitationService] invitation email %d not sent: %v", invitation.ID, sendErr)
 		emailSent = false
+		if err := s.db.Model(&invitation).Update("link_disclosed_at", time.Now()).Error; err != nil {
+			log.Printf("[InvitationService] invitation link %d withheld: %v", invitation.ID, err)
+		} else {
+			resp.InviteLink = inviteLink
+		}
 	}
-	resp := toInvitationResponse(&invitation)
-	resp.InviteLink = inviteLink
 	resp.EmailSent = &emailSent
 	return &resp, nil
 }
@@ -182,6 +195,15 @@ func (s *InvitationService) Accept(req dto.AcceptInvitationRequest, locale strin
 	hashedStr := string(hashedPassword)
 	now := time.Now()
 	defaultTimezone := userTimezone.Default
+	// 只有链接仅经邮件送达时，接受它才证明邮箱归属。邀请人见过的链接按自助注册
+	// 的规则处理：实例要求验证时保持未验证，渠道也不能按已验证启用。
+	ownershipUnproven := invitation.LinkDisclosedAt != nil
+	verificationPending := ownershipUnproven && s.auth != nil && s.auth.isEmailVerificationRequired()
+	var emailVerifiedAt *time.Time
+	if !verificationPending {
+		emailVerifiedAt = &now
+	}
+	var user models.User
 
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		homeAccountID := invitation.AccountID
@@ -194,7 +216,7 @@ func (s *InvitationService) Accept(req dto.AcceptInvitationRequest, locale strin
 			}
 			homeAccountID = home.ID
 		}
-		user := models.User{
+		user = models.User{
 			AccountID:            homeAccountID,
 			FirstName:            strPtrOrNil(req.FirstName),
 			LastName:             strPtrOrNil(req.LastName),
@@ -204,11 +226,10 @@ func (s *InvitationService) Accept(req dto.AcceptInvitationRequest, locale strin
 			Locale:               locale,
 			InvitationCode:       &invitation.Token,
 			InvitationAcceptedAt: &now,
-			EmailVerifiedAt:      &now,
-			// 邀请链接会返回给邀请人（创建响应和待处理列表），接受链接不能证明邮箱
-			// 归属。若按已证明处理，邀请人可替别人的邮箱设密码，再让真正的主人
-			// 第三方登录时被自动绑定进这个账号（预劫持），见 User.EmailOwnershipUnproven。
-			EmailOwnershipUnproven: true,
+			EmailVerifiedAt:      emailVerifiedAt,
+			// 若把邀请人见过的链接按已证明处理，邀请人可替别人的邮箱设密码，再让真正的
+			// 主人第三方登录时被自动绑定进这个账号（预劫持），见 User.EmailOwnershipUnproven。
+			EmailOwnershipUnproven: ownershipUnproven,
 			IsAccountAdministrator: invitation.VaultID != nil,
 		}
 		if err := tx.Create(&user).Error; err != nil {
@@ -226,11 +247,21 @@ func (s *InvitationService) Accept(req dto.AcceptInvitationRequest, locale strin
 				return err
 			}
 		}
+		if verificationPending {
+			if err := tx.Model(&models.UserNotificationChannel{}).
+				Where("user_id = ? AND type = ?", user.ID, "email").
+				Updates(map[string]interface{}{"verified_at": nil, "active": false}).Error; err != nil {
+				return err
+			}
+		}
 
 		return s.grantInvitation(tx, invitation, &user, now)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if verificationPending {
+		s.auth.sendVerificationEmail(&user)
 	}
 
 	resp := toInvitationResponse(invitation)
@@ -351,7 +382,7 @@ func (s *InvitationService) list(query *gorm.DB, page, perPage int) ([]dto.Invit
 	now := time.Now()
 	for i, inv := range invitations {
 		result[i] = toInvitationResponse(&inv)
-		if inv.AcceptedAt == nil && inv.ExpiresAt.After(now) {
+		if inv.LinkDisclosedAt != nil && inv.AcceptedAt == nil && inv.ExpiresAt.After(now) {
 			result[i].InviteLink = invitationAcceptLink(appURL, inv.Token)
 		}
 	}

@@ -80,12 +80,12 @@ Invite others to your account:
 
 1. Go to Settings, Invitations.
 2. Enter the recipient email and choose a permission level.
-3. An email is sent with an invitation link, valid for 7 days. If SMTP is not configured or sending fails, the invitation is still created and the link is shown with a warning. Pending invitations offer **Copy invite link** until they are accepted or expire.
+3. An email is sent with an invitation link, valid for 7 days. If SMTP is not configured or sending fails, the invitation is still created and the link is shown with a warning. Pending invitations whose email was not delivered offer **Copy invite link** until they are accepted or expire. A delivered invitation never reveals its link to the inviter.
 4. The recipient creates an account and is automatically linked to your account.
 
 Permission levels: **Manager** (100), **Editor** (200), **Viewer** (300).
 
-The invite link is a bearer token. It is only returned to the inviting manager or account administrator, never on the public invitation preview. Because the inviter can see the link, accepting it does not prove that the invitee owns the email address: the new account can use Bonds normally, but a later GitHub/Google/OIDC sign-in with the same email is not linked automatically. The invitee signs in with their password once and links the provider from their settings.
+The invite link is a bearer token. It is only returned to the inviting manager or account administrator when the email could not be delivered, never on the public invitation preview. Accepting a link that arrived only by email proves the invitee owns the address. Accepting a link that was shown to the inviter does not: the account follows the same rule as self-registration. When the instance requires email verification, the new account must confirm its address through the verification email before using Bonds, and its email notification channel starts unverified and disabled. Otherwise the account can use Bonds normally. In both cases a later GitHub/Google/OIDC sign-in with the same email is not linked automatically, and reminder emails to the login address need channel verification, until the address is proven through an email Bonds sends to it (email verification or a password reset).
 
 ## Creating Users Without Email
 

@@ -120,6 +120,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	authService.SetSystemSettings(systemSettingService)
 	invitationService := services.NewInvitationService(db, mailer, cfg.App.URL)
 	invitationService.SetSystemSettings(systemSettingService)
+	invitationService.SetAuthService(authService)
 	notificationService.SetMailer(mailer)
 	notificationService.SetSender(notificationSender)
 	notificationService.SetSystemSettings(systemSettingService)

@@ -10,10 +10,10 @@ import (
 	"github.com/naiba/bonds/internal/testutil"
 )
 
-// The invite link is returned to the inviter even when the email is delivered,
-// so accepting it proves nothing about who owns the address. A manager could
-// otherwise invite someone else's email, accept the link with a password of
-// their choosing, and have the real owner's later OAuth login linked into it.
+// When the invitation email is not delivered the link is returned to the
+// inviter, so accepting it proves nothing about who owns the address. A manager
+// could otherwise invite someone else's email, accept the link with a password
+// of their choosing, and have the real owner's later OAuth login linked into it.
 func TestInvitationAcceptDoesNotProveEmailOwnership(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	auth := NewAuthService(db, testutil.TestJWTConfig())
@@ -30,14 +30,14 @@ func TestInvitationAcceptDoesNotProveEmailOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	invitations := NewInvitationService(db, &capturedCredentialMailer{}, "https://bonds.test")
+	invitations := NewInvitationService(db, &capturedCredentialMailer{err: ErrMailerNotConfigured}, "https://bonds.test")
 	inviteToken := func(vaultID string) string {
 		created, err := invitations.CreateVault(vaultID, owner.User.ID, dto.CreateVaultInvitationRequest{Email: "invitee@example.test", Permission: models.PermissionViewer})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if created.EmailSent == nil || !*created.EmailSent {
-			t.Fatal("expected the invitation email to be delivered")
+		if created.EmailSent == nil || *created.EmailSent {
+			t.Fatal("expected the invitation email to be undelivered so the link is disclosed")
 		}
 		_, token, found := strings.Cut(created.InviteLink, "token=")
 		if !found || token == "" {
@@ -54,7 +54,7 @@ func TestInvitationAcceptDoesNotProveEmailOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	if invitee.EmailVerifiedAt == nil {
-		t.Fatal("accepted invitee must keep feature access (email_verified_at set)")
+		t.Fatal("without required verification the invitee keeps feature access, like self-registration")
 	}
 	if !invitee.EmailOwnershipUnproven {
 		t.Fatal("accepting an inviter-visible link must leave email ownership unproven")
