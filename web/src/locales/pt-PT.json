@@ -1585,6 +1585,7 @@
     "vaultScope": "Convite para um cofre",
     "accountScope": "Convite para uma conta (sem acesso automático aos cofres)",
     "invalid": "Este convite é inválido ou expirou.",
+    "resend_required": "Esta ligação de convite já não pode ser utilizada. Peça a quem o convidou para reenviar o convite.",
     "signedInAs": "Sessão iniciada como {{email}}",
     "acceptExisting": "Aceitar com esta conta",
     "switchUser": "Iniciar sessão com outra conta",

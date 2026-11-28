@@ -1585,6 +1585,7 @@
     "vaultScope": "Invitation à un coffre",
     "accountScope": "Invitation à un compte (sans accès automatique aux coffres)",
     "invalid": "Cette invitation est invalide ou a expiré.",
+    "resend_required": "Ce lien d'invitation ne peut plus être utilisé. Demandez à la personne qui vous a invité de renvoyer l'invitation.",
     "signedInAs": "Connecté en tant que {{email}}",
     "acceptExisting": "Accepter avec ce compte",
     "switchUser": "Se connecter avec un autre compte",

@@ -1585,6 +1585,7 @@
     "vaultScope": "Einladung zu einem Tresor",
     "accountScope": "Einladung zu einem Konto (kein automatischer Tresorzugang)",
     "invalid": "Diese Einladung ist ungültig oder abgelaufen.",
+    "resend_required": "Dieser Einladungslink kann nicht mehr verwendet werden. Bitte die Person, die dich eingeladen hat, die Einladung erneut zu senden.",
     "signedInAs": "Angemeldet als {{email}}",
     "acceptExisting": "Mit diesem Konto annehmen",
     "switchUser": "Mit einem anderen Konto anmelden",

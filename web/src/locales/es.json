@@ -1585,6 +1585,7 @@
     "vaultScope": "Invitación a una bóveda",
     "accountScope": "Invitación a una cuenta (sin acceso automático a las bóvedas)",
     "invalid": "La invitación no es válida o ha caducado.",
+    "resend_required": "Este enlace de invitación ya no se puede usar. Pide a quien te invitó que reenvíe la invitación.",
     "signedInAs": "Sesión iniciada como {{email}}",
     "acceptExisting": "Aceptar con esta cuenta",
     "switchUser": "Iniciar sesión con otra cuenta",

@@ -1587,6 +1587,7 @@
     "vaultScope": "Invitation to one vault",
     "accountScope": "Invitation to an account (no automatic vault access)",
     "invalid": "This invitation is invalid or has expired.",
+    "resend_required": "This invitation link can no longer be used. Ask the person who invited you to resend the invitation.",
     "signedInAs": "Signed in as {{email}}",
     "acceptExisting": "Accept with this account",
     "switchUser": "Sign in with a different account",

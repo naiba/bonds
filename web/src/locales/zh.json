@@ -1587,6 +1587,7 @@
     "vaultScope": "仅加入指定 Vault",
     "accountScope": "加入 Account（不会自动加入 Vault）",
     "invalid": "邀请无效或已过期。",
+    "resend_required": "此邀请链接已无法使用，请联系邀请人重新发送邀请。",
     "signedInAs": "当前登录：{{email}}",
     "acceptExisting": "使用当前账号接受",
     "switchUser": "使用其他账号登录",
