@@ -21,6 +21,7 @@ vi.mock("@/api", () => ({
       usersAdminUpdate: vi.fn(),
       usersDelete: vi.fn(),
       usersCreate: vi.fn(),
+      usersResetPasswordCreate: vi.fn(),
     },
   },
 }));
@@ -129,6 +130,25 @@ describe("AdminUsers", () => {
     const linkText = screen.getByText(link);
     expect(linkText.closest(".ant-typography")?.querySelector(".ant-typography-copy")).not.toBeNull();
     expect(screen.queryByText("User created; password setup email sent")).not.toBeInTheDocument();
+  });
+
+  // PR #308: when the instance requires email verification the setup link is
+  // never shown, even if sending failed; the admin resends it by email instead.
+  it("offers a resend instead of a link when verification is required", async () => {
+    mockUseQuery.mockReturnValue(mockUsersData([]));
+    vi.mocked(api.admin.usersCreate).mockResolvedValue({
+      success: true,
+      data: { id: "new-user", email: "agent@example.test", email_sent: false },
+    } as Awaited<ReturnType<typeof api.admin.usersCreate>>);
+    vi.mocked(api.admin.usersResetPasswordCreate).mockResolvedValue(
+      undefined as Awaited<ReturnType<typeof api.admin.usersResetPasswordCreate>>,
+    );
+    renderAdminUsers();
+    await submitCreateUser();
+    expect(await screen.findAllByText("User created, but the setup email could not be sent")).not.toHaveLength(0);
+    expect(screen.queryByText(/set-password\?token=/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Resend setup email" }));
+    await waitFor(() => expect(api.admin.usersResetPasswordCreate).toHaveBeenCalledWith("new-user"));
   });
 
   it("does not show a setup link when the email was sent", async () => {

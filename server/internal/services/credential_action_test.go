@@ -198,6 +198,7 @@ func TestAdminPasswordResetStillRequiresMail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setupToken := credentialToken(t, mailer)
 	mailer.err = ErrMailerNotConfigured
 	if err := admin.SendPasswordReset(created.ID); !errors.Is(err, ErrMailerNotConfigured) {
 		t.Fatalf("reset without mail must fail so admins never receive a takeover link: %v", err)
@@ -205,5 +206,9 @@ func TestAdminPasswordResetStillRequiresMail(t *testing.T) {
 	var pending int64
 	if err := db.Model(&models.AuthActionToken{}).Where("user_id = ? AND purpose = ?", created.ID, "password_reset").Count(&pending).Error; err != nil || pending != 0 {
 		t.Fatalf("failed reset left a usable token: %d, %v", pending, err)
+	}
+	// A failed resend must roll back, keeping the setup link that was already mailed.
+	if err := credentials.Complete(setupToken, "password123"); err != nil {
+		t.Fatalf("earlier setup link lost after a failed reset: %v", err)
 	}
 }

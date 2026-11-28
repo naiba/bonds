@@ -1560,6 +1560,9 @@
     "delete": "Cancelar Convite",
     "deleteConfirm": "Cancelar este convite?",
     "copy_link": "Copiar ligação de convite",
+    "email_sent": "E-mail de convite enviado",
+    "resend": "Reenviar",
+    "email_not_sent_resend_hint": "O convite foi mantido. Como esta instância exige verificação de e-mail, a ligação só é enviada por e-mail. Utilize Reenviar no convite pendente quando o envio funcionar.",
     "email_not_sent_title": "Convite criado, mas não foi possível enviar o e-mail",
     "email_not_sent_hint": "Partilhe esta ligação com a pessoa convidada. É válida durante 7 dias e pode ser copiada novamente nos convites pendentes."
   },
@@ -1914,6 +1917,9 @@
       "storage_limit_placeholder": "0 = usar predefinição da instância",
       "unlimited": "Ilimitado",
       "instance_default": "Predefinição da Instância",
+      "setup_email_failed_title": "Utilizador criado, mas não foi possível enviar o e-mail de configuração",
+      "setup_email_failed_hint": "Esta instância exige verificação de e-mail, por isso a ligação de configuração só é enviada por e-mail. Reenvie agora ou mais tarde com Enviar reposição da palavra-passe.",
+      "resend_setup_email": "Reenviar e-mail de configuração",
       "setup_link_title": "Utilizador criado, mas não foi possível enviar o e-mail",
       "setup_link_hint": "Entregue esta ligação de utilização única ao utilizador para que escolha a sua própria palavra-passe. É válida durante uma hora e só é mostrada desta vez."
     },

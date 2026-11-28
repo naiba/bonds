@@ -117,8 +117,9 @@ test.describe('Vault - Most Consulted', () => {
   });
 });
 
-// Issue #306: the E2E server has no SMTP. Adding a vault user must keep the
-// invitation and show its link instead of failing.
+// Issue #306: the E2E server has no SMTP, so email verification is not
+// required (PR #308). Adding a vault user must keep the invitation and show
+// its link instead of failing.
 test.describe('Vault invitations', () => {
   test('shares the invite link when the invitation email cannot be sent', async ({ page, browser, baseURL }) => {
     await registerAndCreateVault(page, 'vault-invite-link');
@@ -138,6 +139,7 @@ test.describe('Vault invitations', () => {
     const pending = page.locator('.ant-card').filter({ hasText: 'Pending' });
     await expect(pending.getByText(inviteeEmail)).toBeVisible();
     await expect(pending.getByText('Copy invite link')).toBeVisible();
+    await expect(pending.getByRole('button', { name: 'Resend' })).toBeVisible();
 
     const inviteeContext = await browser.newContext({ baseURL });
     const invitee = await inviteeContext.newPage();

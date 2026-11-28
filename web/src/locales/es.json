@@ -1560,6 +1560,9 @@
     "delete": "Cancelar invitación",
     "deleteConfirm": "¿Cancelar esta invitación?",
     "copy_link": "Copiar enlace de invitación",
+    "email_sent": "Correo de invitación enviado",
+    "resend": "Reenviar",
+    "email_not_sent_resend_hint": "La invitación se conserva. Como esta instancia exige verificar el correo, el enlace solo se envía por correo. Usa Reenviar en la invitación pendiente cuando el envío funcione.",
     "email_not_sent_title": "Invitación creada, pero no se pudo enviar el correo",
     "email_not_sent_hint": "Comparte este enlace con la persona invitada. Es válido durante 7 días y puede copiarse de nuevo desde las invitaciones pendientes."
   },
@@ -1914,6 +1917,9 @@
       "storage_limit_placeholder": "0 = usar defecto de la instancia",
       "unlimited": "Ilimitado",
       "instance_default": "Defecto de la instancia",
+      "setup_email_failed_title": "Usuario creado, pero no se pudo enviar el correo de configuración",
+      "setup_email_failed_hint": "Esta instancia exige verificar el correo, así que el enlace de configuración solo se envía por correo. Reenvíalo ahora o más tarde con Enviar restablecimiento de contraseña.",
+      "resend_setup_email": "Reenviar correo de configuración",
       "setup_link_title": "Usuario creado, pero no se pudo enviar el correo",
       "setup_link_hint": "Entrega este enlace de un solo uso al usuario para que elija su propia contraseña. Es válido durante una hora y solo se muestra esta vez."
     },

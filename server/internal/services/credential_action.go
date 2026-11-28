@@ -18,6 +18,10 @@ import (
 var ErrInvalidPasswordAction = errors.New("invalid or expired password action")
 var ErrEmailChangeConflict = errors.New("email is already in use")
 
+// ErrPasswordSetupResendRequired: the setup link was shown to the admin before
+// the instance started requiring email verification; it must be resent by email.
+var ErrPasswordSetupResendRequired = errors.New("password setup link was shared outside email; ask the administrator to resend it")
+
 type CredentialActionService struct {
 	db       *gorm.DB
 	mailer   Mailer
@@ -29,18 +33,22 @@ func NewCredentialActionService(db *gorm.DB, mailer Mailer, appURL string, setti
 	return &CredentialActionService{db: db, mailer: mailer, appURL: appURL, settings: settings}
 }
 
-func (s *CredentialActionService) Send(tx *gorm.DB, user *models.User, purpose string) error {
-	if purpose != "password_reset" && purpose != "password_setup" {
-		return ErrInvalidPasswordAction
-	}
+// Send issues a password action and mails it inside one transaction, so a
+// failed send rolls back and keeps any earlier pending link. app.url is read
+// before the transaction: with a single SQLite connection (tests) a settings
+// read inside it deadlocks.
+func (s *CredentialActionService) Send(user *models.User, purpose string) error {
 	if s.mailer == nil {
 		return ErrMailerNotConfigured
 	}
-	raw, err := s.IssuePasswordAction(tx, user, purpose)
-	if err != nil {
-		return err
-	}
-	return s.SendPasswordLink(user, s.PasswordActionLink(raw))
+	linkPrefix := s.PasswordActionLink("")
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		raw, err := s.IssuePasswordAction(tx, user, purpose)
+		if err != nil {
+			return err
+		}
+		return s.SendPasswordLink(user, linkPrefix+raw)
+	})
 }
 
 // password_setup_disclosed marks a setup token whose link was shown to the
@@ -80,6 +88,9 @@ func (s *CredentialActionService) IssuePasswordAction(tx *gorm.DB, user *models.
 // the admin. Call it before returning the link: once disclosed, completing the
 // token leaves email ownership unproven (see User.EmailOwnershipUnproven).
 func (s *CredentialActionService) DisclosePasswordSetup(raw string) error {
+	if emailVerificationRequired(s.settings) {
+		return ErrPasswordSetupResendRequired
+	}
 	key := sha256.Sum256([]byte(raw))
 	update := s.db.Model(&models.AuthActionToken{}).
 		Where("token_hash = ? AND purpose = ? AND used_at IS NULL", hex.EncodeToString(key[:]), "password_setup").
@@ -215,6 +226,8 @@ func (s *CredentialActionService) Complete(raw, password string) error {
 	if err != nil {
 		return err
 	}
+	// Read settings before the transaction: SQLite tests use a single connection.
+	verificationRequired := emailVerificationRequired(s.settings)
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		var action models.AuthActionToken
 		if err := tx.Where("token_hash = ? AND purpose IN ? AND used_at IS NULL AND expires_at > ?", hex.EncodeToString(hash[:]), passwordActionPurposes, time.Now()).First(&action).Error; err != nil {
@@ -222,6 +235,10 @@ func (s *CredentialActionService) Complete(raw, password string) error {
 				return ErrInvalidPasswordAction
 			}
 			return err
+		}
+		// 验证开启前交给管理员的设置链接，验证开启后不能再用来设密码（等于绕过验证）。
+		if action.Purpose == passwordSetupDisclosedPurpose && verificationRequired {
+			return ErrPasswordSetupResendRequired
 		}
 		now := time.Now()
 		if update := tx.Model(&models.AuthActionToken{}).

@@ -230,6 +230,7 @@ export default function AdminUsers() {
       queryClient.invalidateQueries({ queryKey: invalidateKey });
       setCreateOpen(false);
       createForm.resetFields();
+      const createdId = res.data?.id;
       if (res.data?.password_setup_link) {
         modal.warning({
           title: t("admin.users.setup_link_title"),
@@ -239,6 +240,17 @@ export default function AdminUsers() {
               <Typography.Paragraph copyable code>{res.data.password_setup_link}</Typography.Paragraph>
             </>
           ),
+        });
+      } else if (res.data?.email_sent === false) {
+        // Email verification is required, so the setup link is never shown:
+        // the admin resends it by email instead.
+        modal.confirm({
+          title: t("admin.users.setup_email_failed_title"),
+          content: t("admin.users.setup_email_failed_hint"),
+          okText: t("admin.users.resend_setup_email"),
+          onOk: () => {
+            if (createdId) resetPasswordMutation.mutate(createdId);
+          },
         });
       } else {
         message.success(t("admin.users.created_email"));

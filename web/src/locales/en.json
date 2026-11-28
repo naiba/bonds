@@ -1560,6 +1560,9 @@
     "delete": "Cancel Invitation",
     "deleteConfirm": "Cancel this invitation?",
     "copy_link": "Copy invite link",
+    "email_sent": "Invitation email sent",
+    "resend": "Resend",
+    "email_not_sent_resend_hint": "The invitation is kept. Because this instance requires email verification, the link is only sent by email. Use Resend on the pending invitation once email delivery works.",
     "email_not_sent_title": "Invitation created, but the email could not be sent",
     "email_not_sent_hint": "Share this link with the invited user. It is valid for 7 days and can be copied again from the pending invitations."
   },
@@ -1914,6 +1917,9 @@
       "storage_limit_placeholder": "0 = use instance default",
       "unlimited": "Unlimited",
       "instance_default": "Instance Default",
+      "setup_email_failed_title": "User created, but the setup email could not be sent",
+      "setup_email_failed_hint": "This instance requires email verification, so the setup link is only sent by email. Resend it now or later with Send password reset.",
+      "resend_setup_email": "Resend setup email",
       "setup_link_title": "User created, but the email could not be sent",
       "setup_link_hint": "Give this one-time link to the user so they can choose their own password. It is valid for one hour and is shown only once."
     },

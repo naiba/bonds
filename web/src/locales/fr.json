@@ -1560,6 +1560,9 @@
     "delete": "Annuler l'invitation",
     "deleteConfirm": "Annuler cette invitation ?",
     "copy_link": "Copier le lien d'invitation",
+    "email_sent": "E-mail d'invitation envoyé",
+    "resend": "Renvoyer",
+    "email_not_sent_resend_hint": "L'invitation est conservée. Cette instance exige la vérification de l'e-mail, le lien n'est donc envoyé que par e-mail. Utilisez Renvoyer sur l'invitation en attente une fois l'envoi rétabli.",
     "email_not_sent_title": "Invitation créée, mais l'e-mail n'a pas pu être envoyé",
     "email_not_sent_hint": "Partagez ce lien avec la personne invitée. Il est valable 7 jours et peut être copié à nouveau depuis les invitations en attente."
   },
@@ -1914,6 +1917,9 @@
       "storage_limit_placeholder": "0 = utiliser la valeur par défaut de l'instance",
       "unlimited": "Illimité",
       "instance_default": "Valeur par défaut de l'instance",
+      "setup_email_failed_title": "Utilisateur créé, mais l'e-mail de configuration n'a pas pu être envoyé",
+      "setup_email_failed_hint": "Cette instance exige la vérification de l'e-mail, le lien de configuration n'est donc envoyé que par e-mail. Renvoyez-le maintenant ou plus tard avec Envoyer une réinitialisation du mot de passe.",
+      "resend_setup_email": "Renvoyer l'e-mail de configuration",
       "setup_link_title": "Utilisateur créé, mais l'e-mail n'a pas pu être envoyé",
       "setup_link_hint": "Transmettez ce lien à usage unique à l'utilisateur pour qu'il choisisse son propre mot de passe. Il est valable une heure et n'est affiché qu'une seule fois."
     },

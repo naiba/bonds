@@ -40,9 +40,11 @@ func (s *AdminService) SetCredentialActions(service *CredentialActionService) {
 // CreateUser provisions a separate, private home account. The operator never
 // receives a password or gains access to the user's vaults. The new user
 // chooses their own password using a one-time link. Issue #306: delivery is
-// best-effort after commit; when it fails the link is returned once so
-// instances without SMTP can still add users. This is safe only because the
-// account is brand new and empty, so password resets stay email-only.
+// best-effort after commit; when it fails and the instance does not require
+// email verification, the link is returned once so instances without SMTP can
+// still add users. This is safe only because the account is brand new and
+// empty, so password resets stay email-only. When verification is required the
+// link is never shown (PR #308); the admin resends it via reset-password.
 func (s *AdminService) CreateUser(req dto.AdminCreateUserRequest) (*dto.AdminCreateUserResponse, error) {
 	if s.credentials == nil {
 		return nil, ErrMailerNotConfigured
@@ -87,7 +89,9 @@ func (s *AdminService) CreateUser(req dto.AdminCreateUserRequest) (*dto.AdminCre
 		log.Printf("[AdminService] password setup email for user %s not sent: %v", user.ID, sendErr)
 		result.EmailSent = false
 		if err := s.credentials.DisclosePasswordSetup(setupToken); err != nil {
-			// Never hand out a link that would still count as proof of email ownership.
+			// Verification required (the admin resends via reset-password), or the
+			// token could not be marked disclosed: never hand out a link that would
+			// bypass or count as email verification.
 			log.Printf("[AdminService] password setup link for user %s withheld: %v", user.ID, err)
 			return &result, nil
 		}
@@ -107,9 +111,7 @@ func (s *AdminService) SendPasswordReset(targetID string) error {
 		}
 		return err
 	}
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		return s.credentials.Send(tx, &user, "password_reset")
-	})
+	return s.credentials.Send(&user, "password_reset")
 }
 
 func (s *AdminService) UpdateIdentity(targetID string, req dto.AdminUpdateIdentityRequest) (*dto.AdminUserResponse, error) {

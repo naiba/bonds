@@ -815,6 +815,8 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	inviteGroup.GET("", invitationHandler.List)
 	inviteGroup.POST("", invitationHandler.Create)
 	inviteGroup.DELETE("/:id", invitationHandler.Delete)
+	inviteGroup.POST("/:id/resend", invitationHandler.Resend)
+	inviteGroup.POST("/:id/link", invitationHandler.CopyLink)
 
 	twoFactorGroup := settingsGroup.Group("/2fa")
 	twoFactorGroup.POST("/enable", twoFactorHandler.Enable)
@@ -853,6 +855,8 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	vaultSettings.GET("/audit", adminHandler.ListVaultAudit)
 	vaultSettings.POST("/invitations", invitationHandler.CreateVault)
 	vaultSettings.DELETE("/invitations/:id", invitationHandler.DeleteVault)
+	vaultSettings.POST("/invitations/:id/resend", invitationHandler.ResendVault)
+	vaultSettings.POST("/invitations/:id/link", invitationHandler.CopyVaultLink)
 	// Membership changes require the recipient to accept a scoped invitation.
 	// The legacy direct-add endpoint bypassed consent and could enumerate users.
 	vaultSettings.PUT("/users/:id", vaultSettingsHandler.UpdateUserPermission)

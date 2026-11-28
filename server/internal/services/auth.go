@@ -51,14 +51,19 @@ func (s *AuthService) SetSystemSettings(settings *SystemSettingService) {
 }
 
 func (s *AuthService) isEmailVerificationRequired() bool {
-	if s.settings == nil {
+	return emailVerificationRequired(s.settings)
+}
+
+// emailVerificationRequired is the instance's effective rule: the setting is on
+// and SMTP is configured. Invitation and admin setup links follow it too.
+func emailVerificationRequired(settings *SystemSettingService) bool {
+	if settings == nil {
 		return false
 	}
-	if !s.settings.GetBool("auth.require_email_verification", true) {
+	if !settings.GetBool("auth.require_email_verification", true) {
 		return false
 	}
-	smtpHost := s.settings.GetWithDefault("smtp.host", "")
-	return smtpHost != ""
+	return settings.GetWithDefault("smtp.host", "") != ""
 }
 
 // passwordAuthEnabled 读取实例的“密码登录”开关，没有设置服务时按开启处理。

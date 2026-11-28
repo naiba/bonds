@@ -1560,6 +1560,9 @@
     "delete": "取消邀请",
     "deleteConfirm": "确定取消该邀请？",
     "copy_link": "复制邀请链接",
+    "email_sent": "邀请邮件已发送",
+    "resend": "重新发送",
+    "email_not_sent_resend_hint": "邀请已保留。本实例要求邮箱验证，邀请链接只能通过邮件发送。邮件恢复可用后，请在待处理邀请中点击“重新发送”。",
     "email_not_sent_title": "邀请已创建，但邮件未能发送",
     "email_not_sent_hint": "请将此链接发送给被邀请的用户。链接 7 天内有效，可在待处理邀请中再次复制。"
   },
@@ -1914,6 +1917,9 @@
       "storage_limit_placeholder": "0 = 使用实例默认",
       "unlimited": "无限制",
       "instance_default": "实例默认",
+      "setup_email_failed_title": "用户已创建，但设置密码邮件未能发送",
+      "setup_email_failed_hint": "本实例要求邮箱验证，设置链接只能通过邮件发送。可以现在重新发送，或稍后使用“发送密码重置”。",
+      "resend_setup_email": "重新发送设置邮件",
       "setup_link_title": "用户已创建，但邮件未能发送",
       "setup_link_hint": "请将此一次性链接交给用户，由其自行设置密码。链接一小时内有效，且只显示这一次。"
     },

@@ -75,6 +75,8 @@ import {
 import { invalidateVaultTaskImpactQueries } from "@/utils/taskQueryInvalidation";
 import { refreshMostConsultedProjections } from "@/utils/mostConsultedProjection";
 import { useAuth } from "@/stores/auth";
+import { PendingInvitationActions } from "@/components/PendingInvitationActions";
+import { useInvitationDeliveryNotice } from "@/hooks/useInvitationDeliveryNotice";
 import {
   decideVaultPermissionChange,
   type VaultPermission,
@@ -392,6 +394,7 @@ function UsersTab() {
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
   const vaultId = id!;
+  const notifyDelivery = useInvitationDeliveryNotice();
 
   const { data: users = [], isLoading } = useQuery({
     queryKey: ["vault", vaultId, "users"],
@@ -410,19 +413,7 @@ function UsersTab() {
     mutationFn: (values: { email: string; permission: 100 | 200 | 300 }) =>
 	  api.invitations.settingsInvitationsCreate(String(vaultId), values),
     onSuccess: (res) => {
-      if (res.data?.email_sent === false && res.data.invite_link) {
-        modal.warning({
-          title: t("invitations.email_not_sent_title"),
-          content: (
-            <>
-              <Typography.Paragraph>{t("invitations.email_not_sent_hint")}</Typography.Paragraph>
-              <Typography.Paragraph copyable code>{res.data.invite_link}</Typography.Paragraph>
-            </>
-          ),
-        });
-      } else {
-        message.success(t("invitations.status.pending"));
-      }
+      notifyDelivery(res.data);
       queryClient.invalidateQueries({
         queryKey: ["vault", vaultId, "invitations"],
       });
@@ -571,11 +562,13 @@ function UsersTab() {
           renderItem={(invitation) => (
             <List.Item
               actions={[
-                invitation.invite_link && (
-                  <Typography.Text key="copy" copyable={{ text: invitation.invite_link }}>
-                    {t("invitations.copy_link")}
-                  </Typography.Text>
-                ),
+                <PendingInvitationActions
+                  key="link"
+                  invitation={invitation}
+                  copyLink={(id) => api.invitations.settingsInvitationsLinkCreate(String(vaultId), id)}
+                  resend={(id) => api.invitations.settingsInvitationsResendCreate(String(vaultId), id)}
+                  onChanged={() => queryClient.invalidateQueries({ queryKey: ["vault", vaultId, "invitations"] })}
+                />,
                 <Popconfirm key="cancel" title={t("invitations.deleteConfirm")}
                   onConfirm={() => invitation.id && cancelInvitation.mutate(invitation.id)}>
                   <Button danger type="link">{t("invitations.delete")}</Button>

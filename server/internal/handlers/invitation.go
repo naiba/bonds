@@ -144,6 +144,9 @@ func (h *InvitationHandler) Accept(c *echo.Context) error {
 		if errors.Is(err, services.ErrExistingUserLoginRequired) {
 			return response.Conflict(c, "err.invitation_login_required")
 		}
+		if errors.Is(err, services.ErrInvitationResendRequired) {
+			return response.Conflict(c, "err.invitation_resend_required")
+		}
 		return response.InternalError(c, "err.failed_to_accept_invitation")
 	}
 	return response.OK(c, invitation)
@@ -158,6 +161,9 @@ func (h *InvitationHandler) Accept(c *echo.Context) error {
 //	@Router	/invitations/{token} [get]
 func (h *InvitationHandler) Preview(c *echo.Context) error {
 	invitation, err := h.invitationService.Preview(c.Param("token"))
+	if errors.Is(err, services.ErrInvitationResendRequired) {
+		return response.Conflict(c, "err.invitation_resend_required")
+	}
 	if err != nil {
 		return response.NotFound(c, "err.invitation_not_found")
 	}
@@ -191,6 +197,97 @@ func (h *InvitationHandler) AcceptExisting(c *echo.Context) error {
 		return response.InternalError(c, "err.failed_to_accept_invitation")
 	}
 	return response.OK(c, invitation)
+}
+
+// Resend godoc
+//
+//	@Summary		Resend an account invitation
+//	@Description	Rotate the invitation token and email it again. Links shown earlier stop working.
+//	@Tags			invitations
+//	@Security		BearerAuth
+//	@Param			id	path		integer	true	"Invitation ID"
+//	@Success		200	{object}	response.APIResponse{data=dto.InvitationResponse}
+//	@Failure		404	{object}	response.APIResponse
+//	@Router			/settings/invitations/{id}/resend [post]
+func (h *InvitationHandler) Resend(c *echo.Context) error {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		return response.BadRequest(c, "err.invalid_invitation_id", nil)
+	}
+	item, err := h.invitationService.Resend(uint(id), middleware.GetAccountID(c))
+	return invitationLinkResult(c, item, err)
+}
+
+// CopyLink godoc
+//
+//	@Summary		Show the link of a pending account invitation
+//	@Description	Records that the link was disclosed to the inviter. Rejected while the instance requires email verification.
+//	@Tags			invitations
+//	@Security		BearerAuth
+//	@Param			id	path		integer	true	"Invitation ID"
+//	@Success		200	{object}	response.APIResponse{data=dto.InvitationResponse}
+//	@Failure		403	{object}	response.APIResponse
+//	@Failure		404	{object}	response.APIResponse
+//	@Router			/settings/invitations/{id}/link [post]
+func (h *InvitationHandler) CopyLink(c *echo.Context) error {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		return response.BadRequest(c, "err.invalid_invitation_id", nil)
+	}
+	item, err := h.invitationService.CopyLink(uint(id), middleware.GetAccountID(c))
+	return invitationLinkResult(c, item, err)
+}
+
+// ResendVault godoc
+//
+//	@Summary	Resend a vault invitation
+//	@Tags	invitations
+//	@Security	BearerAuth
+//	@Param	vault_id	path	string	true	"Vault ID"
+//	@Param	id	path	integer	true	"Invitation ID"
+//	@Success	200	{object}	response.APIResponse{data=dto.InvitationResponse}
+//	@Router	/vaults/{vault_id}/settings/invitations/{id}/resend [post]
+func (h *InvitationHandler) ResendVault(c *echo.Context) error {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		return response.BadRequest(c, "err.invalid_invitation_id", nil)
+	}
+	item, err := h.invitationService.ResendVault(uint(id), c.Param("vault_id"))
+	return invitationLinkResult(c, item, err)
+}
+
+// CopyVaultLink godoc
+//
+//	@Summary	Show the link of a pending vault invitation
+//	@Tags	invitations
+//	@Security	BearerAuth
+//	@Param	vault_id	path	string	true	"Vault ID"
+//	@Param	id	path	integer	true	"Invitation ID"
+//	@Success	200	{object}	response.APIResponse{data=dto.InvitationResponse}
+//	@Router	/vaults/{vault_id}/settings/invitations/{id}/link [post]
+func (h *InvitationHandler) CopyVaultLink(c *echo.Context) error {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		return response.BadRequest(c, "err.invalid_invitation_id", nil)
+	}
+	item, err := h.invitationService.CopyVaultLink(uint(id), c.Param("vault_id"))
+	return invitationLinkResult(c, item, err)
+}
+
+func invitationLinkResult(c *echo.Context, item *dto.InvitationResponse, err error) error {
+	if errors.Is(err, services.ErrInvitationNotFound) {
+		return response.NotFound(c, "err.invitation_not_found")
+	}
+	if errors.Is(err, services.ErrInvitationExpired) {
+		return response.BadRequest(c, "err.invitation_expired", nil)
+	}
+	if errors.Is(err, services.ErrInvitationLinkUnavailable) {
+		return response.Forbidden(c, "err.invitation_link_unavailable")
+	}
+	if err != nil {
+		return response.InternalError(c, "err.failed_to_create_invitation")
+	}
+	return response.OK(c, item)
 }
 
 // ListVault godoc

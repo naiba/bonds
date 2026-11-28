@@ -21,6 +21,8 @@ import type { InvitationType, APIError, PaginationMeta } from "@/api";
 import type { ColumnsType } from "antd/es/table";
 import { useDateFormat, formatDate } from "@/utils/dateFormat";
 import { usePagination } from "@/hooks/usePagination";
+import { PendingInvitationActions } from "@/components/PendingInvitationActions";
+import { useInvitationDeliveryNotice } from "@/hooks/useInvitationDeliveryNotice";
 
 const { Title, Text } = Typography;
 
@@ -28,7 +30,8 @@ export default function Invitations() {
   const [open, setOpen] = useState(false);
   const [form] = Form.useForm();
   const queryClient = useQueryClient();
-  const { message, modal } = App.useApp();
+  const { message } = App.useApp();
+  const notifyDelivery = useInvitationDeliveryNotice();
   const { t } = useTranslation();
   const dateFormats = useDateFormat();
   const pagination = usePagination();
@@ -55,17 +58,7 @@ export default function Invitations() {
       queryClient.invalidateQueries({ queryKey: invalidateKey });
       setOpen(false);
       form.resetFields();
-      if (res.data?.email_sent === false && res.data.invite_link) {
-        modal.warning({
-          title: t("invitations.email_not_sent_title"),
-          content: (
-            <>
-              <Typography.Paragraph>{t("invitations.email_not_sent_hint")}</Typography.Paragraph>
-              <Typography.Paragraph copyable code>{res.data.invite_link}</Typography.Paragraph>
-            </>
-          ),
-        });
-      }
+      notifyDelivery(res.data);
     },
     onError: (e: APIError) => message.error(e.message),
   });
@@ -116,11 +109,14 @@ export default function Invitations() {
       render: (_, record) =>
         !record.accepted_at ? (
           <Space>
-            {record.invite_link && (
-              <Text copyable={{ text: record.invite_link }}>
-                {t("invitations.copy_link")}
-              </Text>
-            )}
+            <PendingInvitationActions
+              invitation={record}
+              copyLink={(id) => api.invitations.invitationsLinkCreate(id)}
+              resend={(id) => api.invitations.invitationsResendCreate(id)}
+              onChanged={() =>
+                queryClient.invalidateQueries({ queryKey: invalidateKey })
+              }
+            />
             <Popconfirm
               title={t("invitations.deleteConfirm")}
               onConfirm={() => deleteMutation.mutate(record.id!)}
