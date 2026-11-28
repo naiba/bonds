@@ -36,6 +36,7 @@ import { Companies } from "./generated/Companies";
 import { ContactDocuments } from "./generated/ContactDocuments";
 import { ContactInformation } from "./generated/ContactInformation";
 import { ContactLabels } from "./generated/ContactLabels";
+import { CarddavSync } from "./generated/CarddavSync";
 import { ContactPhotos } from "./generated/ContactPhotos";
 import { ContactLayouts } from "./generated/ContactLayouts";
 import { Contacts } from "./generated/Contacts";
@@ -360,6 +361,7 @@ export const api = {
   contactDocuments: new ContactDocuments(httpClient),
   contactInformation: new ContactInformation(httpClient),
   contactLabels: new ContactLabels(httpClient),
+  carddavSync: new CarddavSync(httpClient),
   contactPhotos: new ContactPhotos(httpClient),
   contactLayouts: new ContactLayouts(httpClient),
   contacts: new Contacts(httpClient),
@@ -516,6 +518,7 @@ export type { GithubComNaibaBondsInternalDtoCurrencyResponse as Currency } from 
 
 // Vault Settings
 export type { GithubComNaibaBondsInternalDtoLabelResponse as LabelResponse } from "./generated/data-contracts";
+export type { GithubComNaibaBondsInternalDtoCardDAVMemberSyncResponse as CardDAVMemberSync } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoImportantDateTypeResponse as ImportantDateTypeResponse } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoMoodTrackingParameterResponse as MoodTrackingParameterResponse } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoMoodTrackingEventResponse as MoodTrackingEvent } from "./generated/data-contracts";

@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	ErrInvalidCardDAVFilter = errors.New("CardDAV filter requires match all or any, at most eight unique supported fields, a label of this vault and unique supported sync fields")
+	ErrInvalidCardDAVFilter = errors.New("CardDAV filter requires match all or any and at most eight unique supported fields")
 	ErrVaultUserNotFound    = errors.New("vault user not found")
 	ErrUserEmailNotFound    = errors.New("user with this email not found")
 	ErrUserAlreadyInVault   = errors.New("user already in vault")
@@ -47,27 +47,12 @@ func (s *VaultSettingsService) Get(vaultID string) (*dto.VaultSettingsResponse, 
 func (s *VaultSettingsService) Update(vaultID string, req dto.UpdateVaultSettingsRequest) (*dto.VaultSettingsResponse, error) {
 	if req.CardDAVFilter != nil {
 		filter := req.CardDAVFilter
-		if (len(filter.Fields) > 0 && filter.Match != "all" && filter.Match != "any") || len(filter.Fields) > 8 {
+		if (filter.Match != "all" && filter.Match != "any") || len(filter.Fields) > 8 {
 			return nil, ErrInvalidCardDAVFilter
 		}
 		allowed := []string{"phone", "email", "first_name", "last_name", "nickname", "organization", "job_title", "address"}
 		for i, field := range filter.Fields {
 			if !slices.Contains(allowed, field) || slices.Contains(filter.Fields[:i], field) {
-				return nil, ErrInvalidCardDAVFilter
-			}
-		}
-		for i, field := range filter.SyncFields {
-			if !hasCardDAVSyncField(field) || slices.Contains(filter.SyncFields[:i], field) {
-				return nil, ErrInvalidCardDAVFilter
-			}
-		}
-		if filter.LabelID != nil {
-			// A foreign label would never match and could reveal label IDs of other vaults.
-			var count int64
-			if err := s.db.Model(&models.Label{}).Where("id = ? AND vault_id = ?", *filter.LabelID, vaultID).Count(&count).Error; err != nil {
-				return nil, err
-			}
-			if count == 0 {
 				return nil, ErrInvalidCardDAVFilter
 			}
 		}
@@ -82,7 +67,7 @@ func (s *VaultSettingsService) Update(vaultID string, req dto.UpdateVaultSetting
 	}
 	if req.CardDAVFilter != nil {
 		vault.CardDAVFilter = req.CardDAVFilter
-		if len(req.CardDAVFilter.Fields) == 0 && req.CardDAVFilter.LabelID == nil && len(req.CardDAVFilter.SyncFields) == 0 {
+		if len(req.CardDAVFilter.Fields) == 0 {
 			vault.CardDAVFilter = nil
 		}
 	}

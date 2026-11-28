@@ -770,7 +770,13 @@
       "bulk_delete_selected": "删除选中的 {{count}} 位",
       "bulk_delete_title": "删除 {{count}} 位联系人？",
       "bulk_delete_warning": "这些联系人及其关联数据将被永久删除，此操作无法撤销。",
-      "bulk_delete_success": "已删除 {{count}} 位联系人"
+      "bulk_delete_success": "已删除 {{count}} 位联系人",
+      "bulk_label_selected": "为选中的 {{count}} 个添加标签",
+      "bulk_label_title": "为选中的联系人添加标签",
+      "bulk_label_count": "已选择 {{count}} 个联系人",
+      "bulk_label_select": "标签",
+      "bulk_label": "添加标签",
+      "bulk_label_success": "已为 {{count}} 个联系人添加标签"
     },
     "needs_verification": {
       "badge": "待核实",
@@ -1494,6 +1500,33 @@
       "remaining": "剩余",
       "usage_percent": "使用率",
       "unlimited": "无限制"
+    },
+    "carddav_sync": {
+      "title": "我的设备上的 CardDAV 同步",
+      "own_devices_only": "这些设置只影响你自己的手机和电脑从各个 Vault 收到的内容。其他成员保留各自的设置，Bonds 中的数据不会改变。",
+      "label": "仅包含带此标签的联系人",
+      "label_placeholder": "不限标签",
+      "label_help": "在你的设备上新建的联系人会自动带上此标签。可在联系人列表中批量添加标签。",
+      "no_labels": "此 Vault 还没有标签",
+      "sync_fields": "同步字段",
+      "sync_fields_placeholder": "全部字段",
+      "sync_fields_help": "姓名始终同步。未选择的字段不会发送到你的设备，设备上的编辑也不会修改或删除它们。",
+      "label_warning_title": "只同步一个标签的联系人？",
+      "label_warning": "没有标签“{{label}}”的联系人将在下次同步时从你的设备上消失。它们仍保留在 Bonds 中，其他成员也不受影响。",
+      "saved": "CardDAV 同步设置已保存",
+      "no_vaults": "你还不是任何 Vault 的成员。",
+      "sync_field": {
+        "nickname": "昵称",
+        "organization": "公司和职位",
+        "birthday": "生日",
+        "anniversary": "纪念日",
+        "phone": "电话号码",
+        "email": "邮箱地址",
+        "address": "邮寄地址",
+        "social": "社交账号",
+        "note": "备注",
+        "photo": "照片"
+      }
     }
   },
   "api_tokens": {
@@ -1786,24 +1819,6 @@
         "organization": "公司",
         "job_title": "职位",
         "address": "邮寄地址"
-      },
-      "label": "仅包含带此标签的联系人",
-      "label_placeholder": "不限标签",
-      "label_help": "为联系人添加或移除此标签，即可将其加入或移出通讯录；联系人仍保留在 Bonds 中。在设备上新建的联系人会自动带上此标签。",
-      "sync_fields": "同步字段",
-      "sync_fields_placeholder": "全部字段",
-      "sync_fields_help": "姓名始终同步。未选择的字段不会发送到设备，设备上的编辑也不会修改或删除它们。",
-      "sync_field": {
-        "nickname": "昵称",
-        "organization": "公司和职位",
-        "birthday": "生日",
-        "anniversary": "纪念日",
-        "phone": "电话号码",
-        "email": "邮箱地址",
-        "address": "邮寄地址",
-        "social": "社交账号",
-        "note": "备注",
-        "photo": "照片"
       }
     }
   },

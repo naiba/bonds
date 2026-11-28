@@ -770,7 +770,13 @@
       "bulk_delete_title": "Eliminar {{count}} contactos?",
       "bulk_delete_warning": "Estes contactos e os respetivos dados serão eliminados permanentemente. Esta ação não pode ser anulada.",
       "bulk_delete_success": "{{count}} contactos eliminados",
-      "filter_needs_verification": "Requer verificação"
+      "filter_needs_verification": "Requer verificação",
+      "bulk_label_selected": "Etiquetar {{count}} selecionados",
+      "bulk_label_title": "Adicionar etiqueta aos contactos selecionados",
+      "bulk_label_count": "{{count}} contactos selecionados",
+      "bulk_label_select": "Etiqueta",
+      "bulk_label": "Adicionar etiqueta",
+      "bulk_label_success": "Etiqueta adicionada a {{count}} contactos"
     },
     "needs_verification": {
       "badge": "Por verificar",
@@ -1494,6 +1500,33 @@
       "remaining": "Restante",
       "usage_percent": "Utilização",
       "unlimited": "Ilimitado"
+    },
+    "carddav_sync": {
+      "title": "Sincronização CardDAV nos meus dispositivos",
+      "own_devices_only": "Estas definições alteram apenas o que os seus próprios telemóveis e computadores recebem de cada cofre. Os outros membros mantêm as suas próprias definições e nada é alterado no Bonds.",
+      "label": "Apenas contactos com a etiqueta",
+      "label_placeholder": "Qualquer etiqueta",
+      "label_help": "Os contactos criados nos seus dispositivos recebem esta etiqueta. Etiquete vários contactos de uma vez na lista de contactos.",
+      "no_labels": "Este cofre ainda não tem etiquetas",
+      "sync_fields": "Campos sincronizados",
+      "sync_fields_placeholder": "Todos os campos",
+      "sync_fields_help": "Os nomes são sempre sincronizados. Os campos não selecionados ficam ocultos nos seus dispositivos e nunca são alterados ou eliminados por edições feitas neles.",
+      "label_warning_title": "Limitar os seus dispositivos a uma etiqueta?",
+      "label_warning": "Os contactos sem a etiqueta \"{{label}}\" vão desaparecer dos seus dispositivos na próxima sincronização. Continuam no Bonds e para os outros membros.",
+      "saved": "Definições de sincronização CardDAV guardadas",
+      "no_vaults": "Ainda não é membro de nenhum cofre.",
+      "sync_field": {
+        "nickname": "Alcunha",
+        "organization": "Empresa e cargo",
+        "birthday": "Aniversário",
+        "anniversary": "Data comemorativa",
+        "phone": "Números de telefone",
+        "email": "Endereços de e-mail",
+        "address": "Moradas postais",
+        "social": "Perfis sociais",
+        "note": "Notas",
+        "photo": "Fotografia"
+      }
     }
   },
   "api_tokens": {
@@ -1786,24 +1819,6 @@
         "organization": "Empresa",
         "job_title": "Cargo",
         "address": "Morada postal"
-      },
-      "label": "Apenas contactos com a etiqueta",
-      "label_placeholder": "Qualquer etiqueta",
-      "label_help": "Adicionar ou remover esta etiqueta adiciona ou remove o contacto do livro de endereços; o contacto permanece no Bonds. Os contactos criados num dispositivo recebem esta etiqueta.",
-      "sync_fields": "Campos sincronizados",
-      "sync_fields_placeholder": "Todos os campos",
-      "sync_fields_help": "Os nomes são sempre sincronizados. Os campos não selecionados ficam ocultos nos dispositivos e nunca são alterados nem eliminados por edições feitas num dispositivo.",
-      "sync_field": {
-        "nickname": "Alcunha",
-        "organization": "Empresa e cargo",
-        "birthday": "Aniversário",
-        "anniversary": "Data comemorativa",
-        "phone": "Números de telefone",
-        "email": "Endereços de e-mail",
-        "address": "Moradas postais",
-        "social": "Perfis sociais",
-        "note": "Notas",
-        "photo": "Fotografia"
       }
     }
   },

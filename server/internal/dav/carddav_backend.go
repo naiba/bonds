@@ -142,14 +142,14 @@ func (b *CardDAVBackend) GetAddressObject(ctx context.Context, path string, requ
 	if contact.VaultID != extractVaultIDFromAddressObjectPath(path, userID) {
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
 	}
-	filter, err := b.vaultCardDAVFilter(contact.VaultID)
+	view, err := b.loadCardDAVAddressBookView(userID, contact.VaultID)
 	if err != nil {
 		return nil, err
 	}
-	if !matchesCardDAVFilter(&contact, filter) {
+	if !view.matches(&contact) {
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
 	}
-	object, err := b.contactToAddressObject(&contact, filter, userID, request)
+	object, err := b.contactToAddressObject(&contact, view, userID, request)
 	if err != nil {
 		return nil, err
 	}
@@ -180,8 +180,8 @@ func (b *CardDAVBackend) collectAddressObjects(ctx context.Context, path string,
 		return nil, err
 	}
 
-	var vault models.Vault
-	if err := b.db.First(&vault, "id = ?", vaultID).Error; err != nil {
+	view, err := b.loadCardDAVAddressBookView(userID, vaultID)
+	if err != nil {
 		return nil, err
 	}
 	var contacts []models.Contact
@@ -193,10 +193,10 @@ func (b *CardDAVBackend) collectAddressObjects(ctx context.Context, path string,
 
 	objects := make([]carddav.AddressObject, 0, len(contacts))
 	for i := range contacts {
-		if !matchesCardDAVFilter(&contacts[i], vault.CardDAVFilter) {
+		if !view.matches(&contacts[i]) {
 			continue
 		}
-		object, err := b.contactToAddressObject(&contacts[i], vault.CardDAVFilter, userID, request)
+		object, err := b.contactToAddressObject(&contacts[i], view, userID, request)
 		if err != nil {
 			return nil, err
 		}
@@ -290,6 +290,10 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	// account can differ for cross-account shared vaults, and resolving types
 	// from it silently dropped TEL/EMAIL values or bound foreign-account types.
 	accountID := vault.AccountID
+	view, err := b.loadCardDAVAddressBookView(userID, vaultID)
+	if err != nil {
+		return nil, err
+	}
 
 	var contact models.Contact
 	if contactID != "" {
@@ -310,11 +314,11 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 			}
 			// Stale clients may still have excluded objects. Do not overwrite them or
 			// reinterpret their existing IDs as new contacts after the filter changes.
-			if !matchesCardDAVFilter(&current, vault.CardDAVFilter) {
+			if !view.matches(&current) {
 				return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
 			}
 			if options != nil {
-				object, err := b.contactToAddressObject(&current, vault.CardDAVFilter, userID, nil)
+				object, err := b.contactToAddressObject(&current, view, userID, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -333,9 +337,10 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 					}
 				}
 			}
-			// Fields excluded from this address book were never sent to the client;
-			// reconcile them against their stored values so they stay untouched.
-			card = restoreCardDAVExcludedProperties(card, services.BuildContactCardDAVV3(&current), vault.CardDAVFilter)
+			// Fields excluded from this member's address book were never sent to
+			// the client; reconcile them against their stored values so they stay
+			// untouched even when other members do synchronize them.
+			card = view.restoreExcludedProperties(card, services.BuildContactCardDAVV3(&current))
 			firstName, lastName := extractNameFromCard(card)
 			contact.FirstName = strPtrOrNil(firstName)
 			contact.LastName = strPtrOrNil(lastName)
@@ -362,10 +367,10 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 			if err := preloadContactForCardDAV(b.db).First(&contact, "id = ?", contact.ID).Error; err != nil {
 				return nil, err
 			}
-			if !matchesCardDAVFilter(&contact, vault.CardDAVFilter) {
+			if !view.matches(&contact) {
 				return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("contact does not match the address book filters"))
 			}
-			return b.contactToAddressObject(&contact, vault.CardDAVFilter, userID, nil)
+			return b.contactToAddressObject(&contact, view, userID, nil)
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
@@ -377,7 +382,7 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	}
 
 	// New contacts may only receive the fields this address book exposes.
-	card = restoreCardDAVExcludedProperties(card, nil, vault.CardDAVFilter)
+	card = view.restoreExcludedProperties(card, nil)
 	firstName, lastName := extractNameFromCard(card)
 	contact = models.Contact{
 		VaultID:       vaultID,
@@ -400,11 +405,11 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		return nil, err
 	}
 
-	// A contact created in a label-filtered address book belongs to it: tag it so
-	// it stays visible. A label deleted since configuration rejects the write.
-	if vault.CardDAVFilter != nil && vault.CardDAVFilter.LabelID != nil {
+	// A contact created in a member's label-filtered address book belongs to it:
+	// tag it so it stays visible. A label deleted since configuration rejects it.
+	if labelID := view.labelID(); labelID != nil {
 		var label models.Label
-		if err := b.db.First(&label, "id = ? AND vault_id = ?", *vault.CardDAVFilter.LabelID, vaultID).Error; err != nil {
+		if err := b.db.First(&label, "id = ? AND vault_id = ?", *labelID, vaultID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("address book filter label no longer exists"))
 			}
@@ -433,10 +438,10 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	}
 	// Reject non-matching writes in the outer transaction so successful PUTs
 	// always remain readable and failed writes leave no contact or child rows.
-	if !matchesCardDAVFilter(&contact, vault.CardDAVFilter) {
+	if !view.matches(&contact) {
 		return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("contact does not match the address book filters"))
 	}
-	return b.contactToAddressObject(&contact, vault.CardDAVFilter, userID, nil)
+	return b.contactToAddressObject(&contact, view, userID, nil)
 }
 
 func (b *CardDAVBackend) DeleteAddressObject(ctx context.Context, path string) error {
@@ -483,11 +488,11 @@ func (b *CardDAVBackend) DeleteAddressObject(ctx context.Context, path string) e
 		}
 		backend := *b
 		backend.db = tx
-		filter, err := backend.vaultCardDAVFilter(current.VaultID)
+		view, err := backend.loadCardDAVAddressBookView(userID, current.VaultID)
 		if err != nil {
 			return err
 		}
-		if !matchesCardDAVFilter(&current, filter) {
+		if !view.matches(&current) {
 			return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
 		}
 		return tx.Delete(&contacts[0]).Error
@@ -543,15 +548,15 @@ func validateCardDAVAddressDataRequest(request *carddav.AddressDataRequest) erro
 }
 
 // contactToAddressObject converts a Contact model to a CardDAV AddressObject.
-// Fields excluded by the vault filter are removed before hashing, so the ETag
-// and every read entry point describe only what this address book exposes.
-func (b *CardDAVBackend) contactToAddressObject(c *models.Contact, filter *models.CardDAVFilter, userID string, request *carddav.AddressDataRequest) (*carddav.AddressObject, error) {
+// Fields excluded for the requesting member are removed before hashing, so the
+// ETag and every read entry point describe only what that address book exposes.
+func (b *CardDAVBackend) contactToAddressObject(c *models.Contact, view cardDAVAddressBookView, userID string, request *carddav.AddressDataRequest) (*carddav.AddressObject, error) {
 	// A stale or invalid avatar reference must never expose another vault's file.
 	projection := *c
 	if projection.File != nil && projection.File.VaultID != c.VaultID {
 		projection.File = nil
 	}
-	excluded := cardDAVExcludedProperties(filter)
+	excluded := view.excludedProperties()
 	if slices.Contains(excluded, vcard.FieldPhoto) {
 		// Never read image payloads that this address book does not expose.
 		projection.File = nil

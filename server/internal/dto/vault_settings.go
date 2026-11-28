@@ -25,8 +25,7 @@ type VaultSettingsResponse struct {
 }
 
 type UpdateVaultSettingsRequest struct {
-	// Omitted or null preserves the existing filter; a filter without fields, label_id
-	// and sync_fields clears it.
+	// Omitted or null preserves the existing filter; an empty fields array clears it.
 	CardDAVFilter *models.CardDAVFilter `json:"carddav_filter"`
 	Name          string                `json:"name" validate:"required,min=1,max=255" example:"Family"`
 	Description   string                `json:"description" validate:"max=1024" example:"Vault for family contacts"`

@@ -770,7 +770,13 @@
       "bulk_delete_selected": "Delete {{count}} selected",
       "bulk_delete_title": "Delete {{count}} contacts?",
       "bulk_delete_warning": "These contacts and their related data will be permanently deleted. This action cannot be undone.",
-      "bulk_delete_success": "Deleted {{count}} contacts"
+      "bulk_delete_success": "Deleted {{count}} contacts",
+      "bulk_label_selected": "Label {{count}} selected",
+      "bulk_label_title": "Add label to selected contacts",
+      "bulk_label_count": "{{count}} contacts selected",
+      "bulk_label_select": "Label",
+      "bulk_label": "Add label",
+      "bulk_label_success": "Label added to {{count}} contacts"
     },
     "needs_verification": {
       "badge": "To verify",
@@ -1494,6 +1500,33 @@
       "remaining": "Remaining",
       "usage_percent": "Usage",
       "unlimited": "Unlimited"
+    },
+    "carddav_sync": {
+      "title": "CardDAV sync on my devices",
+      "own_devices_only": "These settings only change what your own phones and computers receive for each vault. Other members keep their own settings, and nothing is changed in Bonds.",
+      "label": "Only contacts with label",
+      "label_placeholder": "Any label",
+      "label_help": "Contacts created on your devices receive this label. Label many contacts at once from the contact list.",
+      "no_labels": "This vault has no labels yet",
+      "sync_fields": "Synchronized fields",
+      "sync_fields_placeholder": "All fields",
+      "sync_fields_help": "Names are always synchronized. Unselected fields are hidden from your devices and are never changed or deleted by edits made there.",
+      "label_warning_title": "Limit your devices to one label?",
+      "label_warning": "Contacts without the label \"{{label}}\" will disappear from your devices at the next sync. They stay in Bonds and for other members.",
+      "saved": "CardDAV sync settings saved",
+      "no_vaults": "You are not a member of any vault yet.",
+      "sync_field": {
+        "nickname": "Nickname",
+        "organization": "Company and job title",
+        "birthday": "Birthday",
+        "anniversary": "Anniversary",
+        "phone": "Phone numbers",
+        "email": "Email addresses",
+        "address": "Postal addresses",
+        "social": "Social profiles",
+        "note": "Notes",
+        "photo": "Photo"
+      }
     }
   },
   "api_tokens": {
@@ -1786,24 +1819,6 @@
         "organization": "Company",
         "job_title": "Job title",
         "address": "Postal address"
-      },
-      "label": "Only contacts with label",
-      "label_placeholder": "Any label",
-      "label_help": "Adding or removing this label adds or removes the contact from the address book; the contact stays in Bonds. Contacts created on a device receive this label.",
-      "sync_fields": "Synchronized fields",
-      "sync_fields_placeholder": "All fields",
-      "sync_fields_help": "Names are always synchronized. Unselected fields are hidden from devices and are never changed or deleted by device edits.",
-      "sync_field": {
-        "nickname": "Nickname",
-        "organization": "Company and job title",
-        "birthday": "Birthday",
-        "anniversary": "Anniversary",
-        "phone": "Phone numbers",
-        "email": "Email addresses",
-        "address": "Postal addresses",
-        "social": "Social profiles",
-        "note": "Notes",
-        "photo": "Photo"
       }
     }
   },

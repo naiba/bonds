@@ -244,6 +244,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	csvImportHandler := NewCSVImportHandler(csvImportService)
 	invitationHandler := NewInvitationHandler(invitationService)
 	contactLabelHandler := NewContactLabelHandler(contactLabelService)
+	cardDAVMemberSyncHandler := NewCardDAVMemberSyncHandler(services.NewCardDAVMemberSyncService(db))
 	contactReligionHandler := NewContactReligionHandler(contactReligionService)
 	contactJobHandler := NewContactJobHandler(contactJobService)
 	contactMoveHandler := NewContactMoveHandler(contactMoveService)
@@ -427,6 +428,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	contacts.GET("", contactHandler.List)
 	contacts.GET("/selectable", contactHandler.ListSelectable)
 	contacts.GET("/labels/:labelId", contactHandler.ListByLabel)
+	contacts.POST("/labels/:labelId", contactLabelHandler.AddToContacts, requireEditor)
 	contacts.POST("/move", contactMoveHandler.MoveMany, requireEditor)
 	contacts.POST("", contactHandler.Create, requireEditor)
 	contacts.POST("/merge", contactHandler.Merge, requireEditor)
@@ -572,6 +574,9 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 
 	vaultScoped := protected.Group("/vaults/:vault_id", VaultPermissionMiddleware(vaultService, models.PermissionViewer))
 	vaultScoped.GET("/personalize/:entity", personalizeHandler.ListForVault)
+	// Every member, including Viewers, configures only their own CardDAV book.
+	vaultScoped.GET("/carddav-sync", cardDAVMemberSyncHandler.Get)
+	vaultScoped.PUT("/carddav-sync", cardDAVMemberSyncHandler.Update)
 	vaultScoped.GET("/relationship-types", relationshipTypeHandler.ListAllForVault)
 	vaultScoped.GET("/call-reason-types/:id/reasons", callReasonHandler.ListForVault)
 	contactLayouts := vaultScoped.Group("/contact-layout")

@@ -15,11 +15,6 @@ var ErrDefaultTemplateOutsideVault = errors.New("default contact template must b
 type CardDAVFilter struct {
 	Match  string   `json:"match"`
 	Fields []string `json:"fields"`
-	// LabelID limits the address book to contacts carrying this vault label.
-	LabelID *uint `json:"label_id,omitempty"`
-	// SyncFields lists the vCard field groups exposed through CardDAV; empty
-	// means every field. Names (N/FN) and identifiers are always exposed.
-	SyncFields []string `json:"sync_fields,omitempty"`
 }
 
 type Vault struct {

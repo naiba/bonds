@@ -15,13 +15,6 @@ func matchesCardDAVFilter(contact *models.Contact, filter *models.CardDAVFilter)
 	if !contact.Listed {
 		return false
 	}
-	// A deleted filter label keeps matching nothing: silently widening a
-	// privacy-restricted address book to the whole vault would leak contacts.
-	if filter != nil && filter.LabelID != nil && !slices.ContainsFunc(contact.Labels, func(label models.Label) bool {
-		return label.ID == *filter.LabelID
-	}) {
-		return false
-	}
 	if filter == nil || len(filter.Fields) == 0 {
 		return true
 	}
@@ -72,33 +65,66 @@ func cardDAVFieldPresent(contact *models.Contact, field string) bool {
 	return false
 }
 
-func (b *CardDAVBackend) vaultCardDAVFilter(vaultID string) (*models.CardDAVFilter, error) {
-	var vault models.Vault
-	if err := b.db.First(&vault, "id = ?", vaultID).Error; err != nil {
-		return nil, err
-	}
-	return vault.CardDAVFilter, nil
+// cardDAVAddressBookView is what one member's address book for one vault
+// exposes: the shared vault presence filter first, then the member's own label
+// and field selection. Every read and write entry point must use the view of
+// the requesting user, otherwise one member's devices could see or overwrite
+// data according to another member's choices.
+type cardDAVAddressBookView struct {
+	filter *models.CardDAVFilter
+	member *models.CardDAVMemberSync
 }
 
-// cardDAVExcludedProperties returns the vCard properties hidden from clients.
-func cardDAVExcludedProperties(filter *models.CardDAVFilter) []string {
-	if filter == nil || len(filter.SyncFields) == 0 {
+func (b *CardDAVBackend) loadCardDAVAddressBookView(userID, vaultID string) (cardDAVAddressBookView, error) {
+	var vault models.Vault
+	if err := b.db.First(&vault, "id = ?", vaultID).Error; err != nil {
+		return cardDAVAddressBookView{}, err
+	}
+	var membership models.UserVault
+	if err := b.db.Where("user_id = ? AND vault_id = ?", userID, vaultID).First(&membership).Error; err != nil {
+		return cardDAVAddressBookView{}, err
+	}
+	return cardDAVAddressBookView{filter: vault.CardDAVFilter, member: membership.CardDAVSync}, nil
+}
+
+func (view cardDAVAddressBookView) labelID() *uint {
+	if view.member == nil {
+		return nil
+	}
+	return view.member.LabelID
+}
+
+func (view cardDAVAddressBookView) matches(contact *models.Contact) bool {
+	if !matchesCardDAVFilter(contact, view.filter) {
+		return false
+	}
+	// A deleted label keeps matching nothing: silently widening a
+	// label-restricted address book to the whole vault would leak contacts.
+	labelID := view.labelID()
+	return labelID == nil || slices.ContainsFunc(contact.Labels, func(label models.Label) bool {
+		return label.ID == *labelID
+	})
+}
+
+// excludedProperties returns the vCard properties hidden from this member's devices.
+func (view cardDAVAddressBookView) excludedProperties() []string {
+	if view.member == nil || len(view.member.SyncFields) == 0 {
 		return nil
 	}
 	var excluded []string
 	for field, properties := range services.CardDAVSyncFieldProperties {
-		if !slices.Contains(filter.SyncFields, field) {
+		if !slices.Contains(view.member.SyncFields, field) {
 			excluded = append(excluded, properties...)
 		}
 	}
 	return excluded
 }
 
-// restoreCardDAVExcludedProperties makes a client card safe to reconcile: hidden
+// restoreExcludedProperties makes a client card safe to reconcile: hidden
 // properties are taken from the stored card (or dropped for new contacts), so a
 // client that never received them cannot overwrite or delete them.
-func restoreCardDAVExcludedProperties(incoming vcard.Card, stored vcard.Card, filter *models.CardDAVFilter) vcard.Card {
-	excluded := cardDAVExcludedProperties(filter)
+func (view cardDAVAddressBookView) restoreExcludedProperties(incoming vcard.Card, stored vcard.Card) vcard.Card {
+	excluded := view.excludedProperties()
 	if len(excluded) == 0 {
 		return incoming
 	}

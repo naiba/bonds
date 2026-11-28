@@ -169,12 +169,6 @@ function GeneralTab({
   const [form] = Form.useForm();
   const [deleteVaultOpen, setDeleteVaultOpen] = useState(false);
   const [deleteVaultConfirmation, setDeleteVaultConfirmation] = useState("");
-  const { data: labels = [] } = useQuery({
-    queryKey: ["vault", vaultId, "labels"],
-    queryFn: async (): Promise<LabelResponse[]> =>
-      ((await api.vaultSettings.settingsLabelsList(String(vaultId))).data ??
-        []) as LabelResponse[],
-  });
 
   const deleteVaultMutation = useMutation({
     mutationFn: () => api.vaults.vaultsDelete(String(vaultId)),
@@ -262,46 +256,6 @@ function GeneralTab({
             title={t("vault_settings.carddav.sync_effect")}
             style={{ marginBottom: 16 }}
           />
-          <Form.Item
-            name={["carddav_filter", "label_id"]}
-            label={t("vault_settings.carddav.label")}
-            extra={t("vault_settings.carddav.label_help")}
-          >
-            <Select
-              allowClear
-              placeholder={t("vault_settings.carddav.label_placeholder")}
-              options={labels.map((label) => ({
-                value: label.id,
-                label: label.name,
-              }))}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["carddav_filter", "sync_fields"]}
-            label={t("vault_settings.carddav.sync_fields")}
-            extra={t("vault_settings.carddav.sync_fields_help")}
-          >
-            <Select
-              mode="multiple"
-              allowClear
-              placeholder={t("vault_settings.carddav.sync_fields_placeholder")}
-              options={[
-                "nickname",
-                "organization",
-                "birthday",
-                "anniversary",
-                "phone",
-                "email",
-                "address",
-                "social",
-                "note",
-                "photo",
-              ].map((field) => ({
-                value: field,
-                label: t(`vault_settings.carddav.sync_field.${field}`),
-              }))}
-            />
-          </Form.Item>
           <Form.Item>
             <Button
               type="primary"

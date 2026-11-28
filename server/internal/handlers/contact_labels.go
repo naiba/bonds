@@ -89,6 +89,55 @@ func (h *ContactLabelHandler) Add(c *echo.Context) error {
 	return response.Created(c, label)
 }
 
+// AddToContacts godoc
+//
+//	@Summary		Add a label to multiple contacts
+//	@Description	Assign one vault label to several contacts in a single transaction; contacts that already have it are skipped
+//	@ID				ContactsBulkLabelCreate
+//	@Tags			contact-labels
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			vault_id	path		string							true	"Vault ID"
+//	@Param			labelId		path		int								true	"Label ID"
+//	@Param			request		body		dto.BulkLabelContactsRequest	true	"Contacts to label"
+//	@Success		200			{object}	response.APIResponse{data=dto.BulkLabelContactsResponse}
+//	@Failure		400			{object}	response.APIResponse
+//	@Failure		401			{object}	response.APIResponse
+//	@Failure		403			{object}	response.APIResponse
+//	@Failure		404			{object}	response.APIResponse
+//	@Failure		422			{object}	response.APIResponse
+//	@Failure		500			{object}	response.APIResponse
+//	@Router			/vaults/{vault_id}/contacts/labels/{labelId} [post]
+func (h *ContactLabelHandler) AddToContacts(c *echo.Context) error {
+	labelID, err := strconv.ParseUint(c.Param("labelId"), 10, 64)
+	if err != nil {
+		return response.BadRequest(c, "err.invalid_label_id", nil)
+	}
+	var req dto.BulkLabelContactsRequest
+	if err := c.Bind(&req); err != nil {
+		return response.BadRequest(c, "err.invalid_request_body", nil)
+	}
+	if err := validateRequest(req); err != nil {
+		return response.ValidationError(c, map[string]string{"validation": err.Error()})
+	}
+	result, err := h.contactLabelService.AddToContacts(c.Param("vault_id"), uint(labelID), req.ContactIDs)
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrContactIDInvalid),
+			errors.Is(err, services.ErrContactIDsLimitExceeded):
+			return response.ValidationError(c, map[string]string{"contact_ids": "contact_ids is invalid"})
+		case errors.Is(err, services.ErrContactNotFound):
+			return response.NotFound(c, "err.contact_not_found")
+		case errors.Is(err, services.ErrLabelNotFound):
+			return response.NotFound(c, "err.label_not_found")
+		default:
+			return response.InternalError(c, "err.failed_to_add_contact_label")
+		}
+	}
+	return response.OK(c, result)
+}
+
 // Update godoc
 //
 //	@Summary		Update a contact label
