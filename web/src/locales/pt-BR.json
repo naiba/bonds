@@ -946,7 +946,12 @@
       "delete_confirm": "Excluir esta anotação?",
       "added": "Anotação adicionada",
       "updated": "Anotação atualizada",
-      "deleted": "Anotação excluída"
+      "deleted": "Anotação excluída",
+      "more_actions": "Mais ações",
+      "open_full_editor": "Abrir editor completo",
+      "inline_editor_label": "Editar texto da anotação",
+      "inline_edit_hint": "Clique para editar. Ctrl+Enter salva, Esc cancela",
+      "empty_body_restored": "Uma anotação não pode ficar vazia. O texto anterior foi restaurado."
     },
     "reminders": {
       "title": "Lembretes",

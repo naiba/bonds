@@ -1,17 +1,23 @@
 import { useRef, useState } from "react";
+import type { KeyboardEvent, MouseEvent } from "react";
 import {
   Card,
   List,
   Button,
+  Dropdown,
   Input,
   Modal,
-  Popconfirm,
   App,
   Empty,
   theme,
   Pagination,
 } from "antd";
-import { PlusOutlined, EditOutlined, DeleteOutlined } from "@ant-design/icons";
+import {
+  PlusOutlined,
+  EditOutlined,
+  DeleteOutlined,
+  MoreOutlined,
+} from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api";
 import type { Note, PaginationMeta, APIError } from "@/api";
@@ -59,11 +65,28 @@ type CreateNoteMutationOperation = NoteMutationScope & {
 
 type UpdateNoteMutationOperation = CreateNoteMutationOperation & {
   readonly noteId: number;
+  readonly source: "inline" | "editor";
 };
 
 type DeleteNoteMutationOperation = NoteMutationScope & {
   readonly noteId: number;
 };
+
+type InlineNoteDraft = {
+  readonly noteId: number;
+  readonly originalBody: string;
+  readonly body: string;
+};
+
+function noteBodyAsMarkdown(note: Note): string {
+  return note.body_format === "markdown"
+    ? (note.body ?? "")
+    : plainTextToMarkdown(note.body ?? "");
+}
+
+function isSaveShortcut(event: KeyboardEvent): boolean {
+  return event.key === "Enter" && (event.ctrlKey || event.metaKey);
+}
 
 export default function NotesModule({
   vaultId,
@@ -81,6 +104,10 @@ export default function NotesModule({
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const editorRef = useRef<MarkdownEditorHandle>(null);
+  const [inlineDraft, setInlineDraft] = useState<InlineNoteDraft | null>(null);
+  // Escape 会先取消再让文本框失焦；没有这个标记，随后的 blur 会把刚被取消的草稿又保存出去。
+  const inlineCancelledRef = useRef(false);
+  const [modalApi, modalContextHolder] = Modal.useModal();
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize] = useState(15);
   const queryClient = useQueryClient();
@@ -200,7 +227,14 @@ export default function NotesModule({
           ],
         }),
       ]);
-      resetForm();
+      // 内联保存只关闭对应笔记的草稿；失焦保存期间用户可能已打开新增弹窗，不能顺带重置弹窗表单。
+      if (operation.source === "inline") {
+        setInlineDraft((draft) =>
+          draft?.noteId === operation.noteId ? null : draft,
+        );
+      } else {
+        resetForm();
+      }
       message.success(t("modules.notes.updated"));
     },
     onError: (e: APIError) => message.error(e.message),
@@ -238,31 +272,89 @@ export default function NotesModule({
   function startEdit(note: Note) {
     setEditingId(note.id ?? null);
     setTitle(note.title ?? "");
-    setBody(
-      note.body_format === "markdown"
-        ? (note.body ?? "")
-        : plainTextToMarkdown(note.body ?? ""),
-    );
+    setBody(noteBodyAsMarkdown(note));
     setAdding(false);
+    setInlineDraft(null);
   }
 
-  function handleSave() {
-    const currentBody = editorRef.current?.getValue() ?? body;
-    if (!currentBody.trim()) return;
-    const mutationScope = {
+  function mutationScope(): NoteMutationScope {
+    return {
       vaultId: String(vaultId),
       contactId: String(contactId),
       queryKey: qk,
-    } satisfies NoteMutationScope;
+    };
+  }
+
+  function startInlineEdit(note: Note, event: MouseEvent | KeyboardEvent) {
+    if (readOnly || note.id === undefined) return;
+    // 点击正文中的链接应正常跳转，不进入编辑。
+    if ((event.target as HTMLElement).closest("a")) return;
+    if (inlineDraft?.noteId === note.id) return;
+    const markdownBody = noteBodyAsMarkdown(note);
+    inlineCancelledRef.current = false;
+    setInlineDraft({
+      noteId: note.id,
+      originalBody: markdownBody,
+      body: markdownBody,
+    });
+  }
+
+  function cancelInlineEdit() {
+    inlineCancelledRef.current = true;
+    setInlineDraft(null);
+  }
+
+  function commitInlineEdit(note: Note) {
+    if (inlineCancelledRef.current || inlineDraft === null) return;
+    if (updateMutation.isPending) return;
+    if (inlineDraft.body === inlineDraft.originalBody) {
+      setInlineDraft(null);
+      return;
+    }
+    // 清空正文不会触发删除：恢复原文，删除只能通过带确认的“更多”菜单。
+    if (!inlineDraft.body.trim()) {
+      setInlineDraft(null);
+      message.warning(t("modules.notes.empty_body_restored"));
+      return;
+    }
+    updateMutation.mutate({
+      ...mutationScope(),
+      noteId: inlineDraft.noteId,
+      source: "inline",
+      values: {
+        title: note.title ?? "",
+        body: inlineDraft.body,
+        body_format: "markdown",
+      },
+    });
+  }
+
+  function confirmDelete(note: Note) {
+    if (note.id === undefined) return;
+    const noteId = note.id;
+    modalApi.confirm({
+      title: t("modules.notes.delete_confirm"),
+      okText: t("common.delete"),
+      okButtonProps: { danger: true },
+      cancelText: t("common.cancel"),
+      onOk: () => deleteMutation.mutate({ ...mutationScope(), noteId }),
+    });
+  }
+
+  function handleSave() {
+    if (createMutation.isPending || updateMutation.isPending) return;
+    const currentBody = editorRef.current?.getValue() ?? body;
+    if (!currentBody.trim()) return;
     if (editingId) {
       updateMutation.mutate({
-        ...mutationScope,
+        ...mutationScope(),
         noteId: editingId,
+        source: "editor",
         values: { title, body: currentBody, body_format: "markdown" },
       });
     } else {
       createMutation.mutate({
-        ...mutationScope,
+        ...mutationScope(),
         values: { title, body: currentBody, body_format: "markdown" },
       });
     }
@@ -323,33 +415,35 @@ export default function NotesModule({
               readOnly
                 ? undefined
                 : [
-                    <Button
-                      key="edit"
-                      type="text"
-                      size="small"
-                      icon={<EditOutlined />}
-                      onClick={() => startEdit(note)}
-                    />,
-                    <Popconfirm
-                      key="del"
-                      title={t("modules.notes.delete_confirm")}
-                      onConfirm={() => {
-                        if (note.id === undefined) return;
-                        deleteMutation.mutate({
-                          vaultId: String(vaultId),
-                          contactId: String(contactId),
-                          queryKey: qk,
-                          noteId: note.id,
-                        });
+                    <Dropdown
+                      key="more"
+                      trigger={["click"]}
+                      menu={{
+                        items: [
+                          {
+                            key: "full-editor",
+                            icon: <EditOutlined />,
+                            label: t("modules.notes.open_full_editor"),
+                            onClick: () => startEdit(note),
+                          },
+                          { type: "divider" },
+                          {
+                            key: "delete",
+                            icon: <DeleteOutlined />,
+                            danger: true,
+                            label: t("common.delete"),
+                            onClick: () => confirmDelete(note),
+                          },
+                        ],
                       }}
                     >
                       <Button
                         type="text"
                         size="small"
-                        danger
-                        icon={<DeleteOutlined />}
+                        aria-label={t("modules.notes.more_actions")}
+                        icon={<MoreOutlined />}
                       />
-                    </Popconfirm>,
+                    </Dropdown>,
                   ]
             }
           >
@@ -361,12 +455,64 @@ export default function NotesModule({
               }
               description={
                 <>
-                  <MarkdownContent
-                    vaultId={String(vaultId)}
-                    html={
-                      note.rendered_body ?? plainTextToSafeHTML(note.body ?? "")
-                    }
-                  />
+                  {inlineDraft !== null && inlineDraft.noteId === note.id ? (
+                    <Input.TextArea
+                      autoFocus
+                      autoSize={{ minRows: 2 }}
+                      aria-label={t("modules.notes.inline_editor_label")}
+                      value={inlineDraft.body}
+                      disabled={updateMutation.isPending}
+                      onFocus={(event) => {
+                        const end = event.currentTarget.value.length;
+                        event.currentTarget.setSelectionRange(end, end);
+                      }}
+                      onChange={(event) =>
+                        setInlineDraft({
+                          ...inlineDraft,
+                          body: event.target.value,
+                        })
+                      }
+                      onBlur={() => commitInlineEdit(note)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          cancelInlineEdit();
+                        } else if (isSaveShortcut(event)) {
+                          event.preventDefault();
+                          commitInlineEdit(note);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <div
+                      role={readOnly ? undefined : "button"}
+                      tabIndex={readOnly ? undefined : 0}
+                      title={
+                        readOnly
+                          ? undefined
+                          : t("modules.notes.inline_edit_hint")
+                      }
+                      style={{ cursor: readOnly ? undefined : "text" }}
+                      onClick={(event) => startInlineEdit(note, event)}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === "Enter" &&
+                          event.target === event.currentTarget
+                        ) {
+                          event.preventDefault();
+                          startInlineEdit(note, event);
+                        }
+                      }}
+                    >
+                      <MarkdownContent
+                        vaultId={String(vaultId)}
+                        html={
+                          note.rendered_body ??
+                          plainTextToSafeHTML(note.body ?? "")
+                        }
+                      />
+                    </div>
+                  )}
                   <div
                     style={{
                       fontSize: 12,
@@ -391,6 +537,7 @@ export default function NotesModule({
         style={{ marginTop: 12, textAlign: "center" }}
         hideOnSinglePage
       />
+      {modalContextHolder}
       <Modal
         title={
           editingId
@@ -413,16 +560,25 @@ export default function NotesModule({
           onChange={(e) => setTitle(e.target.value)}
           style={{ marginBottom: 12 }}
         />
-        <MarkdownEditor
-          ref={editorRef}
-          vaultId={String(vaultId)}
-          contactId={String(contactId)}
-          ariaLabel={t("modules.notes.body_placeholder")}
-          placeholder={t("modules.notes.body_placeholder")}
-          value={body}
-          onChange={setBody}
-          variant="compact"
-        />
+        <div
+          onKeyDownCapture={(event) => {
+            if (isSaveShortcut(event)) {
+              event.preventDefault();
+              handleSave();
+            }
+          }}
+        >
+          <MarkdownEditor
+            ref={editorRef}
+            vaultId={String(vaultId)}
+            contactId={String(contactId)}
+            ariaLabel={t("modules.notes.body_placeholder")}
+            placeholder={t("modules.notes.body_placeholder")}
+            value={body}
+            onChange={setBody}
+            variant="compact"
+          />
+        </div>
       </Modal>
     </Card>
   );

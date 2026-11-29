@@ -946,7 +946,12 @@
       "delete_confirm": "确定删除此笔记？",
       "added": "笔记已添加",
       "updated": "笔记已更新",
-      "deleted": "笔记已删除"
+      "deleted": "笔记已删除",
+      "more_actions": "更多操作",
+      "open_full_editor": "打开完整编辑器",
+      "inline_editor_label": "编辑笔记内容",
+      "inline_edit_hint": "点击编辑。Ctrl+Enter 保存，Esc 取消",
+      "empty_body_restored": "笔记内容不能为空，已恢复原文。"
     },
     "reminders": {
       "title": "提醒",

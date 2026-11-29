@@ -946,7 +946,12 @@
       "delete_confirm": "Diese Notiz löschen?",
       "added": "Notiz hinzugefügt",
       "updated": "Notiz aktualisiert",
-      "deleted": "Notiz gelöscht"
+      "deleted": "Notiz gelöscht",
+      "more_actions": "Weitere Aktionen",
+      "open_full_editor": "Vollständigen Editor öffnen",
+      "inline_editor_label": "Notiztext bearbeiten",
+      "inline_edit_hint": "Zum Bearbeiten klicken. Strg+Enter speichert, Esc bricht ab",
+      "empty_body_restored": "Eine Notiz darf nicht leer sein. Der vorherige Text wurde wiederhergestellt."
     },
     "reminders": {
       "title": "Erinnerungen",

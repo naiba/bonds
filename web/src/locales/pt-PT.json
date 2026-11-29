@@ -946,7 +946,12 @@
       "delete_confirm": "Eliminar esta nota?",
       "added": "Nota adicionada",
       "updated": "Nota atualizada",
-      "deleted": "Nota eliminada"
+      "deleted": "Nota eliminada",
+      "more_actions": "Mais ações",
+      "open_full_editor": "Abrir editor completo",
+      "inline_editor_label": "Editar texto da nota",
+      "inline_edit_hint": "Clique para editar. Ctrl+Enter guarda, Esc cancela",
+      "empty_body_restored": "Uma nota não pode ficar vazia. O texto anterior foi reposto."
     },
     "reminders": {
       "title": "Lembretes",
