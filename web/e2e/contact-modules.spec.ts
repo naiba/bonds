@@ -148,13 +148,22 @@ test.describe("Contact Modules - Notes", () => {
     await expect(item).toBeVisible();
     await editModal.waitFor({ state: "hidden" });
 
-    await item.getByText("Favorite tea is oolong").click();
+    // 点在首个单词 "Favorite" 内（左侧 30px），段落中心可能落在文字右侧空白处。
+    await item
+      .getByText("Favorite tea is oolong")
+      .click({ position: { x: 30, y: 8 } });
     await expect(page.locator(".ant-modal-wrap:visible")).toHaveCount(0);
     // 改写后正文不再包含 oolong，item 的文本过滤会失配，所以在卡片范围定位编辑框。
     const inlineEditor = notesCard.getByRole("textbox", {
       name: "Edit note text",
     });
     await expect(inlineEditor).toBeFocused();
+    // 光标落在点击的单词里，不会跳到末尾。
+    const caret = await inlineEditor.evaluate(
+      (element: HTMLTextAreaElement) => element.selectionStart,
+    );
+    expect(caret).toBeGreaterThan(0);
+    expect(caret).toBeLessThan("Favorite".length);
     await expect(inlineEditor).toHaveValue(/^Favorite tea is oolong\s*$/);
     await inlineEditor.fill("Favorite tea is green tea");
     const inlineUpdate = page.waitForResponse(

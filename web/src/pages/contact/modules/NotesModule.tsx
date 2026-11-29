@@ -27,6 +27,10 @@ import MarkdownEditor from "@/components/markdown/MarkdownEditor";
 import type { MarkdownEditorHandle } from "@/components/markdown/MarkdownEditor";
 import MarkdownContent from "@/components/markdown/MarkdownContent";
 import {
+  markdownSourceOffset,
+  renderedTextOffsetAtPoint,
+} from "@/components/markdown/markdownCaret";
+import {
   plainTextToMarkdown,
   plainTextToSafeHTML,
 } from "@/components/markdown/markdownFormat";
@@ -88,6 +92,26 @@ function isSaveShortcut(event: KeyboardEvent): boolean {
   return event.key === "Enter" && (event.ctrlKey || event.metaKey);
 }
 
+// 鼠标点击时把渲染文本中的点击位置映射到 Markdown 源码；键盘进入或无法定位时放在末尾。
+function caretInMarkdownSource(
+  markdownBody: string,
+  event: MouseEvent | KeyboardEvent,
+): number {
+  if (!("clientX" in event)) return markdownBody.length;
+  const container = event.currentTarget as HTMLElement;
+  const renderedOffset = renderedTextOffsetAtPoint(
+    container,
+    event.clientX,
+    event.clientY,
+  );
+  if (renderedOffset === null) return markdownBody.length;
+  return markdownSourceOffset(
+    markdownBody,
+    container.textContent ?? "",
+    renderedOffset,
+  );
+}
+
 export default function NotesModule({
   vaultId,
   contactId,
@@ -107,6 +131,11 @@ export default function NotesModule({
   const [inlineDraft, setInlineDraft] = useState<InlineNoteDraft | null>(null);
   // Escape 会先取消再让文本框失焦；没有这个标记，随后的 blur 会把刚被取消的草稿又保存出去。
   const inlineCancelledRef = useRef(false);
+  // 失焦保存与点击另一条笔记发生在同一次交互里，isPending 状态还没刷新；
+  // 用 ref 同步标记保存中，阻止切换到下一条笔记覆盖草稿（保存失败时草稿会丢失）。
+  const inlineSavingRef = useRef(false);
+  // 首次聚焦时把光标放到点击位置对应的源码处；之后的聚焦交给浏览器。
+  const inlineInitialCaretRef = useRef<number | null>(null);
   const [modalApi, modalContextHolder] = Modal.useModal();
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize] = useState(15);
@@ -290,7 +319,9 @@ export default function NotesModule({
     // 点击正文中的链接应正常跳转，不进入编辑。
     if ((event.target as HTMLElement).closest("a")) return;
     if (inlineDraft?.noteId === note.id) return;
+    if (inlineSavingRef.current) return;
     const markdownBody = noteBodyAsMarkdown(note);
+    inlineInitialCaretRef.current = caretInMarkdownSource(markdownBody, event);
     inlineCancelledRef.current = false;
     setInlineDraft({
       noteId: note.id,
@@ -306,7 +337,7 @@ export default function NotesModule({
 
   function commitInlineEdit(note: Note) {
     if (inlineCancelledRef.current || inlineDraft === null) return;
-    if (updateMutation.isPending) return;
+    if (inlineSavingRef.current) return;
     if (inlineDraft.body === inlineDraft.originalBody) {
       setInlineDraft(null);
       return;
@@ -317,16 +348,24 @@ export default function NotesModule({
       message.warning(t("modules.notes.empty_body_restored"));
       return;
     }
-    updateMutation.mutate({
-      ...mutationScope(),
-      noteId: inlineDraft.noteId,
-      source: "inline",
-      values: {
-        title: note.title ?? "",
-        body: inlineDraft.body,
-        body_format: "markdown",
+    inlineSavingRef.current = true;
+    updateMutation.mutate(
+      {
+        ...mutationScope(),
+        noteId: inlineDraft.noteId,
+        source: "inline",
+        values: {
+          title: note.title ?? "",
+          body: inlineDraft.body,
+          body_format: "markdown",
+        },
       },
-    });
+      {
+        onSettled: () => {
+          inlineSavingRef.current = false;
+        },
+      },
+    );
   }
 
   function confirmDelete(note: Note) {
@@ -463,8 +502,10 @@ export default function NotesModule({
                       value={inlineDraft.body}
                       disabled={updateMutation.isPending}
                       onFocus={(event) => {
-                        const end = event.currentTarget.value.length;
-                        event.currentTarget.setSelectionRange(end, end);
+                        const caret = inlineInitialCaretRef.current;
+                        if (caret === null) return;
+                        inlineInitialCaretRef.current = null;
+                        event.currentTarget.setSelectionRange(caret, caret);
                       }}
                       onChange={(event) =>
                         setInlineDraft({

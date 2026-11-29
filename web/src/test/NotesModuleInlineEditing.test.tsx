@@ -103,6 +103,8 @@ describe("NotesModule inline editing", () => {
     const editor = await startInlineEdit(user);
     expect(editor).toHaveFocus();
     expect(editor).toHaveValue("Works at **Acme** since 2021");
+    // jsdom 没有 caretPositionFromPoint，无法定位时光标落在末尾。
+    expect((editor as HTMLTextAreaElement).selectionStart).toBe(28);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     await user.type(editor, " as CTO");
@@ -255,6 +257,94 @@ describe("NotesModule inline editing", () => {
 
     expect(api.notes.contactsNotesDelete).not.toHaveBeenCalled();
     expect(screen.getByText("Acme")).toBeInTheDocument();
+  });
+
+  it("places the caret at the clicked word inside the Markdown source", async () => {
+    const user = userEvent.setup();
+    renderNotes();
+    const sinceText = (await screen.findByText(/since 2021/)).lastChild;
+    if (sinceText === null) throw new Error("rendered text node missing");
+    // 点击渲染文本 " since 2021" 中 "s" 之后的位置。
+    // jsdom 未实现该 API，这里按浏览器的返回结构临时定义。
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: vi.fn(() => ({ offsetNode: sinceText, offset: 2 })),
+    });
+    try {
+      await user.click(screen.getByText("Acme"));
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+
+    const editor = screen.getByRole("textbox", { name: "Edit note text" });
+    expect(editor).toHaveFocus();
+    // 源码 "Works at **Acme** s|ince 2021"：跳过两组 ** 后落在第 19 位。
+    expect((editor as HTMLTextAreaElement).selectionStart).toBe(19);
+    expect((editor as HTMLTextAreaElement).selectionEnd).toBe(19);
+  });
+
+  it("keeps the first note's draft when it fails to save while switching to another note", async () => {
+    vi.mocked(api.notes.contactsNotesList).mockResolvedValue({
+      data: [
+        markdownNote,
+        {
+          id: 9,
+          title: "",
+          body: "Has a dog named Rex",
+          body_format: "markdown",
+          rendered_body: "<p>Has a dog named Rex</p>",
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+      meta: { page: 1, per_page: 15, total: 2, total_pages: 1 },
+    });
+    let rejectFirstSave: ((reason: unknown) => void) | undefined;
+    vi.mocked(api.notes.contactsNotesUpdate)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFirstSave = reject;
+          }),
+      )
+      .mockResolvedValue({ data: {} });
+    const user = userEvent.setup();
+    renderNotes();
+
+    const editor = await startInlineEdit(user);
+    await user.type(editor, " as CTO");
+    await user.click(screen.getByText("Has a dog named Rex"));
+
+    expect(api.notes.contactsNotesUpdate).toHaveBeenCalledTimes(1);
+    const editors = screen.getAllByRole("textbox", { name: "Edit note text" });
+    expect(editors).toHaveLength(1);
+    expect(editors[0]).toHaveValue("Works at **Acme** since 2021 as CTO");
+
+    rejectFirstSave?.({ message: "save failed" });
+    await waitFor(() =>
+      expect(appMessageMock.error).toHaveBeenCalledWith("save failed"),
+    );
+    const retained = screen.getByRole("textbox", { name: "Edit note text" });
+    expect(retained).toHaveValue("Works at **Acme** since 2021 as CTO");
+    await waitFor(() => expect(retained).toBeEnabled());
+
+    await user.click(retained);
+    await user.click(document.body);
+    await waitFor(() =>
+      expect(api.notes.contactsNotesUpdate).toHaveBeenCalledTimes(2),
+    );
+    expect(vi.mocked(api.notes.contactsNotesUpdate).mock.calls[1]).toEqual([
+      "101",
+      "202",
+      7,
+      {
+        title: "Work",
+        body: "Works at **Acme** since 2021 as CTO",
+        body_format: "markdown",
+      },
+    ]);
+    await waitFor(() =>
+      expect(appMessageMock.success).toHaveBeenCalledWith("Note updated"),
+    );
   });
 
   it("does not offer inline editing or actions in read-only mode", async () => {
