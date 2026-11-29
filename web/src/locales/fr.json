@@ -1448,7 +1448,12 @@
       "sync_translations_desc": "Traduisez les libellés initiaux du compte et des coffres dans une langue partagée explicitement choisie.",
       "sync_success": "Traductions synchronisées",
       "sync_confirm": "Choisissez la langue stockée dans les libellés partagés du compte et des coffres. Cela ne modifie la langue d'interface personnelle de personne et n'affecte pas les libellés personnalisés.",
-      "activity_categories": "Catégories d’activités"
+      "activity_categories": "Catégories d’activités",
+      "contact_actions": {
+        "title": "Actions de contact",
+        "url_template_placeholder": "Modèle d’URL, p. ex. myapp://compose?to={email}&name={name}",
+        "help": "Liens affichés sur chaque page de contact. Votre navigateur les ouvre, ce qui permet aux schémas d’URL personnalisés de lancer une application sur votre appareil. Espaces réservés disponibles (valeurs encodées pour l’URL) : {{placeholders}}"
+      }
     },
     "users": {
       "title": "Utilisateurs",
@@ -1591,7 +1596,13 @@
       "accepted": "Accepté"
     },
     "delete": "Annuler l'invitation",
-    "deleteConfirm": "Annuler cette invitation ?"
+    "deleteConfirm": "Annuler cette invitation ?",
+    "copy_link": "Copier le lien d'invitation",
+    "email_sent": "E-mail d'invitation envoyé",
+    "resend": "Renvoyer",
+    "email_not_sent_resend_hint": "L'invitation est conservée. Cette instance exige la vérification de l'e-mail, le lien n'est donc envoyé que par e-mail. Utilisez Renvoyer sur l'invitation en attente une fois l'envoi rétabli.",
+    "email_not_sent_title": "Invitation créée, mais l'e-mail n'a pas pu être envoyé",
+    "email_not_sent_hint": "Partagez ce lien avec la personne invitée. Il est valable 7 jours et peut être copié à nouveau depuis les invitations en attente."
   },
   "emailChange": {
     "title": "Confirmer le changement d'adresse e-mail",
@@ -1612,6 +1623,7 @@
     "vaultScope": "Invitation à un coffre",
     "accountScope": "Invitation à un compte (sans accès automatique aux coffres)",
     "invalid": "Cette invitation est invalide ou a expiré.",
+    "resend_required": "Ce lien d'invitation ne peut plus être utilisé. Demandez à la personne qui vous a invité de renvoyer l'invitation.",
     "signedInAs": "Connecté en tant que {{email}}",
     "acceptExisting": "Accepter avec ce compte",
     "switchUser": "Se connecter avec un autre compte",
@@ -1902,7 +1914,7 @@
     "users": {
       "title": "Gestion des utilisateurs",
       "create": "Créer un utilisateur",
-      "create_hint": "Un compte privé sera créé. L'utilisateur choisira son mot de passe grâce à un lien à usage unique. Configurez SMTP au préalable ; aucun accès aux coffres n'est accordé.",
+      "create_hint": "Un compte privé sera créé. L'utilisateur reçoit par e-mail un lien à usage unique pour choisir son propre mot de passe. Si l'e-mail ne peut pas être envoyé, le lien vous est affiché une seule fois à la place. Cela n'accorde aucun accès aux coffres.",
       "created_email": "Utilisateur créé ; e-mail de création du mot de passe envoyé",
       "first_name": "Prénom",
       "last_name": "Nom",
@@ -1943,7 +1955,12 @@
       "storage_limit_hint": "Définissez le quota de stockage pour cet utilisateur en Mo. Entrez 0 pour utiliser la limite par défaut de l'instance.",
       "storage_limit_placeholder": "0 = utiliser la valeur par défaut de l'instance",
       "unlimited": "Illimité",
-      "instance_default": "Valeur par défaut de l'instance"
+      "instance_default": "Valeur par défaut de l'instance",
+      "setup_email_failed_title": "Utilisateur créé, mais l'e-mail de configuration n'a pas pu être envoyé",
+      "setup_email_failed_hint": "Cette instance exige la vérification de l'e-mail, le lien de configuration n'est donc envoyé que par e-mail. Renvoyez-le maintenant ou plus tard avec Envoyer une réinitialisation du mot de passe.",
+      "resend_setup_email": "Renvoyer l'e-mail de configuration",
+      "setup_link_title": "Utilisateur créé, mais l'e-mail n'a pas pu être envoyé",
+      "setup_link_hint": "Transmettez ce lien à usage unique à l'utilisateur pour qu'il choisisse son propre mot de passe. Il est valable une heure et n'est affiché qu'une seule fois."
     },
     "settings": {
       "title": "Paramètres système",

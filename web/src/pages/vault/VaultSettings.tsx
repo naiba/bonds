@@ -75,6 +75,8 @@ import {
 import { invalidateVaultTaskImpactQueries } from "@/utils/taskQueryInvalidation";
 import { refreshMostConsultedProjections } from "@/utils/mostConsultedProjection";
 import { useAuth } from "@/stores/auth";
+import { PendingInvitationActions } from "@/components/PendingInvitationActions";
+import { useInvitationDeliveryNotice } from "@/hooks/useInvitationDeliveryNotice";
 import {
   decideVaultPermissionChange,
   type VaultPermission,
@@ -392,6 +394,7 @@ function UsersTab() {
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
   const vaultId = id!;
+  const notifyDelivery = useInvitationDeliveryNotice();
 
   const { data: users = [], isLoading } = useQuery({
     queryKey: ["vault", vaultId, "users"],
@@ -409,8 +412,8 @@ function UsersTab() {
   const inviteMutation = useMutation({
     mutationFn: (values: { email: string; permission: 100 | 200 | 300 }) =>
 	  api.invitations.settingsInvitationsCreate(String(vaultId), values),
-    onSuccess: () => {
-      message.success(t("invitations.status.pending"));
+    onSuccess: (res) => {
+      notifyDelivery(res.data);
       queryClient.invalidateQueries({
         queryKey: ["vault", vaultId, "invitations"],
       });
@@ -559,6 +562,13 @@ function UsersTab() {
           renderItem={(invitation) => (
             <List.Item
               actions={[
+                <PendingInvitationActions
+                  key="link"
+                  invitation={invitation}
+                  copyLink={(id) => api.invitations.settingsInvitationsLinkCreate(String(vaultId), id)}
+                  resend={(id) => api.invitations.settingsInvitationsResendCreate(String(vaultId), id)}
+                  onChanged={() => queryClient.invalidateQueries({ queryKey: ["vault", vaultId, "invitations"] })}
+                />,
                 <Popconfirm key="cancel" title={t("invitations.deleteConfirm")}
                   onConfirm={() => invitation.id && cancelInvitation.mutate(invitation.id)}>
                   <Button danger type="link">{t("invitations.delete")}</Button>

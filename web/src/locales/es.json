@@ -1448,7 +1448,12 @@
       "sync_translations_desc": "Traduce las etiquetas iniciales de la cuenta y las bóvedas a un idioma compartido elegido explícitamente.",
       "sync_success": "Traducciones sincronizadas",
       "sync_confirm": "Elige el idioma almacenado en las etiquetas compartidas de la cuenta y las bóvedas. No cambia el idioma personal de la interfaz y no afecta a las etiquetas personalizadas.",
-      "activity_categories": "Categorías de actividades"
+      "activity_categories": "Categorías de actividades",
+      "contact_actions": {
+        "title": "Acciones de contacto",
+        "url_template_placeholder": "Plantilla de URL, p. ej. myapp://compose?to={email}&name={name}",
+        "help": "Enlaces mostrados en cada página de contacto. Tu navegador los abre, así que los esquemas de URL personalizados pueden iniciar una aplicación en tu dispositivo. Marcadores disponibles (los valores se codifican para URL): {{placeholders}}"
+      }
     },
     "users": {
       "title": "Usuarios",
@@ -1591,7 +1596,13 @@
       "accepted": "Aceptada"
     },
     "delete": "Cancelar invitación",
-    "deleteConfirm": "¿Cancelar esta invitación?"
+    "deleteConfirm": "¿Cancelar esta invitación?",
+    "copy_link": "Copiar enlace de invitación",
+    "email_sent": "Correo de invitación enviado",
+    "resend": "Reenviar",
+    "email_not_sent_resend_hint": "La invitación se conserva. Como esta instancia exige verificar el correo, el enlace solo se envía por correo. Usa Reenviar en la invitación pendiente cuando el envío funcione.",
+    "email_not_sent_title": "Invitación creada, pero no se pudo enviar el correo",
+    "email_not_sent_hint": "Comparte este enlace con la persona invitada. Es válido durante 7 días y puede copiarse de nuevo desde las invitaciones pendientes."
   },
   "emailChange": {
     "title": "Confirmar cambio de correo",
@@ -1612,6 +1623,7 @@
     "vaultScope": "Invitación a una bóveda",
     "accountScope": "Invitación a una cuenta (sin acceso automático a las bóvedas)",
     "invalid": "La invitación no es válida o ha caducado.",
+    "resend_required": "Este enlace de invitación ya no se puede usar. Pide a quien te invitó que reenvíe la invitación.",
     "signedInAs": "Sesión iniciada como {{email}}",
     "acceptExisting": "Aceptar con esta cuenta",
     "switchUser": "Iniciar sesión con otra cuenta",
@@ -1902,7 +1914,7 @@
     "users": {
       "title": "Gestión de usuarios",
       "create": "Crear usuario",
-      "create_hint": "Se creará una cuenta privada. El usuario elegirá su contraseña mediante un enlace de un solo uso. Configura SMTP primero; no se concede acceso a bóvedas.",
+      "create_hint": "Se creará una cuenta privada. El usuario recibirá un enlace de un solo uso por correo para elegir su propia contraseña. Si no se puede enviar el correo, el enlace se te mostrará una sola vez. Esto no concede acceso a ninguna bóveda.",
       "created_email": "Usuario creado; correo para establecer la contraseña enviado",
       "first_name": "Nombre",
       "last_name": "Apellido",
@@ -1943,7 +1955,12 @@
       "storage_limit_hint": "Establece la cuota de almacenamiento para este usuario en MB. Introduce 0 para usar el límite por defecto de la instancia.",
       "storage_limit_placeholder": "0 = usar defecto de la instancia",
       "unlimited": "Ilimitado",
-      "instance_default": "Defecto de la instancia"
+      "instance_default": "Defecto de la instancia",
+      "setup_email_failed_title": "Usuario creado, pero no se pudo enviar el correo de configuración",
+      "setup_email_failed_hint": "Esta instancia exige verificar el correo, así que el enlace de configuración solo se envía por correo. Reenvíalo ahora o más tarde con Enviar restablecimiento de contraseña.",
+      "resend_setup_email": "Reenviar correo de configuración",
+      "setup_link_title": "Usuario creado, pero no se pudo enviar el correo",
+      "setup_link_hint": "Entrega este enlace de un solo uso al usuario para que elija su propia contraseña. Es válido durante una hora y solo se muestra esta vez."
     },
     "settings": {
       "title": "Ajustes del sistema",

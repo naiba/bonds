@@ -27,6 +27,9 @@
   "err.invitation_not_found": "邀请不存在或已使用",
   "err.invitation_expired": "邀请已过期",
   "err.invitation_login_required": "此邮箱已有用户，请登录后接受邀请",
+  "err.invitation_resend_required": "此邀请链接已无法使用，请联系邀请人重新发送邀请",
+  "err.invitation_link_unavailable": "实例要求邮箱验证时邀请链接只能通过邮件发送，请改为重新发送邀请",
+  "err.password_setup_resend_required": "此密码设置链接已无法使用，请联系管理员重新发送",
   "err.invitation_identity_mismatch": "此邀请属于其他已验证邮箱",
   "err.user_already_in_vault": "此用户已加入该保险库",
 
@@ -244,6 +247,8 @@
 
   "err.failed_to_list_templates": "获取模板列表失败",
   "err.failed_to_list_modules": "获取模块列表失败",
+  "err.contact_action_not_found": "未找到联系人动作",
+  "err.invalid_contact_action_url_template": "URL 模板必须以 mailto:、https: 等协议开头，且不允许使用 javascript:、vbscript: 和 data:",
   "err.unknown_entity_type": "未知的实体类型",
   "err.currencies_not_editable": "货币不能创建、编辑或删除",
   "err.failed_to_list_entities": "获取实体列表失败",
@@ -534,3 +539,4 @@
   "err.address_history_ambiguous": "请选择具体的居住历史，再编辑或删除此共享地址。",
   "err.contact_delete_changed": "删除期间联系人引用发生变化，请重试。"
 }
+

@@ -15,6 +15,13 @@ type AdminUserResponse struct {
 	CreatedAt               time.Time `json:"created_at" example:"2026-01-15T10:30:00Z"`
 }
 
+type AdminCreateUserResponse struct {
+	AdminUserResponse
+	EmailSent bool `json:"email_sent" example:"false"`
+	// PasswordSetupLink is returned once, only when the email could not be sent.
+	PasswordSetupLink string `json:"password_setup_link,omitempty" example:"https://bonds.example.com/set-password?token=abc"`
+}
+
 type AdminToggleUserRequest struct {
 	Disabled *bool `json:"disabled" example:"true"`
 }

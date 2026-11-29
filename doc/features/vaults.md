@@ -63,7 +63,7 @@ Rather than attaching numbers directly to contacts, Life Metrics use an event-lo
 
 ## Inviting Users
 
-Vault managers can invite other users to join the vault through the User Invitations system. Each invitation specifies a permission level.
+Vault managers can invite other users to join the vault through the User Invitations system. Each invitation specifies a permission level. SMTP is optional: when the email cannot be sent, the invitation is kept. If the instance does not require email verification, Vault Settings shows the invite link to share, and pending invitations offer **Copy invite link**. If it requires email verification, the link is only sent by email and pending invitations offer **Resend**. See [Admin](admin.md#user-invitations) for the full rules.
 
 ## Switching Vaults
 

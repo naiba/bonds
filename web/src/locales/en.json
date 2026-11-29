@@ -1448,7 +1448,12 @@
       "sync_translations_desc": "Translate seeded account and vault labels into one explicitly selected shared language.",
       "sync_success": "Translations synchronized",
       "sync_confirm": "Choose the language stored in shared account and vault labels. This does not change anyone's personal interface language, and custom labels are not affected.",
-      "activity_categories": "Activity Categories"
+      "activity_categories": "Activity Categories",
+      "contact_actions": {
+        "title": "Contact actions",
+        "url_template_placeholder": "URL template, e.g. myapp://compose?to={email}&name={name}",
+        "help": "Links shown on every contact page. Your browser opens them, so custom URL schemes can start an application on your device. Available placeholders (values are URL-encoded): {{placeholders}}"
+      }
     },
     "users": {
       "title": "Users",
@@ -1591,7 +1596,13 @@
       "accepted": "Accepted"
     },
     "delete": "Cancel Invitation",
-    "deleteConfirm": "Cancel this invitation?"
+    "deleteConfirm": "Cancel this invitation?",
+    "copy_link": "Copy invite link",
+    "email_sent": "Invitation email sent",
+    "resend": "Resend",
+    "email_not_sent_resend_hint": "The invitation is kept. Because this instance requires email verification, the link is only sent by email. Use Resend on the pending invitation once email delivery works.",
+    "email_not_sent_title": "Invitation created, but the email could not be sent",
+    "email_not_sent_hint": "Share this link with the invited user. It is valid for 7 days and can be copied again from the pending invitations."
   },
   "emailChange": {
     "title": "Confirm email change",
@@ -1614,6 +1625,7 @@
     "vaultScope": "Invitation to one vault",
     "accountScope": "Invitation to an account (no automatic vault access)",
     "invalid": "This invitation is invalid or has expired.",
+    "resend_required": "This invitation link can no longer be used. Ask the person who invited you to resend the invitation.",
     "signedInAs": "Signed in as {{email}}",
     "acceptExisting": "Accept with this account",
     "switchUser": "Sign in with a different account",
@@ -1902,7 +1914,7 @@
     "users": {
       "title": "User Management",
       "create": "Create user",
-      "create_hint": "A private account will be created. The user receives a one-time email link to choose their own password. Configure SMTP first; this does not grant vault access.",
+      "create_hint": "A private account will be created. The user receives a one-time email link to choose their own password. If email cannot be sent, the link is shown to you once instead. This does not grant vault access.",
       "created_email": "User created; password setup email sent",
       "first_name": "First name",
       "last_name": "Last name",
@@ -1943,7 +1955,12 @@
       "storage_limit_hint": "Set storage quota for this user in MB. Enter 0 to use the instance default limit.",
       "storage_limit_placeholder": "0 = use instance default",
       "unlimited": "Unlimited",
-      "instance_default": "Instance Default"
+      "instance_default": "Instance Default",
+      "setup_email_failed_title": "User created, but the setup email could not be sent",
+      "setup_email_failed_hint": "This instance requires email verification, so the setup link is only sent by email. Resend it now or later with Send password reset.",
+      "resend_setup_email": "Resend setup email",
+      "setup_link_title": "User created, but the email could not be sent",
+      "setup_link_hint": "Give this one-time link to the user so they can choose their own password. It is valid for one hour and is shown only once."
     },
     "settings": {
       "title": "System Settings",

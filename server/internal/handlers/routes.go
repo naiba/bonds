@@ -120,6 +120,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	authService.SetSystemSettings(systemSettingService)
 	invitationService := services.NewInvitationService(db, mailer, cfg.App.URL)
 	invitationService.SetSystemSettings(systemSettingService)
+	invitationService.SetAuthService(authService)
 	notificationService.SetMailer(mailer)
 	notificationService.SetSender(notificationSender)
 	notificationService.SetSystemSettings(systemSettingService)
@@ -236,6 +237,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	preferenceHandler := NewPreferenceHandler(preferenceService)
 	notificationHandler := NewNotificationHandler(notificationService)
 	personalizeHandler := NewPersonalizeHandler(personalizeService)
+	contactActionHandler := NewContactActionHandler(services.NewContactActionService(db))
 	twoFactorHandler := NewTwoFactorHandler(twoFactorService)
 	searchHandler := NewSearchHandler(searchService)
 	oauthHandler := NewOAuthHandler(oauthService, systemSettingService, cfg.JWT.Secret)
@@ -561,6 +563,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	contactSub.DELETE("/documents/:id", contactDocumentHandler.Delete, requireEditor)
 	contactSub.GET("/avatar", avatarHandler.GetAvatar)
 	contactSub.GET("/companies/list", companyHandler.ListForContact)
+	contactSub.GET("/actions", contactActionHandler.ListForContact)
 	contactSub.PUT("/quickFacts/toggle", quickFactHandler.Toggle, requireEditor)
 
 	quickFactRoutes := contactSub.Group("/quickFacts")
@@ -759,6 +762,9 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	// Account-level reference data is read by every account member throughout
 	// contact and activity screens. Only account administrators may mutate it.
 	personalizeGroup := settingsGroup.Group("/personalize")
+	// Contact actions have their own fields (url_template), so they are
+	// registered as static routes ahead of the generic /:entity handlers.
+	personalizeGroup.GET("/contact-actions", contactActionHandler.List)
 	personalizeGroup.GET("/:entity", personalizeHandler.List)
 
 	ptSectionGroup := personalizeGroup.Group("/post-templates/:id/sections")
@@ -782,6 +788,9 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	personalizeAdminGroup.PUT("/currencies/:currencyId/toggle", currencyHandler.Toggle)
 	personalizeAdminGroup.POST("/currencies/enable-all", currencyHandler.EnableAll)
 	personalizeAdminGroup.DELETE("/currencies/disable-all", currencyHandler.DisableAll)
+	personalizeAdminGroup.POST("/contact-actions", contactActionHandler.Create)
+	personalizeAdminGroup.PUT("/contact-actions/:id", contactActionHandler.Update)
+	personalizeAdminGroup.DELETE("/contact-actions/:id", contactActionHandler.Delete)
 	personalizeAdminGroup.POST("/:entity", personalizeHandler.Create)
 	personalizeAdminGroup.PUT("/:entity/:id", personalizeHandler.Update)
 	personalizeAdminGroup.DELETE("/:entity/:id", personalizeHandler.Delete)
@@ -819,6 +828,8 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	inviteGroup.GET("", invitationHandler.List)
 	inviteGroup.POST("", invitationHandler.Create)
 	inviteGroup.DELETE("/:id", invitationHandler.Delete)
+	inviteGroup.POST("/:id/resend", invitationHandler.Resend)
+	inviteGroup.POST("/:id/link", invitationHandler.CopyLink)
 
 	twoFactorGroup := settingsGroup.Group("/2fa")
 	twoFactorGroup.POST("/enable", twoFactorHandler.Enable)
@@ -857,6 +868,8 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	vaultSettings.GET("/audit", adminHandler.ListVaultAudit)
 	vaultSettings.POST("/invitations", invitationHandler.CreateVault)
 	vaultSettings.DELETE("/invitations/:id", invitationHandler.DeleteVault)
+	vaultSettings.POST("/invitations/:id/resend", invitationHandler.ResendVault)
+	vaultSettings.POST("/invitations/:id/link", invitationHandler.CopyVaultLink)
 	// Membership changes require the recipient to accept a scoped invitation.
 	// The legacy direct-add endpoint bypassed consent and could enumerate users.
 	vaultSettings.PUT("/users/:id", vaultSettingsHandler.UpdateUserPermission)

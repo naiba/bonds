@@ -40,12 +40,21 @@ export default function AcceptInvite() {
   const { token: themeToken } = theme.useToken();
   const { themeMode, setThemeMode } = useTheme();
   const token = searchParams.get("token") ?? "";
-  const { data: invitation, isError: invalidInvitation } = useQuery({
+  const {
+    data: invitation,
+    isError: invalidInvitation,
+    error: previewError,
+  } = useQuery({
     queryKey: ["invitation", token],
     queryFn: async () => (await api.invitations.invitationsDetail(token)).data,
     enabled: !!token,
     retry: false,
   });
+  // PR #308: the preview answers 409 CONFLICT only when the link was shared
+  // with the inviter before the instance started requiring email verification.
+  // Tell the invitee to ask for a resend instead of a generic "invalid".
+  const resendRequired =
+    (previewError as APIError | null)?.code === "CONFLICT";
   const signInURL = `/login?redirect=${encodeURIComponent(`/accept-invite?token=${token}`)}`;
 
   const themeModeOrder: ThemeMode[] = ["light", "dark", "system"];
@@ -180,7 +189,9 @@ export default function AcceptInvite() {
             </div>
           )}
         </div>
-        {invalidInvitation || !token ? (
+        {resendRequired ? (
+          <Text type="danger">{t("acceptInvite.resend_required")}</Text>
+        ) : invalidInvitation || !token ? (
           <Text type="danger">{t("acceptInvite.invalid")}</Text>
         ) : isAuthenticated ? (
           <div>

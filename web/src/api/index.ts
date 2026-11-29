@@ -48,6 +48,7 @@ import { Gifts } from "./generated/Gifts";
 import { Goals } from "./generated/Goals";
 import { Groups } from "./generated/Groups";
 import { GroupTypeRoles } from "./generated/GroupTypeRoles";
+import { ContactActions } from "./generated/ContactActions";
 import { ImportantDates } from "./generated/ImportantDates";
 import { Invitations } from "./generated/Invitations";
 import { Instance } from "./generated/Instance";
@@ -374,6 +375,7 @@ export const api = {
   goals: new Goals(httpClient),
   groups: new Groups(httpClient),
   groupTypeRoles: new GroupTypeRoles(httpClient),
+  contactActions: new ContactActions(httpClient),
   importantDates: new ImportantDates(httpClient),
   invitations: new Invitations(httpClient),
   instance: new Instance(httpClient),
