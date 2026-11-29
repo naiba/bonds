@@ -233,7 +233,10 @@ export default function NotesModule({
           ],
         }),
       ]);
-      setCurrentPage(1);
+      // 新笔记在第一页；有未保存的内联草稿时留在当前页，避免把草稿藏起来。
+      if (!inlineSavingRef.current && !hasVisibleUnsavedDraft()) {
+        setCurrentPage(1);
+      }
       resetForm();
       message.success(t("modules.notes.added"));
     },
@@ -279,6 +282,10 @@ export default function NotesModule({
         operation.noteId,
       ),
     onSuccess: async (_data, operation) => {
+      // 笔记已删除，它的内联草稿无处保存也无处显示，随之丢弃。
+      setInlineDraft((draft) =>
+        draft?.noteId === operation.noteId ? null : draft,
+      );
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: operation.queryKey }),
         invalidateFeedQueries(queryClient, {
@@ -317,13 +324,20 @@ export default function NotesModule({
     };
   }
 
-  // 任何会替换内联草稿的入口都必须先经过这里：保存进行中或保存失败后仍有未保存改动时，
-  // 不允许切换到其他笔记或完整编辑器，否则失败的草稿会被静默丢弃。
-  function inlineDraftBlocksSwitch(): boolean {
-    if (inlineSavingRef.current) return true;
+  // 未保存的草稿只有在它的编辑框显示在当前列表中时才算有效：用户能看到它，能重试或按 Esc。
+  // 草稿所属笔记已不在列表中（例如被别处删除）时不能再拦截，否则当前页的笔记都无法编辑。
+  function hasVisibleUnsavedDraft(): boolean {
     if (inlineDraft === null || inlineDraft.body === inlineDraft.originalBody) {
       return false;
     }
+    return notes.some((note) => note.id === inlineDraft.noteId);
+  }
+
+  // 任何会替换或隐藏内联草稿的入口（切换笔记、完整编辑器、翻页）都必须先经过这里：
+  // 保存进行中或仍有可见的未保存改动时拒绝，否则失败的草稿会被静默丢弃或藏到别的页。
+  function inlineDraftBlocksSwitch(): boolean {
+    if (inlineSavingRef.current) return true;
+    if (!hasVisibleUnsavedDraft()) return false;
     message.warning(t("modules.notes.unsaved_inline_draft"));
     inlineEditorRef.current?.focus();
     return true;
@@ -589,7 +603,10 @@ export default function NotesModule({
         current={currentPage}
         pageSize={pageSize}
         total={total}
-        onChange={(page) => setCurrentPage(page)}
+        onChange={(page) => {
+          if (inlineDraftBlocksSwitch()) return;
+          setCurrentPage(page);
+        }}
         size="small"
         style={{ marginTop: 12, textAlign: "center" }}
         hideOnSinglePage

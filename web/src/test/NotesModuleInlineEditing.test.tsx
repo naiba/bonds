@@ -59,6 +59,15 @@ const markdownNote: Note = {
   created_at: "2026-01-01T00:00:00Z",
 };
 
+const dogNote: Note = {
+  id: 9,
+  title: "",
+  body: "Has a dog named Rex",
+  body_format: "markdown",
+  rendered_body: "<p>Has a dog named Rex</p>",
+  created_at: "2026-01-02T00:00:00Z",
+};
+
 function renderNotes(readOnly = false) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -400,6 +409,160 @@ describe("NotesModule inline editing", () => {
     expect(screen.getByRole("textbox", { name: "Edit note text" })).toHaveValue(
       "Works at **Acme** since 2021 as CTO",
     );
+  });
+
+  it("discards a failed draft when its note is deleted so other notes stay editable", async () => {
+    vi.mocked(api.notes.contactsNotesList).mockResolvedValue({
+      data: [markdownNote, dogNote],
+      meta: { page: 1, per_page: 15, total: 2, total_pages: 1 },
+    });
+    vi.mocked(api.notes.contactsNotesUpdate).mockRejectedValue({
+      message: "save failed",
+    });
+    const user = userEvent.setup();
+    renderNotes();
+
+    const editor = await startInlineEdit(user);
+    await user.type(editor, " as CTO");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() =>
+      expect(appMessageMock.error).toHaveBeenCalledWith("save failed"),
+    );
+
+    vi.mocked(api.notes.contactsNotesList).mockResolvedValue({
+      data: [dogNote],
+      meta: { page: 1, per_page: 15, total: 1, total_pages: 1 },
+    });
+    await user.click(
+      screen.getAllByRole("button", { name: "More actions" })[0],
+    );
+    await user.click(await screen.findByRole("menuitem", { name: /Delete$/ }));
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() =>
+      expect(appMessageMock.success).toHaveBeenCalledWith("Note deleted"),
+    );
+    expect(api.notes.contactsNotesDelete).toHaveBeenCalledWith("101", "202", 7);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Edit note text" }),
+      ).not.toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByText("Has a dog named Rex"));
+    expect(screen.getByRole("textbox", { name: "Edit note text" })).toHaveValue(
+      "Has a dog named Rex",
+    );
+    expect(appMessageMock.warning).not.toHaveBeenCalled();
+  });
+
+  it("stops blocking edits when the failed draft's note disappears from the list", async () => {
+    const catNote: Note = {
+      id: 10,
+      title: "",
+      body: "Has a cat named Tom",
+      body_format: "markdown",
+      rendered_body: "<p>Has a cat named Tom</p>",
+      created_at: "2026-01-03T00:00:00Z",
+    };
+    vi.mocked(api.notes.contactsNotesList).mockResolvedValue({
+      data: [markdownNote, dogNote, catNote],
+      meta: { page: 1, per_page: 15, total: 3, total_pages: 1 },
+    });
+    vi.mocked(api.notes.contactsNotesUpdate).mockRejectedValue({
+      message: "save failed",
+    });
+    const user = userEvent.setup();
+    renderNotes();
+
+    const editor = await startInlineEdit(user);
+    await user.type(editor, " as CTO");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() =>
+      expect(appMessageMock.error).toHaveBeenCalledWith("save failed"),
+    );
+
+    // 删除 dog 后的刷新结果里也没有 A（模拟 A 已在其他设备上被删除）。
+    vi.mocked(api.notes.contactsNotesList).mockResolvedValue({
+      data: [catNote],
+      meta: { page: 1, per_page: 15, total: 1, total_pages: 1 },
+    });
+    await user.click(
+      screen.getAllByRole("button", { name: "More actions" })[1],
+    );
+    await user.click(await screen.findByRole("menuitem", { name: /Delete$/ }));
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("Acme")).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole("textbox", { name: "Edit note text" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByText("Has a cat named Tom"));
+    expect(screen.getByRole("textbox", { name: "Edit note text" })).toHaveValue(
+      "Has a cat named Tom",
+    );
+    expect(appMessageMock.warning).not.toHaveBeenCalled();
+  });
+
+  it("keeps the page while a draft is unsaved and allows paging after Escape", async () => {
+    vi.mocked(api.notes.contactsNotesList).mockImplementation(
+      async (_vaultId, _contactId, query) =>
+        query?.page === 2
+          ? {
+              data: [dogNote],
+              meta: { page: 2, per_page: 15, total: 16, total_pages: 2 },
+            }
+          : {
+              data: [markdownNote],
+              meta: { page: 1, per_page: 15, total: 16, total_pages: 2 },
+            },
+    );
+    vi.mocked(api.notes.contactsNotesUpdate).mockRejectedValue({
+      message: "save failed",
+    });
+    const user = userEvent.setup();
+    renderNotes();
+
+    const editor = await startInlineEdit(user);
+    await user.type(editor, " as CTO");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() =>
+      expect(appMessageMock.error).toHaveBeenCalledWith("save failed"),
+    );
+
+    // 第一次点击先让编辑框失焦并重试保存；保存中翻页被拦下。
+    await user.click(screen.getByTitle("2"));
+    await waitFor(() => expect(appMessageMock.error).toHaveBeenCalledTimes(2));
+    expect(api.notes.contactsNotesUpdate).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Has a dog named Rex")).not.toBeInTheDocument();
+
+    // 重试仍失败后再点翻页：提示并把焦点还给仍可见的草稿。
+    await user.click(screen.getByTitle("2"));
+    expect(appMessageMock.warning).toHaveBeenCalledWith(
+      "Save or cancel (Esc) the note you are editing first.",
+    );
+    const retained = screen.getByRole("textbox", { name: "Edit note text" });
+    expect(retained).toHaveValue("Works at **Acme** since 2021 as CTO");
+    expect(retained).toHaveFocus();
+    expect(
+      vi
+        .mocked(api.notes.contactsNotesList)
+        .mock.calls.some((call) => call[2]?.page === 2),
+    ).toBe(false);
+
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByTitle("2"));
+    expect(await screen.findByText("Has a dog named Rex")).toBeInTheDocument();
+    expect(screen.queryByText("Acme")).not.toBeInTheDocument();
   });
 
   it("switches to another note after the unsaved draft is cancelled with Escape", async () => {
