@@ -97,15 +97,16 @@ func (b *CardDAVBackend) loadCardDAVAddressBookView(userID, vaultID string) (car
 }
 
 // labelIDsForNewContact returns the labels a contact created on this member's
-// device receives so it stays in the label-filtered book: every label condition
-// under "all", the first one under "any".
-func (view cardDAVAddressBookView) labelIDsForNewContact() []uint {
+// device receives so it stays in the label-filtered book: every still existing
+// label condition under "all", the first still existing one under "any".
+// Returning a deleted label here would make writes reject what reads accept.
+func (view cardDAVAddressBookView) labelIDsForNewContact(existingLabelIDs []uint) []uint {
 	if view.member == nil {
 		return nil
 	}
 	var labelIDs []uint
 	for _, condition := range view.member.Conditions {
-		if condition.Type != models.CardDAVConditionHasLabel || condition.LabelID == nil {
+		if condition.Type != models.CardDAVConditionHasLabel || condition.LabelID == nil || !slices.Contains(existingLabelIDs, *condition.LabelID) {
 			continue
 		}
 		labelIDs = append(labelIDs, *condition.LabelID)

@@ -406,16 +406,15 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	}
 
 	// A contact created in a member's label-filtered address book belongs to it:
-	// tag it so it stays visible. A label deleted since configuration rejects it.
-	for _, labelID := range view.labelIDsForNewContact() {
-		var label models.Label
-		if err := b.db.First(&label, "id = ? AND vault_id = ?", labelID, vaultID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("address book filter label no longer exists"))
-			}
-			return nil, err
-		}
-		if err := b.db.Create(&models.ContactLabel{ContactID: contact.ID, LabelID: label.ID}).Error; err != nil {
+	// tag it so it stays visible. Deleted labels are skipped here, exactly as
+	// reads treat them as unmet; the final view.matches check alone decides
+	// whether the create is rejected (e.g. "all" with a deleted label -> 409).
+	var existingLabelIDs []uint
+	if err := b.db.Model(&models.Label{}).Where("vault_id = ?", vaultID).Pluck("id", &existingLabelIDs).Error; err != nil {
+		return nil, err
+	}
+	for _, labelID := range view.labelIDsForNewContact(existingLabelIDs) {
+		if err := b.db.Create(&models.ContactLabel{ContactID: contact.ID, LabelID: labelID}).Error; err != nil {
 			return nil, err
 		}
 	}

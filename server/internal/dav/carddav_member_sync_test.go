@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/emersion/go-vcard"
+	"github.com/emersion/go-webdav"
+	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/services"
@@ -238,5 +241,94 @@ func TestCardDAVDeviceContactLabelsFollowConditionCombinator(t *testing.T) {
 				t.Fatalf("labels %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A label deleted after a member configured "any" conditions only counts as an
+// unmet condition, on reads and on device creates alike: creates still succeed
+// through the remaining conditions and are rejected only when the new contact
+// matches none of them, without leaving a contact or child rows behind.
+func TestCardDAVDeviceCreateIgnoresDeletedLabelUnderAny(t *testing.T) {
+	backend, db, ctx, vaultID, userID := setupCardDAVTest(t)
+	book := fmt.Sprintf("/dav/addressbooks/%s/%s/", userID, vaultID)
+	labels := services.NewVaultLabelService(db)
+	deleted, err := labels.Create(vaultID, dto.CreateLabelRequest{Name: "Removed later"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	family, err := labels.Create(vaultID, dto.CreateLabelRequest{Name: "Family"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configure := func(conditions ...models.CardDAVSyncCondition) {
+		t.Helper()
+		sync := &models.CardDAVMemberSync{Match: "any", Conditions: conditions}
+		if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id = ?", vaultID, userID).Select("CardDAVSync").Updates(&models.UserVault{CardDAVSync: sync}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	deletedCondition := hasLabelConditions(deleted.ID)[0]
+	configure(deletedCondition, hasLabelConditions(family.ID)[0])
+	if err := labels.Delete(deleted.ID, vaultID); err != nil {
+		t.Fatal(err)
+	}
+	newCard := func(name, phone string) vcard.Card {
+		card := vcard.Card{}
+		card.SetValue(vcard.FieldVersion, "3.0")
+		card.SetName(&vcard.Name{GivenName: name, FamilyName: "Device"})
+		if phone != "" {
+			card.Add(vcard.FieldTelephone, &vcard.Field{Value: phone, Params: vcard.Params{vcard.ParamType: {"cell"}}})
+		}
+		return card
+	}
+	storedLabels := func(object *carddav.AddressObject) []uint {
+		t.Helper()
+		var stored models.Contact
+		if err := preloadContactForCardDAV(db).First(&stored, "id = ?", object.Card.Value(vcard.FieldUID)).Error; err != nil {
+			t.Fatal(err)
+		}
+		var ids []uint
+		for _, label := range stored.Labels {
+			ids = append(ids, label.ID)
+		}
+		return ids
+	}
+
+	created, err := backend.PutAddressObject(ctx, book+"deleted-or-family.vcf", newCard("Family", ""), nil)
+	if err != nil {
+		t.Fatalf("any [deleted, Family] create rejected: %v", err)
+	}
+	if got := storedLabels(created); !slices.Equal(got, []uint{family.ID}) {
+		t.Fatalf("any [deleted, Family] labels %v, want only Family", got)
+	}
+	if _, err := backend.GetAddressObject(ctx, created.Path, nil); err != nil {
+		t.Fatalf("created contact not readable: %v", err)
+	}
+
+	configure(deletedCondition, models.CardDAVSyncCondition{Type: models.CardDAVConditionFieldFilled, Field: "phone"})
+	withPhone, err := backend.PutAddressObject(ctx, book+"deleted-or-phone.vcf", newCard("Phone", "+1 555 0101"), nil)
+	if err != nil {
+		t.Fatalf("any [deleted, phone] create with phone rejected: %v", err)
+	}
+	if got := storedLabels(withPhone); len(got) != 0 {
+		t.Fatalf("any [deleted, phone] attached labels %v", got)
+	}
+
+	counts := func() [4]int64 {
+		var c [4]int64
+		for i, model := range []any{&models.Contact{}, &models.ContactLabel{}, &models.ContactVaultUser{}, &models.ContactInformation{}} {
+			if err := db.Model(model).Count(&c[i]).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		return c
+	}
+	before := counts()
+	_, err = backend.PutAddressObject(ctx, book+"deleted-or-phone-missing.vcf", newCard("NoPhone", ""), nil)
+	if err == nil || !strings.HasPrefix(err.Error(), webdav.NewHTTPError(409, nil).Error()) {
+		t.Fatalf("non-matching create: %v, want 409", err)
+	}
+	if after := counts(); after != before {
+		t.Fatalf("rejected create left rows: before %v after %v", before, after)
 	}
 }
