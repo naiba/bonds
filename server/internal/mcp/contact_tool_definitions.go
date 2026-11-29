@@ -84,12 +84,13 @@ func contactToolDefinitions() []toolDefinition {
 		{
 			Name:        "merge_contacts",
 			Title:       "Merge Contacts",
-			Description: "Merge a duplicate contact into contact_id. Without confirm=true it only returns a preview. The duplicate's notes, dates and other data move to contact_id and the duplicate is removed.",
+			Description: "Merge a duplicate contact into contact_id. Without confirm=true it only returns a preview with a review_token. Confirming requires that review_token; it is rejected if the contacts changed since the preview. The duplicate's notes, dates and other data move to contact_id and the duplicate is removed.",
 			InputSchema: objectSchema(map[string]interface{}{
 				"vault_id":             stringProp("Vault id."),
 				"contact_id":           stringProp("Contact to keep."),
 				"duplicate_contact_id": stringProp("Contact merged into contact_id and then removed."),
 				"field_choices":        map[string]interface{}{"type": "object", "additionalProperties": map[string]interface{}{"type": "string"}, "description": "For each conflicting field key from the preview, the contact id whose value to keep."},
+				"review_token":         stringProp("review_token from the preview the user approved. Required with confirm=true."),
 				"confirm":              booleanProp("Perform the merge. Only after the user approved the preview."),
 			}, []string{"vault_id", "contact_id", "duplicate_contact_id"}),
 			Annotations: writeAnnotations(true),

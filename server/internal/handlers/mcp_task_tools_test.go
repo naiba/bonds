@@ -194,16 +194,17 @@ func TestMCPTaskToolsCoverPersonalCRMWorkflow(t *testing.T) {
 	// merge_contacts previews without confirm and only merges after confirm=true.
 	mustMCPTool(t, ts, token, "add_note", map[string]interface{}{"vault_id": vault.ID, "contact_id": forced.ID, "body": "Note on the duplicate"}, nil)
 	var preview struct {
-		DryRun bool `json:"dry_run"`
+		DryRun      bool   `json:"dry_run"`
+		ReviewToken string `json:"review_token"`
 	}
 	mustMCPTool(t, ts, token, "merge_contacts", map[string]interface{}{"vault_id": vault.ID, "contact_id": created.ID, "duplicate_contact_id": forced.ID}, &preview)
-	if !preview.DryRun {
-		t.Fatal("merge_contacts without confirm must be a dry run")
+	if !preview.DryRun || preview.ReviewToken == "" {
+		t.Fatalf("merge_contacts without confirm must be a dry run returning a review_token, got %+v", preview)
 	}
 	if err := ts.db.Where("id = ?", forced.ID).First(&models.Contact{}).Error; err != nil {
 		t.Fatalf("dry run must keep the duplicate: %v", err)
 	}
-	mustMCPTool(t, ts, token, "merge_contacts", map[string]interface{}{"vault_id": vault.ID, "contact_id": created.ID, "duplicate_contact_id": forced.ID, "confirm": true}, nil)
+	mustMCPTool(t, ts, token, "merge_contacts", map[string]interface{}{"vault_id": vault.ID, "contact_id": created.ID, "duplicate_contact_id": forced.ID, "confirm": true, "review_token": preview.ReviewToken}, nil)
 	if err := ts.db.Where("id = ?", forced.ID).First(&models.Contact{}).Error; err == nil {
 		t.Fatal("confirmed merge must remove the duplicate contact")
 	}
@@ -321,5 +322,67 @@ func TestMCPDescribeCapabilityReturnsRequestContract(t *testing.T) {
 	mustMCPTool(t, ts, token, "discover_capabilities", map[string]interface{}{"filter": strings.ToLower(described.Summary)}, &filtered)
 	if len(filtered.Actions) == 0 {
 		t.Fatalf("discover_capabilities must match action summaries, summary=%q", described.Summary)
+	}
+}
+
+// The confirmed merge must be bound to the preview the user reviewed: a missing
+// or stale review_token must not delete the duplicate.
+func TestMCPMergeContactsRejectsMissingOrStaleReviewToken(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "mcp-merge-token@example.com")
+	vault := ts.createTestVault(t, token, "Merge Token Vault")
+	// Identical names so the merge has no field conflicts: only the token decides.
+	kept := ts.createTestContact(t, token, vault.ID, "Twin")
+	duplicate := ts.createTestContact(t, token, vault.ID, "Twin")
+	mustMCPTool(t, ts, token, "add_note", map[string]interface{}{"vault_id": vault.ID, "contact_id": kept.ID, "body": "kept note"}, nil)
+	mustMCPTool(t, ts, token, "add_note", map[string]interface{}{"vault_id": vault.ID, "contact_id": duplicate.ID, "body": "duplicate note"}, nil)
+
+	assertNothingMerged := func(step string) {
+		t.Helper()
+		for _, id := range []string{kept.ID, duplicate.ID} {
+			if err := ts.db.Where("id = ?", id).First(&models.Contact{}).Error; err != nil {
+				t.Fatalf("%s: contact %s must remain: %v", step, id, err)
+			}
+		}
+		for contactID, body := range map[string]string{kept.ID: "kept note", duplicate.ID: "duplicate note"} {
+			var note models.Note
+			if err := ts.db.Where("body = ?", body).First(&note).Error; err != nil || note.ContactID != contactID {
+				t.Fatalf("%s: note %q must stay on %s, got %+v err=%v", step, body, contactID, note, err)
+			}
+		}
+	}
+
+	base := map[string]interface{}{"vault_id": vault.ID, "contact_id": kept.ID, "duplicate_contact_id": duplicate.ID}
+	var preview struct {
+		ReviewToken string `json:"review_token"`
+	}
+	mustMCPTool(t, ts, token, "merge_contacts", base, &preview)
+
+	missing := map[string]interface{}{"confirm": true}
+	for key, value := range base {
+		missing[key] = value
+	}
+	if outcome := callMCPTool(t, ts, token, "merge_contacts", missing); !outcome.IsError || !strings.Contains(string(outcome.StructuredContent), "review_token is required") {
+		t.Fatalf("confirm without review_token must be rejected, got %s", outcome.StructuredContent)
+	}
+	assertNothingMerged("missing token")
+
+	// The duplicate gains data after the user reviewed the preview.
+	mustMCPTool(t, ts, token, "add_note", map[string]interface{}{"vault_id": vault.ID, "contact_id": duplicate.ID, "body": "added after review"}, nil)
+	stale := map[string]interface{}{"review_token": preview.ReviewToken}
+	for key, value := range missing {
+		stale[key] = value
+	}
+	if outcome := callMCPTool(t, ts, token, "merge_contacts", stale); !outcome.IsError {
+		t.Fatalf("confirm with a stale review_token must be rejected, got %s", outcome.StructuredContent)
+	}
+	assertNothingMerged("stale token")
+
+	// A fresh preview token for the same pair still merges, so the rejection above came from the stale token.
+	mustMCPTool(t, ts, token, "merge_contacts", base, &preview)
+	stale["review_token"] = preview.ReviewToken
+	mustMCPTool(t, ts, token, "merge_contacts", stale, nil)
+	if err := ts.db.Where("id = ?", duplicate.ID).First(&models.Contact{}).Error; err == nil {
+		t.Fatal("merge with the current review_token must remove the duplicate")
 	}
 }

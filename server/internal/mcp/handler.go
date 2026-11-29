@@ -35,7 +35,7 @@ const serverInstructions = `Bonds is a personal relationship manager. Prefer the
 - Store free-text facts ("works at...", "has a new girlfriend named ...", "we met at ...") as notes with add_note.
 - set_birthday is only for the contact's own birthday. add_important_date is for the contact's own dates (wedding, anniversary). Never store another person's date (for example a child's birthday) on this contact; record it as a note or on that person's own contact.
 - Use list_contact_options to get ids for date types, gift occasions/states, address types, genders, pronouns and relationship types.
-- To combine duplicates use merge_contacts (preview first, then confirm=true after the user agrees). Never delete a contact to merge.
+- To combine duplicates use merge_contacts: preview first, show it to the user, then call again with confirm=true and the preview's review_token. If it is rejected as changed, preview again. Never delete a contact to merge.
 - Deleting through execute_action, and raw contact creation through execute_action, require confirm=true. Ask the user before passing it.
 - Only report success for tool calls that did not return an error.`
 

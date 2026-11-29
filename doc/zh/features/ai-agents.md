@@ -45,7 +45,7 @@ MCP 端点要求用户已登录、账户未禁用；如果启用了邮箱验证�
 | `list_contact_options` | 列出重要日期类型、礼物场合、礼物状态、地址类型、性别、代词和关系类型的 id。 |
 | `create_contact` | 创建联系人。若姓名能被 `find_contact` 匹配到，除非传入 `allow_duplicate: true`，否则失败并返回候选联系人。 |
 | `update_contact` | 修改姓名字段、性别或代词，未传的字段保持原值。 |
-| `merge_contacts` | 返回合并预览；传入 `confirm: true` 时使用现有的联系人合并功能把重复联系人并入保留的联系人。 |
+| `merge_contacts` | 返回合并预览及其 `review_token`；传入 `confirm: true` 和该 token 时使用现有的联系人合并功能把重复联系人并入保留的联系人。预览后任一联系人发生变化则拒绝合并。 |
 | `add_note` | 添加笔记，用于记录自由文本信息。 |
 | `set_birthday` | 设置联系人本人的生日，已有生日时替换；默认开启每年提醒。 |
 | `add_important_date` | 添加联系人本人的其他日期，如结婚纪念日。 |

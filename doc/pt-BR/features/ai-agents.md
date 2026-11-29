@@ -45,7 +45,7 @@ Tarefas comuns de CRM pessoal têm ferramentas próprias, para que o modelo não
 | `list_contact_options` | Lista ids de tipos de datas importantes, ocasiões e estados de presentes, tipos de endereço, gêneros, pronomes e tipos de relacionamento. |
 | `create_contact` | Cria um contato. Se `find_contact` encontrar o nome, falha e retorna os candidatos, a menos que `allow_duplicate: true` seja passado. |
 | `update_contact` | Altera campos de nome, gênero ou pronome. Campos omitidos mantêm o valor atual. |
-| `merge_contacts` | Retorna a pré-visualização da fusão. Com `confirm: true`, funde o duplicado no contato mantido usando a fusão de contatos existente. |
+| `merge_contacts` | Retorna a pré-visualização da fusão e o seu `review_token`. Com `confirm: true` e esse token, funde o duplicado no contato mantido usando a fusão de contatos existente. A fusão é rejeitada se algum contato mudou após a pré-visualização. |
 | `add_note` | Adiciona uma nota para fatos em texto livre. |
 | `set_birthday` | Define o aniversário do próprio contato, substituindo um existente. O lembrete anual fica ativo por padrão. |
 | `add_important_date` | Adiciona outra data do próprio contato, como um casamento. |

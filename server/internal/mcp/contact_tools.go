@@ -71,6 +71,7 @@ type mergeContactsArgs struct {
 	ContactID          string            `json:"contact_id"`
 	DuplicateContactID string            `json:"duplicate_contact_id"`
 	FieldChoices       map[string]string `json:"field_choices"`
+	ReviewToken        string            `json:"review_token"`
 	Confirm            bool              `json:"confirm"`
 }
 
@@ -298,11 +299,27 @@ func (t *ContactTools) updateContact(authorization string, args updateContactArg
 	return toolSuccess(updated)
 }
 
+// mergeContacts previews unless confirm=true. A confirmed merge forwards the
+// review_token from the preview the user saw; it must never fetch a fresh one,
+// because the merge service compares that token against the current state to
+// refuse merges whose data changed after review (contact_merge.go).
 func (t *ContactTools) mergeContacts(authorization string, args mergeContactsArgs) toolResult {
 	base := "/vaults/" + url.PathEscape(args.VaultID) + "/contacts/merge"
 	request := map[string]interface{}{
 		"target_contact_id":  args.ContactID,
 		"source_contact_ids": []string{args.DuplicateContactID},
+	}
+	if args.Confirm {
+		if args.ReviewToken == "" {
+			return toolFailure("review_token is required: call merge_contacts without confirm first, show the preview to the user, then confirm with its review_token", nil)
+		}
+		request["review_token"] = args.ReviewToken
+		request["field_choices"] = args.FieldChoices
+		var merged map[string]interface{}
+		if err := t.route(authorization, http.MethodPost, base, request, &merged); err != nil {
+			return toolFailure("merge_contacts failed: nothing was merged; if the contacts changed since the preview, preview again and ask the user", errorDetails(err))
+		}
+		return toolSuccess(merged)
 	}
 	var preview struct {
 		ReviewToken string                   `json:"review_token"`
@@ -313,20 +330,12 @@ func (t *ContactTools) mergeContacts(authorization string, args mergeContactsArg
 	if err := t.route(authorization, http.MethodPost, base+"/preview", request, &preview); err != nil {
 		return failure("merge_contacts preview failed", err)
 	}
-	if !args.Confirm {
-		return toolSuccess(map[string]interface{}{
-			"dry_run": true,
-			"message": "Nothing was merged. Show this preview to the user; after they agree, call merge_contacts again with confirm=true and a field_choices entry (field key -> contact id) for every conflicting field.",
-			"preview": preview,
-		})
-	}
-	request["review_token"] = preview.ReviewToken
-	request["field_choices"] = args.FieldChoices
-	var merged map[string]interface{}
-	if err := t.route(authorization, http.MethodPost, base, request, &merged); err != nil {
-		return toolFailure("merge_contacts failed", map[string]interface{}{"error": errorDetails(err), "preview": preview})
-	}
-	return toolSuccess(merged)
+	return toolSuccess(map[string]interface{}{
+		"dry_run":      true,
+		"review_token": preview.ReviewToken,
+		"message":      "Nothing was merged. Show this preview to the user; after they agree, call merge_contacts again with confirm=true, this review_token, and a field_choices entry (field key -> contact id) for every conflicting field.",
+		"preview":      preview,
+	})
 }
 
 func errorDetails(err error) interface{} {
