@@ -27,6 +27,7 @@ func AllModels() []interface{} {
 		&ContactTask{},
 		&TaskContact{},
 		&TaskStatus{},
+		&ContactAction{},
 		&ContactFeedItem{},
 
 		&Emotion{},

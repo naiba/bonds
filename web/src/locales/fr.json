@@ -1442,7 +1442,12 @@
       "sync_translations_desc": "Traduisez les libellés initiaux du compte et des coffres dans une langue partagée explicitement choisie.",
       "sync_success": "Traductions synchronisées",
       "sync_confirm": "Choisissez la langue stockée dans les libellés partagés du compte et des coffres. Cela ne modifie la langue d'interface personnelle de personne et n'affecte pas les libellés personnalisés.",
-      "activity_categories": "Catégories d’activités"
+      "activity_categories": "Catégories d’activités",
+      "contact_actions": {
+        "title": "Actions de contact",
+        "url_template_placeholder": "Modèle d’URL, p. ex. myapp://compose?to={email}&name={name}",
+        "help": "Liens affichés sur chaque page de contact. Votre navigateur les ouvre, ce qui permet aux schémas d’URL personnalisés de lancer une application sur votre appareil. Espaces réservés disponibles (valeurs encodées pour l’URL) : {{placeholders}}"
+      }
     },
     "users": {
       "title": "Utilisateurs",

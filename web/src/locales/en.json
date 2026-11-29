@@ -1442,7 +1442,12 @@
       "sync_translations_desc": "Translate seeded account and vault labels into one explicitly selected shared language.",
       "sync_success": "Translations synchronized",
       "sync_confirm": "Choose the language stored in shared account and vault labels. This does not change anyone's personal interface language, and custom labels are not affected.",
-      "activity_categories": "Activity Categories"
+      "activity_categories": "Activity Categories",
+      "contact_actions": {
+        "title": "Contact actions",
+        "url_template_placeholder": "URL template, e.g. myapp://compose?to={email}&name={name}",
+        "help": "Links shown on every contact page. Your browser opens them, so custom URL schemes can start an application on your device. Available placeholders (values are URL-encoded): {{placeholders}}"
+      }
     },
     "users": {
       "title": "Users",

@@ -582,6 +582,7 @@ let mockTabsData: ContactTabsResponse | undefined;
 let mockCurrentVault: { current_user_permission?: number } | undefined;
 let mockRouteParams: TestRouteParams = { id: "1", contactId: "2" };
 let mockVaults: readonly TestVault[] = [];
+let mockContactActionLinks: readonly { id: number; label: string; url: string }[] = [];
 const defaultQuery = { data: undefined, isLoading: false };
 vi.mock("@tanstack/react-query", async () => {
   const react = await vi.importActual<typeof import("react")>("react");
@@ -603,6 +604,9 @@ vi.mock("@tanstack/react-query", async () => {
       }
       if (key[0] === "vaults" && key[2] === "contacts" && key[4] === "labels") {
         return { data: [], isLoading: false };
+      }
+      if (key[0] === "vaults" && key[2] === "contacts" && key[4] === "actions") {
+        return { data: mockContactActionLinks, isLoading: false };
       }
       if (key.length === 3 && key[0] === "vaults" && key[2] === "labels") {
         return { data: [], isLoading: false };
@@ -954,6 +958,7 @@ describe("ContactDetail", () => {
     mockCurrentVault = undefined;
     mockRouteParams = { id: "1", contactId: "2" };
     mockVaults = [];
+    mockContactActionLinks = [];
     vi.mocked(api.contacts.contactsUpdate).mockResolvedValue({ data: {} });
     vi.mocked(api.contacts.contactsDelete).mockResolvedValue({
       data: undefined,
@@ -1024,6 +1029,23 @@ describe("ContactDetail", () => {
       screen.getByRole("button", { name: /favorite/i }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /more/i })).toBeInTheDocument();
+  });
+
+  it("renders account contact actions as links to the server-expanded URLs", () => {
+    mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
+    mockContactActionLinks = [
+      { id: 1, label: "Compose mail", url: "myapp://compose?to=john%40example.com" },
+      { id: 2, label: "Search web", url: "https://example.com/?q=John%20Doe" },
+    ];
+    renderContactDetail();
+
+    const customScheme = screen.getByRole("link", { name: /compose mail/i });
+    expect(customScheme).toHaveAttribute("href", "myapp://compose?to=john%40example.com");
+    expect(customScheme).not.toHaveAttribute("target");
+    const webLink = screen.getByRole("link", { name: /search web/i });
+    expect(webLink).toHaveAttribute("href", "https://example.com/?q=John%20Doe");
+    expect(webLink).toHaveAttribute("target", "_blank");
+    expect(webLink).toHaveAttribute("rel", "noopener noreferrer");
   });
 
   it("shows shared layout customization only to Vault Managers", async () => {

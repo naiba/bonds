@@ -347,6 +347,7 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 			&models.AccountMembership{},
 			&models.AccountCurrency{},
 			&models.TaskStatus{},
+			&models.ContactAction{},
 			&models.Gender{},
 			&models.Pronoun{},
 			&models.AddressType{},
