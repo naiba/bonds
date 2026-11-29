@@ -31,10 +31,11 @@ func (h *AdminHandler) RegisterReloader(fn func()) {
 // CreateUser godoc
 //
 // @Summary Create an isolated user and email a one-time password setup link
+// @Description If the email cannot be sent, email_sent is false and the link is returned once in password_setup_link.
 // @Tags admin
 // @Security BearerAuth
 // @Param request body dto.AdminCreateUserRequest true "User details"
-// @Success 201 {object} response.APIResponse{data=dto.AdminUserResponse}
+// @Success 201 {object} response.APIResponse{data=dto.AdminCreateUserResponse}
 // @Router /admin/users [post]
 func (h *AdminHandler) CreateUser(c *echo.Context) error {
 	var req dto.AdminCreateUserRequest

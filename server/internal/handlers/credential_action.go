@@ -44,6 +44,9 @@ func (h *CredentialActionHandler) Complete(c *echo.Context) error {
 		if errors.Is(err, services.ErrInvalidPasswordAction) {
 			return response.BadRequest(c, "err.invalid_or_expired_token", nil)
 		}
+		if errors.Is(err, services.ErrPasswordSetupResendRequired) {
+			return response.Conflict(c, "err.password_setup_resend_required")
+		}
 		return response.InternalError(c, "err.failed_to_update_password")
 	}
 	return response.NoContent(c)

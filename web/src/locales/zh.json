@@ -1563,7 +1563,13 @@
       "accepted": "已接受"
     },
     "delete": "取消邀请",
-    "deleteConfirm": "确定取消该邀请？"
+    "deleteConfirm": "确定取消该邀请？",
+    "copy_link": "复制邀请链接",
+    "email_sent": "邀请邮件已发送",
+    "resend": "重新发送",
+    "email_not_sent_resend_hint": "邀请已保留。本实例要求邮箱验证，邀请链接只能通过邮件发送。邮件恢复可用后，请在待处理邀请中点击“重新发送”。",
+    "email_not_sent_title": "邀请已创建，但邮件未能发送",
+    "email_not_sent_hint": "请将此链接发送给被邀请的用户。链接 7 天内有效，可在待处理邀请中再次复制。"
   },
   "emailChange": {
     "title": "确认修改邮箱",
@@ -1586,6 +1592,7 @@
     "vaultScope": "仅加入指定 Vault",
     "accountScope": "加入 Account（不会自动加入 Vault）",
     "invalid": "邀请无效或已过期。",
+    "resend_required": "此邀请链接已无法使用，请联系邀请人重新发送邀请。",
     "signedInAs": "当前登录：{{email}}",
     "acceptExisting": "使用当前账号接受",
     "switchUser": "使用其他账号登录",
@@ -1874,7 +1881,7 @@
     "users": {
       "title": "用户管理",
       "create": "创建用户",
-      "create_hint": "将创建独立的私人账户，用户通过一次性邮件链接自行设置密码。请先配置 SMTP；此操作不授予保险库权限。",
+      "create_hint": "将创建一个独立的私有账户。用户会收到一次性邮件链接以自行设置密码。如果邮件无法发送，链接会改为仅向你显示一次。此操作不会授予保险库访问权限。",
       "created_email": "用户已创建，密码设置邮件已发送",
       "first_name": "名",
       "last_name": "姓",
@@ -1915,7 +1922,12 @@
       "storage_limit_hint": "设置此用户的存储配额（MB）。输入 0 表示使用实例默认限额。",
       "storage_limit_placeholder": "0 = 使用实例默认",
       "unlimited": "无限制",
-      "instance_default": "实例默认"
+      "instance_default": "实例默认",
+      "setup_email_failed_title": "用户已创建，但设置密码邮件未能发送",
+      "setup_email_failed_hint": "本实例要求邮箱验证，设置链接只能通过邮件发送。可以现在重新发送，或稍后使用“发送密码重置”。",
+      "resend_setup_email": "重新发送设置邮件",
+      "setup_link_title": "用户已创建，但邮件未能发送",
+      "setup_link_hint": "请将此一次性链接交给用户，由其自行设置密码。链接一小时内有效，且只显示这一次。"
     },
     "settings": {
       "title": "系统设置",

@@ -27,6 +27,9 @@
   "err.invitation_not_found": "Invitation not found or already used",
   "err.invitation_expired": "This invitation has expired",
   "err.invitation_login_required": "This email already belongs to a user. Sign in to accept the invitation.",
+  "err.invitation_resend_required": "This invitation link can no longer be used. Ask the person who invited you to resend the invitation.",
+  "err.invitation_link_unavailable": "Invite links are only sent by email while email verification is required. Resend the invitation instead.",
+  "err.password_setup_resend_required": "This password setup link can no longer be used. Ask your administrator to resend it.",
   "err.invitation_identity_mismatch": "This invitation belongs to another verified email address",
   "err.user_already_in_vault": "This user already belongs to the vault",
 
@@ -536,3 +539,4 @@
   "err.address_history_ambiguous": "Select a residence history to edit or delete this shared address.",
   "err.contact_delete_changed": "Contact references changed during deletion. Please try again."
 }
+

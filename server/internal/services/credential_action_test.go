@@ -143,16 +143,72 @@ func TestAdminPasswordSetupAndResetPreserveMembership(t *testing.T) {
 	}
 }
 
-func TestAdminCreateUserDoesNotPersistIfMailFails(t *testing.T) {
-	db := testutil.SetupTestDB(t)
-	mailer := &capturedCredentialMailer{err: errors.New("SMTP unreachable")}
-	admin := NewAdminService(db, t.TempDir())
-	admin.SetCredentialActions(NewCredentialActionService(db, mailer, "http://example.test", nil))
-	if _, err := admin.CreateUser(dto.AdminCreateUserRequest{Email: "failed@example.test", FirstName: "A"}); err == nil {
-		t.Fatal("expected mail failure")
+// Issue #306: without working SMTP the admin could not create any user because
+// the mail failure rolled the new account back. The user is now kept and the
+// one-time setup link is returned once so the admin can hand it over.
+func TestAdminCreateUserReturnsSetupLinkOnlyWhenMailCannotBeSent(t *testing.T) {
+	cases := []struct {
+		name     string
+		mailErr  error
+		wantLink bool
+	}{
+		{name: "not configured", mailErr: ErrMailerNotConfigured, wantLink: true},
+		{name: "failing", mailErr: errors.New("SMTP unreachable"), wantLink: true},
+		{name: "working", mailErr: nil, wantLink: false},
 	}
-	var count int64
-	if err := db.Model(&models.User{}).Count(&count).Error; err != nil || count != 0 {
-		t.Fatalf("orphaned user after failure: %d, %v", count, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := testutil.SetupTestDB(t)
+			mailer := &capturedCredentialMailer{err: tc.mailErr}
+			credentials := NewCredentialActionService(db, mailer, "http://example.test", nil)
+			admin := NewAdminService(db, t.TempDir())
+			admin.SetCredentialActions(credentials)
+			created, err := admin.CreateUser(dto.AdminCreateUserRequest{Email: "agent@example.test", FirstName: "Agent"})
+			if err != nil {
+				t.Fatalf("CreateUser: %v", err)
+			}
+			if created.EmailSent == tc.wantLink {
+				t.Fatalf("email_sent = %v", created.EmailSent)
+			}
+			mailedToken := credentialToken(t, mailer)
+			if tc.wantLink != (created.PasswordSetupLink == "http://example.test/set-password?token="+mailedToken) {
+				t.Fatalf("password_setup_link = %q, mailed token %q", created.PasswordSetupLink, mailedToken)
+			}
+			var count int64
+			if err := db.Model(&models.User{}).Where("id = ?", created.ID).Count(&count).Error; err != nil || count != 1 {
+				t.Fatalf("user not persisted: %d, %v", count, err)
+			}
+			if err := credentials.Complete(mailedToken, "password123"); err != nil {
+				t.Fatalf("setup link unusable: %v", err)
+			}
+			if _, err := NewAuthService(db, testutil.TestJWTConfig()).Login(dto.LoginRequest{Email: "agent@example.test", Password: "password123"}); err != nil {
+				t.Fatalf("login after setup: %v", err)
+			}
+		})
+	}
+}
+
+func TestAdminPasswordResetStillRequiresMail(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	mailer := &capturedCredentialMailer{}
+	credentials := NewCredentialActionService(db, mailer, "http://example.test", nil)
+	admin := NewAdminService(db, t.TempDir())
+	admin.SetCredentialActions(credentials)
+	created, err := admin.CreateUser(dto.AdminCreateUserRequest{Email: "reset@example.test", FirstName: "R"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupToken := credentialToken(t, mailer)
+	mailer.err = ErrMailerNotConfigured
+	if err := admin.SendPasswordReset(created.ID); !errors.Is(err, ErrMailerNotConfigured) {
+		t.Fatalf("reset without mail must fail so admins never receive a takeover link: %v", err)
+	}
+	var pending int64
+	if err := db.Model(&models.AuthActionToken{}).Where("user_id = ? AND purpose = ?", created.ID, "password_reset").Count(&pending).Error; err != nil || pending != 0 {
+		t.Fatalf("failed reset left a usable token: %d, %v", pending, err)
+	}
+	// A failed resend must roll back, keeping the setup link that was already mailed.
+	if err := credentials.Complete(setupToken, "password123"); err != nil {
+		t.Fatalf("earlier setup link lost after a failed reset: %v", err)
 	}
 }

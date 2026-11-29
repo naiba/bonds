@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -38,8 +39,13 @@ func (s *AdminService) SetCredentialActions(service *CredentialActionService) {
 
 // CreateUser provisions a separate, private home account. The operator never
 // receives a password or gains access to the user's vaults. The new user
-// chooses their own password using a one-time email link.
-func (s *AdminService) CreateUser(req dto.AdminCreateUserRequest) (*dto.AdminUserResponse, error) {
+// chooses their own password using a one-time link. Issue #306: delivery is
+// best-effort after commit; when it fails and the instance does not require
+// email verification, the link is returned once so instances without SMTP can
+// still add users. This is safe only because the account is brand new and
+// empty, so password resets stay email-only. When verification is required the
+// link is never shown (PR #308); the admin resends it via reset-password.
+func (s *AdminService) CreateUser(req dto.AdminCreateUserRequest) (*dto.AdminCreateUserResponse, error) {
 	if s.credentials == nil {
 		return nil, ErrMailerNotConfigured
 	}
@@ -52,6 +58,7 @@ func (s *AdminService) CreateUser(req dto.AdminCreateUserRequest) (*dto.AdminUse
 		return nil, ErrEmailExists
 	}
 	var user models.User
+	var setupToken string
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		account := models.Account{}
 		if err := tx.Create(&account).Error; err != nil {
@@ -69,12 +76,27 @@ func (s *AdminService) CreateUser(req dto.AdminCreateUserRequest) (*dto.AdminUse
 		if err := models.SeedAccountDefaults(tx, account.ID, user.ID, email, "en"); err != nil {
 			return err
 		}
-		return s.credentials.Send(tx, &user, "password_setup")
+		raw, err := s.credentials.IssuePasswordAction(tx, &user, "password_setup")
+		setupToken = raw
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	result := s.toAdminUserResponse(user)
+	result := dto.AdminCreateUserResponse{AdminUserResponse: s.toAdminUserResponse(user), EmailSent: true}
+	setupLink := s.credentials.PasswordActionLink(setupToken)
+	if sendErr := s.credentials.SendPasswordLink(&user, setupLink); sendErr != nil {
+		log.Printf("[AdminService] password setup email for user %s not sent: %v", user.ID, sendErr)
+		result.EmailSent = false
+		if err := s.credentials.DisclosePasswordSetup(setupToken); err != nil {
+			// Verification required (the admin resends via reset-password), or the
+			// token could not be marked disclosed: never hand out a link that would
+			// bypass or count as email verification.
+			log.Printf("[AdminService] password setup link for user %s withheld: %v", user.ID, err)
+			return &result, nil
+		}
+		result.PasswordSetupLink = setupLink
+	}
 	return &result, nil
 }
 
@@ -89,9 +111,7 @@ func (s *AdminService) SendPasswordReset(targetID string) error {
 		}
 		return err
 	}
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		return s.credentials.Send(tx, &user, "password_reset")
-	})
+	return s.credentials.Send(&user, "password_reset")
 }
 
 func (s *AdminService) UpdateIdentity(targetID string, req dto.AdminUpdateIdentityRequest) (*dto.AdminUserResponse, error) {

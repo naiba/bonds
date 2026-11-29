@@ -289,7 +289,9 @@ func (s *NotificationService) verifyOwnAccountAddress(ch *models.UserNotificatio
 	if err := s.db.First(&user, "id = ?", userID).Error; err != nil {
 		return false, err
 	}
-	if user.EmailVerifiedAt == nil || !strings.EqualFold(strings.TrimSpace(user.Email), strings.TrimSpace(ch.Content)) {
+	// EmailVerifiedAt 也会在未证明归属时被填上（见 User.EmailOwnershipUnproven），
+	// 只凭它放行会让借邀请链接或免验证注册占用的邮箱直接收到提醒邮件。
+	if user.EmailVerifiedAt == nil || user.EmailOwnershipUnproven || !strings.EqualFold(strings.TrimSpace(user.Email), strings.TrimSpace(ch.Content)) {
 		return false, nil
 	}
 	now := time.Now()

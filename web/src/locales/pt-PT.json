@@ -1563,7 +1563,13 @@
       "accepted": "Aceite"
     },
     "delete": "Cancelar Convite",
-    "deleteConfirm": "Cancelar este convite?"
+    "deleteConfirm": "Cancelar este convite?",
+    "copy_link": "Copiar ligação de convite",
+    "email_sent": "E-mail de convite enviado",
+    "resend": "Reenviar",
+    "email_not_sent_resend_hint": "O convite foi mantido. Como esta instância exige verificação de e-mail, a ligação só é enviada por e-mail. Utilize Reenviar no convite pendente quando o envio funcionar.",
+    "email_not_sent_title": "Convite criado, mas não foi possível enviar o e-mail",
+    "email_not_sent_hint": "Partilhe esta ligação com a pessoa convidada. É válida durante 7 dias e pode ser copiada novamente nos convites pendentes."
   },
   "emailChange": {
     "title": "Confirmar alteração do e-mail",
@@ -1584,6 +1590,7 @@
     "vaultScope": "Convite para um cofre",
     "accountScope": "Convite para uma conta (sem acesso automático aos cofres)",
     "invalid": "Este convite é inválido ou expirou.",
+    "resend_required": "Esta ligação de convite já não pode ser utilizada. Peça a quem o convidou para reenviar o convite.",
     "signedInAs": "Sessão iniciada como {{email}}",
     "acceptExisting": "Aceitar com esta conta",
     "switchUser": "Iniciar sessão com outra conta",
@@ -1874,7 +1881,7 @@
     "users": {
       "title": "Gestão de Utilizadores",
       "create": "Criar utilizador",
-      "create_hint": "Será criada uma conta privada. O utilizador escolherá a sua palavra-passe através de uma ligação de utilização única. Configure o SMTP primeiro; não será dado acesso a cofres.",
+      "create_hint": "Será criada uma conta privada. O utilizador recebe por e-mail uma ligação de utilização única para escolher a sua própria palavra-passe. Se o e-mail não puder ser enviado, a ligação ser-lhe-á mostrada uma única vez. Isto não concede acesso a cofres.",
       "created_email": "Utilizador criado; e-mail de configuração da palavra-passe enviado",
       "first_name": "Nome próprio",
       "last_name": "Apelido",
@@ -1915,7 +1922,12 @@
       "storage_limit_hint": "Defina a quota de armazenamento para este utilizador em MB. Insira 0 para usar o limite predefinido da instância.",
       "storage_limit_placeholder": "0 = usar predefinição da instância",
       "unlimited": "Ilimitado",
-      "instance_default": "Predefinição da Instância"
+      "instance_default": "Predefinição da Instância",
+      "setup_email_failed_title": "Utilizador criado, mas não foi possível enviar o e-mail de configuração",
+      "setup_email_failed_hint": "Esta instância exige verificação de e-mail, por isso a ligação de configuração só é enviada por e-mail. Reenvie agora ou mais tarde com Enviar reposição da palavra-passe.",
+      "resend_setup_email": "Reenviar e-mail de configuração",
+      "setup_link_title": "Utilizador criado, mas não foi possível enviar o e-mail",
+      "setup_link_hint": "Entregue esta ligação de utilização única ao utilizador para que escolha a sua própria palavra-passe. É válida durante uma hora e só é mostrada desta vez."
     },
     "settings": {
       "title": "Definições do Sistema",

@@ -100,7 +100,7 @@ function EditAdminIdentityForm({
 
 export default function AdminUsers() {
   const { t } = useTranslation();
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const { user: currentUser } = useAuth();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -226,11 +226,35 @@ export default function AdminUsers() {
       first_name: string;
       last_name?: string;
     }) => api.admin.usersCreate(values),
-    onSuccess: () => {
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: invalidateKey });
       setCreateOpen(false);
       createForm.resetFields();
-      message.success(t("admin.users.created_email"));
+      const createdId = res.data?.id;
+      if (res.data?.password_setup_link) {
+        modal.warning({
+          title: t("admin.users.setup_link_title"),
+          content: (
+            <>
+              <Typography.Paragraph>{t("admin.users.setup_link_hint")}</Typography.Paragraph>
+              <Typography.Paragraph copyable code>{res.data.password_setup_link}</Typography.Paragraph>
+            </>
+          ),
+        });
+      } else if (res.data?.email_sent === false) {
+        // Email verification is required, so the setup link is never shown:
+        // the admin resends it by email instead.
+        modal.confirm({
+          title: t("admin.users.setup_email_failed_title"),
+          content: t("admin.users.setup_email_failed_hint"),
+          okText: t("admin.users.resend_setup_email"),
+          onOk: () => {
+            if (createdId) resetPasswordMutation.mutate(createdId);
+          },
+        });
+      } else {
+        message.success(t("admin.users.created_email"));
+      }
     },
     onError: (error: APIError) => message.error(error.message),
   });

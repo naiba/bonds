@@ -116,3 +116,44 @@ test.describe('Vault - Most Consulted', () => {
     await expect(page.getByText('MC Test').first()).toBeVisible({ timeout: 10000 });
   });
 });
+
+// Issue #306: the E2E server has no SMTP, so email verification is not
+// required (PR #308). Adding a vault user must keep the invitation and show
+// its link instead of failing.
+test.describe('Vault invitations', () => {
+  test('shares the invite link when the invitation email cannot be sent', async ({ page, browser, baseURL }) => {
+    await registerAndCreateVault(page, 'vault-invite-link');
+    await page.goto(getVaultUrl(page) + '/settings');
+    await page.getByRole('tab', { name: 'Users' }).click();
+    const inviteeEmail = uniqueEmail('vault-invitee');
+    const addUserCard = page.locator('.ant-card').filter({ hasText: 'Add User' });
+    await addUserCard.getByPlaceholder('Email').fill(inviteeEmail);
+    await addUserCard.getByRole('button', { name: /add/i }).click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('Share this link with the invited user.', { exact: false })).toBeVisible({ timeout: 10000 });
+    const inviteLink = await dialog.locator('code').innerText();
+    expect(inviteLink).toMatch(/\/accept-invite\?token=[0-9a-f-]{36}$/);
+    await dialog.getByRole('button', { name: 'OK' }).click();
+
+    const pending = page.locator('.ant-card').filter({ hasText: 'Pending' });
+    await expect(pending.getByText(inviteeEmail)).toBeVisible();
+    await expect(pending.getByText('Copy invite link')).toBeVisible();
+    await expect(pending.getByRole('button', { name: 'Resend' })).toBeVisible();
+
+    const inviteeContext = await browser.newContext({ baseURL });
+    const invitee = await inviteeContext.newPage();
+    const acceptURL = new URL(inviteLink);
+    await invitee.goto(acceptURL.pathname + acceptURL.search);
+    await invitee.getByPlaceholder('First Name').fill('Invited');
+    await invitee.getByPlaceholder('Password').fill('password123');
+    await invitee.getByRole('button', { name: 'Create Account' }).click();
+    await expect(invitee).toHaveURL(/\/login/, { timeout: 10000 });
+    await invitee.getByPlaceholder('Email').fill(inviteeEmail);
+    await invitee.getByPlaceholder('Password').fill('password123');
+    await invitee.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await expect(invitee).toHaveURL(/\/vaults/, { timeout: 10000 });
+    await expect(invitee.getByText('Test Vault').first()).toBeVisible({ timeout: 10000 });
+    await inviteeContext.close();
+  });
+});

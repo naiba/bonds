@@ -21,7 +21,7 @@ Most configuration is stored in the database. The admin panel provides a web UI 
 | Category | Settings |
 |----------|----------|
 | **General** | Application name, URL, announcement banner |
-| **SMTP** | Mail server host, port, optional credentials, sender address. Empty username and password skip SMTP AUTH. |
+| **SMTP** | Optional. Mail server host, port, optional credentials, sender address. Empty username and password skip SMTP AUTH. Without SMTP, invitations and new users are still created and the link is shown instead (see below). |
 | **OAuth** | GitHub and Google OAuth client credentials |
 | **OIDC** | OpenID Connect provider for SSO |
 | **WebAuthn** | Relying Party ID, display name, allowed origins |
@@ -76,14 +76,26 @@ Some built-in items, like email and phone contact information types, cannot be d
 
 ## User Invitations
 
-Invite others to your account via email:
+Invite others to your account:
 
 1. Go to Settings, Invitations.
 2. Enter the recipient email and choose a permission level.
-3. An email is sent with an invitation link, valid for 7 days.
+3. An email is sent with an invitation link, valid for 7 days. If sending fails, the invitation is still kept. What happens next depends on whether the instance requires email verification (see below).
 4. The recipient creates an account and is automatically linked to your account.
 
 Permission levels: **Manager** (100), **Editor** (200), **Viewer** (300).
+
+The instance **requires email verification** when **Require email verification** is on and SMTP is configured. In every other case verification is not required.
+
+- **Verification not required:** when the email could not be delivered, the link is shown to the inviter. Pending invitations also offer **Copy invite link**, so an inviter can share a link even after a delivered email. A delivered invitation never shows its link unless the inviter copies it. Every shown link is recorded as disclosed. An invitee who accepts a link that arrived only by email has proven they own the address. Accepting a disclosed link creates a usable account, but its email ownership stays unproven: a later GitHub/Google/OIDC sign-in with the same email is not linked automatically, and reminder emails to the login address need channel verification, until the address is proven through an email Bonds sends to it (a password reset).
+- **Verification required:** the link is never shown to the inviter, not even when sending fails. The invitation is kept and pending invitations offer **Resend**, which emails a fresh link and retires the earlier one.
+- **Switching verification on later:** links disclosed before can no longer be used to accept. The invitee is told to ask the inviter to resend the invitation, and the pending list stops showing disclosed links.
+
+The invite link is a bearer token and is never returned on the public invitation preview.
+
+## Creating Users Without Email
+
+Admins create users from Admin, User Management. The new user always gets a separate, empty account and chooses their own password through a one-time link valid for one hour. When the setup email cannot be sent and the instance does not require email verification, the link is shown to the admin once so it can be handed over, and the link is recorded as disclosed. Because the admin could use that link to choose the password, setting a password through it does not prove the user owns the email address: a later GitHub/Google/OIDC sign-in with the same email is not linked automatically until the user signs in with their password and links the provider, or completes a password reset received by email. When the instance requires email verification, the setup link is never shown: the admin resends it by email (**Resend setup email**, or **Send password reset** later). A setup link shown before verification was switched on can no longer be used. Password resets and email changes for existing users remain email-only, because a link shown to the operator would allow taking over an account that already holds data.
 
 ## Backup System
 
