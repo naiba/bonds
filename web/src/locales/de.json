@@ -951,7 +951,8 @@
       "open_full_editor": "Vollständigen Editor öffnen",
       "inline_editor_label": "Notiztext bearbeiten",
       "inline_edit_hint": "Zum Bearbeiten klicken. Strg+Enter speichert, Esc bricht ab",
-      "empty_body_restored": "Eine Notiz darf nicht leer sein. Der vorherige Text wurde wiederhergestellt."
+      "empty_body_restored": "Eine Notiz darf nicht leer sein. Der vorherige Text wurde wiederhergestellt.",
+      "unsaved_inline_draft": "Speichere oder verwirf (Esc) zuerst die Notiz, die du gerade bearbeitest."
     },
     "reminders": {
       "title": "Erinnerungen",

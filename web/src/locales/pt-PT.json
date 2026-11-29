@@ -951,7 +951,8 @@
       "open_full_editor": "Abrir editor completo",
       "inline_editor_label": "Editar texto da nota",
       "inline_edit_hint": "Clique para editar. Ctrl+Enter guarda, Esc cancela",
-      "empty_body_restored": "Uma nota não pode ficar vazia. O texto anterior foi reposto."
+      "empty_body_restored": "Uma nota não pode ficar vazia. O texto anterior foi reposto.",
+      "unsaved_inline_draft": "Primeiro guarde ou cancele (Esc) a nota que está a editar."
     },
     "reminders": {
       "title": "Lembretes",

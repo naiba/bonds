@@ -327,7 +327,19 @@ describe("NotesModule inline editing", () => {
     expect(retained).toHaveValue("Works at **Acme** since 2021 as CTO");
     await waitFor(() => expect(retained).toBeEnabled());
 
-    await user.click(retained);
+    // 保存失败后再次点击 B：不能用 B 替换仍未保存的 A 草稿。
+    await user.click(screen.getByText("Has a dog named Rex"));
+    expect(appMessageMock.warning).toHaveBeenCalledWith(
+      "Save or cancel (Esc) the note you are editing first.",
+    );
+    const stillEditing = screen.getAllByRole("textbox", {
+      name: "Edit note text",
+    });
+    expect(stillEditing).toHaveLength(1);
+    expect(stillEditing[0]).toHaveValue("Works at **Acme** since 2021 as CTO");
+    expect(stillEditing[0]).toHaveFocus();
+    expect(api.notes.contactsNotesUpdate).toHaveBeenCalledTimes(1);
+
     await user.click(document.body);
     await waitFor(() =>
       expect(api.notes.contactsNotesUpdate).toHaveBeenCalledTimes(2),
@@ -345,6 +357,79 @@ describe("NotesModule inline editing", () => {
     await waitFor(() =>
       expect(appMessageMock.success).toHaveBeenCalledWith("Note updated"),
     );
+  });
+
+  it("does not open the full editor of another note over a failed draft", async () => {
+    vi.mocked(api.notes.contactsNotesList).mockResolvedValue({
+      data: [
+        markdownNote,
+        {
+          id: 9,
+          title: "Pets",
+          body: "Has a dog named Rex",
+          body_format: "markdown",
+          rendered_body: "<p>Has a dog named Rex</p>",
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+      meta: { page: 1, per_page: 15, total: 2, total_pages: 1 },
+    });
+    vi.mocked(api.notes.contactsNotesUpdate).mockRejectedValue({
+      message: "save failed",
+    });
+    const user = userEvent.setup();
+    renderNotes();
+
+    const editor = await startInlineEdit(user);
+    await user.type(editor, " as CTO");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() =>
+      expect(appMessageMock.error).toHaveBeenCalledWith("save failed"),
+    );
+
+    const moreButtons = screen.getAllByRole("button", { name: "More actions" });
+    await user.click(moreButtons[1]);
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Open full editor$/ }),
+    );
+
+    expect(appMessageMock.warning).toHaveBeenCalledWith(
+      "Save or cancel (Esc) the note you are editing first.",
+    );
+    expect(screen.queryByDisplayValue("Pets")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Edit note text" })).toHaveValue(
+      "Works at **Acme** since 2021 as CTO",
+    );
+  });
+
+  it("switches to another note after the unsaved draft is cancelled with Escape", async () => {
+    vi.mocked(api.notes.contactsNotesList).mockResolvedValue({
+      data: [
+        markdownNote,
+        {
+          id: 9,
+          title: "",
+          body: "Has a dog named Rex",
+          body_format: "markdown",
+          rendered_body: "<p>Has a dog named Rex</p>",
+          created_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+      meta: { page: 1, per_page: 15, total: 2, total_pages: 1 },
+    });
+    const user = userEvent.setup();
+    renderNotes();
+
+    const editor = await startInlineEdit(user);
+    await user.type(editor, " discarded");
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByText("Has a dog named Rex"));
+
+    expect(screen.getByRole("textbox", { name: "Edit note text" })).toHaveValue(
+      "Has a dog named Rex",
+    );
+    expect(appMessageMock.warning).not.toHaveBeenCalled();
+    expect(api.notes.contactsNotesUpdate).not.toHaveBeenCalled();
   });
 
   it("does not offer inline editing or actions in read-only mode", async () => {

@@ -951,7 +951,8 @@
       "open_full_editor": "Ouvrir l'éditeur complet",
       "inline_editor_label": "Modifier le texte de la note",
       "inline_edit_hint": "Cliquez pour modifier. Ctrl+Entrée enregistre, Échap annule",
-      "empty_body_restored": "Une note ne peut pas être vide. Le texte précédent a été restauré."
+      "empty_body_restored": "Une note ne peut pas être vide. Le texte précédent a été restauré.",
+      "unsaved_inline_draft": "Enregistrez ou annulez (Échap) d'abord la note en cours de modification."
     },
     "reminders": {
       "title": "Rappels",

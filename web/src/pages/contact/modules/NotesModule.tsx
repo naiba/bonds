@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
+import type { TextAreaRef } from "antd/es/input/TextArea";
 import {
   Card,
   List,
@@ -136,6 +137,7 @@ export default function NotesModule({
   const inlineSavingRef = useRef(false);
   // 首次聚焦时把光标放到点击位置对应的源码处；之后的聚焦交给浏览器。
   const inlineInitialCaretRef = useRef<number | null>(null);
+  const inlineEditorRef = useRef<TextAreaRef>(null);
   const [modalApi, modalContextHolder] = Modal.useModal();
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize] = useState(15);
@@ -299,6 +301,7 @@ export default function NotesModule({
   }
 
   function startEdit(note: Note) {
+    if (inlineDraftBlocksSwitch()) return;
     setEditingId(note.id ?? null);
     setTitle(note.title ?? "");
     setBody(noteBodyAsMarkdown(note));
@@ -314,12 +317,24 @@ export default function NotesModule({
     };
   }
 
+  // 任何会替换内联草稿的入口都必须先经过这里：保存进行中或保存失败后仍有未保存改动时，
+  // 不允许切换到其他笔记或完整编辑器，否则失败的草稿会被静默丢弃。
+  function inlineDraftBlocksSwitch(): boolean {
+    if (inlineSavingRef.current) return true;
+    if (inlineDraft === null || inlineDraft.body === inlineDraft.originalBody) {
+      return false;
+    }
+    message.warning(t("modules.notes.unsaved_inline_draft"));
+    inlineEditorRef.current?.focus();
+    return true;
+  }
+
   function startInlineEdit(note: Note, event: MouseEvent | KeyboardEvent) {
     if (readOnly || note.id === undefined) return;
     // 点击正文中的链接应正常跳转，不进入编辑。
     if ((event.target as HTMLElement).closest("a")) return;
     if (inlineDraft?.noteId === note.id) return;
-    if (inlineSavingRef.current) return;
+    if (inlineDraftBlocksSwitch()) return;
     const markdownBody = noteBodyAsMarkdown(note);
     inlineInitialCaretRef.current = caretInMarkdownSource(markdownBody, event);
     inlineCancelledRef.current = false;
@@ -496,6 +511,7 @@ export default function NotesModule({
                 <>
                   {inlineDraft !== null && inlineDraft.noteId === note.id ? (
                     <Input.TextArea
+                      ref={inlineEditorRef}
                       autoFocus
                       autoSize={{ minRows: 2 }}
                       aria-label={t("modules.notes.inline_editor_label")}

@@ -951,7 +951,8 @@
       "open_full_editor": "打开完整编辑器",
       "inline_editor_label": "编辑笔记内容",
       "inline_edit_hint": "点击编辑。Ctrl+Enter 保存，Esc 取消",
-      "empty_body_restored": "笔记内容不能为空，已恢复原文。"
+      "empty_body_restored": "笔记内容不能为空，已恢复原文。",
+      "unsaved_inline_draft": "请先保存或按 Esc 取消正在编辑的笔记。"
     },
     "reminders": {
       "title": "提醒",
