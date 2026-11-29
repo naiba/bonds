@@ -65,3 +65,24 @@ func convertCardDAVFieldParams(fieldName string, field *vcard.Field) {
 		}
 	}
 }
+
+// CardDAVSyncFieldProperties maps each selectable CardDAV field group to the
+// vCard properties BuildContactVCard emits for it. Properties outside this map
+// (VERSION, UID, REV, N, FN) are always exposed so clients can identify cards.
+var CardDAVSyncFieldProperties = map[string][]string{
+	"nickname":     {vcard.FieldNickname},
+	"organization": {vcard.FieldOrganization, vcard.FieldTitle},
+	"birthday":     {vcard.FieldBirthday},
+	"anniversary":  {vcard.FieldAnniversary, "X-ANNIVERSARY"},
+	"phone":        {vcard.FieldTelephone},
+	"email":        {vcard.FieldEmail},
+	"address":      {vcard.FieldAddress},
+	"social":       {vcardFieldSocialProfile, vcard.FieldIMPP, vcard.FieldURL},
+	"note":         {vcard.FieldNote},
+	"photo":        {vcard.FieldPhoto},
+}
+
+func hasCardDAVSyncField(field string) bool {
+	_, ok := CardDAVSyncFieldProperties[field]
+	return ok
+}

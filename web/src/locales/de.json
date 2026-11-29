@@ -770,7 +770,13 @@
       "bulk_delete_selected": "{{count}} ausgewählte löschen",
       "bulk_delete_title": "{{count}} Kontakte löschen?",
       "bulk_delete_warning": "Diese Kontakte und die zugehörigen Daten werden dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.",
-      "bulk_delete_success": "{{count}} Kontakte gelöscht"
+      "bulk_delete_success": "{{count}} Kontakte gelöscht",
+      "bulk_label_selected": "{{count}} ausgewählte labeln",
+      "bulk_label_title": "Label zu ausgewählten Kontakten hinzufügen",
+      "bulk_label_count": "{{count}} Kontakte ausgewählt",
+      "bulk_label_select": "Label",
+      "bulk_label": "Label hinzufügen",
+      "bulk_label_success": "Label zu {{count}} Kontakten hinzugefügt"
     },
     "needs_verification": {
       "badge": "Zu überprüfen",
@@ -1499,6 +1505,54 @@
       "remaining": "Verbleibend",
       "usage_percent": "Nutzung",
       "unlimited": "Unbegrenzt"
+    },
+    "carddav_sync": {
+      "title": "CardDAV-Synchronisierung auf meinen Geräten",
+      "own_devices_only": "Diese Einstellungen ändern nur, was deine eigenen Telefone und Computer für jeden Tresor erhalten. Andere Mitglieder behalten ihre eigenen Einstellungen, und in Bonds wird nichts geändert.",
+      "label_placeholder": "Label wählen",
+      "no_labels": "Dieser Tresor hat noch keine Labels",
+      "sync_fields": "Synchronisierte Felder",
+      "sync_fields_placeholder": "Alle Felder",
+      "sync_fields_help": "Namen werden immer synchronisiert. Nicht ausgewählte Felder sind auf deinen Geräten verborgen und werden durch dortige Änderungen nie geändert oder gelöscht.",
+      "label_warning_title": "Geräte nach Label einschränken?",
+      "label_warning": "Kontakte, die nicht mehr zutreffen, zum Beispiel Kontakte ohne das Label „{{labels}}“, verschwinden bei der nächsten Synchronisierung von deinen Geräten. Sie bleiben in Bonds und für andere Mitglieder erhalten.",
+      "saved": "CardDAV-Synchronisierung gespeichert",
+      "no_vaults": "Du bist noch kein Mitglied eines Tresors.",
+      "sync_field": {
+        "nickname": "Spitzname",
+        "organization": "Firma und Position",
+        "birthday": "Geburtstag",
+        "anniversary": "Jahrestag",
+        "phone": "Telefonnummern",
+        "email": "E-Mail-Adressen",
+        "address": "Postanschriften",
+        "social": "Soziale Profile",
+        "note": "Notizen",
+        "photo": "Foto"
+      },
+      "conditions": "Nur Kontakte, die zutreffen",
+      "match": "Bedingungen verknüpfen",
+      "match_all": "Alle Bedingungen",
+      "match_any": "Eine beliebige Bedingung",
+      "conditions_help": "Ohne Bedingungen werden alle nicht archivierten Kontakte des Tresors synchronisiert. Ein Feld muss einen nicht leeren Wert enthalten. Auf deinen Geräten erstellte Kontakte erhalten die Labels aus deinen Bedingungen (nur das erste, wenn eine beliebige Bedingung genügt). Viele Kontakte auf einmal labelst du in der Kontaktliste.",
+      "condition_type_label": "Bedingung",
+      "condition_type": {
+        "field_filled": "Feld ist ausgefüllt",
+        "has_label": "Hat Label"
+      },
+      "field_placeholder": "Feld wählen",
+      "add_condition": "Bedingung hinzufügen",
+      "remove_condition": "Bedingung entfernen",
+      "condition_field": {
+        "phone": "Telefonnummer",
+        "email": "E-Mail-Adresse",
+        "first_name": "Vorname",
+        "last_name": "Nachname",
+        "nickname": "Spitzname",
+        "organization": "Firma",
+        "job_title": "Berufsbezeichnung",
+        "address": "Postanschrift"
+      }
     }
   },
   "api_tokens": {
@@ -1780,26 +1834,7 @@
       "errors": "Fehler"
     },
     "activity_category_updated": "Aktivitätskategorie aktualisiert",
-    "activity_type_updated": "Aktivitätstyp aktualisiert",
-    "carddav": {
-      "title": "CardDAV-Synchronisierungsfilter",
-      "description": "Wählen Sie, welche nicht archivierten Kontakte dieses Tresors für alle Mitglieder im CardDAV-Adressbuch erscheinen. Ohne ausgewählte Felder werden alle nicht archivierten Kontakte synchronisiert. Felder müssen einen Wert enthalten, der nicht nur aus Leerzeichen besteht.",
-      "match": "Ausgewählte Felder abgleichen",
-      "all": "Alle Felder",
-      "any": "Beliebiges Feld",
-      "fields": "Kontakt hat",
-      "sync_effect": "Ausgeschlossene Kontakte verschwinden bei der nächsten vollständigen Synchronisierung von Geräten, bleiben aber in Bonds und seinen Beziehungen erhalten. Entfernen Sie die Filter, um sie wieder einzubeziehen. Auf Geräten erstellte oder bearbeitete Kontakte müssen den Filtern entsprechen. Externe DAV-Abonnements, CalDAV und vCard-Exporte bleiben unverändert.",
-      "field": {
-        "phone": "Telefonnummer",
-        "email": "E-Mail-Adresse",
-        "first_name": "Vorname",
-        "last_name": "Nachname",
-        "nickname": "Spitzname",
-        "organization": "Firma",
-        "job_title": "Berufsbezeichnung",
-        "address": "Postanschrift"
-      }
-    }
+    "activity_type_updated": "Aktivitätstyp aktualisiert"
   },
   "backups": {
     "title": "Backups",

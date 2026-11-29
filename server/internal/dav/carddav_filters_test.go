@@ -1,7 +1,6 @@
 package dav
 
 import (
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"github.com/emersion/go-vcard"
@@ -12,19 +11,13 @@ import (
 	"testing"
 
 	"github.com/emersion/go-webdav/carddav"
-	"github.com/naiba/bonds/internal/dto"
-	"github.com/naiba/bonds/internal/services"
 )
 
 func TestCardDAVFiltersExcludeWithoutArchiving(t *testing.T) {
 	backend, db, ctx, vaultID, userID := setupCardDAVTest(t)
 	included := createTestContact(t, db, vaultID, userID, "Has", "Surname")
 	excluded := createTestContact(t, db, vaultID, userID, "Name only", " ")
-	var req dto.UpdateVaultSettingsRequest
-	if err := json.Unmarshal([]byte(`{"name":"Filtered book","carddav_filter":{"match":"all","fields":["last_name"]}}`), &req); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := services.NewVaultSettingsService(db).Update(vaultID, req); err != nil {
+	if err := setMembersPresenceFilter(db, vaultID, "all", []string{"last_name"}); err != nil {
 		t.Fatal(err)
 	}
 	book := fmt.Sprintf("/dav/addressbooks/%s/%s/", userID, vaultID)
@@ -68,33 +61,79 @@ func TestCardDAVFilterPresenceAndCombinations(t *testing.T) {
 	fields := []string{"phone", "email", "first_name", "last_name", "nickname", "organization", "job_title", "address"}
 	for _, field := range fields {
 		t.Run(field, func(t *testing.T) {
-			filter := &models.CardDAVFilter{Match: "all", Fields: []string{field}}
-			if !matchesCardDAVFilter(&populated, filter) {
+			filter := presenceSync("all", field)
+			if !matchesCardDAVMemberSync(&populated, filter) {
 				t.Error("populated field rejected")
 			}
-			if matchesCardDAVFilter(&empty, filter) {
+			if matchesCardDAVMemberSync(&empty, filter) {
 				t.Error("blank field included")
 			}
-			if matchesCardDAVFilter(&models.Contact{Listed: true}, filter) {
+			if matchesCardDAVMemberSync(&models.Contact{Listed: true}, filter) {
 				t.Error("missing field included")
 			}
 		})
 	}
-	filter := &models.CardDAVFilter{Match: "all", Fields: []string{"phone", "last_name"}}
+	filter := presenceSync("all", "phone", "last_name")
 	partial := models.Contact{Listed: true, LastName: &value}
-	if matchesCardDAVFilter(&partial, filter) {
+	if matchesCardDAVMemberSync(&partial, filter) {
 		t.Error("all accepted partial match")
 	}
 	filter.Match = "any"
-	if !matchesCardDAVFilter(&partial, filter) || matchesCardDAVFilter(&empty, filter) {
+	if !matchesCardDAVMemberSync(&partial, filter) || matchesCardDAVMemberSync(&empty, filter) {
 		t.Error("any semantics incorrect")
 	}
-	if !matchesCardDAVFilter(&empty, nil) || !matchesCardDAVFilter(&empty, &models.CardDAVFilter{Match: "all"}) {
+	if !matchesCardDAVMemberSync(&empty, nil) || !matchesCardDAVMemberSync(&empty, &models.CardDAVMemberSync{Match: "all", SyncFields: []string{"phone"}}) {
 		t.Error("default should include active contacts")
 	}
+	filter.Match = "unknown"
+	if matchesCardDAVMemberSync(&populated, filter) {
+		t.Error("unknown combinator widened the address book")
+	}
+	filter.Match = "any"
 	populated.Listed = false
-	if matchesCardDAVFilter(&populated, nil) || matchesCardDAVFilter(&populated, filter) {
+	if matchesCardDAVMemberSync(&populated, nil) || matchesCardDAVMemberSync(&populated, filter) {
 		t.Error("archived contact included")
+	}
+}
+
+// Label and field conditions combine under one all/any rule.
+func TestCardDAVLabelAndFieldConditionCombinations(t *testing.T) {
+	family, work, deleted := uint(1), uint(2), uint(99)
+	surname, phone := "Surname", "phone"
+	hasLabel := func(id *uint) models.CardDAVSyncCondition {
+		return models.CardDAVSyncCondition{Type: models.CardDAVConditionHasLabel, LabelID: id}
+	}
+	lastNameFilled := models.CardDAVSyncCondition{Type: models.CardDAVConditionFieldFilled, Field: "last_name"}
+	phoneFilled := models.CardDAVSyncCondition{Type: models.CardDAVConditionFieldFilled, Field: "phone"}
+	familyWithSurname := models.Contact{Listed: true, LastName: &surname, Labels: []models.Label{{ID: family}}}
+	familyOnly := models.Contact{Listed: true, Labels: []models.Label{{ID: family}}}
+	workWithPhone := models.Contact{Listed: true, Labels: []models.Label{{ID: work}}, ContactInformations: []models.ContactInformation{{Data: "+1 555", ContactInformationType: models.ContactInformationType{Type: &phone}}}}
+	unlabeled := models.Contact{Listed: true, LastName: &surname}
+	cases := []struct {
+		name       string
+		sync       models.CardDAVMemberSync
+		contact    models.Contact
+		wantListed bool
+	}{
+		{"all label+field both met", models.CardDAVMemberSync{Match: "all", Conditions: []models.CardDAVSyncCondition{hasLabel(&family), lastNameFilled}}, familyWithSurname, true},
+		{"all label+field only label", models.CardDAVMemberSync{Match: "all", Conditions: []models.CardDAVSyncCondition{hasLabel(&family), lastNameFilled}}, familyOnly, false},
+		{"all label+field only field", models.CardDAVMemberSync{Match: "all", Conditions: []models.CardDAVSyncCondition{hasLabel(&family), lastNameFilled}}, unlabeled, false},
+		{"all two labels one present", models.CardDAVMemberSync{Match: "all", Conditions: []models.CardDAVSyncCondition{hasLabel(&family), hasLabel(&work)}}, familyOnly, false},
+		{"any two labels one present", models.CardDAVMemberSync{Match: "any", Conditions: []models.CardDAVSyncCondition{hasLabel(&family), hasLabel(&work)}}, workWithPhone, true},
+		{"any label or field via field", models.CardDAVMemberSync{Match: "any", Conditions: []models.CardDAVSyncCondition{hasLabel(&work), lastNameFilled}}, unlabeled, true},
+		{"any label or field via label", models.CardDAVMemberSync{Match: "any", Conditions: []models.CardDAVSyncCondition{hasLabel(&work), lastNameFilled}}, workWithPhone, true},
+		{"any label or field neither", models.CardDAVMemberSync{Match: "any", Conditions: []models.CardDAVSyncCondition{hasLabel(&work), phoneFilled}}, familyOnly, false},
+		{"deleted label matches nothing", models.CardDAVMemberSync{Match: "all", Conditions: []models.CardDAVSyncCondition{hasLabel(&deleted)}}, familyWithSurname, false},
+		{"deleted label under any keeps other conditions", models.CardDAVMemberSync{Match: "any", Conditions: []models.CardDAVSyncCondition{hasLabel(&deleted), hasLabel(&family)}}, familyOnly, true},
+		{"label condition without id", models.CardDAVMemberSync{Match: "any", Conditions: []models.CardDAVSyncCondition{hasLabel(nil)}}, familyOnly, false},
+		{"unknown condition type", models.CardDAVMemberSync{Match: "any", Conditions: []models.CardDAVSyncCondition{{Type: "secret"}}}, familyWithSurname, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchesCardDAVMemberSync(&tc.contact, &tc.sync); got != tc.wantListed {
+				t.Fatalf("matches = %v, want %v", got, tc.wantListed)
+			}
+		})
 	}
 }
 
@@ -102,8 +141,8 @@ func TestCardDAVFilterWritesAndRecovery(t *testing.T) {
 	backend, db, ctx, vaultID, userID := setupCardDAVTest(t)
 	contact := createTestContact(t, db, vaultID, userID, "Kept", "Surname")
 	hidden := createTestContact(t, db, vaultID, userID, "Hidden", "")
-	service := services.NewVaultSettingsService(db)
-	if _, err := service.Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Book", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"last_name"}}}); err != nil {
+
+	if err := setMembersPresenceFilter(db, vaultID, "all", []string{"last_name"}); err != nil {
 		t.Fatal(err)
 	}
 	book := fmt.Sprintf("/dav/addressbooks/%s/%s/", userID, vaultID)
@@ -154,7 +193,7 @@ func TestCardDAVFilterWritesAndRecovery(t *testing.T) {
 	if _, err = backend.GetAddressObject(ctx, created.Path, nil); err != nil {
 		t.Fatal("successful PUT was not readable", err)
 	}
-	if _, err = service.Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Book", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{}}}); err != nil {
+	if err = setMembersPresenceFilter(db, vaultID, "all", []string{}); err != nil {
 		t.Fatal(err)
 	}
 	object, err := backend.GetAddressObject(ctx, book+hidden.ID+".vcf", nil)
@@ -188,7 +227,7 @@ func TestCardDAVFilterHTTPMultigetAndPhoneData(t *testing.T) {
 	if err := db.Create(&info).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Phones", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"phone"}}}); err != nil {
+	if err := setMembersPresenceFilter(db, vaultID, "all", []string{"phone"}); err != nil {
 		t.Fatal(err)
 	}
 	book := fmt.Sprintf("/dav/addressbooks/%s/%s/", userID, vaultID)
