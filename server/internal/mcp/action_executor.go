@@ -30,6 +30,10 @@ type ExecuteActionArgs struct {
 	Body       json.RawMessage        `json:"body"`
 	Multipart  *MultipartInput        `json:"multipart"`
 	Headers    map[string]string      `json:"headers"`
+	// Confirm must be true for destructive actions and for raw contact creation.
+	// Agents previously deleted contacts and created silent duplicates without
+	// asking the user (issue #311), so these calls are rejected until confirmed.
+	Confirm bool `json:"confirm"`
 }
 
 type MultipartInput struct {
@@ -78,19 +82,42 @@ func (x *ActionExecutor) Execute(args ExecuteActionArgs, authorization string) (
 	if err != nil {
 		return ExecuteActionResult{}, err
 	}
-	req := httptest.NewRequest(action.Method, path, body)
+	result := x.serve(action.Method, path, body, contentType, authorization, args.Headers)
+	result.ActionID = args.ActionID
+	return result, nil
+}
+
+// CallRoute sends a JSON request through the same Echo route stack used by
+// execute_action, so task-oriented tools keep the route's auth, permission
+// middleware, validation and side effects (feed, search index).
+func (x *ActionExecutor) CallRoute(method, path string, payload interface{}, authorization string) (ExecuteActionResult, error) {
+	var body io.Reader
+	contentType := ""
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return ExecuteActionResult{}, err
+		}
+		body = bytes.NewReader(encoded)
+		contentType = "application/json"
+	}
+	return x.serve(method, path, body, contentType, authorization, nil), nil
+}
+
+func (x *ActionExecutor) serve(method, path string, body io.Reader, contentType, authorization string, headers map[string]string) ExecuteActionResult {
+	req := httptest.NewRequest(method, path, body)
 	if authorization != "" {
 		req.Header.Set("Authorization", authorization)
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	copyAllowedHeaders(req.Header, args.Headers)
+	copyAllowedHeaders(req.Header, headers)
 
 	rec := httptest.NewRecorder()
 	x.e.ServeHTTP(rec, req)
 
-	return normalizeActionResponse(args.ActionID, rec), nil
+	return normalizeActionResponse("", rec)
 }
 
 func materializePath(action ActionDefinition, params map[string]string) (string, error) {

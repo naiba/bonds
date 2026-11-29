@@ -12,7 +12,7 @@ import (
 
 func TestHandlerAcceptsJSONRPCNotificationWithoutResponseBody(t *testing.T) {
 	e := echo.New()
-	handler := NewHandler(nil, nil, nil, nil, nil)
+	handler := NewHandler(nil, nil, nil, nil, nil, nil)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
@@ -30,7 +30,7 @@ func TestHandlerAcceptsJSONRPCNotificationWithoutResponseBody(t *testing.T) {
 
 func TestHandlerAcceptsPeerResponseWithoutResponseBody(t *testing.T) {
 	e := echo.New()
-	handler := NewHandler(nil, nil, nil, nil, nil)
+	handler := NewHandler(nil, nil, nil, nil, nil, nil)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{}}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
@@ -48,7 +48,7 @@ func TestHandlerAcceptsPeerResponseWithoutResponseBody(t *testing.T) {
 
 func TestHandlerRejectsUnsupportedProtocolVersionHeader(t *testing.T) {
 	e := echo.New()
-	handler := NewHandler(nil, nil, nil, nil, nil)
+	handler := NewHandler(nil, nil, nil, nil, nil, nil)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	req.Header.Set("MCP-Protocol-Version", "1999-01-01")
@@ -64,7 +64,7 @@ func TestHandlerRejectsUnsupportedProtocolVersionHeader(t *testing.T) {
 
 func TestHandlerRequiresExplicitJSONRPCVersion(t *testing.T) {
 	e := echo.New()
-	handler := NewHandler(nil, nil, nil, nil, nil)
+	handler := NewHandler(nil, nil, nil, nil, nil, nil)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"id":1,"method":"tools/list"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
@@ -79,7 +79,7 @@ func TestHandlerRequiresExplicitJSONRPCVersion(t *testing.T) {
 
 func TestParseErrorResponseContainsNullID(t *testing.T) {
 	e := echo.New()
-	handler := NewHandler(nil, nil, nil, nil, nil)
+	handler := NewHandler(nil, nil, nil, nil, nil, nil)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0",`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()

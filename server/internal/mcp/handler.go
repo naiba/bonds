@@ -13,16 +13,31 @@ import (
 const mcpProtocolVersion = "2025-06-18"
 
 type Handler struct {
-	db       *gorm.DB
-	registry *ActionRegistry
-	executor *ActionExecutor
-	searcher *BondsSearcher
-	fetcher  *ResourceFetcher
+	db           *gorm.DB
+	registry     *ActionRegistry
+	executor     *ActionExecutor
+	searcher     *BondsSearcher
+	fetcher      *ResourceFetcher
+	contactTools *ContactTools
 }
 
-func NewHandler(db *gorm.DB, registry *ActionRegistry, executor *ActionExecutor, searcher *BondsSearcher, fetcher *ResourceFetcher) *Handler {
-	return &Handler{db: db, registry: registry, executor: executor, searcher: searcher, fetcher: fetcher}
+func NewHandler(db *gorm.DB, registry *ActionRegistry, executor *ActionExecutor, searcher *BondsSearcher, fetcher *ResourceFetcher, contactTools *ContactTools) *Handler {
+	return &Handler{db: db, registry: registry, executor: executor, searcher: searcher, fetcher: fetcher, contactTools: contactTools}
 }
+
+// serverInstructions is returned in the initialize result. Mid-sized models used
+// the generic tools by trial and error, created duplicates and stored other
+// people's dates as the contact's birthday (issue #311).
+const serverInstructions = `Bonds is a personal relationship manager. Prefer the task tools over execute_action.
+- Call get_current_context first to get vault ids.
+- Always call find_contact before creating a contact. If a matching contact exists, update it (update_contact, add_note, ...) instead of creating a new one. create_contact rejects similar names unless allow_duplicate=true, which you may only pass after the user confirms it is a different person.
+- create_contact never updates an existing contact. Use update_contact to change names.
+- Store free-text facts ("works at...", "has a new girlfriend named ...", "we met at ...") as notes with add_note.
+- set_birthday is only for the contact's own birthday. add_important_date is for the contact's own dates (wedding, anniversary). Never store another person's date (for example a child's birthday) on this contact; record it as a note or on that person's own contact.
+- Use list_contact_options to get ids for date types, gift occasions/states, address types, genders, pronouns and relationship types.
+- To combine duplicates use merge_contacts (preview first, then confirm=true after the user agrees). Never delete a contact to merge.
+- Deleting through execute_action, and raw contact creation through execute_action, require confirm=true. Ask the user before passing it.
+- Only report success for tool calls that did not return an error.`
 
 func (h *Handler) Handle(c *echo.Context) error {
 	if err := validateProtocolVersionHeader(c); err != nil {
@@ -63,7 +78,8 @@ func (h *Handler) dispatch(c *echo.Context, req jsonRPCRequest) jsonRPCResponse 
 				"tools":     map[string]interface{}{"listChanged": false},
 				"resources": map[string]interface{}{},
 			},
-			"serverInfo": map[string]string{"name": "bonds", "version": "mcp-v1"},
+			"serverInfo":   map[string]string{"name": "bonds", "version": "mcp-v1"},
+			"instructions": serverInstructions,
 		})
 	case "notifications/initialized":
 		return successResponse(req.ID, map[string]interface{}{})
@@ -89,7 +105,7 @@ func (h *Handler) dispatch(c *echo.Context, req jsonRPCRequest) jsonRPCResponse 
 }
 
 func (h *Handler) tools() []toolDefinition {
-	return []toolDefinition{
+	generic := []toolDefinition{
 		{
 			Name:        "get_current_context",
 			Title:       "Get Current Context",
@@ -111,7 +127,7 @@ func (h *Handler) tools() []toolDefinition {
 		{
 			Name:        "describe_capability",
 			Title:       "Describe API Capability",
-			Description: "Return metadata for one registered Bonds API action.",
+			Description: "Return metadata for one registered Bonds API action: summary, path and query parameters, request body schema and required fields.",
 			InputSchema: objectSchema(map[string]interface{}{
 				"action_id": map[string]interface{}{"type": "string"},
 			}, []string{"action_id"}),
@@ -120,7 +136,7 @@ func (h *Handler) tools() []toolDefinition {
 		{
 			Name:        "execute_action",
 			Title:       "Execute API Action",
-			Description: "Execute a registered Bonds /api action through the existing backend routes and permissions.",
+			Description: "Execute a registered Bonds /api action through the existing backend routes and permissions. Prefer the task tools when one fits. DELETE actions and raw contact creation require confirm=true, which you may only pass after the user agreed.",
 			InputSchema: objectSchema(map[string]interface{}{
 				"action_id":   map[string]interface{}{"type": "string"},
 				"path_params": map[string]interface{}{"type": "object", "additionalProperties": map[string]interface{}{"type": "string"}},
@@ -128,6 +144,7 @@ func (h *Handler) tools() []toolDefinition {
 				"body":        map[string]interface{}{"type": "object"},
 				"multipart":   map[string]interface{}{"type": "object"},
 				"headers":     map[string]interface{}{"type": "object", "additionalProperties": map[string]interface{}{"type": "string"}},
+				"confirm":     map[string]interface{}{"type": "boolean", "description": "Required for actions with requires_confirm=true."},
 			}, []string{"action_id"}),
 			Annotations: map[string]interface{}{"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false},
 		},
@@ -153,9 +170,13 @@ func (h *Handler) tools() []toolDefinition {
 			Annotations: readOnlyAnnotations(),
 		},
 	}
+	return append(contactToolDefinitions(), generic...)
 }
 
 func (h *Handler) callTool(c *echo.Context, params toolCallParams) toolResult {
+	if result, ok := h.contactTools.Call(params.Name, params.Arguments, currentUserID(c), c.Request().Header.Get("Authorization")); ok {
+		return result
+	}
 	switch params.Name {
 	case "get_current_context":
 		return h.currentContext(c)
@@ -171,7 +192,7 @@ func (h *Handler) callTool(c *echo.Context, params toolCallParams) toolResult {
 		if err != nil {
 			return toolFailure("invalid describe_capability arguments", err.Error())
 		}
-		action, ok := h.registry.Get(args.ActionID)
+		action, ok := h.registry.Describe(args.ActionID)
 		if !ok {
 			return toolFailure("unknown action_id", args.ActionID)
 		}
@@ -180,6 +201,13 @@ func (h *Handler) callTool(c *echo.Context, params toolCallParams) toolResult {
 		args, err := decodeParams[ExecuteActionArgs](params.Arguments)
 		if err != nil {
 			return toolFailure("invalid execute_action arguments", err.Error())
+		}
+		if action, ok := h.registry.Get(args.ActionID); ok && action.RequiresConfirm && !args.Confirm {
+			hint := "Ask the user to confirm, then retry with confirm=true."
+			if action.ID == createContactActionID {
+				hint = "Use create_contact, which checks for existing contacts. Only pass confirm=true here after the user confirmed a new contact is wanted."
+			}
+			return toolFailure("confirmation required: nothing was executed", map[string]interface{}{"action_id": action.ID, "hint": hint})
 		}
 		result, err := h.executor.Execute(args, c.Request().Header.Get("Authorization"))
 		if err != nil {
@@ -233,7 +261,7 @@ func (h *Handler) currentContext(c *echo.Context) toolResult {
 		},
 		"vaults": vaults,
 		"mcp": map[string]interface{}{
-			"confirmation":            false,
+			"confirmation":            true,
 			"audit":                   false,
 			"semantic_vector_search":  false,
 			"all_api_actions_enabled": true,
