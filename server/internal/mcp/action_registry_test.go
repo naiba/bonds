@@ -38,3 +38,29 @@ func TestActionRegistryDiscoversAPIRoutesOnly(t *testing.T) {
 		t.Fatal("POST action must not be marked read-only")
 	}
 }
+
+func TestActionRegistryApplySwaggerDescribesRequestContract(t *testing.T) {
+	e := echo.New()
+	e.POST("/api/vaults/:vault_id/contacts/:contact_id/notes", func(c *echo.Context) error { return c.NoContent(http.StatusCreated) })
+	e.DELETE("/api/vaults/:vault_id/contacts/:id", func(c *echo.Context) error { return c.NoContent(http.StatusNoContent) })
+	registry := NewActionRegistry(e)
+	doc := `{"basePath":"/api","paths":{"/vaults/{vault_id}/contacts/{contact_id}/notes":{"post":{"summary":"Create a note","parameters":[{"name":"request","in":"body","required":true,"schema":{"$ref":"#/definitions/dto.CreateNoteRequest"}}]}}},
+"definitions":{"dto.CreateNoteRequest":{"type":"object","required":["body"],"properties":{"body":{"type":"string"},"parent":{"$ref":"#/definitions/dto.CreateNoteRequest"}}}}}`
+	if err := registry.ApplySwagger([]byte(doc)); err != nil {
+		t.Fatalf("ApplySwagger: %v", err)
+	}
+	described, ok := registry.Describe("post_vaults_by_vault_id_contacts_by_contact_id_notes")
+	if !ok || described.Summary != "Create a note" || len(described.RequiredFields) != 1 || described.RequiredFields[0] != "body" {
+		t.Fatalf("expected summary and required body field, got %+v", described)
+	}
+	if listed, _ := registry.List("create a note", 10, 0); len(listed) != 1 {
+		t.Fatalf("List must match summaries, got %+v", listed)
+	}
+	deleteAction, _ := registry.Describe("delete_vaults_by_vault_id_contacts_by_id")
+	if !deleteAction.RequiresConfirm || deleteAction.Hint == "" {
+		t.Fatalf("DELETE actions must require confirmation, got %+v", deleteAction)
+	}
+	if err := registry.ApplySwagger([]byte("not json")); err == nil {
+		t.Fatal("invalid swagger must return an error")
+	}
+}

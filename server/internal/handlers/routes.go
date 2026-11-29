@@ -920,10 +920,15 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	vaultSettings.POST("/import/csv", csvImportHandler.Import)
 
 	mcpRegistry := internalmcp.NewActionRegistry(e)
+	if doc, err := swag.ReadDoc(); err == nil {
+		if err := mcpRegistry.ApplySwagger([]byte(doc)); err != nil {
+			log.Printf("[mcp] failed to load swagger metadata for actions: %v", err)
+		}
+	}
 	mcpExecutor := internalmcp.NewActionExecutor(e, mcpRegistry)
 	mcpSearcher := internalmcp.NewBondsSearcher(db, searchService, vaultService)
 	mcpFetcher := internalmcp.NewResourceFetcher(db, vaultService)
-	mcpHandler := internalmcp.NewHandler(db, mcpRegistry, mcpExecutor, mcpSearcher, mcpFetcher)
+	mcpHandler := internalmcp.NewHandler(db, mcpRegistry, mcpExecutor, mcpSearcher, mcpFetcher, internalmcp.NewContactTools(db, vaultService, mcpExecutor))
 	mcpMiddleware := []echo.MiddlewareFunc{internalmcp.RequireAllowedOrigin(cfg.App.URL, "http://localhost:5173", "http://localhost:3000"), authMiddleware.Authenticate, middleware.RequireEmailVerification(emailVerificationRequired), middleware.DenyScopedPAT}
 	e.POST("/mcp", mcpHandler.Handle, mcpMiddleware...)
 	e.GET("/mcp", mcpHandler.MethodNotAllowed, mcpMiddleware...)

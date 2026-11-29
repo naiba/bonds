@@ -30,10 +30,32 @@ MCP 端点要求用户已登录、账户未禁用；如果启用了邮箱验证�
 |------|------|
 | `get_current_context` | 返回当前用户和可访问的 Vault。 |
 | `discover_capabilities` | 列出可通过 `execute_action` 调用的 Bonds `/api` action。 |
-| `describe_capability` | 返回某个 action 的方法、路径和必填 path 参数等元数据。 |
-| `execute_action` | 通过现有 Echo 路由栈和权限执行已注册的 `/api` action。 |
+| `describe_capability` | 返回某个 action 的元数据：摘要、方法、路径、path/query 参数、请求体 schema 和必填字段（来自内置 Swagger 文档）。 |
+| `execute_action` | 通过现有 Echo 路由栈和权限执行已注册的 `/api` action。DELETE 操作和直接创建联系人需要 `confirm: true`。 |
 | `search_bonds` | 在单个 Vault 内用结构化查询和现有 Bleve 全文索引搜索。 |
 | `fetch_resource` | 在 Viewer 权限校验后读取支持的 `bonds://...` 资源。 |
+
+## 任务工具
+
+常见的个人关系管理任务有专用工具，模型无需探索 API 路由。每个写操作都携带调用者的 token，经由 Web 端使用的同一个 `/api` 路由执行，权限、校验、Feed 记录和搜索索引保持一致。Viewer 可以搜索，但所有写工具都会收到路由返回的 `403`。
+
+| 工具 | 用途 |
+|------|------|
+| `find_contact` | 按姓名查找联系人。每个词都需匹配名、中间名、姓、婚前姓或昵称之一，包含已归档和未列出的联系人。 |
+| `list_contact_options` | 列出重要日期类型、礼物场合、礼物状态、地址类型、性别、代词和关系类型的 id。 |
+| `create_contact` | 创建联系人。若姓名能被 `find_contact` 匹配到，除非传入 `allow_duplicate: true`，否则失败并返回候选联系人。 |
+| `update_contact` | 修改姓名字段、性别或代词，未传的字段保持原值。 |
+| `merge_contacts` | 返回合并预览及其 `review_token`；传入 `confirm: true` 和该 token 时使用现有的联系人合并功能把重复联系人并入保留的联系人。预览后任一联系人发生变化则拒绝合并。 |
+| `add_note` | 添加笔记，用于记录自由文本信息。 |
+| `set_birthday` | 设置联系人本人的生日，已有生日时替换；默认开启每年提醒。 |
+| `add_important_date` | 添加联系人本人的其他日期，如结婚纪念日。 |
+| `add_address`、`add_gift`、`add_relationship` | 添加地址、礼物或礼物想法，或与其他联系人/具名人物的关系。 |
+
+`initialize` 结果中还包含给模型的 `instructions`：先搜索再创建、自由文本记为笔记、不要把别人的日期记到该联系人上、用合并代替删除、传 `confirm` 前先询问用户。
+
+## 确认
+
+`execute_action` 在调用未包含 `confirm: true` 时会拒绝 DELETE 操作和 `post_vaults_by_vault_id_contacts`，被拒绝的调用不会执行任何操作。该标志用于提示模型先征得用户同意，不替代权限校验。
 
 ## 执行 API 操作
 
@@ -101,4 +123,4 @@ https://your-bonds.example.com/mcp
 
 `/mcp` 端点刻意独立于 REST OpenAPI 客户端生成管线。它不会进入前端生成 API client；只修改 MCP 时不需要运行 `make gen-api`。
 
-MCP v1 不包含 CLI、独立 MCP binary、向量搜索、confirmation gate，也不新增 MCP 专用 audit log。通过 MCP 执行动作时，已有的 Bonds feed 和 API 侧校验仍会正常工作。
+MCP v1 不包含 CLI、独立 MCP binary、向量搜索、按 token 限制工具，也不新增 MCP 专用 audit log。通过 MCP 执行动作时，已有的 Bonds feed 和 API 侧校验仍会正常工作。

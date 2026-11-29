@@ -160,6 +160,7 @@ func TestMCPGoSDKClientCanWriteAndRead(t *testing.T) {
 		Name: "execute_action",
 		Arguments: map[string]interface{}{
 			"action_id":   "post_vaults_by_vault_id_contacts",
+			"confirm":     true,
 			"path_params": map[string]string{"vault_id": vault.ID},
 			"body": map[string]interface{}{
 				"first_name": "SDK",
@@ -283,7 +284,7 @@ func TestMCPExecuteActionUsesExistingPermissions(t *testing.T) {
 		t.Fatalf("find birthdate type: %v", err)
 	}
 
-	body := mcpToolCall(1, "execute_action", fmt.Sprintf(`{"action_id":"post_vaults_by_vault_id_contacts","path_params":{"vault_id":%q},"body":{"first_name":"Alice","last_name":"Agent","important_dates":[{"label":"Birthdate","date_precision":"full","year":1990,"month":6,"day":15,"contact_important_date_type_id":%d}]}}`, vault.ID, birthdateType.ID))
+	body := mcpToolCall(1, "execute_action", fmt.Sprintf(`{"action_id":"post_vaults_by_vault_id_contacts","confirm":true,"path_params":{"vault_id":%q},"body":{"first_name":"Alice","last_name":"Agent","important_dates":[{"label":"Birthdate","date_precision":"full","year":1990,"month":6,"day":15,"contact_important_date_type_id":%d}]}}`, vault.ID, birthdateType.ID))
 	rec := ts.doRequest(http.MethodPost, "/mcp", body, managerToken)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
