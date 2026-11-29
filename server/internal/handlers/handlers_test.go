@@ -8393,46 +8393,40 @@ func TestLegacyJobRejectsDeletedCompanyWithoutChangingJob(t *testing.T) {
 	}
 }
 
-func TestVaultSettingsCardDAVFiltersValidationAndIsolation(t *testing.T) {
-	ts, managerToken, viewerToken, vaultID, _ := setupViewerTest(t)
+// The vault-level carddav_filter was removed in favour of per-member CardDAV
+// sync settings. Older clients may still send it: the field is ignored, the
+// rest of the update applies, and no member's devices change.
+func TestVaultSettingsIgnoresRemovedCardDAVFilter(t *testing.T) {
+	ts, managerToken, _, vaultID, _ := setupViewerTest(t)
 	path := fmt.Sprintf("/api/vaults/%s/settings", vaultID)
-	body := `{"name":"Filtered book","carddav_filter":{"match":"any","fields":["phone","email"]}}`
-	denied := ts.doRequest(http.MethodPut, path, body, viewerToken)
-	if denied.Code != http.StatusForbidden {
-		t.Fatalf("viewer changed filters: %d", denied.Code)
-	}
-	for _, invalid := range []string{`{"match":"unknown","fields":["phone"]}`, `{"match":"all","fields":["password"]}`, `{"match":"all","fields":["phone","phone"]}`} {
-		rec := ts.doRequest(http.MethodPut, path, `{"name":"Invalid","carddav_filter":`+invalid+`}`, managerToken)
-		if rec.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("invalid filter status %d: %s", rec.Code, rec.Body.String())
+	for _, filter := range []string{`{"match":"any","fields":["phone","email"]}`, `{"match":"unknown","fields":["password"]}`} {
+		saved := ts.doRequest(http.MethodPut, path, `{"name":"Renamed book","carddav_filter":`+filter+`}`, managerToken)
+		if saved.Code != http.StatusOK {
+			t.Fatalf("legacy filter field rejected the update: %d %s", saved.Code, saved.Body.String())
 		}
-	}
-	saved := ts.doRequest(http.MethodPut, path, body, managerToken)
-	if saved.Code != http.StatusOK {
-		t.Fatalf("save failed: %d %s", saved.Code, saved.Body.String())
-	}
-	var response struct {
-		Data struct {
-			CardDAVFilter models.CardDAVFilter `json:"carddav_filter"`
-		} `json:"data"`
 	}
 	read := ts.doRequest(http.MethodGet, path, "", managerToken)
 	if read.Code != http.StatusOK {
 		t.Fatalf("read failed: %d", read.Code)
 	}
+	var response struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
 	if err := json.Unmarshal(read.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if response.Data.CardDAVFilter.Match != "any" || len(response.Data.CardDAVFilter.Fields) != 2 || response.Data.CardDAVFilter.Fields[0] != "phone" || response.Data.CardDAVFilter.Fields[1] != "email" {
-		t.Fatalf("wrong saved filter: %+v", response.Data.CardDAVFilter)
+	if _, ok := response.Data["carddav_filter"]; ok {
+		t.Fatalf("vault settings still expose carddav_filter: %s", read.Body.String())
 	}
-	other := ts.createTestVault(t, managerToken, "Unfiltered book")
-	var vault models.Vault
-	if err := ts.db.First(&vault, "id = ?", other.ID).Error; err != nil {
+	if string(response.Data["name"]) != `"Renamed book"` {
+		t.Fatalf("rest of the update not applied: %s", read.Body.String())
+	}
+	var configured int64
+	if err := ts.db.Model(&models.UserVault{}).Where("vault_id = ? AND card_dav_sync IS NOT NULL", vaultID).Count(&configured).Error; err != nil {
 		t.Fatal(err)
 	}
-	if vault.CardDAVFilter != nil {
-		t.Fatal("filter leaked into another vault")
+	if configured != 0 {
+		t.Fatalf("legacy vault filter changed %d member configurations", configured)
 	}
 }
 
@@ -8479,7 +8473,7 @@ func TestContactJobsDriveCardDAVProjectionAndFilters(t *testing.T) {
 		}
 	}
 	for _, field := range []string{"organization", "job_title"} {
-		rec = ts.doRequest(http.MethodPut, apiPath+"/settings", fmt.Sprintf(`{"name":"Employment filters","carddav_filter":{"match":"all","fields":[%q]}}`, field), token)
+		rec = ts.doRequest(http.MethodPut, apiPath+"/carddav-sync", fmt.Sprintf(`{"match":"all","conditions":[{"type":"field_filled","field":%q}]}`, field), token)
 		if rec.Code != 200 {
 			t.Fatal(rec.Code, rec.Body.String())
 		}

@@ -2,6 +2,7 @@ package services
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -87,6 +88,47 @@ func (s *ContactLabelService) Add(contactID, vaultID string, req dto.AddContactL
 		CreatedAt: pivot.CreatedAt,
 	}
 	return &resp, nil
+}
+
+// AddToContacts assigns one vault label to many contacts at once, so members can
+// adopt a label-filtered CardDAV book. Contacts already carrying the label are
+// left unchanged; any foreign or missing contact rejects the whole request.
+func (s *ContactLabelService) AddToContacts(vaultID string, labelID uint, contactIDs []string) (*dto.BulkLabelContactsResponse, error) {
+	uniqueContactIDs, err := validateAndDedupeContactIDs(contactIDs)
+	if err != nil {
+		return nil, err
+	}
+	labeled := 0
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockContactsBelongToVault(tx, uniqueContactIDs, vaultID); err != nil {
+			return err
+		}
+		var label models.Label
+		if err := tx.Where("id = ? AND vault_id = ?", labelID, vaultID).First(&label).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrLabelNotFound
+			}
+			return err
+		}
+		var alreadyLabeled []string
+		if err := tx.Model(&models.ContactLabel{}).Where("label_id = ? AND contact_id IN ?", labelID, uniqueContactIDs).Pluck("contact_id", &alreadyLabeled).Error; err != nil {
+			return err
+		}
+		for _, contactID := range uniqueContactIDs {
+			if slices.Contains(alreadyLabeled, contactID) {
+				continue
+			}
+			if err := tx.Create(&models.ContactLabel{LabelID: labelID, ContactID: contactID}).Error; err != nil {
+				return err
+			}
+			labeled++
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &dto.BulkLabelContactsResponse{LabeledCount: labeled}, nil
 }
 
 func (s *ContactLabelService) Update(contactID, vaultID string, pivotID uint, req dto.UpdateContactLabelRequest) (*dto.ContactLabelResponse, error) {

@@ -106,6 +106,9 @@ func runPostAutoMigrateBackfills(db *gorm.DB) error {
 	if err := repairManagerlessVaults(db); err != nil {
 		return err
 	}
+	if err := migrateVaultCardDAVFiltersToMembers(db); err != nil {
+		return err
+	}
 	if hasLegacyContactLayoutTables(db) {
 		if err := models.BackfillGiftContactModules(db); err != nil {
 			return err

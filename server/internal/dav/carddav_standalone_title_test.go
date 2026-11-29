@@ -49,8 +49,7 @@ func TestCardDAVStandaloneTitleRemoval(t *testing.T) {
 					t.Fatal(err)
 				}
 				if filtered {
-					vault := models.Vault{ID: vaultID, CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"job_title"}}}
-					if err := db.Model(&vault).Select("CardDAVFilter").Updates(&vault).Error; err != nil {
+					if err := setMembersPresenceFilter(db, vaultID, "all", []string{"job_title"}); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -99,8 +98,7 @@ func TestCardDAVStandaloneTitleRemoval(t *testing.T) {
 					if afterGET.Code != http.StatusOK || afterGET.Body.String() != previous.Body.String() || afterGET.Header().Get("ETag") != previous.Header().Get("ETag") {
 						t.Fatal("rejected deletion changed DAV representation or ETag")
 					}
-					vault := models.Vault{ID: vaultID, CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{}}}
-					if err := db.Model(&vault).Select("CardDAVFilter").Updates(&vault).Error; err != nil {
+					if err := setMembersPresenceFilter(db, vaultID, "all", []string{}); err != nil {
 						t.Fatal(err)
 					}
 					if retry := request(http.MethodPut, body); retry.Code != http.StatusCreated {
@@ -167,8 +165,7 @@ func TestCardDAVStandaloneTitleAlongsideJobs(t *testing.T) {
 	if before.CompanyID != nil || before.PreferredJobID != nil || ptrToStr(before.JobPosition) != "Independent artist" {
 		t.Fatal("round trip retargeted standalone selection")
 	}
-	filter := models.Vault{ID: vault, CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"job_title"}}}
-	if err := db.Model(&filter).Select("CardDAVFilter").Updates(&filter).Error; err != nil {
+	if err := setMembersPresenceFilter(db, vault, "all", []string{"job_title"}); err != nil {
 		t.Fatal(err)
 	}
 	get = request(http.MethodGet, "")
@@ -187,8 +184,7 @@ func TestCardDAVStandaloneTitleAlongsideJobs(t *testing.T) {
 	if retained.Code != http.StatusOK || retained.Body.String() != get.Body.String() || retained.Header().Get("ETag") != get.Header().Get("ETag") {
 		t.Fatal("rejected write changed representation")
 	}
-	filter.CardDAVFilter = &models.CardDAVFilter{Match: "all", Fields: []string{}}
-	if err := db.Model(&filter).Select("CardDAVFilter").Updates(&filter).Error; err != nil {
+	if err := setMembersPresenceFilter(db, vault, "all", []string{}); err != nil {
 		t.Fatal(err)
 	}
 	if rec := request(http.MethodPut, body); rec.Code != http.StatusCreated {

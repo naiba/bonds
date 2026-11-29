@@ -90,7 +90,7 @@ func TestCardDAVEmploymentSelectionSurvivesSecondaryCompanyChange(t *testing.T) 
 	if err := db.Model(&models.Contact{}).Where("id = ?", id).Update("last_name", "Required surname").Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := services.NewVaultSettingsService(db).Update(vault, dto.UpdateVaultSettingsRequest{Name: "Selection book", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"last_name"}}}); err != nil {
+	if err := setMembersPresenceFilter(db, vault, "all", []string{"last_name"}); err != nil {
 		t.Fatal(err)
 	}
 	var beforeContact, afterContact models.Contact

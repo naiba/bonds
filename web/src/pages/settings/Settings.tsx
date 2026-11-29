@@ -7,6 +7,7 @@ import { api } from "@/api";
 import { useDateFormat, formatDate } from "@/utils/dateFormat";
 import type { APIError } from "@/api";
 import { useState } from "react";
+import CardDAVSyncSettings from "@/pages/settings/CardDAVSyncSettings";
 
 const { Title, Text } = Typography;
 
@@ -144,6 +145,8 @@ export default function Settings() {
           </Button>
         </div>
       </Card>
+
+      <CardDAVSyncSettings />
 
       <Card
         style={{ marginTop: 24, borderColor: token.colorError }}

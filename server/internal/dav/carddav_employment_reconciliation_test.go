@@ -46,7 +46,7 @@ func TestCardDAVEmploymentBatchMatching(t *testing.T) {
 				ids = append(ids, job.ID)
 			}
 			if scenario.filter {
-				if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Filtered", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"job_title"}}}); err != nil {
+				if err := setMembersPresenceFilter(db, vaultID, "all", []string{"job_title"}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -97,7 +97,7 @@ func TestCardDAVEditorWritesMixedCaseEmploymentGroups(t *testing.T) {
 	if err := db.Model(&models.UserVault{}).Where("user_id = ? AND vault_id = ?", userID, vaultID).Update("permission", models.PermissionEditor).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Grouped", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"organization", "job_title"}}}); err != nil {
+	if err := setMembersPresenceFilter(db, vaultID, "all", []string{"organization", "job_title"}); err != nil {
 		t.Fatal(err)
 	}
 	body := "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Mixed Group\r\nN:Group;Mixed;;;\r\nitem1.ORG:Acme\r\nITEM1.TITLE:Engineer\r\nEND:VCARD\r\n"

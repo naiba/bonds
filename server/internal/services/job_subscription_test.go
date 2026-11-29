@@ -448,8 +448,9 @@ func TestJobSubscriptionExportsAllEmploymentsWhenCardDAVFiltered(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectAll([2]string{"Selected company", "Selected role"}, [2]string{"Secondary; company", "Secondary role"})
-	filter := models.CardDAVFilter{Match: "all", Fields: []string{"phone"}}
-	if err := f.push.db.Model(&models.Vault{ID: f.vaultID}).Select("CardDAVFilter").Updates(models.Vault{CardDAVFilter: &filter}).Error; err != nil {
+	// The subscription owner's own CardDAV filter must not narrow push exports.
+	filter := models.CardDAVMemberSync{Match: "all", Conditions: []models.CardDAVSyncCondition{{Type: models.CardDAVConditionFieldFilled, Field: "phone"}}}
+	if err := f.push.db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id = ?", f.vaultID, f.userID).Select("CardDAVSync").Updates(models.UserVault{CardDAVSync: &filter}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.companies.Update(second, f.vaultID, dto.UpdateCompanyRequest{Name: "Renamed secondary"}); err != nil {

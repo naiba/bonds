@@ -65,16 +65,21 @@ function shanghaiDate(instant: Date) {
 
 // The option lists are virtualised: later months and days are not in the page
 // until the list is scrolled to them.
+// The list opens at its current value (e.g. today's day), so the target can be
+// above the rendered window: scrolling only downwards never found day 1 near the
+// end of a month. Arrow keys move the active option, scroll the virtual list and
+// wrap around at the end, so every option is reached from any starting value.
 async function pickVirtualisedOption(page: Page, select: Locator, label: RegExp) {
   await select.click();
-  const dropdown = page.locator(".ant-select-dropdown:visible").last();
-  const option = dropdown.locator(".ant-select-item-option").filter({ hasText: label });
-  await dropdown.hover();
-  for (let scrolled = 0; scrolled < 40 && (await option.count()) === 0; scrolled++) {
-    await page.mouse.wheel(0, 120);
-    await page.waitForTimeout(50);
+  const active = page.locator(".ant-select-dropdown:visible").last().locator(".ant-select-item-option-active");
+  for (let moves = 0; moves < 64; moves++) {
+    if (label.test((await active.textContent()) ?? "")) {
+      await page.keyboard.press("Enter");
+      return;
+    }
+    await page.keyboard.press("ArrowDown");
   }
-  await option.first().click();
+  throw new Error("option " + label + " not reachable");
 }
 
 test("a loan's due date picked in the morning is the day that is shown", async ({ page }) => {

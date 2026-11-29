@@ -26,6 +26,7 @@ import {
   SettingOutlined,
   ExportOutlined,
   DeleteOutlined,
+  TagOutlined,
 } from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api";
@@ -98,6 +99,12 @@ type BulkDeleteVariables = {
   readonly selectedContactIds: readonly string[];
 };
 
+type BulkLabelVariables = {
+  readonly vaultId: string;
+  readonly labelId: number;
+  readonly selectedContactIds: readonly string[];
+};
+
 function parsePositiveInteger(value: string | null): number | null {
   if (!value) return null;
   const parsed = Number(value);
@@ -150,6 +157,8 @@ export default function ContactList() {
   });
   const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
   const [bulkMoveForm] = Form.useForm<{ target_vault_id: string }>();
+  const [bulkLabelOpen, setBulkLabelOpen] = useState(false);
+  const [bulkLabelForm] = Form.useForm<{ label_id: number }>();
   const currentPage = parsePage(searchParams.get("page"));
   const pageSize = parsePageSize(searchParams.get("per_page"));
   const contactListSearch = buildPaginationSearch(
@@ -380,6 +389,26 @@ export default function ContactList() {
     onError: (err: APIError) => {
       message.error(err.message || t("common.error"));
     },
+  });
+
+  const bulkLabelMutation = useMutation({
+    mutationFn: (variables: BulkLabelVariables) =>
+      api.contactLabels.contactsBulkLabelCreate(
+        variables.vaultId,
+        variables.labelId,
+        { contact_ids: [...variables.selectedContactIds] },
+      ),
+    onSuccess: async (res, variables) => {
+      await invalidateContactQueries(queryClient, [variables.vaultId]);
+      setBulkLabelOpen(false);
+      bulkLabelForm.resetFields();
+      message.success(
+        t("contact.list.bulk_label_success", {
+          count: res.data?.labeled_count ?? 0,
+        }),
+      );
+    },
+    onError: (error: APIError) => message.error(error.message),
   });
 
   const bulkDeleteMutation = useMutation({
@@ -645,6 +674,16 @@ export default function ContactList() {
               )}
             {selectedContactIds.length > 0 && (
               <>
+                {(currentVault?.current_user_permission ?? 300) <= 200 && (
+                  <Button
+                    icon={<TagOutlined />}
+                    onClick={() => setBulkLabelOpen(true)}
+                  >
+                    {t("contact.list.bulk_label_selected", {
+                      count: selectedContactIds.length,
+                    })}
+                  </Button>
+                )}
                 <Button
                   icon={<ExportOutlined />}
                   onClick={() => setBulkMoveOpen(true)}
@@ -928,6 +967,70 @@ export default function ContactList() {
             : t("contact.list.no_contacts"),
         }}
       />
+
+      <Modal
+        title={t("contact.list.bulk_label_title")}
+        open={bulkLabelOpen}
+        onCancel={() => {
+          setBulkLabelOpen(false);
+          bulkLabelForm.resetFields();
+        }}
+        footer={null}
+        destroyOnHidden
+      >
+        <Form
+          form={bulkLabelForm}
+          layout="vertical"
+          onFinish={(values) => {
+            // Snapshot route and selection because both can change before the mutation resolves.
+            bulkLabelMutation.mutate(
+              Object.freeze({
+                vaultId,
+                labelId: values.label_id,
+                selectedContactIds: Object.freeze([...selectedContactIds]),
+              }),
+            );
+          }}
+        >
+          <Text type="secondary" style={{ display: "block", marginBottom: 16 }}>
+            {t("contact.list.bulk_label_count", {
+              count: selectedContactIds.length,
+            })}
+          </Text>
+          <Form.Item
+            name="label_id"
+            label={t("contact.list.bulk_label_select")}
+            rules={[{ required: true, message: t("common.required") }]}
+          >
+            <Select
+              data-testid="bulk-label-select"
+              options={sortedLabels.map((label) => ({
+                value: label.id,
+                label: label.name,
+              }))}
+              placeholder={t("contact.list.bulk_label_select")}
+            />
+          </Form.Item>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <Button
+              onClick={() => {
+                setBulkLabelOpen(false);
+                bulkLabelForm.resetFields();
+              }}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="primary"
+              htmlType="submit"
+              loading={bulkLabelMutation.isPending}
+              disabled={selectedContactIds.length === 0}
+            >
+              {t("contact.list.bulk_label")}
+            </Button>
+          </div>
+        </Form>
+      </Modal>
 
       <Modal
         title={t("contact.list.bulk_move_title")}

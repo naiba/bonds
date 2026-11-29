@@ -60,6 +60,19 @@ On Linux, confined photo reads use `openat2` (Linux 5.6+) and do not require per
 | Important dates | `VEVENT` | With `RRULE=YEARLY` for recurring dates |
 | Tasks | `VTODO` | Task due dates and status |
 
+## Choosing What Your Devices Sync
+
+Each vault member chooses, for themselves, which contacts and fields of a vault their own CardDAV devices receive. Open **Settings → CardDAV sync on my devices**. Every member can do this, including Viewers. The choice never changes Bonds data or what other members' devices receive.
+
+- **Conditions** decide which non-archived contacts appear. A condition is either *field is filled* (phone, email, first name, last name, nickname, company, job title or postal address with a non-blank value) or *has label* (one of the vault's labels). Combine them with **All conditions** or **Any condition**. Without conditions, the whole vault is synchronized.
+- **Synchronized fields** decide which vCard fields are sent: nickname, company and job title, birthday, anniversary, phone numbers, email addresses, postal addresses, social profiles, notes and photo. Names and identifiers are always sent. Without a selection, every field is sent.
+
+Contacts that stop matching disappear from your devices at the next sync but stay in Bonds. Bonds asks for confirmation before you add a label condition. Use the checkboxes in the contact list to label many contacts at once.
+
+Edits from a device only change the fields that device receives. Hidden fields keep their stored values. A contact created on a device receives the labels used in your conditions (all of them under *All conditions*, the first one under *Any condition*) so it stays visible. If one of these labels has been deleted, the device's create request is rejected with `409 Conflict`. A label condition whose label was deleted matches no contact. External DAV subscriptions, CalDAV and vCard exports are not affected by these settings.
+
+When upgrading from a version with the vault-level CardDAV filter in Vault Settings, that filter is copied into the configuration of every member of the vault at that time, so their devices keep receiving the same contacts. Members who join later start with the whole vault.
+
 ## DAV Sync Subscriptions
 
 In addition to exposing Bonds as a DAV server, each vault can subscribe to external CardDAV address books from the vault's **DAV Sync** page.

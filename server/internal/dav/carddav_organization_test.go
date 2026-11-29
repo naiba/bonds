@@ -9,9 +9,7 @@ import (
 	"testing"
 
 	"github.com/emersion/go-vcard"
-	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
-	"github.com/naiba/bonds/internal/services"
 )
 
 func TestCardDAVOrganizationWritesRespectFilterAndVault(t *testing.T) {
@@ -23,10 +21,9 @@ func TestCardDAVOrganizationWritesRespectFilterAndVault(t *testing.T) {
 	if err := db.Create(&foreign).Error; err != nil {
 		t.Fatal(err)
 	}
-	settings := services.NewVaultSettingsService(db)
 	setFilter := func(fields ...string) {
 		t.Helper()
-		if _, err := settings.Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Company book", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: fields}}); err != nil {
+		if err := setMembersPresenceFilter(db, vaultID, "all", fields); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -182,7 +179,7 @@ func TestCardDAVStructuredOrganizationCompanyNames(t *testing.T) {
 	if err := db.Create(&company).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Organization names", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"organization"}}}); err != nil {
+	if err := setMembersPresenceFilter(db, vaultID, "all", []string{"organization"}); err != nil {
 		t.Fatal(err)
 	}
 	book := fmt.Sprintf("/dav/addressbooks/%s/%s/", userID, vaultID)
