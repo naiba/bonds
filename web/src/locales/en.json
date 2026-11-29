@@ -1509,15 +1509,13 @@
     "carddav_sync": {
       "title": "CardDAV sync on my devices",
       "own_devices_only": "These settings only change what your own phones and computers receive for each vault. Other members keep their own settings, and nothing is changed in Bonds.",
-      "label": "Only contacts with label",
-      "label_placeholder": "Any label",
-      "label_help": "Contacts created on your devices receive this label. Label many contacts at once from the contact list.",
+      "label_placeholder": "Choose a label",
       "no_labels": "This vault has no labels yet",
       "sync_fields": "Synchronized fields",
       "sync_fields_placeholder": "All fields",
       "sync_fields_help": "Names are always synchronized. Unselected fields are hidden from your devices and are never changed or deleted by edits made there.",
-      "label_warning_title": "Limit your devices to one label?",
-      "label_warning": "Contacts without the label \"{{label}}\" will disappear from your devices at the next sync. They stay in Bonds and for other members.",
+      "label_warning_title": "Limit your devices by label?",
+      "label_warning": "Contacts that no longer match, for example contacts without the label \"{{labels}}\", will disappear from your devices at the next sync. They stay in Bonds and for other members.",
       "saved": "CardDAV sync settings saved",
       "no_vaults": "You are not a member of any vault yet.",
       "sync_field": {
@@ -1531,6 +1529,29 @@
         "social": "Social profiles",
         "note": "Notes",
         "photo": "Photo"
+      },
+      "conditions": "Only contacts matching",
+      "match": "Combine conditions",
+      "match_all": "All conditions",
+      "match_any": "Any condition",
+      "conditions_help": "Without conditions every non-archived contact of the vault is synchronized. A field must contain a non-blank value. Contacts created on your devices receive the labels used in your conditions (only the first one when any condition is enough). Label many contacts at once from the contact list.",
+      "condition_type_label": "Condition",
+      "condition_type": {
+        "field_filled": "Field is filled",
+        "has_label": "Has label"
+      },
+      "field_placeholder": "Choose a field",
+      "add_condition": "Add condition",
+      "remove_condition": "Remove condition",
+      "condition_field": {
+        "phone": "Phone number",
+        "email": "Email address",
+        "first_name": "First name",
+        "last_name": "Last name",
+        "nickname": "Nickname",
+        "organization": "Company",
+        "job_title": "Job title",
+        "address": "Postal address"
       }
     }
   },
@@ -1813,26 +1834,7 @@
       "errors": "Errors"
     },
     "activity_category_updated": "Activity category updated",
-    "activity_type_updated": "Activity type updated",
-    "carddav": {
-      "title": "CardDAV sync filters",
-      "description": "Choose which non-archived contacts appear in this vault’s CardDAV address book for all members. No fields selected means all non-archived contacts. A field must contain a non-blank value.",
-      "match": "Match selected fields",
-      "all": "All fields",
-      "any": "Any field",
-      "fields": "Contact has",
-      "sync_effect": "Excluded contacts disappear from devices on their next full sync, but remain in Bonds and its relationships. Clear the filters to include them again. Contacts created or edited on a device must still match the filters. External DAV subscriptions, CalDAV and vCard exports are unaffected.",
-      "field": {
-        "phone": "Phone number",
-        "email": "Email address",
-        "first_name": "First name",
-        "last_name": "Last name",
-        "nickname": "Nickname",
-        "organization": "Company",
-        "job_title": "Job title",
-        "address": "Postal address"
-      }
-    }
+    "activity_type_updated": "Activity type updated"
   },
   "backups": {
     "title": "Backups",

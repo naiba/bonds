@@ -521,6 +521,7 @@ export type { GithubComNaibaBondsInternalDtoCurrencyResponse as Currency } from 
 // Vault Settings
 export type { GithubComNaibaBondsInternalDtoLabelResponse as LabelResponse } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoCardDAVMemberSyncResponse as CardDAVMemberSync } from "./generated/data-contracts";
+export type { GithubComNaibaBondsInternalModelsCardDAVSyncCondition as CardDAVSyncCondition } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoImportantDateTypeResponse as ImportantDateTypeResponse } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoMoodTrackingParameterResponse as MoodTrackingParameterResponse } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoMoodTrackingEventResponse as MoodTrackingEvent } from "./generated/data-contracts";

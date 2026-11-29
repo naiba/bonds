@@ -407,9 +407,9 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 
 	// A contact created in a member's label-filtered address book belongs to it:
 	// tag it so it stays visible. A label deleted since configuration rejects it.
-	if labelID := view.labelID(); labelID != nil {
+	for _, labelID := range view.labelIDsForNewContact() {
 		var label models.Label
-		if err := b.db.First(&label, "id = ? AND vault_id = ?", *labelID, vaultID).Error; err != nil {
+		if err := b.db.First(&label, "id = ? AND vault_id = ?", labelID, vaultID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("address book filter label no longer exists"))
 			}

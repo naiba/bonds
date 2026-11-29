@@ -1509,15 +1509,13 @@
     "carddav_sync": {
       "title": "Sincronização CardDAV nos meus dispositivos",
       "own_devices_only": "Estas configurações mudam apenas o que seus próprios celulares e computadores recebem de cada cofre. Os outros membros mantêm suas próprias configurações e nada é alterado no Bonds.",
-      "label": "Somente contatos com a etiqueta",
-      "label_placeholder": "Qualquer etiqueta",
-      "label_help": "Contatos criados nos seus dispositivos recebem esta etiqueta. Etiquete vários contatos de uma vez na lista de contatos.",
+      "label_placeholder": "Escolha uma etiqueta",
       "no_labels": "Este cofre ainda não tem etiquetas",
       "sync_fields": "Campos sincronizados",
       "sync_fields_placeholder": "Todos os campos",
       "sync_fields_help": "Os nomes são sempre sincronizados. Campos não selecionados ficam ocultos nos seus dispositivos e nunca são alterados ou excluídos por edições feitas neles.",
-      "label_warning_title": "Limitar seus dispositivos a uma etiqueta?",
-      "label_warning": "Contatos sem a etiqueta \"{{label}}\" vão sumir dos seus dispositivos na próxima sincronização. Eles continuam no Bonds e para os outros membros.",
+      "label_warning_title": "Limitar seus dispositivos por etiqueta?",
+      "label_warning": "Contatos que deixarem de atender, por exemplo os sem a etiqueta \"{{labels}}\", vão sumir dos seus dispositivos na próxima sincronização. Eles continuam no Bonds e para os outros membros.",
       "saved": "Configurações de sincronização CardDAV salvas",
       "no_vaults": "Você ainda não é membro de nenhum cofre.",
       "sync_field": {
@@ -1531,6 +1529,29 @@
         "social": "Perfis sociais",
         "note": "Notas",
         "photo": "Foto"
+      },
+      "conditions": "Somente contatos que atendem",
+      "match": "Combinar condições",
+      "match_all": "Todas as condições",
+      "match_any": "Qualquer condição",
+      "conditions_help": "Sem condições, todos os contatos não arquivados do cofre são sincronizados. Um campo precisa ter um valor não vazio. Contatos criados nos seus dispositivos recebem as etiquetas usadas nas suas condições (apenas a primeira quando qualquer condição basta). Etiquete vários contatos de uma vez na lista de contatos.",
+      "condition_type_label": "Condição",
+      "condition_type": {
+        "field_filled": "Campo preenchido",
+        "has_label": "Tem a etiqueta"
+      },
+      "field_placeholder": "Escolha um campo",
+      "add_condition": "Adicionar condição",
+      "remove_condition": "Remover condição",
+      "condition_field": {
+        "phone": "Número de telefone",
+        "email": "E-mail",
+        "first_name": "Nome",
+        "last_name": "Sobrenome",
+        "nickname": "Apelido",
+        "organization": "Empresa",
+        "job_title": "Cargo",
+        "address": "Endereço postal"
       }
     }
   },
@@ -1813,26 +1834,7 @@
       "errors": "Erros"
     },
     "activity_category_updated": "Categoria de atividade atualizada",
-    "activity_type_updated": "Tipo de atividade atualizado",
-    "carddav": {
-      "title": "Filtros de sincronização CardDAV",
-      "description": "Escolha quais contatos não arquivados aparecem no catálogo CardDAV deste cofre para todos os membros. Sem campos selecionados, todos os contatos não arquivados são sincronizados. O campo deve conter um valor que não seja apenas espaços.",
-      "match": "Correspondência dos campos selecionados",
-      "all": "Todos os campos",
-      "any": "Qualquer campo",
-      "fields": "O contato tem",
-      "sync_effect": "Os contatos excluídos desaparecem dos dispositivos na próxima sincronização completa, mas permanecem no Bonds e nos relacionamentos. Limpe os filtros para incluí-los novamente. Contatos criados ou editados em um dispositivo devem atender aos filtros. Assinaturas DAV externas, CalDAV e exportações vCard não são afetadas.",
-      "field": {
-        "phone": "Número de telefone",
-        "email": "E-mail",
-        "first_name": "Nome",
-        "last_name": "Sobrenome",
-        "nickname": "Apelido",
-        "organization": "Empresa",
-        "job_title": "Cargo",
-        "address": "Endereço postal"
-      }
-    }
+    "activity_type_updated": "Tipo de atividade atualizado"
   },
   "backups": {
     "title": "Backups",

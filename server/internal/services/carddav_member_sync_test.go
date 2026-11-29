@@ -43,10 +43,13 @@ func TestCardDAVMemberSyncPersistsPerMembership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if initial.LabelID != nil || len(initial.SyncFields) != 0 || len(initial.Labels) != 1 || initial.Labels[0].ID != own.ID {
+	if initial.Match != "all" || len(initial.Conditions) != 0 || len(initial.SyncFields) != 0 || len(initial.Labels) != 1 || initial.Labels[0].ID != own.ID {
 		t.Fatalf("unexpected default config: %+v", initial)
 	}
-	request := dto.UpdateCardDAVMemberSyncRequest{LabelID: &own.ID, SyncFields: []string{"phone", "email"}}
+	request := dto.UpdateCardDAVMemberSyncRequest{Match: "any", Conditions: []models.CardDAVSyncCondition{
+		{Type: models.CardDAVConditionHasLabel, LabelID: &own.ID},
+		{Type: models.CardDAVConditionFieldFilled, Field: "phone"},
+	}, SyncFields: []string{"phone", "email"}}
 	if _, err := svc.Update(vaultID, viewer.UserID, request); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +57,8 @@ func TestCardDAVMemberSyncPersistsPerMembership(t *testing.T) {
 	if err := db.First(&stored, viewer.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if stored.CardDAVSync == nil || *stored.CardDAVSync.LabelID != own.ID || !reflect.DeepEqual(stored.CardDAVSync.SyncFields, request.SyncFields) || stored.Permission != models.PermissionViewer {
+	want := &models.CardDAVMemberSync{Match: request.Match, Conditions: request.Conditions, SyncFields: request.SyncFields}
+	if !reflect.DeepEqual(stored.CardDAVSync, want) || stored.Permission != models.PermissionViewer {
 		t.Fatalf("viewer config not stored on membership: %+v", stored)
 	}
 	var ownerAfter models.UserVault
@@ -63,9 +67,26 @@ func TestCardDAVMemberSyncPersistsPerMembership(t *testing.T) {
 	}
 
 	missing := uint(999999)
+	hasLabel := func(id *uint) []models.CardDAVSyncCondition {
+		return []models.CardDAVSyncCondition{{Type: models.CardDAVConditionHasLabel, LabelID: id}}
+	}
+	tooMany := make([]models.CardDAVSyncCondition, 0, 17)
+	for i := range 17 {
+		id := uint(i)
+		tooMany = append(tooMany, models.CardDAVSyncCondition{Type: models.CardDAVConditionHasLabel, LabelID: &id})
+	}
 	for _, invalid := range []dto.UpdateCardDAVMemberSyncRequest{
-		{LabelID: &foreign.ID},
-		{LabelID: &missing},
+		{Match: "all", Conditions: hasLabel(&foreign.ID)},
+		{Match: "all", Conditions: hasLabel(&missing)},
+		{Match: "all", Conditions: hasLabel(nil)},
+		{Match: "all", Conditions: append(hasLabel(&own.ID), hasLabel(&own.ID)...)},
+		{Match: "unknown", Conditions: hasLabel(&own.ID)},
+		{Conditions: hasLabel(&own.ID)},
+		{Match: "all", Conditions: []models.CardDAVSyncCondition{{Type: models.CardDAVConditionFieldFilled, Field: "secret"}}},
+		{Match: "all", Conditions: []models.CardDAVSyncCondition{{Type: models.CardDAVConditionFieldFilled, Field: "phone", LabelID: &own.ID}}},
+		{Match: "all", Conditions: []models.CardDAVSyncCondition{{Type: models.CardDAVConditionFieldFilled, Field: "phone"}, {Type: models.CardDAVConditionFieldFilled, Field: "phone"}}},
+		{Match: "all", Conditions: []models.CardDAVSyncCondition{{Type: "label_name", Field: "Phone Sync"}}},
+		{Match: "all", Conditions: tooMany},
 		{SyncFields: []string{"secret"}},
 		{SyncFields: []string{"phone", "phone"}},
 	} {
@@ -73,7 +94,7 @@ func TestCardDAVMemberSyncPersistsPerMembership(t *testing.T) {
 			t.Fatalf("invalid config %+v accepted: %v", invalid, err)
 		}
 	}
-	if got, err := svc.Get(vaultID, viewer.UserID); err != nil || got.LabelID == nil || *got.LabelID != own.ID {
+	if got, err := svc.Get(vaultID, viewer.UserID); err != nil || got.Match != "any" || !reflect.DeepEqual(got.Conditions, request.Conditions) || !reflect.DeepEqual(got.SyncFields, request.SyncFields) {
 		t.Fatalf("rejected update changed config: %+v %v", got, err)
 	}
 	if _, err := svc.Update(other.ID, viewer.UserID, dto.UpdateCardDAVMemberSyncRequest{SyncFields: []string{"phone"}}); !errors.Is(err, ErrVaultUserNotFound) {
@@ -86,5 +107,12 @@ func TestCardDAVMemberSyncPersistsPerMembership(t *testing.T) {
 	var cleared models.UserVault
 	if err := db.First(&cleared, viewer.ID).Error; err != nil || cleared.CardDAVSync != nil {
 		t.Fatalf("empty config did not clear membership: %+v %v", cleared.CardDAVSync, err)
+	}
+	// Fields only: no conditions are stored, so the whole vault stays visible.
+	if _, err := svc.Update(vaultID, viewer.UserID, dto.UpdateCardDAVMemberSyncRequest{Match: "any", SyncFields: []string{"address"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&cleared, viewer.ID).Error; err != nil || !reflect.DeepEqual(cleared.CardDAVSync, &models.CardDAVMemberSync{SyncFields: []string{"address"}}) {
+		t.Fatalf("fields-only config stored as %+v %v", cleared.CardDAVSync, err)
 	}
 }

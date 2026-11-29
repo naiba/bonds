@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { apiUrl } from "./api-base-url";
 
-test("vault CardDAV filters persist, hide contacts without archiving and can be cleared", async ({
+test("member presence conditions persist, hide contacts without archiving and can be cleared", async ({
   page,
   request,
 }, testInfo) => {
@@ -33,26 +33,31 @@ test("vault CardDAV filters persist, hide contacts without archiving and can be 
     (token: string) => localStorage.setItem("token", token),
     auth.token,
   );
+  // The former vault-level filter is gone from the Manager's vault settings.
   await page.goto(`/vaults/${vault.id}/settings`);
-  await expect(page.getByText("CardDAV sync filters")).toBeVisible();
-  await page.locator("#carddav_filter_fields").click();
-  await page.getByText("Last name", { exact: true }).click();
-  await page.getByText("CardDAV sync filters").click();
+  await expect(page.locator("input#name")).toBeVisible();
+  await expect(page.getByText("CardDAV sync filters")).toHaveCount(0);
+  await expect(page.locator("#carddav_filter_fields")).toHaveCount(0);
+
+  await page.goto("/settings");
+  const form = page.getByTestId(`carddav-sync-form-${vault.id}`);
+  await form.getByRole("button", { name: /Add condition/ }).click();
+  await form.getByLabel("Condition", { exact: true }).click();
+  await page.getByTitle("Field is filled").click();
+  await form.getByLabel("Choose a field").click();
+  await page.getByTitle("Last name").click();
   const saveResponse = page.waitForResponse(
     (response) =>
-      response.url().endsWith(`/vaults/${vault.id}/settings`) &&
+      response.url().endsWith(`/vaults/${vault.id}/carddav-sync`) &&
       response.request().method() === "PUT",
   );
-  await page
-    .locator("form")
-    .first()
-    .getByRole("button", { name: /Save$/ })
-    .click();
+  await form.getByRole("button", { name: /Save$/ }).click();
   expect((await saveResponse).status()).toBe(200);
   await page.reload();
   await expect(
-    page.locator(".ant-select-selection-item").filter({ hasText: "Last name" }),
+    form.getByText("Field is filled", { exact: true }),
   ).toBeVisible();
+  await expect(form.getByText("Last name", { exact: true })).toBeVisible();
   const davURL = new URL(apiUrl(`/vaults`));
   davURL.pathname = `/dav/addressbooks/${auth.user.id}/${vault.id}/${contact.id}.vcf`;
   const davHeaders = {
@@ -68,27 +73,16 @@ test("vault CardDAV filters persist, hide contacts without archiving and can be 
   expect((await stillPresent.json()).data.listed).toBe(true);
   await page.setViewportSize({ width: 1440, height: 1200 });
   await page.evaluate(() => window.scrollTo(0, 0));
-  await page
-    .locator("form")
-    .first()
-    .screenshot({
-      path: testInfo.outputPath("carddav-filters.png"),
-    });
-  await page
-    .locator(".ant-select-selection-item")
-    .filter({ hasText: "Last name" })
-    .locator(".ant-select-selection-item-remove")
-    .click();
+  await form.screenshot({
+    path: testInfo.outputPath("carddav-filters.png"),
+  });
+  await form.getByRole("button", { name: /Remove condition/ }).click();
   const clearResponse = page.waitForResponse(
     (response) =>
-      response.url().endsWith(`/vaults/${vault.id}/settings`) &&
+      response.url().endsWith(`/vaults/${vault.id}/carddav-sync`) &&
       response.request().method() === "PUT",
   );
-  await page
-    .locator("form")
-    .first()
-    .getByRole("button", { name: /Save$/ })
-    .click();
+  await form.getByRole("button", { name: /Save$/ }).click();
   expect((await clearResponse).status()).toBe(200);
   const restored = await request.get(davURL.toString(), {
     headers: davHeaders,
@@ -165,21 +159,33 @@ test("members label contacts in bulk and choose their own CardDAV label and fiel
   expect((await bulkResponse).status()).toBe(200);
   await expect(page.getByText("Label added to 2 contacts")).toBeVisible();
 
+  // A tall viewport keeps the dropdowns below the growing form in view.
+  await page.setViewportSize({ width: 1280, height: 1400 });
   await page.goto("/settings");
   const form = page.getByTestId(`carddav-sync-form-${vault.id}`);
   await expect(
     page.getByText(/only change what your own phones and computers receive/),
   ).toBeVisible();
-  await form.locator(`#carddav-sync-${vault.id}_label_id`).click();
+  await form.getByRole("button", { name: /Add condition/ }).click();
+  await form.getByLabel("Choose a label").click();
   await page.getByTitle("Phone Sync").click();
-  await form.locator(`#carddav-sync-${vault.id}_sync_fields`).click();
-  await page.getByTitle("Birthday").click();
-  await page.getByTitle("Postal addresses").click();
+  // The label dropdown is still visible while it closes; interacting with the
+  // field dropdown meanwhile clicked options that were being re-rendered.
+  await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
+  const syncFields = form.locator(`#carddav-sync-${vault.id}_sync_fields`);
+  for (const search of ["birthday", "address"]) {
+    await syncFields.fill(search);
+    await expect(
+      page.locator(
+        ".ant-select-dropdown:visible .ant-select-item-option-active",
+      ),
+    ).toContainText(search === "birthday" ? "Birthday" : "Postal addresses");
+    await page.keyboard.press("Enter");
+  }
   await form.getByText("Synchronized fields").click();
   await form.getByRole("button", { name: /Save/ }).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("Limit your devices to one label?");
-  await page.setViewportSize({ width: 1280, height: 1400 });
+  await expect(dialog).toContainText("Limit your devices by label?");
   await page.screenshot({
     path: testInfo.outputPath("carddav-member-sync-warning.png"),
   });

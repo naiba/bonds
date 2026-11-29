@@ -1509,15 +1509,13 @@
     "carddav_sync": {
       "title": "Synchronisation CardDAV sur mes appareils",
       "own_devices_only": "Ces réglages ne modifient que ce que vos propres téléphones et ordinateurs reçoivent pour chaque coffre. Les autres membres gardent leurs propres réglages et rien n'est modifié dans Bonds.",
-      "label": "Uniquement les contacts avec l'étiquette",
-      "label_placeholder": "N'importe quelle étiquette",
-      "label_help": "Les contacts créés sur vos appareils reçoivent cette étiquette. Étiquetez plusieurs contacts à la fois depuis la liste des contacts.",
+      "label_placeholder": "Choisir une étiquette",
       "no_labels": "Ce coffre n'a pas encore d'étiquettes",
       "sync_fields": "Champs synchronisés",
       "sync_fields_placeholder": "Tous les champs",
       "sync_fields_help": "Les noms sont toujours synchronisés. Les champs non sélectionnés sont masqués sur vos appareils et ne sont jamais modifiés ni supprimés par les modifications faites sur ceux-ci.",
-      "label_warning_title": "Limiter vos appareils à une étiquette ?",
-      "label_warning": "Les contacts sans l'étiquette « {{label}} » disparaîtront de vos appareils à la prochaine synchronisation. Ils restent dans Bonds et pour les autres membres.",
+      "label_warning_title": "Limiter vos appareils par étiquette ?",
+      "label_warning": "Les contacts qui ne correspondent plus, par exemple ceux sans l’étiquette « {{labels}} », disparaîtront de vos appareils à la prochaine synchronisation. Ils restent dans Bonds et pour les autres membres.",
       "saved": "Réglages de synchronisation CardDAV enregistrés",
       "no_vaults": "Vous n'êtes encore membre d'aucun coffre.",
       "sync_field": {
@@ -1531,6 +1529,29 @@
         "social": "Profils sociaux",
         "note": "Notes",
         "photo": "Photo"
+      },
+      "conditions": "Uniquement les contacts correspondants",
+      "match": "Combiner les conditions",
+      "match_all": "Toutes les conditions",
+      "match_any": "Au moins une condition",
+      "conditions_help": "Sans condition, tous les contacts non archivés du coffre sont synchronisés. Un champ doit contenir une valeur non vide. Les contacts créés sur vos appareils reçoivent les étiquettes utilisées dans vos conditions (seulement la première quand une seule condition suffit). Étiquetez plusieurs contacts à la fois depuis la liste des contacts.",
+      "condition_type_label": "Condition",
+      "condition_type": {
+        "field_filled": "Le champ est renseigné",
+        "has_label": "A l’étiquette"
+      },
+      "field_placeholder": "Choisir un champ",
+      "add_condition": "Ajouter une condition",
+      "remove_condition": "Supprimer la condition",
+      "condition_field": {
+        "phone": "Numéro de téléphone",
+        "email": "Adresse e-mail",
+        "first_name": "Prénom",
+        "last_name": "Nom de famille",
+        "nickname": "Surnom",
+        "organization": "Entreprise",
+        "job_title": "Poste",
+        "address": "Adresse postale"
       }
     }
   },
@@ -1813,26 +1834,7 @@
       "errors": "Erreurs"
     },
     "activity_category_updated": "Catégorie d’activité mise à jour",
-    "activity_type_updated": "Type d’activité mis à jour",
-    "carddav": {
-      "title": "Filtres de synchronisation CardDAV",
-      "description": "Choisissez les contacts non archivés affichés dans le carnet CardDAV de ce coffre pour tous les membres. Sans champ sélectionné, tous les contacts non archivés sont synchronisés. Un champ doit contenir une valeur autre que des espaces.",
-      "match": "Correspondance des champs sélectionnés",
-      "all": "Tous les champs",
-      "any": "Au moins un champ",
-      "fields": "Le contact possède",
-      "sync_effect": "Les contacts exclus disparaissent des appareils lors de la prochaine synchronisation complète, mais restent dans Bonds et ses relations. Effacez les filtres pour les inclure à nouveau. Les contacts créés ou modifiés sur un appareil doivent respecter les filtres. Les abonnements DAV externes, CalDAV et les exports vCard restent inchangés.",
-      "field": {
-        "phone": "Numéro de téléphone",
-        "email": "Adresse e-mail",
-        "first_name": "Prénom",
-        "last_name": "Nom de famille",
-        "nickname": "Surnom",
-        "organization": "Entreprise",
-        "job_title": "Poste",
-        "address": "Adresse postale"
-      }
-    }
+    "activity_type_updated": "Type d’activité mis à jour"
   },
   "backups": {
     "title": "Sauvegardes",

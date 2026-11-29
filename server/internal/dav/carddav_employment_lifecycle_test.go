@@ -70,7 +70,7 @@ func TestCardDAVLastEmploymentRemovalClearsTitle(t *testing.T) {
 			if contact.CompanyID != nil || ptrToStr(contact.JobPosition) != "" {
 				t.Fatal("obsolete compatibility fields remain")
 			}
-			if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Employment", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"job_title"}}}); err != nil {
+			if err := setMembersPresenceFilter(db, vaultID, "all", []string{"job_title"}); err != nil {
 				t.Fatal(err)
 			}
 			if rec := request(http.MethodGet, ""); rec.Code != 404 {
@@ -84,7 +84,7 @@ func TestCardDAVOptionalEmploymentGroupsRespectTitleFilter(t *testing.T) {
 	e, db := setupDAVHTTPTestWithDB(t)
 	userID, email, password := createDAVHTTPTestUser(t, db)
 	vaultID, _ := createDAVHTTPTestContact(t, db, userID, "Existing", "Contact")
-	if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Employment", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"job_title"}}}); err != nil {
+	if err := setMembersPresenceFilter(db, vaultID, "all", []string{"job_title"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

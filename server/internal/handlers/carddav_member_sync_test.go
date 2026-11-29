@@ -31,8 +31,9 @@ func TestViewerSavesOwnCardDAVSyncWithoutAffectingOthers(t *testing.T) {
 	path := "/api/vaults/" + vault.ID + "/carddav-sync"
 	rec = ts.doRequest(http.MethodGet, path, "", viewerToken)
 	var config struct {
-		LabelID    *uint    `json:"label_id"`
-		SyncFields []string `json:"sync_fields"`
+		Match      string                        `json:"match"`
+		Conditions []models.CardDAVSyncCondition `json:"conditions"`
+		SyncFields []string                      `json:"sync_fields"`
 		Labels     []struct {
 			ID   uint   `json:"id"`
 			Name string `json:"name"`
@@ -44,17 +45,19 @@ func TestViewerSavesOwnCardDAVSyncWithoutAffectingOthers(t *testing.T) {
 	if err := json.Unmarshal(parseResponse(t, rec).Data, &config); err != nil {
 		t.Fatal(err)
 	}
-	if config.LabelID != nil || len(config.SyncFields) != 0 || len(config.Labels) != 1 || config.Labels[0].Name != "Phone Sync" {
+	if config.Match != "all" || len(config.Conditions) != 0 || len(config.SyncFields) != 0 || len(config.Labels) != 1 || config.Labels[0].Name != "Phone Sync" {
 		t.Fatalf("unexpected default config: %+v", config)
 	}
 
-	body := fmt.Sprintf(`{"label_id":%d,"sync_fields":["phone"]}`, label.ID)
+	body := fmt.Sprintf(`{"match":"all","conditions":[{"type":"has_label","label_id":%d},{"type":"field_filled","field":"phone"}],"sync_fields":["phone"]}`, label.ID)
 	rec = ts.doRequest(http.MethodPut, path, body, viewerToken)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("viewer PUT: %d %s", rec.Code, rec.Body.String())
 	}
 	viewerMembership := getHandlerUserVault(t, ts, viewer.ID, vault.ID)
-	if viewerMembership.CardDAVSync == nil || *viewerMembership.CardDAVSync.LabelID != label.ID || viewerMembership.Permission != models.PermissionViewer {
+	if viewerMembership.CardDAVSync == nil || viewerMembership.CardDAVSync.Match != "all" || len(viewerMembership.CardDAVSync.Conditions) != 2 ||
+		*viewerMembership.CardDAVSync.Conditions[0].LabelID != label.ID || viewerMembership.CardDAVSync.Conditions[1].Field != "phone" ||
+		viewerMembership.Permission != models.PermissionViewer {
 		t.Fatalf("viewer config not stored: %+v", viewerMembership)
 	}
 	if ownerMembership := getHandlerUserVault(t, ts, owner.User.ID, vault.ID); ownerMembership.CardDAVSync != nil {
@@ -64,7 +67,7 @@ func TestViewerSavesOwnCardDAVSyncWithoutAffectingOthers(t *testing.T) {
 	if err := json.Unmarshal(parseResponse(t, rec).Data, &config); err != nil {
 		t.Fatal(err)
 	}
-	if config.LabelID != nil || len(config.SyncFields) != 0 {
+	if len(config.Conditions) != 0 || len(config.SyncFields) != 0 {
 		t.Fatalf("owner sees the viewer's config: %+v", config)
 	}
 

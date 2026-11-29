@@ -22,7 +22,8 @@ vi.mock("@/api", () => ({
 }));
 
 const syncConfig = {
-  label_id: null,
+  match: "all",
+  conditions: [],
   sync_fields: [],
   labels: [{ id: 7, name: "Phone Sync" }],
 };
@@ -60,7 +61,7 @@ describe("CardDAVSyncSettings", () => {
     } as never);
   });
 
-  it("explains the setting is personal and warns before enabling a label filter", async () => {
+  it("explains the setting is personal and warns before adding a label condition", async () => {
     const user = userEvent.setup();
     renderSettings();
     expect(
@@ -69,15 +70,18 @@ describe("CardDAVSyncSettings", () => {
       ),
     ).toBeInTheDocument();
     const form = await screen.findByTestId("carddav-sync-form-vault-1");
-    await user.click(within(form).getAllByRole("combobox")[0]);
+    await user.click(
+      within(form).getByRole("button", { name: /Add condition/ }),
+    );
+    await user.click(within(form).getByLabelText("Choose a label"));
     await user.click(await screen.findByTitle("Phone Sync"));
     await user.click(within(form).getByRole("button", { name: /Save/ }));
 
     const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent("Limit your devices to one label?");
+    expect(dialog).toHaveTextContent("Limit your devices by label?");
     expect(
       screen.getByText(
-        /Contacts without the label "Phone Sync" will disappear from your devices/,
+        /contacts without the label "Phone Sync", will disappear from your devices/,
       ),
     ).toBeInTheDocument();
     expect(api.carddavSync.carddavSyncUpdate).not.toHaveBeenCalled();
@@ -87,31 +91,80 @@ describe("CardDAVSyncSettings", () => {
       expect(api.carddavSync.carddavSyncUpdate).toHaveBeenCalledWith(
         "vault-1",
         {
-          label_id: 7,
+          match: "all",
+          conditions: [{ type: "has_label", label_id: 7 }],
           sync_fields: [],
         },
       ),
     );
   }, 15000);
 
-  it("saves field selection without a label warning", async () => {
+  it("saves a field condition under any and selected fields without a label warning", async () => {
     const user = userEvent.setup();
     renderSettings();
     const form = await screen.findByTestId("carddav-sync-form-vault-1");
-    await user.click(within(form).getAllByRole("combobox")[1]);
+    await user.click(within(form).getByLabelText("Combine conditions"));
+    await user.click(await screen.findByTitle("Any condition"));
+    await user.click(
+      within(form).getByRole("button", { name: /Add condition/ }),
+    );
+    await user.click(within(form).getByLabelText("Condition"));
+    await user.click(await screen.findByTitle("Field is filled"));
+    await user.click(within(form).getByLabelText("Choose a field"));
+    await user.click(await screen.findByTitle("Last name"));
+    await user.click(within(form).getByLabelText("Synchronized fields"));
     await user.click(await screen.findByTitle("Phone numbers"));
     await user.click(within(form).getByRole("button", { name: /Save/ }));
     await waitFor(() =>
       expect(api.carddavSync.carddavSyncUpdate).toHaveBeenCalledWith(
         "vault-1",
         {
-          label_id: undefined,
+          match: "any",
+          conditions: [{ type: "field_filled", field: "last_name" }],
           sync_fields: ["phone"],
         },
       ),
     );
     expect(
-      screen.queryByText("Limit your devices to one label?"),
+      screen.queryByText("Limit your devices by label?"),
+    ).not.toBeInTheDocument();
+  }, 15000);
+
+  it("loads a saved label condition and saves it again without warning", async () => {
+    vi.mocked(api.carddavSync.carddavSyncGet).mockResolvedValue({
+      success: true,
+      data: {
+        ...syncConfig,
+        match: "any",
+        conditions: [{ type: "has_label", label_id: 7 }],
+      },
+    } as never);
+    const user = userEvent.setup();
+    renderSettings();
+    const form = await screen.findByTestId("carddav-sync-form-vault-1");
+    expect(within(form).getByText("Phone Sync")).toBeVisible();
+    expect(within(form).getByText("Any condition")).toBeVisible();
+    await user.click(
+      within(form).getByRole("button", { name: /Remove condition/ }),
+    );
+    await user.click(
+      within(form).getByRole("button", { name: /Add condition/ }),
+    );
+    await user.click(within(form).getByLabelText("Choose a label"));
+    await user.click(await screen.findByTitle("Phone Sync"));
+    await user.click(within(form).getByRole("button", { name: /Save/ }));
+    await waitFor(() =>
+      expect(api.carddavSync.carddavSyncUpdate).toHaveBeenCalledWith(
+        "vault-1",
+        {
+          match: "any",
+          conditions: [{ type: "has_label", label_id: 7 }],
+          sync_fields: [],
+        },
+      ),
+    );
+    expect(
+      screen.queryByText("Limit your devices by label?"),
     ).not.toBeInTheDocument();
   }, 15000);
 });

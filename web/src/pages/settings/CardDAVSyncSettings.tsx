@@ -1,8 +1,24 @@
-import { Alert, App, Button, Card, Form, Select, Spin, Typography } from "antd";
+import {
+  Alert,
+  App,
+  Button,
+  Card,
+  Form,
+  Select,
+  Space,
+  Spin,
+  Typography,
+} from "antd";
+import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { api } from "@/api";
-import type { APIError, CardDAVMemberSync, Vault } from "@/api";
+import type {
+  APIError,
+  CardDAVMemberSync,
+  CardDAVSyncCondition,
+  Vault,
+} from "@/api";
 
 const { Text } = Typography;
 
@@ -19,10 +35,30 @@ const CARDDAV_SYNC_FIELDS = [
   "photo",
 ] as const;
 
+// Contact fields a "field is filled" condition can test (server: CardDAVPresenceFields).
+const CARDDAV_CONDITION_FIELDS = [
+  "phone",
+  "email",
+  "first_name",
+  "last_name",
+  "nickname",
+  "organization",
+  "job_title",
+  "address",
+] as const;
+
 type CardDAVSyncFormValues = {
-  label_id?: number | null;
+  match: "all" | "any";
+  conditions?: CardDAVSyncCondition[];
   sync_fields?: string[];
 };
+
+function labelIDs(conditions: CardDAVSyncCondition[] | undefined): number[] {
+  return (conditions ?? [])
+    .filter((condition) => condition.type === "has_label")
+    .map((condition) => condition.label_id)
+    .filter((id): id is number => id !== undefined && id !== null);
+}
 
 function VaultCardDAVSyncForm({ vault }: { vault: Vault }) {
   const { t } = useTranslation();
@@ -38,7 +74,13 @@ function VaultCardDAVSyncForm({ vault }: { vault: Vault }) {
   const saveMutation = useMutation({
     mutationFn: (values: CardDAVSyncFormValues) =>
       api.carddavSync.carddavSyncUpdate(vaultId, {
-        label_id: values.label_id ?? undefined,
+        match: values.match,
+        // Only the fields of each condition's type are sent.
+        conditions: (values.conditions ?? []).map((condition) =>
+          condition.type === "has_label"
+            ? { type: condition.type, label_id: condition.label_id }
+            : { type: condition.type, field: condition.field },
+        ),
         sync_fields: values.sync_fields ?? [],
       }),
     onSuccess: (res) => {
@@ -52,16 +94,26 @@ function VaultCardDAVSyncForm({ vault }: { vault: Vault }) {
     return <Spin size="small" />;
   }
 
+  const labelOptions = (data.labels ?? []).map((label) => ({
+    value: label.id,
+    label: label.name,
+  }));
+
   function handleFinish(values: CardDAVSyncFormValues) {
-    const labelID = values.label_id ?? null;
-    // Enabling or switching a label hides every contact without it from this
-    // member's devices; confirm before the next sync removes them there.
-    if (labelID !== null && labelID !== (data?.label_id ?? null)) {
-      const labelName =
-        data?.labels?.find((label) => label.id === labelID)?.name ?? "";
+    // A newly used label hides every contact without it from this member's
+    // devices; confirm before the next sync removes them there.
+    const savedLabels = labelIDs(data?.conditions);
+    const addedLabels = labelIDs(values.conditions).filter(
+      (id) => !savedLabels.includes(id),
+    );
+    if (addedLabels.length > 0) {
+      const names = addedLabels
+        .map((id) => data?.labels?.find((label) => label.id === id)?.name)
+        .filter(Boolean)
+        .join(", ");
       modal.confirm({
         title: t("settings.carddav_sync.label_warning_title"),
-        content: t("settings.carddav_sync.label_warning", { label: labelName }),
+        content: t("settings.carddav_sync.label_warning", { labels: names }),
         okText: t("common.save"),
         cancelText: t("common.cancel"),
         onOk: () => saveMutation.mutateAsync(values),
@@ -77,26 +129,131 @@ function VaultCardDAVSyncForm({ vault }: { vault: Vault }) {
       name={`carddav-sync-${vaultId}`}
       layout="vertical"
       initialValues={{
-        label_id: data.label_id ?? null,
+        match: data.match === "any" ? "any" : "all",
+        conditions: data.conditions ?? [],
         sync_fields: data.sync_fields ?? [],
       }}
       onFinish={handleFinish}
       data-testid={`carddav-sync-form-${vaultId}`}
     >
       <Form.Item
-        name="label_id"
-        label={t("settings.carddav_sync.label")}
-        extra={t("settings.carddav_sync.label_help")}
+        label={t("settings.carddav_sync.conditions")}
+        extra={t("settings.carddav_sync.conditions_help")}
       >
-        <Select
-          allowClear
-          placeholder={t("settings.carddav_sync.label_placeholder")}
-          options={(data.labels ?? []).map((label) => ({
-            value: label.id,
-            label: label.name,
-          }))}
-          notFoundContent={t("settings.carddav_sync.no_labels")}
-        />
+        <Form.Item name="match" noStyle>
+          <Select
+            aria-label={t("settings.carddav_sync.match")}
+            style={{ width: 200, marginBottom: 8 }}
+            options={[
+              { value: "all", label: t("settings.carddav_sync.match_all") },
+              { value: "any", label: t("settings.carddav_sync.match_any") },
+            ]}
+          />
+        </Form.Item>
+        <Form.List name="conditions">
+          {(rows, { add, remove }) => (
+            <>
+              {rows.map((row) => (
+                <Space key={row.key} align="start" wrap>
+                  <Form.Item name={[row.name, "type"]} noStyle>
+                    <Select
+                      aria-label={t(
+                        "settings.carddav_sync.condition_type_label",
+                      )}
+                      style={{ width: 160, marginBottom: 8 }}
+                      options={[
+                        {
+                          value: "field_filled",
+                          label: t(
+                            "settings.carddav_sync.condition_type.field_filled",
+                          ),
+                        },
+                        {
+                          value: "has_label",
+                          label: t(
+                            "settings.carddav_sync.condition_type.has_label",
+                          ),
+                        },
+                      ]}
+                    />
+                  </Form.Item>
+                  <Form.Item
+                    noStyle
+                    shouldUpdate={(previous, current) =>
+                      previous.conditions?.[row.name]?.type !==
+                      current.conditions?.[row.name]?.type
+                    }
+                  >
+                    {({ getFieldValue }) =>
+                      getFieldValue(["conditions", row.name, "type"]) ===
+                      "has_label" ? (
+                        <Form.Item
+                          name={[row.name, "label_id"]}
+                          rules={[
+                            { required: true, message: t("common.required") },
+                          ]}
+                          style={{ marginBottom: 8 }}
+                        >
+                          <Select
+                            aria-label={t(
+                              "settings.carddav_sync.label_placeholder",
+                            )}
+                            style={{ width: 200 }}
+                            placeholder={t(
+                              "settings.carddav_sync.label_placeholder",
+                            )}
+                            options={labelOptions}
+                            notFoundContent={t(
+                              "settings.carddav_sync.no_labels",
+                            )}
+                          />
+                        </Form.Item>
+                      ) : (
+                        <Form.Item
+                          name={[row.name, "field"]}
+                          rules={[
+                            { required: true, message: t("common.required") },
+                          ]}
+                          style={{ marginBottom: 8 }}
+                        >
+                          <Select
+                            aria-label={t(
+                              "settings.carddav_sync.field_placeholder",
+                            )}
+                            style={{ width: 200 }}
+                            placeholder={t(
+                              "settings.carddav_sync.field_placeholder",
+                            )}
+                            options={CARDDAV_CONDITION_FIELDS.map((field) => ({
+                              value: field,
+                              label: t(
+                                `settings.carddav_sync.condition_field.${field}`,
+                              ),
+                            }))}
+                          />
+                        </Form.Item>
+                      )
+                    }
+                  </Form.Item>
+                  <Button
+                    type="text"
+                    icon={<DeleteOutlined />}
+                    aria-label={t("settings.carddav_sync.remove_condition")}
+                    onClick={() => remove(row.name)}
+                  />
+                </Space>
+              ))}
+              <div>
+                <Button
+                  icon={<PlusOutlined />}
+                  onClick={() => add({ type: "has_label" })}
+                >
+                  {t("settings.carddav_sync.add_condition")}
+                </Button>
+              </div>
+            </>
+          )}
+        </Form.List>
       </Form.Item>
       <Form.Item
         name="sync_fields"
@@ -106,6 +263,7 @@ function VaultCardDAVSyncForm({ vault }: { vault: Vault }) {
         <Select
           mode="multiple"
           allowClear
+          aria-label={t("settings.carddav_sync.sync_fields")}
           placeholder={t("settings.carddav_sync.sync_fields_placeholder")}
           options={CARDDAV_SYNC_FIELDS.map((field) => ({
             value: field,

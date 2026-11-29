@@ -23,7 +23,7 @@ func TestCardDAVLabelFilterFollowsContactLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := services.NewCardDAVMemberSyncService(db).Update(vaultID, userID, dto.UpdateCardDAVMemberSyncRequest{LabelID: &label.ID}); err != nil {
+	if _, err := services.NewCardDAVMemberSyncService(db).Update(vaultID, userID, dto.UpdateCardDAVMemberSyncRequest{Match: "all", Conditions: hasLabelConditions(label.ID)}); err != nil {
 		t.Fatal(err)
 	}
 	book := fmt.Sprintf("/dav/addressbooks/%s/%s/", userID, vaultID)
@@ -129,7 +129,7 @@ func TestCardDAVSyncFieldsProjectAndPreserveHiddenData(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := services.NewCardDAVMemberSyncService(db).Update(vaultID, userID, dto.UpdateCardDAVMemberSyncRequest{
-		LabelID: &label.ID, SyncFields: []string{"birthday", "address"},
+		Match: "all", Conditions: hasLabelConditions(label.ID), SyncFields: []string{"birthday", "address"},
 	}); err != nil {
 		t.Fatal(err)
 	}

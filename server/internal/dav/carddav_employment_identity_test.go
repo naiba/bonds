@@ -51,7 +51,7 @@ func TestCardDAVRoundTripPreservesEmploymentIdentity(t *testing.T) {
 			if err := db.Model(&models.Company{}).Where("vault_id = ?", vaultID).Count(&beforeCompanies).Error; err != nil {
 				t.Fatal(err)
 			}
-			if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Employment identity", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"organization", "job_title"}}}); err != nil {
+			if err := setMembersPresenceFilter(db, vaultID, "all", []string{"organization", "job_title"}); err != nil {
 				t.Fatal(err)
 			}
 			href := fmt.Sprintf("/dav/addressbooks/%s/%s/%s.vcf", userID, vaultID, contactID)

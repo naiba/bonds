@@ -195,10 +195,6 @@ function GeneralTab({
           initialValues={{
             name: vaultSettings.name,
             description: vaultSettings.description,
-            carddav_filter: vaultSettings.carddav_filter ?? {
-              match: "all",
-              fields: [],
-            },
           }}
           onFinish={(values) => updateSettingsMutation.mutate(values)}
         >
@@ -215,49 +211,6 @@ function GeneralTab({
           >
             <Input.TextArea rows={3} />
           </Form.Item>
-          <Title level={5}>{t("vault_settings.carddav.title")}</Title>
-          <Text type="secondary" style={{ display: "block", marginBottom: 16 }}>
-            {t("vault_settings.carddav.description")}
-          </Text>
-          <Form.Item
-            name={["carddav_filter", "match"]}
-            label={t("vault_settings.carddav.match")}
-          >
-            <Select
-              options={[
-                { value: "all", label: t("vault_settings.carddav.all") },
-                { value: "any", label: t("vault_settings.carddav.any") },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["carddav_filter", "fields"]}
-            label={t("vault_settings.carddav.fields")}
-          >
-            <Select
-              mode="multiple"
-              allowClear
-              options={[
-                "phone",
-                "email",
-                "first_name",
-                "last_name",
-                "nickname",
-                "organization",
-                "job_title",
-                "address",
-              ].map((field) => ({
-                value: field,
-                label: t(`vault_settings.carddav.field.${field}`),
-              }))}
-            />
-          </Form.Item>
-          <Alert
-            type="info"
-            showIcon
-            title={t("vault_settings.carddav.sync_effect")}
-            style={{ marginBottom: 16 }}
-          />
           <Form.Item>
             <Button
               type="primary"
@@ -406,12 +359,14 @@ function UsersTab() {
 
   const { data: pendingInvitations = [] } = useQuery({
     queryKey: ["vault", vaultId, "invitations"],
-    queryFn: async (): Promise<InvitationResponse[]> => (await api.invitations.settingsInvitationsList(String(vaultId))).data ?? [],
+    queryFn: async (): Promise<InvitationResponse[]> =>
+      (await api.invitations.settingsInvitationsList(String(vaultId))).data ??
+      [],
   });
 
   const inviteMutation = useMutation({
     mutationFn: (values: { email: string; permission: 100 | 200 | 300 }) =>
-	  api.invitations.settingsInvitationsCreate(String(vaultId), values),
+      api.invitations.settingsInvitationsCreate(String(vaultId), values),
     onSuccess: (res) => {
       notifyDelivery(res.data);
       queryClient.invalidateQueries({
@@ -424,7 +379,10 @@ function UsersTab() {
   const cancelInvitation = useMutation({
     mutationFn: (invitationId: number) =>
       api.invitations.settingsInvitationsDelete(String(vaultId), invitationId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["vault", vaultId, "invitations"] }),
+    onSuccess: () =>
+      queryClient.invalidateQueries({
+        queryKey: ["vault", vaultId, "invitations"],
+      }),
     onError: (e: APIError) => message.error(e.message),
   });
 
@@ -558,20 +516,43 @@ function UsersTab() {
 
       <Card title={t("invitations.status.pending")}>
         <List
-          dataSource={pendingInvitations.filter((invitation) => !invitation.accepted_at)}
+          dataSource={pendingInvitations.filter(
+            (invitation) => !invitation.accepted_at,
+          )}
           renderItem={(invitation) => (
             <List.Item
               actions={[
                 <PendingInvitationActions
                   key="link"
                   invitation={invitation}
-                  copyLink={(id) => api.invitations.settingsInvitationsLinkCreate(String(vaultId), id)}
-                  resend={(id) => api.invitations.settingsInvitationsResendCreate(String(vaultId), id)}
-                  onChanged={() => queryClient.invalidateQueries({ queryKey: ["vault", vaultId, "invitations"] })}
+                  copyLink={(id) =>
+                    api.invitations.settingsInvitationsLinkCreate(
+                      String(vaultId),
+                      id,
+                    )
+                  }
+                  resend={(id) =>
+                    api.invitations.settingsInvitationsResendCreate(
+                      String(vaultId),
+                      id,
+                    )
+                  }
+                  onChanged={() =>
+                    queryClient.invalidateQueries({
+                      queryKey: ["vault", vaultId, "invitations"],
+                    })
+                  }
                 />,
-                <Popconfirm key="cancel" title={t("invitations.deleteConfirm")}
-                  onConfirm={() => invitation.id && cancelInvitation.mutate(invitation.id)}>
-                  <Button danger type="link">{t("invitations.delete")}</Button>
+                <Popconfirm
+                  key="cancel"
+                  title={t("invitations.deleteConfirm")}
+                  onConfirm={() =>
+                    invitation.id && cancelInvitation.mutate(invitation.id)
+                  }
+                >
+                  <Button danger type="link">
+                    {t("invitations.delete")}
+                  </Button>
                 </Popconfirm>,
               ]}
             >
@@ -1410,7 +1391,10 @@ function ActivitiesTab({
         .data ?? [],
   });
   const installLifeMilestones = useMutation({
-    mutationFn: () => api.vaultSettings.settingsActivityPresetsLifeMilestonesCreate(String(vaultId)),
+    mutationFn: () =>
+      api.vaultSettings.settingsActivityPresetsLifeMilestonesCreate(
+        String(vaultId),
+      ),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey });
       message.success(t("vault_settings.life_presets_installed"));
@@ -1518,9 +1502,13 @@ function ActivitiesTab({
     <Space direction="vertical" style={{ width: "100%" }}>
       <Card title={t("vault_settings.life_presets_title")}>
         <Space direction="vertical">
-          <Text type="secondary">{t("vault_settings.life_presets_description")}</Text>
-          <Popconfirm title={t("vault_settings.life_presets_confirm")}
-            onConfirm={() => installLifeMilestones.mutate()}>
+          <Text type="secondary">
+            {t("vault_settings.life_presets_description")}
+          </Text>
+          <Popconfirm
+            title={t("vault_settings.life_presets_confirm")}
+            onConfirm={() => installLifeMilestones.mutate()}
+          >
             <Button loading={installLifeMilestones.isPending}>
               {t("vault_settings.life_presets_install")}
             </Button>
@@ -2266,21 +2254,48 @@ function VaultAuditTab({ vaultId }: { vaultId: string }) {
   const { data, isLoading } = useQuery({
     queryKey: ["vaults", vaultId, "audit", page],
     queryFn: async () => {
-      const response = await api.vaultSettings.settingsAuditList(vaultId, { page, per_page: 25 });
-      return { rows: (response.data ?? []) as AuditEvent[], total: response.meta?.total ?? 0 };
+      const response = await api.vaultSettings.settingsAuditList(vaultId, {
+        page,
+        per_page: 25,
+      });
+      return {
+        rows: (response.data ?? []) as AuditEvent[],
+        total: response.meta?.total ?? 0,
+      };
     },
   });
   return (
     <Card title={t("admin.audit.title")}>
-      <Table<AuditEvent> dataSource={data?.rows ?? []} loading={isLoading} rowKey="id"
+      <Table<AuditEvent>
+        dataSource={data?.rows ?? []}
+        loading={isLoading}
+        rowKey="id"
         columns={[
-          { title: t("admin.audit.time"), dataIndex: "created_at", render: (value: string) => formatDateTime(value, dateFormats) },
-          { title: t("admin.audit.action"), key: "action", render: (_, row) => `${row.method} ${row.route}` },
+          {
+            title: t("admin.audit.time"),
+            dataIndex: "created_at",
+            render: (value: string) => formatDateTime(value, dateFormats),
+          },
+          {
+            title: t("admin.audit.action"),
+            key: "action",
+            render: (_, row) => `${row.method} ${row.route}`,
+          },
           { title: t("admin.audit.status"), dataIndex: "status" },
-          { title: t("admin.audit.request_id"), dataIndex: "request_id", ellipsis: true },
+          {
+            title: t("admin.audit.request_id"),
+            dataIndex: "request_id",
+            ellipsis: true,
+          },
         ]}
-        pagination={{ current: page, total: data?.total ?? 0, pageSize: 25, onChange: setPage }}
-        size="small" scroll={{ x: 700 }}
+        pagination={{
+          current: page,
+          total: data?.total ?? 0,
+          pageSize: 25,
+          onChange: setPage,
+        }}
+        size="small"
+        scroll={{ x: 700 }}
       />
     </Card>
   );
@@ -2422,7 +2437,11 @@ export default function VaultSettings() {
       label: t("vault_settings.users"),
       children: <UsersTab key={vaultId} />,
     },
-    { key: "audit", label: t("admin.audit.title"), children: <VaultAuditTab vaultId={vaultId} /> },
+    {
+      key: "audit",
+      label: t("admin.audit.title"),
+      children: <VaultAuditTab vaultId={vaultId} />,
+    },
     {
       key: "labels",
       label: t("vault_settings.labels"),

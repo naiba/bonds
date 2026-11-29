@@ -9,7 +9,12 @@ import (
 	"gorm.io/gorm"
 )
 
-var ErrInvalidCardDAVMemberSync = errors.New("CardDAV sync requires a label of this vault and unique supported sync fields")
+var ErrInvalidCardDAVMemberSync = errors.New("CardDAV sync requires match all or any, at most 16 unique conditions on supported fields or labels of this vault, and unique supported sync fields")
+
+// CardDAVPresenceFields are the contact fields a "field is filled" condition can test.
+var CardDAVPresenceFields = []string{"phone", "email", "first_name", "last_name", "nickname", "organization", "job_title", "address"}
+
+const maxCardDAVSyncConditions = 16
 
 // CardDAVMemberSyncService manages each vault member's own CardDAV address
 // book choices. The user ID always comes from the authenticated request, so a
@@ -39,19 +44,46 @@ func (s *CardDAVMemberSyncService) Update(vaultID, userID string, req dto.Update
 			return nil, ErrInvalidCardDAVMemberSync
 		}
 	}
-	if req.LabelID != nil {
-		// A foreign label would never match and could reveal label IDs of other vaults.
-		var count int64
-		if err := s.db.Model(&models.Label{}).Where("id = ? AND vault_id = ?", *req.LabelID, vaultID).Count(&count).Error; err != nil {
-			return nil, err
-		}
-		if count == 0 {
+	if len(req.Conditions) > maxCardDAVSyncConditions || (len(req.Conditions) > 0 && req.Match != "all" && req.Match != "any") {
+		return nil, ErrInvalidCardDAVMemberSync
+	}
+	conditions := make([]models.CardDAVSyncCondition, 0, len(req.Conditions))
+	for _, condition := range req.Conditions {
+		switch condition.Type {
+		case models.CardDAVConditionFieldFilled:
+			if condition.LabelID != nil || !slices.Contains(CardDAVPresenceFields, condition.Field) {
+				return nil, ErrInvalidCardDAVMemberSync
+			}
+		case models.CardDAVConditionHasLabel:
+			if condition.LabelID == nil || condition.Field != "" {
+				return nil, ErrInvalidCardDAVMemberSync
+			}
+			// A foreign label would never match and could reveal label IDs of other vaults.
+			var count int64
+			if err := s.db.Model(&models.Label{}).Where("id = ? AND vault_id = ?", *condition.LabelID, vaultID).Count(&count).Error; err != nil {
+				return nil, err
+			}
+			if count == 0 {
+				return nil, ErrInvalidCardDAVMemberSync
+			}
+		default:
 			return nil, ErrInvalidCardDAVMemberSync
 		}
+		if slices.ContainsFunc(conditions, func(existing models.CardDAVSyncCondition) bool {
+			return existing.Type == condition.Type && existing.Field == condition.Field &&
+				(existing.LabelID == nil || *existing.LabelID == *condition.LabelID)
+		}) {
+			return nil, ErrInvalidCardDAVMemberSync
+		}
+		conditions = append(conditions, condition)
 	}
 	var sync *models.CardDAVMemberSync
-	if req.LabelID != nil || len(req.SyncFields) > 0 {
-		sync = &models.CardDAVMemberSync{LabelID: req.LabelID, SyncFields: req.SyncFields}
+	if len(conditions) > 0 || len(req.SyncFields) > 0 {
+		sync = &models.CardDAVMemberSync{SyncFields: req.SyncFields}
+		if len(conditions) > 0 {
+			sync.Match = req.Match
+			sync.Conditions = conditions
+		}
 	}
 	// Struct updates run the JSON serializer; Select writes NULL when clearing.
 	result := s.db.Model(&models.UserVault{}).
@@ -74,9 +106,12 @@ func (s *CardDAVMemberSyncService) toResponse(vaultID string, sync *models.CardD
 	if err := s.db.Where("vault_id = ?", vaultID).Order("name ASC").Find(&labels).Error; err != nil {
 		return nil, err
 	}
-	resp := &dto.CardDAVMemberSyncResponse{SyncFields: []string{}, Labels: make([]dto.CardDAVSyncLabelOption, 0, len(labels))}
+	resp := &dto.CardDAVMemberSyncResponse{Match: "all", Conditions: []models.CardDAVSyncCondition{}, SyncFields: []string{}, Labels: make([]dto.CardDAVSyncLabelOption, 0, len(labels))}
 	if sync != nil {
-		resp.LabelID = sync.LabelID
+		if sync.Match != "" {
+			resp.Match = sync.Match
+		}
+		resp.Conditions = append(resp.Conditions, sync.Conditions...)
 		resp.SyncFields = append(resp.SyncFields, sync.SyncFields...)
 	}
 	for _, label := range labels {

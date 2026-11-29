@@ -1509,15 +1509,13 @@
     "carddav_sync": {
       "title": "Sincronización CardDAV en mis dispositivos",
       "own_devices_only": "Estos ajustes solo cambian lo que reciben tus propios teléfonos y ordenadores de cada bóveda. Los demás miembros conservan sus propios ajustes y no se cambia nada en Bonds.",
-      "label": "Solo contactos con la etiqueta",
-      "label_placeholder": "Cualquier etiqueta",
-      "label_help": "Los contactos creados en tus dispositivos reciben esta etiqueta. Etiqueta muchos contactos a la vez desde la lista de contactos.",
+      "label_placeholder": "Elige una etiqueta",
       "no_labels": "Esta bóveda aún no tiene etiquetas",
       "sync_fields": "Campos sincronizados",
       "sync_fields_placeholder": "Todos los campos",
       "sync_fields_help": "Los nombres siempre se sincronizan. Los campos no seleccionados se ocultan en tus dispositivos y nunca se modifican ni eliminan por ediciones hechas allí.",
-      "label_warning_title": "¿Limitar tus dispositivos a una etiqueta?",
-      "label_warning": "Los contactos sin la etiqueta «{{label}}» desaparecerán de tus dispositivos en la próxima sincronización. Siguen en Bonds y para los demás miembros.",
+      "label_warning_title": "¿Limitar tus dispositivos por etiqueta?",
+      "label_warning": "Los contactos que ya no cumplan, por ejemplo los que no tengan la etiqueta \"{{labels}}\", desaparecerán de tus dispositivos en la próxima sincronización. Se conservan en Bonds y para los demás miembros.",
       "saved": "Ajustes de sincronización CardDAV guardados",
       "no_vaults": "Todavía no eres miembro de ninguna bóveda.",
       "sync_field": {
@@ -1531,6 +1529,29 @@
         "social": "Perfiles sociales",
         "note": "Notas",
         "photo": "Foto"
+      },
+      "conditions": "Solo contactos que cumplan",
+      "match": "Combinar condiciones",
+      "match_all": "Todas las condiciones",
+      "match_any": "Cualquier condición",
+      "conditions_help": "Sin condiciones se sincronizan todos los contactos no archivados de la bóveda. Un campo debe contener un valor no vacío. Los contactos creados en tus dispositivos reciben las etiquetas usadas en tus condiciones (solo la primera cuando basta cualquier condición). Etiqueta muchos contactos a la vez desde la lista de contactos.",
+      "condition_type_label": "Condición",
+      "condition_type": {
+        "field_filled": "El campo está rellenado",
+        "has_label": "Tiene la etiqueta"
+      },
+      "field_placeholder": "Elige un campo",
+      "add_condition": "Añadir condición",
+      "remove_condition": "Quitar condición",
+      "condition_field": {
+        "phone": "Número de teléfono",
+        "email": "Correo electrónico",
+        "first_name": "Nombre",
+        "last_name": "Apellido",
+        "nickname": "Apodo",
+        "organization": "Empresa",
+        "job_title": "Cargo",
+        "address": "Dirección postal"
       }
     }
   },
@@ -1813,26 +1834,7 @@
       "errors": "Errores"
     },
     "activity_category_updated": "Categoría de actividad actualizada",
-    "activity_type_updated": "Tipo de actividad actualizado",
-    "carddav": {
-      "title": "Filtros de sincronización CardDAV",
-      "description": "Elija qué contactos no archivados aparecen en la libreta CardDAV de esta bóveda para todos los miembros. Sin campos seleccionados se sincronizan todos los contactos no archivados. Cada campo debe contener un valor que no sea solo espacios.",
-      "match": "Coincidencia de campos seleccionados",
-      "all": "Todos los campos",
-      "any": "Cualquier campo",
-      "fields": "El contacto tiene",
-      "sync_effect": "Los contactos excluidos desaparecen de los dispositivos en la próxima sincronización completa, pero permanecen en Bonds y sus relaciones. Borre los filtros para volver a incluirlos. Los contactos creados o editados en un dispositivo deben cumplir los filtros. Las suscripciones DAV externas, CalDAV y las exportaciones vCard no cambian.",
-      "field": {
-        "phone": "Número de teléfono",
-        "email": "Correo electrónico",
-        "first_name": "Nombre",
-        "last_name": "Apellido",
-        "nickname": "Apodo",
-        "organization": "Empresa",
-        "job_title": "Cargo",
-        "address": "Dirección postal"
-      }
-    }
+    "activity_type_updated": "Tipo de actividad actualizado"
   },
   "backups": {
     "title": "Copias de seguridad",

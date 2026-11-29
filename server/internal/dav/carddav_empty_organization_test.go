@@ -34,8 +34,7 @@ func TestCardDAVEmptyOrganizationStandaloneTitleHTTP(t *testing.T) {
 						t.Fatal(res.Code, res.Body.String())
 					}
 					if filtered {
-						v := models.Vault{ID: vault, CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"job_title"}}}
-						if err := db.Model(&v).Select("CardDAVFilter").Updates(&v).Error; err != nil {
+						if err := setMembersPresenceFilter(db, vault, "all", []string{"job_title"}); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -115,8 +114,7 @@ func TestCardDAVLegacyJobKeepsExistingTitleFilterVisible(t *testing.T) {
 			if err := db.Model(&models.Contact{}).Where("id = ?", id).Updates(map[string]any{"company_id": old.ID, "job_position": "Original title"}).Error; err != nil {
 				t.Fatal(err)
 			}
-			v := models.Vault{ID: vault, CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"job_title"}}}
-			if err := db.Model(&v).Select("CardDAVFilter").Updates(&v).Error; err != nil {
+			if err := setMembersPresenceFilter(db, vault, "all", []string{"job_title"}); err != nil {
 				t.Fatal(err)
 			}
 			read := func() *httptest.ResponseRecorder {

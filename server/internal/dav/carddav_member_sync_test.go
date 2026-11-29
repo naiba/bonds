@@ -3,6 +3,7 @@ package dav
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/emersion/go-vcard"
@@ -76,10 +77,10 @@ func TestCardDAVMemberSyncAppliesPerMember(t *testing.T) {
 	}
 
 	sync := services.NewCardDAVMemberSyncService(db)
-	if _, err := sync.Update(vaultID, ownerID, dto.UpdateCardDAVMemberSyncRequest{LabelID: &ownerLabel.ID, SyncFields: []string{"phone"}}); err != nil {
+	if _, err := sync.Update(vaultID, ownerID, dto.UpdateCardDAVMemberSyncRequest{Match: "all", Conditions: hasLabelConditions(ownerLabel.ID), SyncFields: []string{"phone"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sync.Update(vaultID, partnerID, dto.UpdateCardDAVMemberSyncRequest{LabelID: &partnerLabel.ID, SyncFields: []string{"email"}}); err != nil {
+	if _, err := sync.Update(vaultID, partnerID, dto.UpdateCardDAVMemberSyncRequest{Match: "all", Conditions: hasLabelConditions(partnerLabel.ID), SyncFields: []string{"email"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -176,14 +177,66 @@ func TestCardDAVMemberSyncAppliesPerMember(t *testing.T) {
 		t.Fatalf("partner device contact labels: %+v", stored.Labels)
 	}
 
-	// The vault presence filter still applies first for every member.
-	if _, err := services.NewVaultSettingsService(db).Update(vaultID, dto.UpdateVaultSettingsRequest{Name: "Test Vault", CardDAVFilter: &models.CardDAVFilter{Match: "all", Fields: []string{"email"}}}); err != nil {
+	// A presence condition only narrows the member who chose it; there is no
+	// vault-level filter any more that could narrow other members' books.
+	presence := []models.CardDAVSyncCondition{{Type: models.CardDAVConditionFieldFilled, Field: "email"}}
+	if _, err := sync.Update(vaultID, ownerID, dto.UpdateCardDAVMemberSyncRequest{Match: "all", Conditions: presence}); err != nil {
 		t.Fatal(err)
 	}
 	if got := listed(ownerCtx, ownerID); len(got) != 1 || got[0] != sharedID {
-		t.Fatalf("vault presence filter not applied before member label: %v", got)
+		t.Fatalf("owner presence condition not applied: %v", got)
 	}
-	if got := listed(guestCtx, guestID); len(got) != 1 || got[0] != sharedID {
-		t.Fatalf("vault presence filter not applied for unconfigured member: %v", got)
+	if got := listed(partnerCtx, partnerID); len(got) != 2 {
+		t.Fatalf("owner presence condition changed partner book: %v", got)
+	}
+	if got := listed(guestCtx, guestID); len(got) != 3 {
+		t.Fatalf("owner presence condition changed unconfigured member: %v", got)
+	}
+}
+
+// Device-created contacts receive every label condition under "all" and the
+// first one under "any", so they stay in the book that created them.
+func TestCardDAVDeviceContactLabelsFollowConditionCombinator(t *testing.T) {
+	backend, db, ctx, vaultID, userID := setupCardDAVTest(t)
+	book := fmt.Sprintf("/dav/addressbooks/%s/%s/", userID, vaultID)
+	labels := services.NewVaultLabelService(db)
+	family, err := labels.Create(vaultID, dto.CreateLabelRequest{Name: "Family"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone, err := labels.Create(vaultID, dto.CreateLabelRequest{Name: "Phone Sync"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conditions := append(hasLabelConditions(family.ID), hasLabelConditions(phone.ID)...)
+	sync := services.NewCardDAVMemberSyncService(db)
+	for _, tc := range []struct {
+		match string
+		want  []uint
+	}{{"all", []uint{family.ID, phone.ID}}, {"any", []uint{family.ID}}} {
+		t.Run(tc.match, func(t *testing.T) {
+			if _, err := sync.Update(vaultID, userID, dto.UpdateCardDAVMemberSyncRequest{Match: tc.match, Conditions: conditions}); err != nil {
+				t.Fatal(err)
+			}
+			card := vcard.Card{}
+			card.SetValue(vcard.FieldVersion, "3.0")
+			card.SetName(&vcard.Name{GivenName: "Device", FamilyName: tc.match})
+			created, err := backend.PutAddressObject(ctx, book+"device-"+tc.match+".vcf", card, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stored models.Contact
+			if err := preloadContactForCardDAV(db).First(&stored, "id = ?", created.Card.Value(vcard.FieldUID)).Error; err != nil {
+				t.Fatal(err)
+			}
+			var got []uint
+			for _, label := range stored.Labels {
+				got = append(got, label.ID)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("labels %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
