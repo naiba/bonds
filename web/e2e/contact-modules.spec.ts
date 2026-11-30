@@ -131,7 +131,8 @@ test.describe("Contact Modules - Notes", () => {
       .filter({ hasText: "Favorite tea is oolong" });
     await expect(item).toBeVisible();
     await expect(item.locator(".ant-list-item-meta-title")).toHaveCount(0);
-    await item.getByRole("button", { name: /edit/i }).click();
+    await item.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: /open full editor/i }).click();
     const editModal = page
       .locator(".ant-modal")
       .filter({ hasText: /edit note/i });
@@ -145,6 +146,40 @@ test.describe("Contact Modules - Notes", () => {
     expect(updated.status()).toBe(200);
     expect((await updated.json()).data.title).toBe("");
     await expect(item).toBeVisible();
+    await editModal.waitFor({ state: "hidden" });
+
+    // 点在首个单词 "Favorite" 内（左侧 30px），段落中心可能落在文字右侧空白处。
+    await item
+      .getByText("Favorite tea is oolong")
+      .click({ position: { x: 30, y: 8 } });
+    await expect(page.locator(".ant-modal-wrap:visible")).toHaveCount(0);
+    // 改写后正文不再包含 oolong，item 的文本过滤会失配，所以在卡片范围定位编辑框。
+    const inlineEditor = notesCard.getByRole("textbox", {
+      name: "Edit note text",
+    });
+    await expect(inlineEditor).toBeFocused();
+    // 光标落在点击的单词里，不会跳到末尾。
+    const caret = await inlineEditor.evaluate(
+      (element: HTMLTextAreaElement) => element.selectionStart,
+    );
+    expect(caret).toBeGreaterThan(0);
+    expect(caret).toBeLessThan("Favorite".length);
+    await expect(inlineEditor).toHaveValue(/^Favorite tea is oolong\s*$/);
+    await inlineEditor.fill("Favorite tea is green tea");
+    const inlineUpdate = page.waitForResponse(
+      (resp) =>
+        resp.url().includes("/notes/") && resp.request().method() === "PUT",
+    );
+    await inlineEditor.press("Control+Enter");
+    const inlineUpdated = await inlineUpdate;
+    expect(inlineUpdated.status()).toBe(200);
+    const inlineNote = (await inlineUpdated.json()).data;
+    expect(inlineNote.title).toBe("");
+    expect(inlineNote.body).toBe("Favorite tea is green tea");
+    await expect(
+      notesCard.getByText("Favorite tea is green tea"),
+    ).toBeVisible();
+    await expect(inlineEditor).toHaveCount(0);
   });
 
   test("should delete a note", async ({ page }) => {
@@ -179,12 +214,13 @@ test.describe("Contact Modules - Notes", () => {
     });
 
     await notesCard
-      .getByRole("button", { name: /delete/i })
+      .getByRole("button", { name: "More actions" })
       .first()
       .click();
+    await page.getByRole("menuitem", { name: /delete$/i }).click();
     await page
-      .locator(".ant-popconfirm")
-      .getByRole("button", { name: /ok|yes/i })
+      .locator(".ant-modal-confirm")
+      .getByRole("button", { name: "Delete" })
       .click();
 
     await expect(notesCard.getByText("Delete Me")).not.toBeVisible({

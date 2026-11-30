@@ -117,9 +117,13 @@ async function clickEdit(container: HTMLElement) {
 
 describe("contact module editor modals", () => {
   it("edits notes in a modal instead of a form above the list", async () => {
-    const view = renderModule(<NotesModule vaultId="v1" contactId="c1" />);
+    renderModule(<NotesModule vaultId="v1" contactId="c1" />);
     await screen.findByText("Trip notes");
-    await clickEdit(view.container);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "More actions" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Open full editor$/ }),
+    );
 
     expect(await screen.findByRole("dialog")).toHaveTextContent("Edit Note");
     expect(screen.getByDisplayValue("Trip notes")).toBeInTheDocument();

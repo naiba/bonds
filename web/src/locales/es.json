@@ -946,7 +946,13 @@
       "delete_confirm": "¿Eliminar esta nota?",
       "added": "Nota añadida",
       "updated": "Nota actualizada",
-      "deleted": "Nota eliminada"
+      "deleted": "Nota eliminada",
+      "more_actions": "Más acciones",
+      "open_full_editor": "Abrir editor completo",
+      "inline_editor_label": "Editar texto de la nota",
+      "inline_edit_hint": "Haz clic para editar. Ctrl+Enter guarda, Esc cancela",
+      "empty_body_restored": "Una nota no puede estar vacía. Se restauró el texto anterior.",
+      "unsaved_inline_draft": "Primero guarda o cancela (Esc) la nota que estás editando."
     },
     "reminders": {
       "title": "Recordatorios",

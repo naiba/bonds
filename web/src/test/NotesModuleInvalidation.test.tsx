@@ -1,6 +1,6 @@
 import { App as AntApp, ConfigProvider } from "antd";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -121,6 +121,16 @@ function renderNotesModule(feedInvalidation?: Deferred<void>) {
   return { invalidateQueries, queryClient, view };
 }
 
+async function openNoteAction(
+  user: ReturnType<typeof userEvent.setup>,
+  actionName: string,
+): Promise<void> {
+  await user.click(screen.getByRole("button", { name: "More actions" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: new RegExp(`${actionName}$`) }),
+  );
+}
+
 function expectExactInvalidationKeys(
   invalidateQueries: ReturnType<typeof vi.spyOn>,
   expectedKeys: readonly (readonly unknown[])[],
@@ -205,7 +215,7 @@ describe("NotesModule local query invalidation", () => {
     expect(
       view.container.querySelector(".ant-list-item-meta-title"),
     ).toBeNull();
-    await user.click(screen.getByRole("button", { name: "edit" }));
+    await openNoteAction(user, "Open full editor");
     expect(screen.getByPlaceholderText("Title (optional)")).toHaveValue("");
     await user.click(screen.getByRole("button", { name: /update/i }));
 
@@ -224,7 +234,7 @@ describe("NotesModule local query invalidation", () => {
     const { invalidateQueries } = renderNotesModule();
 
     await screen.findByText("Existing note");
-    await user.click(screen.getByRole("button", { name: "edit" }));
+    await openNoteAction(user, "Open full editor");
     await user.click(screen.getByRole("button", { name: /update/i }));
 
     await waitFor(() =>
@@ -250,8 +260,12 @@ describe("NotesModule local query invalidation", () => {
     const { invalidateQueries } = renderNotesModule();
 
     await screen.findByText("Existing note");
-    await user.click(screen.getByRole("button", { name: "delete" }));
-    await user.click(await screen.findByRole("button", { name: /ok/i }));
+    await openNoteAction(user, "Delete");
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
 
     await waitFor(() =>
       expect(appMessageMock.success).toHaveBeenCalledWith("Note deleted"),
@@ -330,7 +344,7 @@ describe("NotesModule Feed invalidation", () => {
     const { invalidateQueries } = renderNotesModule(feedInvalidation);
 
     await screen.findByText("Existing note");
-    await user.click(screen.getByRole("button", { name: "edit" }));
+    await openNoteAction(user, "Open full editor");
     await user.click(screen.getByRole("button", { name: /update/i }));
     await waitFor(() =>
       expect(api.notes.contactsNotesUpdate).toHaveBeenCalled(),
@@ -364,8 +378,12 @@ describe("NotesModule Feed invalidation", () => {
     const { invalidateQueries } = renderNotesModule(feedInvalidation);
 
     await screen.findByText("Existing note");
-    await user.click(screen.getByRole("button", { name: "delete" }));
-    await user.click(await screen.findByRole("button", { name: /ok/i }));
+    await openNoteAction(user, "Delete");
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
     await waitFor(() =>
       expect(api.notes.contactsNotesDelete).toHaveBeenCalled(),
     );

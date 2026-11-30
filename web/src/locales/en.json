@@ -946,7 +946,13 @@
       "delete_confirm": "Delete this note?",
       "added": "Note added",
       "updated": "Note updated",
-      "deleted": "Note deleted"
+      "deleted": "Note deleted",
+      "more_actions": "More actions",
+      "open_full_editor": "Open full editor",
+      "inline_editor_label": "Edit note text",
+      "inline_edit_hint": "Click to edit. Ctrl+Enter saves, Esc cancels",
+      "empty_body_restored": "A note cannot be empty. The previous text was restored.",
+      "unsaved_inline_draft": "Save or cancel (Esc) the note you are editing first."
     },
     "reminders": {
       "title": "Reminders",
