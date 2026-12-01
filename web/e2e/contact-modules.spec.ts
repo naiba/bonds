@@ -923,6 +923,52 @@ test.describe("Contact Modules - Labels", () => {
       labelsCard.locator(".ant-tag").filter({ hasText: "e2e-test-label" }),
     ).not.toBeVisible({ timeout: 10000 });
   });
+
+  test("should create a new label from the contact Labels dropdown", async ({ page }) => {
+    await setupVault(page, "labelcreate");
+    const vaultUrl = page.url();
+    await goToContacts(page);
+    await createContact(page, "LabelCreate", "User");
+
+    await navigateToTab(page, "Profile and contact");
+
+    const labelsCard = page.locator(".ant-card").filter({ hasText: "Labels" });
+    await expect(labelsCard).toBeVisible({ timeout: 10000 });
+    await labelsCard.getByRole("button", { name: /add/i }).click();
+
+    const modal = page.locator(".ant-modal").filter({ hasText: /add label/i });
+    await expect(modal).toBeVisible({ timeout: 5000 });
+
+    // The vault has no labels yet; the vault owner (Manager) can type a new name.
+    await modal.getByRole("combobox").fill("Climbing buddies");
+    const createOption = page
+      .locator(".ant-select-dropdown:visible .ant-select-item-option")
+      .filter({ hasText: 'Create "Climbing buddies"' });
+    await expect(createOption).toBeVisible({ timeout: 5000 });
+    if (process.env.LABEL_CREATE_SCREENSHOT_PATH) {
+      await page.screenshot({ path: process.env.LABEL_CREATE_SCREENSHOT_PATH });
+    }
+    await createOption.click();
+
+    const assignResp = page.waitForResponse(
+      (resp) =>
+        resp.url().includes("/labels/by-name") &&
+        resp.request().method() === "POST",
+    );
+    await modal.getByRole("button", { name: /save/i }).click();
+    expect((await assignResp).status()).toBe(201);
+
+    await expect(
+      labelsCard.locator(".ant-tag").filter({ hasText: "Climbing buddies" }),
+    ).toBeVisible({ timeout: 10000 });
+
+    // The new label is a regular vault label, editable in Vault Settings.
+    await page.goto(vaultUrl + "/settings");
+    await page.getByRole("tab", { name: "Labels" }).click();
+    await expect(page.getByText("Climbing buddies")).toBeVisible({
+      timeout: 10000,
+    });
+  });
 });
 
 test.describe("Contact Modules - Important Dates", () => {

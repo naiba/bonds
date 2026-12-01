@@ -905,7 +905,11 @@
         "removed": "Étiquette supprimée",
         "no_labels": "Aucune étiquette attribuée",
         "no_labels_available": "Aucune étiquette disponible",
-        "select_placeholder": "Sélectionnez une étiquette"
+        "select_placeholder": "Sélectionnez une étiquette",
+        "create_option": "Créer « {{name}} »",
+        "existing_label_added": "Étiquette existante « {{name}} » ajoutée",
+        "already_assigned": "Le contact a déjà l’étiquette « {{name}} »",
+        "select_or_create_placeholder": "Sélectionnez une étiquette ou saisissez un nouveau nom"
       },
       "manage_labels_hint": "Gérer les étiquettes dans les paramètres du coffre-fort",
       "groups": {

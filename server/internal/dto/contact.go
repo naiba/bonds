@@ -100,6 +100,23 @@ type AddContactLabelRequest struct {
 	LabelID uint `json:"label_id" validate:"required" example:"1"`
 }
 
+// AssignContactLabelByNameRequest assigns the vault label with this name,
+// creating it with default colors when the vault does not have it yet.
+type AssignContactLabelByNameRequest struct {
+	Name string `json:"name" validate:"required" example:"Climbing buddies"`
+}
+
+// AssignContactLabelByNameResponse reports what the server actually did, so
+// the client never has to re-implement slug matching to describe the result.
+type AssignContactLabelByNameResponse struct {
+	ContactLabelResponse
+	// LabelCreated is false when the name resolved to an existing vault label
+	// (labels are unique per vault by slug).
+	LabelCreated bool `json:"label_created" example:"true"`
+	// AlreadyAssigned is true when the contact already had that label.
+	AlreadyAssigned bool `json:"already_assigned" example:"false"`
+}
+
 type ContactLabelResponse struct {
 	ID        uint      `json:"id" example:"1"`
 	LabelID   uint      `json:"label_id" example:"1"`

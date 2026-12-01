@@ -1,6 +1,7 @@
 package services
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -184,5 +185,185 @@ func TestContactLabelUpdateLabelNotFound(t *testing.T) {
 	_, err = svc.Update(contactID, vaultID, added.ID, dto.UpdateContactLabelRequest{LabelID: 9999})
 	if err != ErrLabelNotFound {
 		t.Errorf("Expected ErrLabelNotFound, got %v", err)
+	}
+}
+
+func countVaultLabelsBySlug(t *testing.T, db *gorm.DB, vaultID, slug string) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Model(&models.Label{}).Where("vault_id = ? AND slug = ?", vaultID, slug).Count(&count).Error; err != nil {
+		t.Fatalf("count labels: %v", err)
+	}
+	return count
+}
+
+func TestContactLabelAssignByNameCreatesLabelAndAssignment(t *testing.T) {
+	svc, contactID, vaultID, db := setupContactLabelTest(t)
+
+	resp, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: "  Climbing buddies  "})
+	if err != nil {
+		t.Fatalf("AssignByName failed: %v", err)
+	}
+	var label models.Label
+	if err := db.Where("vault_id = ? AND slug = ?", vaultID, "climbing-buddies").First(&label).Error; err != nil {
+		t.Fatalf("label was not stored: %v", err)
+	}
+	if label.Name != "Climbing buddies" || label.BgColor != "bg-zinc-200" || label.TextColor != "text-zinc-700" {
+		t.Fatalf("unexpected stored label: %+v", label)
+	}
+	if resp.LabelID != label.ID || resp.Name != "Climbing buddies" || resp.ID == 0 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if !resp.LabelCreated || resp.AlreadyAssigned {
+		t.Fatalf("expected label_created=true already_assigned=false, got %+v", resp)
+	}
+	assigned, err := svc.List(contactID, vaultID)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(assigned) != 1 || assigned[0].ID != resp.ID || assigned[0].LabelID != label.ID {
+		t.Fatalf("unexpected assignments: %+v", assigned)
+	}
+}
+
+func TestContactLabelAssignByNameReusesExistingLabelAndAssignment(t *testing.T) {
+	svc, contactID, vaultID, db := setupContactLabelTest(t)
+	existing := createTestLabel(t, db, vaultID)
+
+	first, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: "test label"})
+	if err != nil {
+		t.Fatalf("first AssignByName failed: %v", err)
+	}
+	second, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: "Test Label"})
+	if err != nil {
+		t.Fatalf("second AssignByName failed: %v", err)
+	}
+	if first.LabelID != existing.ID || second.ID != first.ID {
+		t.Fatalf("expected reuse of label %d and assignment %d, got %+v / %+v", existing.ID, first.ID, first, second)
+	}
+	if first.LabelCreated || first.AlreadyAssigned {
+		t.Fatalf("first call should assign the existing label without creating it: %+v", first)
+	}
+	if second.LabelCreated || !second.AlreadyAssigned {
+		t.Fatalf("second call should report the existing assignment: %+v", second)
+	}
+	// The existing label keeps its name and colors; only the assignment is added.
+	if first.Name != "Test Label" || first.BgColor != "bg-blue-200" {
+		t.Fatalf("existing label appearance changed: %+v", first)
+	}
+	if count := countVaultLabelsBySlug(t, db, vaultID, "test-label"); count != 1 {
+		t.Fatalf("expected 1 label, got %d", count)
+	}
+	var assignments int64
+	if err := db.Model(&models.ContactLabel{}).Where("contact_id = ?", contactID).Count(&assignments).Error; err != nil {
+		t.Fatal(err)
+	}
+	if assignments != 1 {
+		t.Fatalf("expected 1 assignment, got %d", assignments)
+	}
+}
+
+// Labels are unique per vault by slug, and only the server computes slugs.
+// Names whose slug matches an existing label (including Unicode case mapping
+// such as "İstanbul" -> "istanbul") reuse it, names whose Go slug differs
+// (Greek final sigma: "ΟΔΟΣ" -> "οδοσ" vs stored "οδος") create a new label.
+// The response flags must match what was actually stored in each case.
+func TestContactLabelAssignByNameReportsSlugResolutionAccurately(t *testing.T) {
+	cases := []struct {
+		existingName    string
+		existingSlug    string
+		typedName       string
+		wantLabelReused bool
+	}{
+		{"Test Label", "test-label", "TEST-label", true},
+		{"istanbul", "istanbul", "İstanbul", true},
+		{"οδος", "οδος", "ΟΔΟΣ", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.typedName, func(t *testing.T) {
+			svc, contactID, vaultID, db := setupContactLabelTest(t)
+			existing := models.Label{VaultID: vaultID, Name: tc.existingName, Slug: tc.existingSlug, BgColor: "bg-blue-200", TextColor: "text-blue-700"}
+			if err := db.Create(&existing).Error; err != nil {
+				t.Fatal(err)
+			}
+			countRows := func(model any, column, value string) int64 {
+				var count int64
+				if err := db.Model(model).Where(column+" = ?", value).Count(&count).Error; err != nil {
+					t.Fatal(err)
+				}
+				return count
+			}
+			labelsBefore := countRows(&models.Label{}, "vault_id", vaultID)
+
+			first, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: tc.typedName})
+			if err != nil {
+				t.Fatalf("AssignByName failed: %v", err)
+			}
+			if first.LabelCreated == tc.wantLabelReused || first.AlreadyAssigned {
+				t.Fatalf("unexpected flags: %+v", first)
+			}
+			if tc.wantLabelReused && (first.LabelID != existing.ID || first.Name != tc.existingName) {
+				t.Fatalf("expected existing label %d, got %+v", existing.ID, first)
+			}
+			if !tc.wantLabelReused && (first.LabelID == existing.ID || first.Name != tc.typedName) {
+				t.Fatalf("expected a new label named %q, got %+v", tc.typedName, first)
+			}
+			wantLabels := labelsBefore
+			if !tc.wantLabelReused {
+				wantLabels++
+			}
+			if got := countRows(&models.Label{}, "vault_id", vaultID); got != wantLabels {
+				t.Fatalf("labels: want %d, got %d", wantLabels, got)
+			}
+
+			second, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: tc.typedName})
+			if err != nil {
+				t.Fatalf("repeat AssignByName failed: %v", err)
+			}
+			if second.LabelCreated || !second.AlreadyAssigned || second.ID != first.ID {
+				t.Fatalf("repeat should report the existing assignment %d: %+v", first.ID, second)
+			}
+			if got := countRows(&models.Label{}, "vault_id", vaultID); got != wantLabels {
+				t.Fatalf("repeat changed labels: want %d, got %d", wantLabels, got)
+			}
+			if got := countRows(&models.ContactLabel{}, "contact_id", contactID); got != 1 {
+				t.Fatalf("assignments: want 1, got %d", got)
+			}
+		})
+	}
+}
+
+func TestContactLabelAssignByNameRejectsBlankName(t *testing.T) {
+	svc, contactID, vaultID, db := setupContactLabelTest(t)
+
+	if _, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: "   "}); !errors.Is(err, ErrContactLabelNameRequired) {
+		t.Fatalf("expected ErrContactLabelNameRequired, got %v", err)
+	}
+	var labels int64
+	if err := db.Model(&models.Label{}).Where("vault_id = ?", vaultID).Count(&labels).Error; err != nil {
+		t.Fatal(err)
+	}
+	if labels != 0 {
+		t.Fatalf("blank name created %d labels", labels)
+	}
+}
+
+func TestContactLabelAssignByNameRejectsContactFromOtherVaultWithoutCreatingLabel(t *testing.T) {
+	svc, contactID, vaultID, db := setupContactLabelTest(t)
+	var ownerVault models.Vault
+	if err := db.First(&ownerVault, "id = ?", vaultID).Error; err != nil {
+		t.Fatal(err)
+	}
+	otherVault := models.Vault{AccountID: ownerVault.AccountID, Name: "Other"}
+	if err := db.Create(&otherVault).Error; err != nil {
+		t.Fatalf("create other vault: %v", err)
+	}
+
+	_, err := svc.AssignByName(contactID, otherVault.ID, dto.AssignContactLabelByNameRequest{Name: "Leaked"})
+	if !errors.Is(err, ErrContactNotFound) {
+		t.Fatalf("expected ErrContactNotFound, got %v", err)
+	}
+	if count := countVaultLabelsBySlug(t, db, otherVault.ID, "leaked"); count != 0 {
+		t.Fatalf("rejected request created %d labels", count)
 	}
 }

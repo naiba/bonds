@@ -107,8 +107,9 @@ test("a loan's due date picked in the morning is the day that is shown", async (
   await page.locator(".ant-modal-footer .ant-btn-primary").click();
   expect((await created).status()).toBeLessThan(400);
 
-  const expected =
-    "Due " + monthAbbreviations[today.month - 1] + " " + String(today.day).padStart(2, "0") + ", " + today.year;
+  // The default display format is "MMM D, YYYY" (utils/dateFormat.ts), so the
+  // day is not zero-padded. Padding it made this test fail on days 1-9 only.
+  const expected = "Due " + monthAbbreviations[today.month - 1] + " " + today.day + ", " + today.year;
   await expect(loansCard.getByText("Borrowed tent")).toBeVisible({ timeout: 10000 });
   await expect(loansCard.getByText(/Due [A-Z][a-z]{2} \d{1,2}, \d{4}/)).toHaveText(new RegExp(expected));
 
