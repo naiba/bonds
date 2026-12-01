@@ -90,6 +90,41 @@ describe("LabelsModule create label from dropdown", () => {
     expect(screen.queryByText('Create "family"')).not.toBeInTheDocument();
   });
 
+  // The server deduplicates labels by slug (lowercase, spaces -> "-"), so a
+  // name like "book-club" resolves to the existing "Book club". The dropdown
+  // must offer that label instead of a misleading "Create" option.
+  it("offers the existing label when the typed name has the same slug", async () => {
+    apiMocks.vaultDetail.mockResolvedValue({ data: { id: "vault-1", current_user_permission: 100 } });
+    apiMocks.vaultLabelsList.mockResolvedValue({
+      data: [{ id: 8, name: "Book club", slug: "book-club" }],
+    });
+    const user = userEvent.setup();
+    renderModule();
+    await openAddModal(user);
+
+    await user.type(screen.getByRole("combobox"), "book-club");
+    expect(await screen.findByTitle("Book club")).toBeInTheDocument();
+    expect(screen.queryByText('Create "book-club"')).not.toBeInTheDocument();
+  });
+
+  it("does not offer creation for a slug match that is already assigned", async () => {
+    apiMocks.vaultDetail.mockResolvedValue({ data: { id: "vault-1", current_user_permission: 100 } });
+    apiMocks.vaultLabelsList.mockResolvedValue({
+      data: [{ id: 8, name: "Book club", slug: "book-club" }],
+    });
+    apiMocks.contactLabelsList.mockResolvedValue({
+      data: [{ id: 3, label_id: 8, name: "Book club" }],
+    });
+    const user = userEvent.setup();
+    renderModule();
+    await openAddModal(user);
+    await waitFor(() => expect(apiMocks.vaultLabelsList).toHaveBeenCalled());
+
+    await user.type(screen.getByRole("combobox"), "BOOK-club");
+    expect(screen.queryByText('Create "BOOK-club"')).not.toBeInTheDocument();
+    expect(screen.queryByTitle("Book club")).not.toBeInTheDocument();
+  });
+
   it("keeps editors limited to existing labels", async () => {
     apiMocks.vaultDetail.mockResolvedValue({ data: { id: "vault-1", current_user_permission: 200 } });
     const user = userEvent.setup();

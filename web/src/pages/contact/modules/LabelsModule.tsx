@@ -27,6 +27,14 @@ const { Title, Text } = Typography;
 const CREATE_LABEL_VALUE_PREFIX = "create-label:";
 const MANAGER_PERMISSION = 100;
 
+// Mirrors generateSlug in server/internal/services/vault_labels.go. The server
+// treats names with the same slug as the same label ("book-club" resolves to
+// "Book club"), so matching by name alone showed a "Create" option that
+// silently reused an existing label. Keep both rules identical.
+function toLabelSlug(name: string): string {
+  return name.trim().replaceAll(" ", "-").toLowerCase();
+}
+
 interface LabelsModuleProps {
   vaultId: string;
   contactId: string;
@@ -131,17 +139,23 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
   );
 
   const typedLabelName = labelSearch.trim();
+  const typedLabelSlug = toLabelSlug(typedLabelName);
   const typedNameExists = allLabels.some(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (l: any) => String(l.name).trim().toLowerCase() === typedLabelName.toLowerCase(),
+    (l: any) => (l.slug ?? toLabelSlug(String(l.name))) === typedLabelSlug,
   );
   const addLabelOptions = [
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    ...availableLabels.map((l: any) => ({ label: l.name, value: l.id as number | string })),
+    ...availableLabels.map((l: any) => ({
+      label: l.name,
+      value: l.id as number | string,
+      slug: (l.slug ?? toLabelSlug(String(l.name))) as string,
+    })),
     ...(canCreateLabels && typedLabelName !== "" && !typedNameExists
       ? [{
           label: t("contact.detail.labels.create_option", { name: typedLabelName }),
           value: CREATE_LABEL_VALUE_PREFIX + typedLabelName,
+          slug: typedLabelSlug,
         }]
       : []),
   ];
@@ -249,6 +263,7 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
               optionFilterProp="label"
               filterOption={(input, option) =>
                 typeof option?.value === "string" ||
+                option?.slug === toLabelSlug(input) ||
                 String(option?.label ?? "").toLowerCase().includes(input.trim().toLowerCase())
               }
               options={addLabelOptions}

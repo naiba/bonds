@@ -254,6 +254,43 @@ func TestContactLabelAssignByNameReusesExistingLabelAndAssignment(t *testing.T) 
 	}
 }
 
+// Names that differ only by case or "-" vs " " share a slug, which is the
+// label uniqueness key. AssignByName must resolve them to the existing label
+// (the dropdown offers that label instead of "Create") and never add a second
+// label or assignment.
+func TestContactLabelAssignByNameSlugVariantResolvesToExistingLabel(t *testing.T) {
+	svc, contactID, vaultID, db := setupContactLabelTest(t)
+	existing := createTestLabel(t, db, vaultID)
+	var labelsBefore int64
+	if err := db.Model(&models.Label{}).Where("vault_id = ?", vaultID).Count(&labelsBefore).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"test-label", "TEST-label"} {
+		resp, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: name})
+		if err != nil {
+			t.Fatalf("AssignByName(%q) failed: %v", name, err)
+		}
+		if resp.LabelID != existing.ID || resp.Name != "Test Label" {
+			t.Fatalf("AssignByName(%q) expected existing label %d, got %+v", name, existing.ID, resp)
+		}
+	}
+	var labels int64
+	if err := db.Model(&models.Label{}).Where("vault_id = ?", vaultID).Count(&labels).Error; err != nil {
+		t.Fatal(err)
+	}
+	if labels != labelsBefore {
+		t.Fatalf("expected label count to stay %d, got %d", labelsBefore, labels)
+	}
+	var assignments int64
+	if err := db.Model(&models.ContactLabel{}).Where("contact_id = ?", contactID).Count(&assignments).Error; err != nil {
+		t.Fatal(err)
+	}
+	if assignments != 1 {
+		t.Fatalf("expected 1 assignment, got %d", assignments)
+	}
+}
+
 func TestContactLabelAssignByNameRejectsBlankName(t *testing.T) {
 	svc, contactID, vaultID, db := setupContactLabelTest(t)
 
