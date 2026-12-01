@@ -448,6 +448,9 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	contactSub.GET("/vcard", vcardHandler.ExportContact)
 	contactSub.GET("/labels", contactLabelHandler.List)
 	contactSub.POST("/labels", contactLabelHandler.Add, requireEditor)
+	// Creating vault labels is Manager-only in Vault Settings; the contact
+	// shortcut keeps that boundary instead of letting Editors add labels.
+	contactSub.POST("/labels/by-name", contactLabelHandler.AssignByName, VaultPermissionMiddleware(vaultService, models.PermissionManager))
 	contactSub.PUT("/labels/:id", contactLabelHandler.Update, requireEditor)
 	contactSub.DELETE("/labels/:id", contactLabelHandler.Remove, requireEditor)
 	contactSub.PUT("/religion", contactReligionHandler.Update, requireEditor)

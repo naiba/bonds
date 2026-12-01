@@ -3,13 +3,16 @@ package services
 import (
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrContactLabelNotFound = errors.New("contact label not found")
+var ErrContactLabelNameRequired = errors.New("label name is required")
 
 type ContactLabelService struct {
 	db *gorm.DB
@@ -88,6 +91,53 @@ func (s *ContactLabelService) Add(contactID, vaultID string, req dto.AddContactL
 		CreatedAt: pivot.CreatedAt,
 	}
 	return &resp, nil
+}
+
+// AssignByName finds the vault label whose slug matches the name (the same
+// uniqueness key Vault Settings uses) or creates it with default colors, then
+// assigns it to the contact. Everything runs in one transaction so a rejected
+// contact never leaves a newly created label behind, and an existing
+// assignment is returned instead of duplicated.
+func (s *ContactLabelService) AssignByName(contactID, vaultID string, req dto.AssignContactLabelByNameRequest) (*dto.ContactLabelResponse, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, ErrContactLabelNameRequired
+	}
+	var label models.Label
+	var pivot models.ContactLabel
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
+			return err
+		}
+		candidate := models.Label{
+			VaultID:   vaultID,
+			Name:      name,
+			Slug:      generateSlug(name),
+			BgColor:   "bg-zinc-200",
+			TextColor: "text-zinc-700",
+		}
+		// A concurrent request may insert the same slug first; DO NOTHING lets
+		// both requests converge on the single stored label instead of failing
+		// on the (vault_id, slug) unique index.
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&candidate).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("vault_id = ? AND slug = ?", vaultID, candidate.Slug).First(&label).Error; err != nil {
+			return err
+		}
+		return tx.Where(models.ContactLabel{LabelID: label.ID, ContactID: contactID}).FirstOrCreate(&pivot).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &dto.ContactLabelResponse{
+		ID:        pivot.ID,
+		LabelID:   pivot.LabelID,
+		Name:      label.Name,
+		BgColor:   label.BgColor,
+		TextColor: label.TextColor,
+		CreatedAt: pivot.CreatedAt,
+	}, nil
 }
 
 // AddToContacts assigns one vault label to many contacts at once, so members can

@@ -905,7 +905,9 @@
         "removed": "标签已移除",
         "no_labels": "暂无标签",
         "no_labels_available": "暂无可用标签",
-        "select_placeholder": "选择标签"
+        "select_placeholder": "选择标签",
+        "create_option": "创建“{{name}}”",
+        "select_or_create_placeholder": "选择标签或输入新名称"
       },
       "manage_labels_hint": "在 Vault 设置中管理标签",
       "groups": {

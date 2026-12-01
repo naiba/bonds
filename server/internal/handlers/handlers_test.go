@@ -8722,3 +8722,50 @@ func TestCompanyCreateRejectsVaultDeletedAfterAuthorization(t *testing.T) {
 		t.Fatalf("unrelated vault changed: %d %v", count, err)
 	}
 }
+
+func TestContactLabelAssignByName_ManagerCreatesLabelEditorRejected(t *testing.T) {
+	ts := setupTestServer(t)
+	token, auth := ts.registerTestUser(t, "label-by-name@example.com")
+	vault := ts.createTestVault(t, token, "Label By Name Vault")
+	contact := ts.createTestContact(t, token, vault.ID, "LabelByName")
+	route := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID + "/labels/by-name"
+
+	rec := ts.doRequest(http.MethodPost, route, `{"name":"Book club"}`, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("manager assign by name: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var assigned dto.ContactLabelResponse
+	if err := json.Unmarshal(parseResponse(t, rec).Data, &assigned); err != nil {
+		t.Fatal(err)
+	}
+	listRec := ts.doRequest(http.MethodGet, "/api/vaults/"+vault.ID+"/settings/labels", "", token)
+	var vaultLabels []dto.LabelResponse
+	if err := json.Unmarshal(parseResponse(t, listRec).Data, &vaultLabels); err != nil {
+		t.Fatal(err)
+	}
+	if len(vaultLabels) != 1 || vaultLabels[0].ID != assigned.LabelID || vaultLabels[0].Name != "Book club" {
+		t.Fatalf("vault labels after create: %+v (assigned %+v)", vaultLabels, assigned)
+	}
+
+	blankRec := ts.doRequest(http.MethodPost, route, `{"name":"  "}`, token)
+	if blankRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("blank name: status=%d body=%s", blankRec.Code, blankRec.Body.String())
+	}
+
+	// Editors may assign existing labels but must not create vault labels,
+	// matching the Manager-only Vault Settings label endpoints.
+	if err := ts.db.Model(&models.UserVault{}).Where("user_id = ? AND vault_id = ?", auth.User.ID, vault.ID).Update("permission", models.PermissionEditor).Error; err != nil {
+		t.Fatal(err)
+	}
+	editorRec := ts.doRequest(http.MethodPost, route, `{"name":"Editors only"}`, token)
+	if editorRec.Code != http.StatusForbidden {
+		t.Fatalf("editor assign by name: status=%d body=%s", editorRec.Code, editorRec.Body.String())
+	}
+	var labelCount int64
+	if err := ts.db.Model(&models.Label{}).Where("vault_id = ?", vault.ID).Count(&labelCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if labelCount != 1 {
+		t.Fatalf("rejected requests changed labels: count=%d", labelCount)
+	}
+}

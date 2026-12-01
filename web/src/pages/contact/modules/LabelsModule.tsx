@@ -15,12 +15,17 @@ import { PlusOutlined, DeleteOutlined, EditOutlined } from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api";
 import { useTranslation } from "react-i18next";
-import type { APIError } from "@/api";
+import type { APIError, Vault } from "@/api";
 import { Link } from "react-router-dom";
 import { getReadableLabelTagColors } from "@/utils/labelColor";
 import { sortLabelsByName } from "@/utils/labelSort";
 
 const { Title, Text } = Typography;
+
+// Select values for existing labels are numeric ids; the "create" option
+// carries the typed name so it survives Select clearing its search text.
+const CREATE_LABEL_VALUE_PREFIX = "create-label:";
+const MANAGER_PERMISSION = 100;
 
 interface LabelsModuleProps {
   vaultId: string;
@@ -33,6 +38,7 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
   const queryClient = useQueryClient();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingLabel, setEditingLabel] = useState<{ id: number; label_id: number } | null>(null);
+  const [labelSearch, setLabelSearch] = useState("");
   const [form] = Form.useForm();
 
   const { data: labels = [], isLoading } = useQuery({
@@ -52,16 +58,33 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
     enabled: isModalOpen || editingLabel !== null,
   });
 
+  const { data: currentVault } = useQuery<Vault>({
+    queryKey: ["vaults", vaultId],
+    queryFn: async () => (await api.vaults.vaultsDetail(String(vaultId))).data!,
+  });
+  // Creating vault labels is Manager-only (same as Vault Settings).
+  const canCreateLabels = currentVault?.current_user_permission === MANAGER_PERMISSION;
+
+  const closeAddModal = () => {
+    setIsModalOpen(false);
+    setLabelSearch("");
+    form.resetFields();
+  };
+
   const addMutation = useMutation({
-    mutationFn: (values: { label_id: number }) =>
-      api.contactLabels.contactsLabelsCreate(String(vaultId), String(contactId), values),
+    mutationFn: ({ label_id }: { label_id: number | string }) =>
+      typeof label_id === "string"
+        ? api.contactLabels.contactsLabelsByNameCreate(String(vaultId), String(contactId), {
+            name: label_id.slice(CREATE_LABEL_VALUE_PREFIX.length),
+          })
+        : api.contactLabels.contactsLabelsCreate(String(vaultId), String(contactId), { label_id }),
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: ["vaults", vaultId, "contacts", contactId, "labels"],
       });
+      queryClient.invalidateQueries({ queryKey: ["vaults", vaultId, "labels"] });
       message.success(t("contact.detail.labels.added"));
-      setIsModalOpen(false);
-      form.resetFields();
+      closeAddModal();
     },
     onError: (err: APIError) => {
       message.error(err.message || t("common.error"));
@@ -106,6 +129,23 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (l: any) => !labels.some((cl: any) => cl.label_id === l.id)
   );
+
+  const typedLabelName = labelSearch.trim();
+  const typedNameExists = allLabels.some(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (l: any) => String(l.name).trim().toLowerCase() === typedLabelName.toLowerCase(),
+  );
+  const addLabelOptions = [
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ...availableLabels.map((l: any) => ({ label: l.name, value: l.id as number | string })),
+    ...(canCreateLabels && typedLabelName !== "" && !typedNameExists
+      ? [{
+          label: t("contact.detail.labels.create_option", { name: typedLabelName }),
+          value: CREATE_LABEL_VALUE_PREFIX + typedLabelName,
+        }]
+      : []),
+  ];
+  const addLabelDisabled = availableLabels.length === 0 && !canCreateLabels;
 
   const editAvailableLabels = editingLabel
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -183,10 +223,7 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
       <Modal
         title={t("contact.detail.labels.add")}
         open={isModalOpen}
-        onCancel={() => {
-          setIsModalOpen(false);
-          form.resetFields();
-        }}
+        onCancel={closeAddModal}
         footer={null}
         destroyOnClose={true}
       >
@@ -201,16 +238,24 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
             rules={[{ required: true }]}
           >
             <Select
-              placeholder={t("contact.detail.labels.select_placeholder")}
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              options={availableLabels.map((l: any) => ({
-                label: l.name,
-                value: l.id,
-              }))}
-              disabled={availableLabels.length === 0}
+              placeholder={
+                canCreateLabels
+                  ? t("contact.detail.labels.select_or_create_placeholder")
+                  : t("contact.detail.labels.select_placeholder")
+              }
+              showSearch
+              searchValue={labelSearch}
+              onSearch={setLabelSearch}
+              optionFilterProp="label"
+              filterOption={(input, option) =>
+                typeof option?.value === "string" ||
+                String(option?.label ?? "").toLowerCase().includes(input.trim().toLowerCase())
+              }
+              options={addLabelOptions}
+              disabled={addLabelDisabled}
             />
           </Form.Item>
-          {availableLabels.length === 0 && (
+          {addLabelDisabled && (
             <div style={{ marginBottom: 16 }}>
               <Text type="secondary" style={{ display: "block" }}>
                 {t("contact.detail.labels.no_labels_available")}
@@ -221,19 +266,14 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
             </div>
           )}
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <Button
-              onClick={() => {
-                setIsModalOpen(false);
-                form.resetFields();
-              }}
-            >
+            <Button onClick={closeAddModal}>
               {t("common.cancel")}
             </Button>
             <Button 
               type="primary" 
               htmlType="submit" 
               loading={addMutation.isPending}
-              disabled={availableLabels.length === 0}
+              disabled={addLabelDisabled}
             >
               {t("common.save")}
             </Button>

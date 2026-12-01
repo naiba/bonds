@@ -905,7 +905,9 @@
         "removed": "Etiqueta removida",
         "no_labels": "Nenhuma etiqueta atribuída",
         "no_labels_available": "Nenhuma etiqueta disponível",
-        "select_placeholder": "Selecionar uma etiqueta"
+        "select_placeholder": "Selecionar uma etiqueta",
+        "create_option": "Criar \"{{name}}\"",
+        "select_or_create_placeholder": "Selecione uma etiqueta ou escreva um novo nome"
       },
       "manage_labels_hint": "Gerir etiquetas nas Definições do Cofre",
       "groups": {

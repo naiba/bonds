@@ -905,7 +905,9 @@
         "removed": "Label removed",
         "no_labels": "No labels assigned",
         "no_labels_available": "No labels available",
-        "select_placeholder": "Select a label"
+        "select_placeholder": "Select a label",
+        "create_option": "Create \"{{name}}\"",
+        "select_or_create_placeholder": "Select a label or type a new name"
       },
       "manage_labels_hint": "Manage labels in Vault Settings",
       "groups": {

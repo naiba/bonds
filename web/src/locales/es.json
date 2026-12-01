@@ -905,7 +905,9 @@
         "removed": "Etiqueta eliminada",
         "no_labels": "Sin etiquetas asignadas",
         "no_labels_available": "No hay etiquetas disponibles",
-        "select_placeholder": "Selecciona una etiqueta"
+        "select_placeholder": "Selecciona una etiqueta",
+        "create_option": "Crear «{{name}}»",
+        "select_or_create_placeholder": "Selecciona una etiqueta o escribe un nombre nuevo"
       },
       "manage_labels_hint": "Gestiona las etiquetas en la configuración de la bóveda",
       "groups": {

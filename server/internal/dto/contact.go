@@ -100,6 +100,12 @@ type AddContactLabelRequest struct {
 	LabelID uint `json:"label_id" validate:"required" example:"1"`
 }
 
+// AssignContactLabelByNameRequest assigns the vault label with this name,
+// creating it with default colors when the vault does not have it yet.
+type AssignContactLabelByNameRequest struct {
+	Name string `json:"name" validate:"required" example:"Climbing buddies"`
+}
+
 type ContactLabelResponse struct {
 	ID        uint      `json:"id" example:"1"`
 	LabelID   uint      `json:"label_id" example:"1"`

@@ -905,7 +905,9 @@
         "removed": "Bezeichnung entfernt",
         "no_labels": "Keine Bezeichnungen zugewiesen",
         "no_labels_available": "Keine Bezeichnungen verfügbar",
-        "select_placeholder": "Bezeichnung auswählen"
+        "select_placeholder": "Bezeichnung auswählen",
+        "create_option": "„{{name}}“ erstellen",
+        "select_or_create_placeholder": "Label auswählen oder neuen Namen eingeben"
       },
       "manage_labels_hint": "Bezeichnungen in den Tresoreinstellungen verwalten",
       "groups": {
