@@ -57,7 +57,9 @@ describe("LabelsModule create label from dropdown", () => {
     apiMocks.vaultLabelsList.mockResolvedValue({
       data: [{ id: 7, name: "Family", slug: "family" }],
     });
-    apiMocks.contactLabelsByNameCreate.mockResolvedValue({ data: { id: 1 } });
+    apiMocks.contactLabelsByNameCreate.mockResolvedValue({
+      data: { id: 1, label_id: 12, name: "Book club", label_created: true, already_assigned: false },
+    });
     apiMocks.contactLabelsCreate.mockResolvedValue({ data: { id: 1 } });
   });
 
@@ -77,52 +79,63 @@ describe("LabelsModule create label from dropdown", () => {
       }),
     );
     expect(apiMocks.contactLabelsCreate).not.toHaveBeenCalled();
+    expect(await screen.findByText("Label added")).toBeInTheDocument();
   });
 
-  it("does not offer creation when the typed name matches an existing label", async () => {
+  it("does not offer creation when the typed name matches an existing label exactly", async () => {
     apiMocks.vaultDetail.mockResolvedValue({ data: { id: "vault-1", current_user_permission: 100 } });
     const user = userEvent.setup();
     renderModule();
     await openAddModal(user);
 
-    await user.type(screen.getByRole("combobox"), "family");
+    await user.type(screen.getByRole("combobox"), "Family");
     expect(await screen.findByTitle("Family")).toBeInTheDocument();
-    expect(screen.queryByText('Create "family"')).not.toBeInTheDocument();
+    expect(screen.queryByText('Create "Family"')).not.toBeInTheDocument();
   });
 
-  // The server deduplicates labels by slug (lowercase, spaces -> "-"), so a
-  // name like "book-club" resolves to the existing "Book club". The dropdown
-  // must offer that label instead of a misleading "Create" option.
-  it("offers the existing label when the typed name has the same slug", async () => {
+  // Only the server decides whether a typed name matches an existing label
+  // (by slug, with Go's Unicode case mapping). The result message must follow
+  // the server's flags, so "Create" never ends in a misleading "Label added".
+  it.each([
+    {
+      typed: "İstanbul",
+      existing: { id: 8, name: "istanbul", slug: "istanbul" },
+      outcome: { id: 2, label_id: 8, name: "istanbul", label_created: false, already_assigned: false },
+      expectedMessage: 'Added existing label "istanbul"',
+    },
+    {
+      typed: "book-club",
+      existing: { id: 9, name: "Book club", slug: "book-club" },
+      outcome: { id: 3, label_id: 9, name: "Book club", label_created: false, already_assigned: true },
+      expectedMessage: 'Contact already has label "Book club"',
+    },
+    {
+      typed: "ΟΔΟΣ",
+      existing: { id: 10, name: "οδος", slug: "οδος" },
+      outcome: { id: 4, label_id: 11, name: "ΟΔΟΣ", label_created: true, already_assigned: false },
+      expectedMessage: "Label added",
+    },
+  ])("reports the server outcome for $typed", async ({ typed, existing, outcome, expectedMessage }) => {
     apiMocks.vaultDetail.mockResolvedValue({ data: { id: "vault-1", current_user_permission: 100 } });
-    apiMocks.vaultLabelsList.mockResolvedValue({
-      data: [{ id: 8, name: "Book club", slug: "book-club" }],
-    });
+    apiMocks.vaultLabelsList.mockResolvedValue({ data: [existing] });
+    apiMocks.contactLabelsByNameCreate.mockResolvedValue({ data: outcome });
     const user = userEvent.setup();
     renderModule();
     await openAddModal(user);
 
-    await user.type(screen.getByRole("combobox"), "book-club");
-    expect(await screen.findByTitle("Book club")).toBeInTheDocument();
-    expect(screen.queryByText('Create "book-club"')).not.toBeInTheDocument();
-  });
+    await user.type(screen.getByRole("combobox"), typed);
+    await user.click(await screen.findByText(`Create "${typed}"`));
+    await user.click(screen.getByRole("button", { name: "Save" }));
 
-  it("does not offer creation for a slug match that is already assigned", async () => {
-    apiMocks.vaultDetail.mockResolvedValue({ data: { id: "vault-1", current_user_permission: 100 } });
-    apiMocks.vaultLabelsList.mockResolvedValue({
-      data: [{ id: 8, name: "Book club", slug: "book-club" }],
-    });
-    apiMocks.contactLabelsList.mockResolvedValue({
-      data: [{ id: 3, label_id: 8, name: "Book club" }],
-    });
-    const user = userEvent.setup();
-    renderModule();
-    await openAddModal(user);
-    await waitFor(() => expect(apiMocks.vaultLabelsList).toHaveBeenCalled());
-
-    await user.type(screen.getByRole("combobox"), "BOOK-club");
-    expect(screen.queryByText('Create "BOOK-club"')).not.toBeInTheDocument();
-    expect(screen.queryByTitle("Book club")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(apiMocks.contactLabelsByNameCreate).toHaveBeenCalledWith("vault-1", "contact-1", { name: typed }),
+    );
+    expect(await screen.findByText(expectedMessage)).toBeInTheDocument();
+    for (const other of ["Label added", 'Added existing label', "Contact already has label"]) {
+      if (!expectedMessage.startsWith(other)) {
+        expect(screen.queryByText(new RegExp("^" + other))).not.toBeInTheDocument();
+      }
+    }
   });
 
   it("keeps editors limited to existing labels", async () => {

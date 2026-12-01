@@ -98,13 +98,20 @@ func (s *ContactLabelService) Add(contactID, vaultID string, req dto.AddContactL
 // assigns it to the contact. Everything runs in one transaction so a rejected
 // contact never leaves a newly created label behind, and an existing
 // assignment is returned instead of duplicated.
-func (s *ContactLabelService) AssignByName(contactID, vaultID string, req dto.AssignContactLabelByNameRequest) (*dto.ContactLabelResponse, error) {
+//
+// Slug matching only happens here: a JS re-implementation diverged from Go on
+// Unicode case mapping ("İstanbul", final sigma) and showed "Create" for names
+// that resolved to an existing label. The response flags tell the client what
+// really happened instead.
+func (s *ContactLabelService) AssignByName(contactID, vaultID string, req dto.AssignContactLabelByNameRequest) (*dto.AssignContactLabelByNameResponse, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return nil, ErrContactLabelNameRequired
 	}
 	var label models.Label
 	var pivot models.ContactLabel
+	labelCreated := false
+	alreadyAssigned := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
@@ -119,24 +126,40 @@ func (s *ContactLabelService) AssignByName(contactID, vaultID string, req dto.As
 		// A concurrent request may insert the same slug first; DO NOTHING lets
 		// both requests converge on the single stored label instead of failing
 		// on the (vault_id, slug) unique index.
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&candidate).Error; err != nil {
-			return err
+		insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&candidate)
+		if insert.Error != nil {
+			return insert.Error
 		}
+		labelCreated = insert.RowsAffected == 1
 		if err := tx.Where("vault_id = ? AND slug = ?", vaultID, candidate.Slug).First(&label).Error; err != nil {
 			return err
 		}
-		return tx.Where(models.ContactLabel{LabelID: label.ID, ContactID: contactID}).FirstOrCreate(&pivot).Error
+		// The contact row is locked above, so no concurrent request can add
+		// the same assignment between this lookup and the insert.
+		if err := tx.Where("label_id = ? AND contact_id = ?", label.ID, contactID).Limit(1).Find(&pivot).Error; err != nil {
+			return err
+		}
+		if pivot.ID != 0 {
+			alreadyAssigned = true
+			return nil
+		}
+		pivot = models.ContactLabel{LabelID: label.ID, ContactID: contactID}
+		return tx.Create(&pivot).Error
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &dto.ContactLabelResponse{
-		ID:        pivot.ID,
-		LabelID:   pivot.LabelID,
-		Name:      label.Name,
-		BgColor:   label.BgColor,
-		TextColor: label.TextColor,
-		CreatedAt: pivot.CreatedAt,
+	return &dto.AssignContactLabelByNameResponse{
+		ContactLabelResponse: dto.ContactLabelResponse{
+			ID:        pivot.ID,
+			LabelID:   pivot.LabelID,
+			Name:      label.Name,
+			BgColor:   label.BgColor,
+			TextColor: label.TextColor,
+			CreatedAt: pivot.CreatedAt,
+		},
+		LabelCreated:    labelCreated,
+		AlreadyAssigned: alreadyAssigned,
 	}, nil
 }
 

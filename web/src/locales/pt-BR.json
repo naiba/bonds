@@ -907,6 +907,8 @@
         "no_labels_available": "Nenhum rótulo disponível",
         "select_placeholder": "Selecionar um rótulo",
         "create_option": "Criar \"{{name}}\"",
+        "existing_label_added": "Etiqueta existente \"{{name}}\" adicionada",
+        "already_assigned": "O contato já tem a etiqueta \"{{name}}\"",
         "select_or_create_placeholder": "Selecione uma etiqueta ou digite um novo nome"
       },
       "manage_labels_hint": "Gerenciar rótulos nas Configurações do Cofre",

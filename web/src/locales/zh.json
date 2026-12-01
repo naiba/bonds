@@ -907,6 +907,8 @@
         "no_labels_available": "暂无可用标签",
         "select_placeholder": "选择标签",
         "create_option": "创建“{{name}}”",
+        "existing_label_added": "已添加现有标签“{{name}}”",
+        "already_assigned": "联系人已有标签“{{name}}”",
         "select_or_create_placeholder": "选择标签或输入新名称"
       },
       "manage_labels_hint": "在 Vault 设置中管理标签",

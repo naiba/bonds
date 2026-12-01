@@ -907,6 +907,8 @@
         "no_labels_available": "No hay etiquetas disponibles",
         "select_placeholder": "Selecciona una etiqueta",
         "create_option": "Crear «{{name}}»",
+        "existing_label_added": "Etiqueta existente «{{name}}» añadida",
+        "already_assigned": "El contacto ya tiene la etiqueta «{{name}}»",
         "select_or_create_placeholder": "Selecciona una etiqueta o escribe un nombre nuevo"
       },
       "manage_labels_hint": "Gestiona las etiquetas en la configuración de la bóveda",

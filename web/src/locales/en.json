@@ -907,6 +907,8 @@
         "no_labels_available": "No labels available",
         "select_placeholder": "Select a label",
         "create_option": "Create \"{{name}}\"",
+        "existing_label_added": "Added existing label \"{{name}}\"",
+        "already_assigned": "Contact already has label \"{{name}}\"",
         "select_or_create_placeholder": "Select a label or type a new name"
       },
       "manage_labels_hint": "Manage labels in Vault Settings",

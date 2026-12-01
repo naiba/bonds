@@ -214,6 +214,9 @@ func TestContactLabelAssignByNameCreatesLabelAndAssignment(t *testing.T) {
 	if resp.LabelID != label.ID || resp.Name != "Climbing buddies" || resp.ID == 0 {
 		t.Fatalf("unexpected response: %+v", resp)
 	}
+	if !resp.LabelCreated || resp.AlreadyAssigned {
+		t.Fatalf("expected label_created=true already_assigned=false, got %+v", resp)
+	}
 	assigned, err := svc.List(contactID, vaultID)
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
@@ -238,6 +241,12 @@ func TestContactLabelAssignByNameReusesExistingLabelAndAssignment(t *testing.T) 
 	if first.LabelID != existing.ID || second.ID != first.ID {
 		t.Fatalf("expected reuse of label %d and assignment %d, got %+v / %+v", existing.ID, first.ID, first, second)
 	}
+	if first.LabelCreated || first.AlreadyAssigned {
+		t.Fatalf("first call should assign the existing label without creating it: %+v", first)
+	}
+	if second.LabelCreated || !second.AlreadyAssigned {
+		t.Fatalf("second call should report the existing assignment: %+v", second)
+	}
 	// The existing label keeps its name and colors; only the assignment is added.
 	if first.Name != "Test Label" || first.BgColor != "bg-blue-200" {
 		t.Fatalf("existing label appearance changed: %+v", first)
@@ -254,40 +263,73 @@ func TestContactLabelAssignByNameReusesExistingLabelAndAssignment(t *testing.T) 
 	}
 }
 
-// Names that differ only by case or "-" vs " " share a slug, which is the
-// label uniqueness key. AssignByName must resolve them to the existing label
-// (the dropdown offers that label instead of "Create") and never add a second
-// label or assignment.
-func TestContactLabelAssignByNameSlugVariantResolvesToExistingLabel(t *testing.T) {
-	svc, contactID, vaultID, db := setupContactLabelTest(t)
-	existing := createTestLabel(t, db, vaultID)
-	var labelsBefore int64
-	if err := db.Model(&models.Label{}).Where("vault_id = ?", vaultID).Count(&labelsBefore).Error; err != nil {
-		t.Fatal(err)
+// Labels are unique per vault by slug, and only the server computes slugs.
+// Names whose slug matches an existing label (including Unicode case mapping
+// such as "İstanbul" -> "istanbul") reuse it, names whose Go slug differs
+// (Greek final sigma: "ΟΔΟΣ" -> "οδοσ" vs stored "οδος") create a new label.
+// The response flags must match what was actually stored in each case.
+func TestContactLabelAssignByNameReportsSlugResolutionAccurately(t *testing.T) {
+	cases := []struct {
+		existingName    string
+		existingSlug    string
+		typedName       string
+		wantLabelReused bool
+	}{
+		{"Test Label", "test-label", "TEST-label", true},
+		{"istanbul", "istanbul", "İstanbul", true},
+		{"οδος", "οδος", "ΟΔΟΣ", false},
 	}
+	for _, tc := range cases {
+		t.Run(tc.typedName, func(t *testing.T) {
+			svc, contactID, vaultID, db := setupContactLabelTest(t)
+			existing := models.Label{VaultID: vaultID, Name: tc.existingName, Slug: tc.existingSlug, BgColor: "bg-blue-200", TextColor: "text-blue-700"}
+			if err := db.Create(&existing).Error; err != nil {
+				t.Fatal(err)
+			}
+			countRows := func(model any, column, value string) int64 {
+				var count int64
+				if err := db.Model(model).Where(column+" = ?", value).Count(&count).Error; err != nil {
+					t.Fatal(err)
+				}
+				return count
+			}
+			labelsBefore := countRows(&models.Label{}, "vault_id", vaultID)
 
-	for _, name := range []string{"test-label", "TEST-label"} {
-		resp, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: name})
-		if err != nil {
-			t.Fatalf("AssignByName(%q) failed: %v", name, err)
-		}
-		if resp.LabelID != existing.ID || resp.Name != "Test Label" {
-			t.Fatalf("AssignByName(%q) expected existing label %d, got %+v", name, existing.ID, resp)
-		}
-	}
-	var labels int64
-	if err := db.Model(&models.Label{}).Where("vault_id = ?", vaultID).Count(&labels).Error; err != nil {
-		t.Fatal(err)
-	}
-	if labels != labelsBefore {
-		t.Fatalf("expected label count to stay %d, got %d", labelsBefore, labels)
-	}
-	var assignments int64
-	if err := db.Model(&models.ContactLabel{}).Where("contact_id = ?", contactID).Count(&assignments).Error; err != nil {
-		t.Fatal(err)
-	}
-	if assignments != 1 {
-		t.Fatalf("expected 1 assignment, got %d", assignments)
+			first, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: tc.typedName})
+			if err != nil {
+				t.Fatalf("AssignByName failed: %v", err)
+			}
+			if first.LabelCreated == tc.wantLabelReused || first.AlreadyAssigned {
+				t.Fatalf("unexpected flags: %+v", first)
+			}
+			if tc.wantLabelReused && (first.LabelID != existing.ID || first.Name != tc.existingName) {
+				t.Fatalf("expected existing label %d, got %+v", existing.ID, first)
+			}
+			if !tc.wantLabelReused && (first.LabelID == existing.ID || first.Name != tc.typedName) {
+				t.Fatalf("expected a new label named %q, got %+v", tc.typedName, first)
+			}
+			wantLabels := labelsBefore
+			if !tc.wantLabelReused {
+				wantLabels++
+			}
+			if got := countRows(&models.Label{}, "vault_id", vaultID); got != wantLabels {
+				t.Fatalf("labels: want %d, got %d", wantLabels, got)
+			}
+
+			second, err := svc.AssignByName(contactID, vaultID, dto.AssignContactLabelByNameRequest{Name: tc.typedName})
+			if err != nil {
+				t.Fatalf("repeat AssignByName failed: %v", err)
+			}
+			if second.LabelCreated || !second.AlreadyAssigned || second.ID != first.ID {
+				t.Fatalf("repeat should report the existing assignment %d: %+v", first.ID, second)
+			}
+			if got := countRows(&models.Label{}, "vault_id", vaultID); got != wantLabels {
+				t.Fatalf("repeat changed labels: want %d, got %d", wantLabels, got)
+			}
+			if got := countRows(&models.ContactLabel{}, "contact_id", contactID); got != 1 {
+				t.Fatalf("assignments: want 1, got %d", got)
+			}
+		})
 	}
 }
 

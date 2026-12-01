@@ -27,14 +27,6 @@ const { Title, Text } = Typography;
 const CREATE_LABEL_VALUE_PREFIX = "create-label:";
 const MANAGER_PERMISSION = 100;
 
-// Mirrors generateSlug in server/internal/services/vault_labels.go. The server
-// treats names with the same slug as the same label ("book-club" resolves to
-// "Book club"), so matching by name alone showed a "Create" option that
-// silently reused an existing label. Keep both rules identical.
-function toLabelSlug(name: string): string {
-  return name.trim().replaceAll(" ", "-").toLowerCase();
-}
-
 interface LabelsModuleProps {
   vaultId: string;
   contactId: string;
@@ -80,18 +72,34 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
   };
 
   const addMutation = useMutation({
-    mutationFn: ({ label_id }: { label_id: number | string }) =>
-      typeof label_id === "string"
-        ? api.contactLabels.contactsLabelsByNameCreate(String(vaultId), String(contactId), {
-            name: label_id.slice(CREATE_LABEL_VALUE_PREFIX.length),
-          })
-        : api.contactLabels.contactsLabelsCreate(String(vaultId), String(contactId), { label_id }),
-    onSuccess: () => {
+    // Resolves to the server's by-name outcome, or undefined when an existing
+    // label was picked by id.
+    mutationFn: async ({ label_id }: { label_id: number | string }) => {
+      if (typeof label_id === "string") {
+        const res = await api.contactLabels.contactsLabelsByNameCreate(String(vaultId), String(contactId), {
+          name: label_id.slice(CREATE_LABEL_VALUE_PREFIX.length),
+        });
+        return res.data;
+      }
+      await api.contactLabels.contactsLabelsCreate(String(vaultId), String(contactId), { label_id });
+      return undefined;
+    },
+    onSuccess: (byNameOutcome) => {
       queryClient.invalidateQueries({
         queryKey: ["vaults", vaultId, "contacts", contactId, "labels"],
       });
       queryClient.invalidateQueries({ queryKey: ["vaults", vaultId, "labels"] });
-      message.success(t("contact.detail.labels.added"));
+      // The server alone decides whether a typed name matches an existing
+      // label (by slug, with Go's Unicode case mapping). A client-side copy of
+      // that rule diverged for names like "İstanbul", so the message follows
+      // the server's flags instead of what the "Create" option implied.
+      if (byNameOutcome?.already_assigned) {
+        message.info(t("contact.detail.labels.already_assigned", { name: byNameOutcome.name }));
+      } else if (byNameOutcome && !byNameOutcome.label_created) {
+        message.success(t("contact.detail.labels.existing_label_added", { name: byNameOutcome.name }));
+      } else {
+        message.success(t("contact.detail.labels.added"));
+      }
       closeAddModal();
     },
     onError: (err: APIError) => {
@@ -139,23 +147,17 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
   );
 
   const typedLabelName = labelSearch.trim();
-  const typedLabelSlug = toLabelSlug(typedLabelName);
-  const typedNameExists = allLabels.some(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (l: any) => (l.slug ?? toLabelSlug(String(l.name))) === typedLabelSlug,
-  );
+  // Only an exact name match is certain to be the same label; looser matches
+  // (case, "-" vs " ", Unicode) are resolved by the server and reported back.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const typedNameExists = allLabels.some((l: any) => String(l.name).trim() === typedLabelName);
   const addLabelOptions = [
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    ...availableLabels.map((l: any) => ({
-      label: l.name,
-      value: l.id as number | string,
-      slug: (l.slug ?? toLabelSlug(String(l.name))) as string,
-    })),
+    ...availableLabels.map((l: any) => ({ label: l.name, value: l.id as number | string })),
     ...(canCreateLabels && typedLabelName !== "" && !typedNameExists
       ? [{
           label: t("contact.detail.labels.create_option", { name: typedLabelName }),
           value: CREATE_LABEL_VALUE_PREFIX + typedLabelName,
-          slug: typedLabelSlug,
         }]
       : []),
   ];
@@ -263,7 +265,6 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
               optionFilterProp="label"
               filterOption={(input, option) =>
                 typeof option?.value === "string" ||
-                option?.slug === toLabelSlug(input) ||
                 String(option?.label ?? "").toLowerCase().includes(input.trim().toLowerCase())
               }
               options={addLabelOptions}

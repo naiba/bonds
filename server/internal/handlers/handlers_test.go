@@ -8734,9 +8734,12 @@ func TestContactLabelAssignByName_ManagerCreatesLabelEditorRejected(t *testing.T
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("manager assign by name: status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var assigned dto.ContactLabelResponse
+	var assigned dto.AssignContactLabelByNameResponse
 	if err := json.Unmarshal(parseResponse(t, rec).Data, &assigned); err != nil {
 		t.Fatal(err)
+	}
+	if !assigned.LabelCreated || assigned.AlreadyAssigned {
+		t.Fatalf("first assign flags: %+v", assigned)
 	}
 	listRec := ts.doRequest(http.MethodGet, "/api/vaults/"+vault.ID+"/settings/labels", "", token)
 	var vaultLabels []dto.LabelResponse
@@ -8745,6 +8748,27 @@ func TestContactLabelAssignByName_ManagerCreatesLabelEditorRejected(t *testing.T
 	}
 	if len(vaultLabels) != 1 || vaultLabels[0].ID != assigned.LabelID || vaultLabels[0].Name != "Book club" {
 		t.Fatalf("vault labels after create: %+v (assigned %+v)", vaultLabels, assigned)
+	}
+
+	// A slug-equal name resolves to the same label; the server reports that
+	// nothing new was created or assigned instead of a misleading 201.
+	repeatRec := ts.doRequest(http.MethodPost, route, `{"name":"BOOK-club"}`, token)
+	if repeatRec.Code != http.StatusOK {
+		t.Fatalf("repeat assign by name: status=%d body=%s", repeatRec.Code, repeatRec.Body.String())
+	}
+	var repeated dto.AssignContactLabelByNameResponse
+	if err := json.Unmarshal(parseResponse(t, repeatRec).Data, &repeated); err != nil {
+		t.Fatal(err)
+	}
+	if repeated.LabelCreated || !repeated.AlreadyAssigned || repeated.ID != assigned.ID || repeated.Name != "Book club" {
+		t.Fatalf("repeat assign: %+v (first %+v)", repeated, assigned)
+	}
+	var assignmentCount int64
+	if err := ts.db.Model(&models.ContactLabel{}).Where("contact_id = ?", contact.ID).Count(&assignmentCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if assignmentCount != 1 {
+		t.Fatalf("repeat assign changed assignments: count=%d", assignmentCount)
 	}
 
 	blankRec := ts.doRequest(http.MethodPost, route, `{"name":"  "}`, token)

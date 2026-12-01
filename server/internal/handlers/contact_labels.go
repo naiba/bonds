@@ -92,7 +92,7 @@ func (h *ContactLabelHandler) Add(c *echo.Context) error {
 // AssignByName godoc
 //
 //	@Summary		Assign a label to a contact by name
-//	@Description	Assign the vault label with this name to the contact, creating the label with default colors if it does not exist. Requires Manager permission because it can create vault labels.
+//	@Description	Assign the vault label with this name (matched by slug) to the contact, creating the label with default colors if it does not exist. label_created and already_assigned report what happened. Returns 200 when the contact already had the label. Requires Manager permission because it can create vault labels.
 //	@Tags			contact-labels
 //	@Accept			json
 //	@Produce		json
@@ -100,7 +100,8 @@ func (h *ContactLabelHandler) Add(c *echo.Context) error {
 //	@Param			vault_id	path		string									true	"Vault ID"
 //	@Param			contact_id	path		string									true	"Contact ID"
 //	@Param			request		body		dto.AssignContactLabelByNameRequest	true	"Label name"
-//	@Success		201			{object}	response.APIResponse{data=dto.ContactLabelResponse}
+//	@Success		200			{object}	response.APIResponse{data=dto.AssignContactLabelByNameResponse}
+//	@Success		201			{object}	response.APIResponse{data=dto.AssignContactLabelByNameResponse}
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		403			{object}	response.APIResponse
@@ -122,6 +123,9 @@ func (h *ContactLabelHandler) AssignByName(c *echo.Context) error {
 			return response.NotFound(c, "err.contact_not_found")
 		}
 		return response.InternalError(c, "err.failed_to_add_contact_label")
+	}
+	if label.AlreadyAssigned {
+		return response.OK(c, label)
 	}
 	return response.Created(c, label)
 }
