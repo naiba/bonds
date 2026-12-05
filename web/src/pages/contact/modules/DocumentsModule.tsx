@@ -34,6 +34,7 @@ import {
   useSourceRecordReveal,
   useTargetRecordPageSelection,
 } from "../contactSourceRecord";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const { Dragger } = Upload;
 
@@ -168,7 +169,7 @@ export default function DocumentsModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.documents.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.documents)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

@@ -1,6 +1,7 @@
 import { Card } from "antd";
 import { useTranslation } from "react-i18next";
 import NetworkGraph from "@/components/NetworkGraph";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 interface RelationshipNetworkModuleProps {
   readonly vaultId: string;
@@ -14,7 +15,7 @@ export default function RelationshipNetworkModule({
   const { t } = useTranslation();
 
   return (
-    <Card title={t("contact.detail.summary.network")}>
+    <Card title={t(CONTACT_MODULE_TITLE_KEYS.relationship_network)}>
       <NetworkGraph vaultId={vaultId} contactId={contactId} />
     </Card>
   );

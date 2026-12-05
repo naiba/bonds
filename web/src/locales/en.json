@@ -725,7 +725,8 @@
       "empty_section": "No modules in this section",
       "move_to_section": "Move to section",
       "move": "Move",
-      "add_module": "Add a module"
+      "add_module": "Add a module",
+      "contact_summary_module": "Contact summary"
     },
     "list": {
       "title": "Contacts",

@@ -43,6 +43,7 @@ import {
   useSourceRecordReveal,
   useTargetRecordPageSelection,
 } from "../contactSourceRecord";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 type NotesQueryKey = readonly [
   "vaults",
@@ -435,7 +436,7 @@ export default function NotesModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.notes.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.notes)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

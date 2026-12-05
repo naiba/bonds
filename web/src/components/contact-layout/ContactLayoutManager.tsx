@@ -46,7 +46,9 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { api } from "@/api";
+import { contactModuleTitleKey } from "@/pages/contact/modules/contactModuleTitleKeys";
 import type {
   APIError,
   ContactLayout,
@@ -91,6 +93,18 @@ type ContactLayoutManagerProps = {
   initialTemplateId?: number;
   onTemplateChange?: (templateId: number) => void;
 };
+
+// Module names come from the frontend catalog shared with the contact page
+// headings (issue #317). The server name is only a fallback for module keys
+// this frontend build does not know yet.
+function contactModuleDisplayName(
+  t: TFunction,
+  moduleKey: string,
+  serverName: string,
+): string {
+  const titleKey = contactModuleTitleKey(moduleKey);
+  return titleKey ? t(titleKey) : serverName;
+}
 
 function layoutQueryKey(vaultId: string, templateId: number) {
   return [
@@ -690,7 +704,9 @@ function SortablePage({
                 borderRadius: 8,
               }}
             >
-              <Text style={{ flex: 1 }}>{module.name}</Text>
+              <Text style={{ flex: 1 }}>
+                {contactModuleDisplayName(t, module.key, module.name)}
+              </Text>
               <Button
                 type="text"
                 size="small"
@@ -764,7 +780,11 @@ function SortablePage({
             placeholder={t("contact.layout.add_module")}
             style={{ flex: 1 }}
             options={availableModules.map((definition) => ({
-              label: definition.name,
+              label: contactModuleDisplayName(
+                t,
+                definition.key ?? "",
+                definition.name ?? definition.key ?? "",
+              ),
               value: definition.key,
             }))}
           />

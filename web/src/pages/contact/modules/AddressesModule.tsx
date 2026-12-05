@@ -43,6 +43,7 @@ import {
   createContactSaveMutationOperation,
   type ContactSaveMutationOperation,
 } from "./contactSaveMutationOperation";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 interface AddressFormValues {
   readonly line_1: string;
@@ -293,7 +294,7 @@ export default function AddressesModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.addresses.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.addresses)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

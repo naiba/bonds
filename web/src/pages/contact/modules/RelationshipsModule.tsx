@@ -45,6 +45,7 @@ import type {
   QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import { sourceRecordKey, useSourceRecordReveal } from "../contactSourceRecord";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const RELATIONSHIP_TARGET_KINDS = {
   existing: "existing",
@@ -627,7 +628,7 @@ export default function RelationshipsModule({
       <Card
         title={
           <span style={{ fontWeight: 500 }}>
-            {t("modules.relationships.title")}
+            {t(CONTACT_MODULE_TITLE_KEYS.relationships)}
           </span>
         }
         styles={{

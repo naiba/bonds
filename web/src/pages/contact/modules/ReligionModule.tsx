@@ -10,6 +10,7 @@ import type {
   PersonalizeItem,
   UpdateContactReligionRequest,
 } from "@/api";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const { Title, Text } = Typography;
 
@@ -56,7 +57,7 @@ export default function ReligionModule({
     <Card
       title={
         <Title level={5} style={{ margin: 0 }}>
-          {t("contact.detail.religion")}
+          {t(CONTACT_MODULE_TITLE_KEYS.religion)}
         </Title>
       }
       extra={
@@ -79,7 +80,7 @@ export default function ReligionModule({
       )}
 
       <Modal
-        title={t("contact.detail.religion")}
+        title={t(CONTACT_MODULE_TITLE_KEYS.religion)}
         open={open}
         onCancel={() => setOpen(false)}
         footer={null}
@@ -90,7 +91,7 @@ export default function ReligionModule({
           layout="vertical"
           onFinish={(values) => mutation.mutate(values)}
         >
-          <Form.Item name="religion_id" label={t("contact.detail.religion")}>
+          <Form.Item name="religion_id" label={t(CONTACT_MODULE_TITLE_KEYS.religion)}>
             <Select
               allowClear
               options={religions.map((item) => ({

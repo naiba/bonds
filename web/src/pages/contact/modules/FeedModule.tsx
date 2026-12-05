@@ -10,6 +10,7 @@ import dayjs from "dayjs";
 import relativeTime from "dayjs/plugin/relativeTime";
 import { buildContactSourcePath } from "@/utils/feedSourceLink";
 import { queryKeyPrefixes } from "@/utils/queryInvalidation";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 dayjs.extend(relativeTime);
 
@@ -73,7 +74,7 @@ export default function FeedModule({ vaultId, contactId }: FeedModuleProps) {
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <HistoryOutlined style={{ color: token.colorPrimary }} />
           <Title level={5} style={{ margin: 0 }}>
-            {t("contact.detail.feed.title")}
+            {t(CONTACT_MODULE_TITLE_KEYS.feed)}
           </Title>
         </div>
       }

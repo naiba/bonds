@@ -725,7 +725,8 @@
       "empty_section": "此区块中没有模块",
       "move_to_section": "移动到区块",
       "move": "移动",
-      "add_module": "添加模块"
+      "add_module": "添加模块",
+      "contact_summary_module": "联系人摘要"
     },
     "list": {
       "title": "联系人",

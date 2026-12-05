@@ -20,6 +20,7 @@ import {
   type TaskMutationTarget,
 } from "./taskMutationOperation";
 import { useTaskMutations } from "./useTaskMutations";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 export default function TasksModule({
   vaultId,
@@ -157,7 +158,7 @@ export default function TasksModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.tasks.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.tasks)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

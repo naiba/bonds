@@ -25,6 +25,7 @@ import type {
   PersonalizeItem,
   UpdateGiftRequest,
 } from "@/api";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 type GiftFormState = {
   name: string;
@@ -194,7 +195,7 @@ export default function GiftsModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.gifts.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.gifts)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

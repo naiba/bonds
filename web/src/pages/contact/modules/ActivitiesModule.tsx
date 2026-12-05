@@ -51,6 +51,7 @@ import {
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import { getCalendarSystem } from "@/utils/calendar";
 import { useDateFormat } from "@/utils/dateFormat";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const { Text } = Typography;
 
@@ -361,7 +362,7 @@ export default function ActivitiesModule({
   };
   return (
     <Card
-      title={t("modules.activities.title")}
+      title={t(CONTACT_MODULE_TITLE_KEYS.activities)}
       extra={
         <Button type="primary" icon={<PlusOutlined />} onClick={startCreate}>
           {t("modules.activities.add")}
