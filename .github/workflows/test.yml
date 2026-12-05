@@ -175,11 +175,15 @@ jobs:
 
       - name: Start PostgreSQL 18 for compatibility check
         run: |
+          # A fixed host port (-p 55432:5432) failed on a hosted runner where that
+          # port was already taken. Use a private Docker network instead, so the
+          # smoke test never binds a host port.
+          docker network create bonds-runtime-smoke
           docker run -d --rm \
             --name bonds-postgres-18 \
+            --network bonds-runtime-smoke \
             -e POSTGRES_PASSWORD=bonds \
             -e POSTGRES_DB=bonds \
-            -p 55432:5432 \
             postgres:18
 
           until docker exec bonds-postgres-18 psql -U postgres -d bonds -c 'SELECT 1' >/dev/null 2>&1; do
@@ -193,17 +197,19 @@ jobs:
 
       - name: Verify packaged pg_dump against PostgreSQL 18
         run: |
-          docker run --rm --network host bonds-runtime-smoke sh -c \
-            'PGPASSWORD=bonds pg_dump --host 127.0.0.1 --port 55432 --username postgres --dbname bonds --file /tmp/issue-203.sql && grep -q issue_203_probe /tmp/issue-203.sql'
+          docker run --rm --network bonds-runtime-smoke bonds-runtime-smoke sh -c \
+            'PGPASSWORD=bonds pg_dump --host bonds-postgres-18 --port 5432 --username postgres --dbname bonds --file /tmp/issue-203.sql && grep -q issue_203_probe /tmp/issue-203.sql'
 
       - name: Verify packaged psql against PostgreSQL 18
         run: |
-          docker run --rm --network host bonds-runtime-smoke sh -c \
-            'PGPASSWORD=bonds psql --host 127.0.0.1 --port 55432 --username postgres --dbname bonds -c "SELECT note FROM issue_203_probe WHERE id = 1" | grep -q "pg18 compatibility"'
+          docker run --rm --network bonds-runtime-smoke bonds-runtime-smoke sh -c \
+            'PGPASSWORD=bonds psql --host bonds-postgres-18 --port 5432 --username postgres --dbname bonds -c "SELECT note FROM issue_203_probe WHERE id = 1" | grep -q "pg18 compatibility"'
 
       - name: Stop PostgreSQL 18 test container
         if: always()
-        run: docker rm -f bonds-postgres-18 || true
+        run: |
+          docker rm -f bonds-postgres-18 || true
+          docker network rm bonds-runtime-smoke || true
 
   e2e-test:
     name: E2E Tests
