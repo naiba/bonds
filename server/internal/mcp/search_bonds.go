@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,6 +61,25 @@ type SearchItem struct {
 	Reason      string              `json:"match_reason"`
 	Highlights  map[string][]string `json:"highlights,omitempty"`
 	Score       float64             `json:"score,omitempty"`
+	// Contacts lists the listed contacts a note, task, reminder or important
+	// date belongs to, so an agent can answer "which contacts mention X"
+	// without one fetch_resource call per hit. Tasks may have several or none.
+	Contacts []SearchItemContact `json:"contacts,omitempty"`
+}
+
+type SearchItemContact struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ResourceURI string `json:"resource_uri"`
+}
+
+// contactLinkTables maps a search item type to the table linking its rows to
+// contacts: table name, item id column, contact id column.
+var contactLinkTables = map[string][3]string{
+	"note":           {"notes", "id", "contact_id"},
+	"reminder":       {"contact_reminders", "id", "contact_id"},
+	"important_date": {"contact_important_dates", "id", "contact_id"},
+	"task":           {"task_contacts", "contact_task_id", "contact_id"},
 }
 
 func NewBondsSearcher(db *gorm.DB, searchService SearchService, vaultService VaultAccessChecker) *BondsSearcher {
@@ -81,6 +101,10 @@ func (s *BondsSearcher) Search(userID string, args SearchBondsArgs) (*SearchBond
 		return nil, err
 	}
 	page, perPage := normalizePagination(args.Page, args.PerPage)
+	nameOrder, err := services.GetUserNameOrder(s.db, userID)
+	if err != nil {
+		return nil, err
+	}
 	items := make([]SearchItem, 0)
 
 	if s.searchService != nil {
@@ -95,11 +119,14 @@ func (s *BondsSearcher) Search(userID string, args SearchBondsArgs) (*SearchBond
 		items = append(items, bleveItems...)
 	}
 
-	sqlItems, err := s.sqlSearch(args.VaultID, userID, query, perPage)
+	sqlItems, err := s.sqlSearch(args.VaultID, nameOrder, query, perPage)
 	if err != nil {
 		return nil, err
 	}
 	items = mergeSearchItems(items, sqlItems)
+	if err := s.attachContacts(args.VaultID, nameOrder, items); err != nil {
+		return nil, err
+	}
 
 	return &SearchBondsResult{
 		Query:   query,
@@ -157,13 +184,9 @@ func itemsFromBleve(resp *search.SearchResponse) []SearchItem {
 	return items
 }
 
-func (s *BondsSearcher) sqlSearch(vaultID, userID, query string, limit int) ([]SearchItem, error) {
+func (s *BondsSearcher) sqlSearch(vaultID, nameOrder, query string, limit int) ([]SearchItem, error) {
 	items := make([]SearchItem, 0)
 	likeTerm := "%" + strings.ToLower(query) + "%"
-	nameOrder, err := services.GetUserNameOrder(s.db, userID)
-	if err != nil {
-		return nil, err
-	}
 
 	contacts, err := s.searchContacts(vaultID, likeTerm, limit, nameOrder)
 	if err != nil {
@@ -430,6 +453,59 @@ func (s *BondsSearcher) visibleBleveItems(vaultID string, items []SearchItem) ([
 		}
 	}
 	return visible, nil
+}
+
+// attachContacts fills SearchItem.Contacts with one batched query per item
+// type. Unlisted, deleted and other-vault contacts are never exposed here,
+// matching the visibility rules of the searches themselves.
+func (s *BondsSearcher) attachContacts(vaultID, nameOrder string, items []SearchItem) error {
+	positionsByType := make(map[string]map[uint][]int)
+	for index, item := range items {
+		if _, linked := contactLinkTables[item.Type]; !linked {
+			continue
+		}
+		itemID, err := strconv.ParseUint(item.ID, 10, 64)
+		if err != nil {
+			continue
+		}
+		if positionsByType[item.Type] == nil {
+			positionsByType[item.Type] = make(map[uint][]int)
+		}
+		positionsByType[item.Type][uint(itemID)] = append(positionsByType[item.Type][uint(itemID)], index)
+	}
+	for itemType, positions := range positionsByType {
+		link := contactLinkTables[itemType]
+		itemIDs := make([]uint, 0, len(positions))
+		for itemID := range positions {
+			itemIDs = append(itemIDs, itemID)
+		}
+		type linkedContactRow struct {
+			ItemID uint
+			models.Contact
+		}
+		var rows []linkedContactRow
+		err := s.db.Table(link[0]).
+			Select(fmt.Sprintf("%s.%s AS item_id, contacts.id, contacts.first_name, contacts.middle_name, contacts.last_name, contacts.nickname, contacts.maiden_name, contacts.prefix, contacts.suffix", link[0], link[1])).
+			Joins(fmt.Sprintf("JOIN contacts ON contacts.id = %s.%s", link[0], link[2])).
+			Where(fmt.Sprintf("%s.%s IN ?", link[0], link[1]), itemIDs).
+			Where("contacts.vault_id = ? AND contacts.listed = ? AND contacts.deleted_at IS NULL", vaultID, true).
+			Order("contacts.id").
+			Scan(&rows).Error
+		if err != nil {
+			return err
+		}
+		for i := range rows {
+			contact := SearchItemContact{
+				ID:          rows[i].Contact.ID,
+				Name:        utils.FormatContactName(nameOrder, &rows[i].Contact, ""),
+				ResourceURI: "bonds://contact/" + rows[i].Contact.ID,
+			}
+			for _, index := range positions[rows[i].ItemID] {
+				items[index].Contacts = append(items[index].Contacts, contact)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *BondsSearcher) isVisibleBleveItem(vaultID string, item SearchItem) (bool, error) {

@@ -88,6 +88,8 @@ Example shape:
 - fixed GORM queries for contacts, contact information, notes, tasks, reminders, and important dates;
 - structured natural-language filters such as overdue tasks, open tasks, today's reminders, and next-month birthdays.
 
+Note, task, reminder, and important-date results include a `contacts` array with the `id`, formatted `name`, and `resource_uri` of each listed contact they belong to. An agent can answer "which contacts have a note mentioning X?" with a single search instead of one `fetch_resource` call per hit. Tasks can belong to several contacts or none. Unlisted contacts are never included.
+
 Bonds does not use embeddings or vector search for MCP v1. The search capability reports `semantic_vector_search: false`.
 
 The AI client never supplies SQL. SQL is produced only by fixed service-side GORM queries, and each query is scoped by vault permission checks before returning data.
