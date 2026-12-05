@@ -12,6 +12,7 @@ import {
   vi,
 } from "vitest";
 import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManager";
+import i18n from "@/i18n";
 
 const apiMocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -138,6 +139,56 @@ function renderManager() {
 }
 
 describe("ContactLayoutManager", () => {
+  // Issue #317: the editor must show the same frontend names as the contact
+  // page headings instead of the server catalog's module names.
+  it("shows module names from the contact page catalog in the editor", async () => {
+    apiMocks.detail.mockResolvedValue({
+      data: {
+        ...layout,
+        pages: [
+          {
+            id: 13,
+            name: "Kontakt",
+            slug: "contact",
+            position: 0,
+            visible: true,
+            modules: [
+              { id: 31, key: "important_dates", name: "Wichtige Termine", position: 0 },
+              { id: 32, key: "labels", name: "Labels", position: 1 },
+              { id: 33, key: "future_module", name: "Server fallback name", position: 2 },
+            ],
+          },
+        ],
+      },
+    });
+    apiMocks.modules.mockResolvedValue({
+      data: [{ key: "notes", name: "Notizen vom Server" }],
+    });
+    await i18n.changeLanguage("de");
+    try {
+      const user = userEvent.setup();
+      renderManager();
+
+      const importantDatesName = await screen.findByText("Wichtige Daten");
+      expect(screen.getByText("Bezeichnungen")).toBeInTheDocument();
+      expect(screen.getByText("Server fallback name")).toBeInTheDocument();
+      expect(screen.queryByText("Wichtige Termine")).not.toBeInTheDocument();
+      expect(screen.queryByText("Labels")).not.toBeInTheDocument();
+
+      const sectionCard = importantDatesName.closest(".ant-card");
+      expect(sectionCard).not.toBeNull();
+      await user.click(
+        within(sectionCard as HTMLElement).getByRole("combobox"),
+      );
+      expect(
+        await screen.findByRole("option", { name: i18n.t("modules.notes.title") }),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Notizen vom Server")).not.toBeInTheDocument();
+    } finally {
+      await i18n.changeLanguage("en");
+    }
+  });
+
   it("saves visibility and stable singleton module keys with a revision", async () => {
     const user = userEvent.setup();
     renderManager();

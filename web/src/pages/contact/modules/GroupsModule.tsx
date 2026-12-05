@@ -17,6 +17,7 @@ import { api } from "@/api";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import type { APIError } from "@/api";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const { Title, Text } = Typography;
 
@@ -90,7 +91,7 @@ export default function GroupsModule({ vaultId, contactId }: GroupsModuleProps) 
       title={
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Title level={5} style={{ margin: 0 }}>
-            {t("contact.detail.groups.title")}
+            {t(CONTACT_MODULE_TITLE_KEYS.groups)}
           </Title>
         </div>
       }

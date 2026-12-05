@@ -22,6 +22,7 @@ import {
   matchesCompanyName,
   normalizedCompanyName,
 } from "@/utils/companyMatch";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const { Text, Title } = Typography;
 
@@ -160,7 +161,7 @@ export default function JobsModule({ vaultId, contactId }: JobsModuleProps) {
     <Card
       title={
         <Title level={5} style={{ margin: 0 }}>
-          {t("contact.detail.job_info")}
+          {t(CONTACT_MODULE_TITLE_KEYS.jobs)}
         </Title>
       }
       extra={

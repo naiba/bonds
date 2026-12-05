@@ -613,7 +613,7 @@ function ContactSectionLayout({
           // ("Summary" holding "Contact summary") still expand: suppressing
           // every single-card section made the control look broken, because in
           // a default layout five of the eight sections hold one card.
-          const cards = active ? sectionNavCards(entry.page) : [];
+          const cards = active ? sectionNavCards(entry.page, t) : [];
           return (
             <div key={entry.key} style={{ width: "100%" }}>
               <Button

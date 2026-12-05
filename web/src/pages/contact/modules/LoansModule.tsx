@@ -49,6 +49,7 @@ import {
   createContactSaveMutationOperation,
   type ContactSaveMutationOperation,
 } from "./contactSaveMutationOperation";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 type LoanCategory = "money" | "item";
 type LoanDirection = "lender" | "borrower";
@@ -409,7 +410,7 @@ export default function LoansModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.loans.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.loans)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

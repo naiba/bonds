@@ -179,12 +179,14 @@ test.describe("Settings - WebAuthn and Modules", () => {
     await createVaultAndOpenContactLayouts(page);
     const contactCard = contactLayoutSectionCard(page, "Profile and contact");
 
+    // The editor shows the same frontend names as the contact page card
+    // headings (issue #317), not the server seed.modules.* names.
     for (const moduleName of [
-      "Important dates",
+      "Important Dates",
       "Labels",
       "Quick Facts",
       "Religion",
-      "Job information",
+      "Job Information",
       "Addresses",
     ]) {
       await expect(
@@ -242,7 +244,7 @@ test.describe("Settings - WebAuthn and Modules", () => {
       contactCard.getByText("Religion", { exact: true }),
     ).toHaveCount(0);
     await expect(
-      contactCard.getByText("Job information", { exact: true }),
+      contactCard.getByText("Job Information", { exact: true }),
     ).toBeVisible();
 
     const saveResponse = page.waitForResponse(

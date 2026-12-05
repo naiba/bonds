@@ -46,6 +46,7 @@ import {
   type ContactQueryScope,
 } from "@/utils/queryInvalidation";
 import { sourceRecordKey, useSourceRecordReveal } from "../contactSourceRecord";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const QUICK_FACT_FIELD_TYPES = [
   "text",
@@ -546,7 +547,7 @@ export default function QuickFactsModule({
     <Card
       title={
         <span style={{ fontWeight: 500 }}>
-          {t("modules.quick_facts.title")}
+          {t(CONTACT_MODULE_TITLE_KEYS.quick_facts)}
         </span>
       }
       styles={{

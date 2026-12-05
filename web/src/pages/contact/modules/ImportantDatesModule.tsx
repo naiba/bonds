@@ -30,6 +30,7 @@ import {
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ImportantDateList from "./ImportantDateList";
 import { useImportantDateMutations } from "./useImportantDateMutations";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 export default function ImportantDatesModule({
   vaultId,
@@ -144,7 +145,7 @@ export default function ImportantDatesModule({
     <Card
       title={
         <span style={{ fontWeight: 500 }}>
-          {t("modules.important_dates.title")}
+          {t(CONTACT_MODULE_TITLE_KEYS.important_dates)}
         </span>
       }
       styles={{

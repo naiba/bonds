@@ -19,6 +19,7 @@ import type { APIError, Vault } from "@/api";
 import { Link } from "react-router-dom";
 import { getReadableLabelTagColors } from "@/utils/labelColor";
 import { sortLabelsByName } from "@/utils/labelSort";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const { Title, Text } = Typography;
 
@@ -173,7 +174,7 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
       title={
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Title level={5} style={{ margin: 0 }}>
-            {t("contact.detail.labels.title")}
+            {t(CONTACT_MODULE_TITLE_KEYS.labels)}
           </Title>
         </div>
       }

@@ -52,6 +52,7 @@ import {
   createContactSaveMutationOperation,
   type ContactSaveMutationOperation,
 } from "./contactSaveMutationOperation";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const typeColor: Record<string, string> = {
   incoming: "green",
@@ -331,7 +332,7 @@ export default function CallsModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.calls.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.calls)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

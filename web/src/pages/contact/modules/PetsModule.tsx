@@ -18,6 +18,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api";
 import type { Pet, PetCategory, APIError } from "@/api";
 import { useTranslation } from "react-i18next";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 export default function PetsModule({
   vaultId,
@@ -115,7 +116,7 @@ export default function PetsModule({
 
   return (
     <Card
-      title={<span style={{ fontWeight: 500 }}>{t("modules.pets.title")}</span>}
+      title={<span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.pets)}</span>}
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },
         body: { padding: "16px 24px" },

@@ -22,6 +22,7 @@ import {
   useReminderMutations,
   type ReminderSaveFormValues,
 } from "./useReminderMutations";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS = ["full", "month_day"] as const;
 
@@ -122,7 +123,7 @@ export default function RemindersModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t("modules.reminders.title")}</span>
+        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.reminders)}</span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },

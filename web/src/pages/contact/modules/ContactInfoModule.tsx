@@ -19,6 +19,7 @@ import { api } from "@/api";
 import type { ContactInfo, APIError, PersonalizeItem } from "@/api";
 import { useTranslation } from "react-i18next";
 import LinkifiedText from "@/components/LinkifiedText";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 export default function ContactInfoModule({
   vaultId,
@@ -139,7 +140,7 @@ export default function ContactInfoModule({
     <Card
       title={
         <span style={{ fontWeight: 500 }}>
-          {t("modules.contact_info.title")}
+          {t(CONTACT_MODULE_TITLE_KEYS.contact_information)}
         </span>
       }
       styles={{

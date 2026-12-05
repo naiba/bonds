@@ -19,6 +19,7 @@ import type { Goal, APIError } from "@/api";
 import { useTranslation } from "react-i18next";
 import type { Dayjs } from "dayjs";
 import dayjs from "dayjs";
+import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 export default function GoalsModule({
   vaultId,
@@ -104,7 +105,7 @@ export default function GoalsModule({
 
   return (
     <Card
-      title={<span style={{ fontWeight: 500 }}>{t("modules.goals.title")}</span>}
+      title={<span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.goals)}</span>}
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },
         body: { padding: '16px 24px' },

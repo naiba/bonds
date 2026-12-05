@@ -47,6 +47,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { api } from "@/api";
+import { contactModuleDisplayName } from "@/pages/contact/modules/contactModuleTitleKeys";
 import type {
   APIError,
   ContactLayout,
@@ -690,7 +691,9 @@ function SortablePage({
                 borderRadius: 8,
               }}
             >
-              <Text style={{ flex: 1 }}>{module.name}</Text>
+              <Text style={{ flex: 1 }}>
+                {contactModuleDisplayName(t, module.key, module.name)}
+              </Text>
               <Button
                 type="text"
                 size="small"
@@ -764,7 +767,11 @@ function SortablePage({
             placeholder={t("contact.layout.add_module")}
             style={{ flex: 1 }}
             options={availableModules.map((definition) => ({
-              label: definition.name,
+              label: contactModuleDisplayName(
+                t,
+                definition.key ?? "",
+                definition.name ?? definition.key ?? "",
+              ),
               value: definition.key,
             }))}
           />
