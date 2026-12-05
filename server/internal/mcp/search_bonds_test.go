@@ -273,3 +273,102 @@ func TestBondsSearcherSQLFallbackUsesVaultNameOrder(t *testing.T) {
 		t.Fatal("expected SQL fallback contact result")
 	}
 }
+
+type noteHitSearchService struct{ noteID string }
+
+func (s noteHitSearchService) SearchForUser(vaultID, userID, query string, page, perPage int) (*search.SearchResponse, error) {
+	return &search.SearchResponse{
+		Notes: []search.SearchResult{{ID: s.noteID, Type: "note", Name: "Indexed note", Score: 1}},
+		Total: 1,
+	}, nil
+}
+
+func TestBondsSearcherLinksHitsToListedContacts(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	seedMCPAccessFixtures(t, db)
+	createContact := func(first, last string, listed bool) models.Contact {
+		contact := models.Contact{VaultID: "vault-a", FirstName: &first, LastName: &last, Listed: true}
+		if err := db.Create(&contact).Error; err != nil {
+			t.Fatalf("failed to create contact: %v", err)
+		}
+		if !listed {
+			if err := db.Model(&contact).Update("listed", false).Error; err != nil {
+				t.Fatalf("failed to mark contact unlisted: %v", err)
+			}
+		}
+		return contact
+	}
+	alice := createContact("Alice", "Berlin", true)
+	bob := createContact("Bob", "Hidden", false)
+	carol := createContact("Carol", "Smith", true)
+
+	noteTitle := "Moved to Lisbon"
+	note := models.Note{VaultID: "vault-a", ContactID: alice.ID, Title: &noteTitle, Body: "Lisbon office"}
+	if err := db.Create(&note).Error; err != nil {
+		t.Fatalf("failed to create note: %v", err)
+	}
+	reminder := models.ContactReminder{ContactID: carol.ID, Label: "Lisbon trip", Type: "one_time"}
+	if err := db.Create(&reminder).Error; err != nil {
+		t.Fatalf("failed to create reminder: %v", err)
+	}
+	date := models.ContactImportantDate{ContactID: alice.ID, Label: "Lisbon arrival"}
+	if err := db.Create(&date).Error; err != nil {
+		t.Fatalf("failed to create important date: %v", err)
+	}
+	task := models.ContactTask{VaultID: "vault-a", Label: "Lisbon gifts", AuthorName: "tester"}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatalf("failed to create task: %v", err)
+	}
+	for _, contactID := range []string{alice.ID, bob.ID, carol.ID} {
+		if err := db.Create(&models.TaskContact{ContactTaskID: task.ID, ContactID: contactID}).Error; err != nil {
+			t.Fatalf("failed to assign task: %v", err)
+		}
+	}
+	standaloneTask := models.ContactTask{VaultID: "vault-a", Label: "Lisbon visa", AuthorName: "tester"}
+	if err := db.Create(&standaloneTask).Error; err != nil {
+		t.Fatalf("failed to create standalone task: %v", err)
+	}
+
+	searcher := NewBondsSearcher(db, noteHitSearchService{noteID: fmt.Sprint(note.ID)}, allowVaultChecker{allowedVault: "vault-a"})
+	result, err := searcher.Search("user-1", SearchBondsArgs{VaultID: "vault-a", Query: "Lisbon"})
+	if err != nil {
+		t.Fatalf("Search returned error: %v", err)
+	}
+	contactsByItem := make(map[string][]SearchItemContact)
+	for _, item := range result.Results {
+		contactsByItem[item.Type+":"+item.ID] = item.Contacts
+	}
+	aliceRef := SearchItemContact{ID: alice.ID, Name: "Alice Berlin", ResourceURI: "bonds://contact/" + alice.ID}
+	carolRef := SearchItemContact{ID: carol.ID, Name: "Carol Smith", ResourceURI: "bonds://contact/" + carol.ID}
+	expectContacts := func(key string, want []SearchItemContact) {
+		t.Helper()
+		got, found := contactsByItem[key]
+		if !found {
+			t.Fatalf("expected %s in results, got %+v", key, result.Results)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s contacts = %+v, want %+v", key, got, want)
+		}
+		for _, expected := range want {
+			matched := false
+			for _, actual := range got {
+				if actual == expected {
+					matched = true
+				}
+			}
+			if !matched {
+				t.Fatalf("%s contacts = %+v, missing %+v", key, got, expected)
+			}
+		}
+	}
+	// The note comes from the Bleve path first; the merged item must still carry its contact.
+	if result.Results[0].Type != "note" || result.Results[0].Reason != "matched full-text note index" {
+		t.Fatalf("expected Bleve note hit first, got %+v", result.Results[0])
+	}
+	expectContacts("note:"+fmt.Sprint(note.ID), []SearchItemContact{aliceRef})
+	expectContacts("reminder:"+fmt.Sprint(reminder.ID), []SearchItemContact{carolRef})
+	expectContacts("important_date:"+fmt.Sprint(date.ID), []SearchItemContact{aliceRef})
+	// The unlisted Bob is assigned to the task but must not be exposed.
+	expectContacts("task:"+fmt.Sprint(task.ID), []SearchItemContact{aliceRef, carolRef})
+	expectContacts("task:"+fmt.Sprint(standaloneTask.ID), nil)
+}
