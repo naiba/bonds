@@ -46,9 +46,8 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
 import { api } from "@/api";
-import { contactModuleTitleKey } from "@/pages/contact/modules/contactModuleTitleKeys";
+import { contactModuleDisplayName } from "@/pages/contact/modules/contactModuleTitleKeys";
 import type {
   APIError,
   ContactLayout,
@@ -93,18 +92,6 @@ type ContactLayoutManagerProps = {
   initialTemplateId?: number;
   onTemplateChange?: (templateId: number) => void;
 };
-
-// Module names come from the frontend catalog shared with the contact page
-// headings (issue #317). The server name is only a fallback for module keys
-// this frontend build does not know yet.
-function contactModuleDisplayName(
-  t: TFunction,
-  moduleKey: string,
-  serverName: string,
-): string {
-  const titleKey = contactModuleTitleKey(moduleKey);
-  return titleKey ? t(titleKey) : serverName;
-}
 
 function layoutQueryKey(vaultId: string, templateId: number) {
   return [

@@ -1,4 +1,6 @@
+import type { TFunction } from "i18next";
 import type { ContactTabModule, ContactTabPage } from "@/api";
+import { contactModuleDisplayName } from "@/pages/contact/modules/contactModuleTitleKeys";
 
 // Compares a card's name with its section's for the navigation, ignoring case
 // and spacing so "Relationship network" and "Relationship Network" count as the
@@ -25,9 +27,24 @@ function normaliseNavName(value: string): string {
  * section was tried first and made the control look broken, because in a
  * default layout five of the eight sections hold exactly one card, including
  * the one a contact opens on.
+ *
+ * Card names are resolved through the shared module name map so the navigation
+ * matches the card headings (issue #317: the server's tabs API names drifted,
+ * e.g. de "Wichtige Termine" in the nav vs "Wichtige Daten" on the card). The
+ * lone-card fold compares these resolved names.
  */
-export function sectionNavCards(page: ContactTabPage): ContactTabModule[] {
-  const cards = page.modules ?? [];
+export function sectionNavCards(
+  page: ContactTabPage,
+  t: TFunction,
+): ContactTabModule[] {
+  const cards = (page.modules ?? []).map((card) => ({
+    ...card,
+    name: contactModuleDisplayName(
+      t,
+      card.type ?? "",
+      card.name ?? card.type ?? "",
+    ),
+  }));
   if (cards.length === 1) {
     const sectionName = normaliseNavName(page.name ?? page.slug ?? "");
     if (normaliseNavName(cards[0].name ?? cards[0].type ?? "") === sectionName) {
