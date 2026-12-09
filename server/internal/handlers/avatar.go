@@ -142,7 +142,7 @@ func (h *AvatarHandler) DeleteAvatar(c *echo.Context) error {
 
 	// Use the same guarded profile write as other avatar entry points; Save
 	// would upsert a source soft-deleted after the initial contact read.
-	if _, err := services.NewContactAvatarService(h.db).DeleteAvatar(contactID, vaultID, middleware.GetUserID(c)); err != nil {
+	if _, err := h.vaultFileService.DeleteContactAvatar(contactID, vaultID, middleware.GetUserID(c)); err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
 		}

@@ -77,6 +77,16 @@ func (s *DavPushService) PushContactChangesAsync(contactIDs []string, vaultID st
 	}()
 }
 
+// pushContactDetailChange pushes a contact after a committed change to data
+// stored outside the contacts row but exported in its vCard (TEL, EMAIL, ADR,
+// BDAY, PHOTO, ...). Without it the remote card keeps the old values and the
+// next sync skips the contact because its remote ETag did not change (#322).
+func pushContactDetailChange(push *DavPushService, vaultID string, contactIDs ...string) {
+	if push != nil {
+		push.PushContactChangesAsync(contactIDs, vaultID)
+	}
+}
+
 func (s *DavPushService) PushContactChange(contactID, vaultID string) {
 	release := s.operationLocks.lock(contactID)
 	defer release()

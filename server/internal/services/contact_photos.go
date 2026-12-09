@@ -58,36 +58,27 @@ func (s *VaultFileService) GetContactPhoto(fileID uint, contactID, vaultID strin
 }
 
 func (s *VaultFileService) DeleteContactPhoto(fileID uint, contactID, vaultID string) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	return s.deleteFileAndPushAvatarContacts(vaultID, func(tx *gorm.DB) (*models.File, error) {
 		// Merge locks the owner before moving files. Take the same parent-first
 		// order before a deletion can clear its avatar reference, then recheck
 		// the file's ownership under its lock.
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			// Keep the photo endpoint's existing not-found response for stale paths.
 			if errors.Is(err, ErrContactNotFound) {
-				return ErrFileNotFound
+				return nil, ErrFileNotFound
 			}
-			return err
+			return nil, err
 		}
 		file, err := lockFileForMutation(tx, fileID, vaultID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if file.UfileableID == nil || *file.UfileableID != contactID || (file.Type != "photo" && file.Type != "avatar" && file.Type != "video") {
-			return ErrFileNotFound
+			return nil, ErrFileNotFound
 		}
-		if err := ensureFileNotUsed(tx, file.ID, true); err != nil {
-			return err
-		}
-		// If this file is the contact's avatar, unset the reference in the
-		// same transaction so a failed physical removal preserves both rows.
-		if file.Type == "avatar" {
-			if err := tx.Model(&models.Contact{}).Where("id = ? AND file_id = ?", contactID, file.ID).
-				Update("file_id", nil).Error; err != nil {
-				return err
-			}
-		}
-		return s.deleteFileRecord(tx, &file)
+		// deleteFileRecord clears any avatar reference in this transaction, so a
+		// failed physical removal preserves both rows.
+		return &file, ensureFileNotUsed(tx, file.ID, true)
 	})
 }
 
@@ -126,17 +117,14 @@ func (s *VaultFileService) ListContactDocuments(contactID, vaultID string, page,
 }
 
 func (s *VaultFileService) DeleteContactDocument(fileID uint, contactID, vaultID string) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	return s.deleteFileAndPushAvatarContacts(vaultID, func(tx *gorm.DB) (*models.File, error) {
 		file, err := lockFileForMutation(tx, fileID, vaultID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if file.UfileableID == nil || *file.UfileableID != contactID || file.Type != "document" {
-			return ErrFileNotFound
+			return nil, ErrFileNotFound
 		}
-		if err := ensureFileNotUsed(tx, file.ID, true); err != nil {
-			return err
-		}
-		return s.deleteFileRecord(tx, &file)
+		return &file, ensureFileNotUsed(tx, file.ID, true)
 	})
 }

@@ -11,11 +11,16 @@ import (
 var ErrContactInformationNotFound = errors.New("contact information not found")
 
 type ContactInformationService struct {
-	db *gorm.DB
+	db             *gorm.DB
+	davPushService *DavPushService
 }
 
 func NewContactInformationService(db *gorm.DB) *ContactInformationService {
 	return &ContactInformationService{db: db}
+}
+
+func (s *ContactInformationService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
 }
 
 func (s *ContactInformationService) List(contactID, vaultID string) ([]dto.ContactInformationResponse, error) {
@@ -51,6 +56,7 @@ func (s *ContactInformationService) Create(contactID, vaultID string, req dto.Cr
 	if err := createContactRecord(s.db, &item, contactID, vaultID); err != nil {
 		return nil, err
 	}
+	pushContactDetailChange(s.davPushService, vaultID, contactID)
 	resp := toContactInformationResponse(&item)
 	return &resp, nil
 }
@@ -75,6 +81,7 @@ func (s *ContactInformationService) Update(id uint, contactID, vaultID string, r
 	if err := updateContactRecord(s.db, &item, contactID, vaultID, ErrContactInformationNotFound, "type_id", "data", "kind", "pref"); err != nil {
 		return nil, err
 	}
+	pushContactDetailChange(s.davPushService, vaultID, contactID)
 	resp := toContactInformationResponse(&item)
 	return &resp, nil
 }
@@ -90,6 +97,7 @@ func (s *ContactInformationService) Delete(id uint, contactID, vaultID string) e
 	if result.RowsAffected == 0 {
 		return ErrContactInformationNotFound
 	}
+	pushContactDetailChange(s.davPushService, vaultID, contactID)
 	return nil
 }
 
