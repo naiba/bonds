@@ -264,3 +264,57 @@ func TestSharedAddressUpdatePushesEveryLinkedContact(t *testing.T) {
 		}
 	}
 }
+
+// Deleting the avatar file through the contact photo or vault file endpoints
+// also clears contacts.file_id and must push the card without PHOTO.
+func TestAvatarFileDeletionPushesToDavSubscription(t *testing.T) {
+	f := setupContactDetailPush(t)
+	files := NewVaultFileService(f.push.db, t.TempDir())
+	files.SetDavPushService(f.push)
+	createURLFile := func(fileType string, asAvatar bool) uint {
+		t.Helper()
+		file := models.File{VaultID: f.vaultID, UUID: fmt.Sprintf("remote-%d", time.Now().UnixNano()), Name: "remote.jpg", MimeType: "image/jpeg", Type: fileType, OriginalURL: strPtrOrNil("https://photos.example.com/remote.jpg"), UfileableID: &f.contactID}
+		if err := f.push.db.Create(&file).Error; err != nil {
+			t.Fatal(err)
+		}
+		if asAvatar {
+			if err := f.push.db.Model(&models.Contact{}).Where("id = ?", f.contactID).Update("file_id", file.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		return file.ID
+	}
+	assertAvatarCleared := func(operation string) {
+		t.Helper()
+		if got := f.expectPush(t, operation).Value(vcard.FieldPhoto); got != "" {
+			t.Fatalf("%s pushed PHOTO %q", operation, got)
+		}
+		var contact models.Contact
+		if err := f.push.db.First(&contact, "id = ?", f.contactID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if contact.FileID != nil {
+			t.Fatalf("%s kept file_id %d", operation, *contact.FileID)
+		}
+	}
+
+	if err := files.DeleteContactPhoto(createURLFile("avatar", true), f.contactID, f.vaultID); err != nil {
+		t.Fatal(err)
+	}
+	assertAvatarCleared("delete avatar via contact photo endpoint")
+
+	if err := files.Delete(createURLFile("avatar", true), f.vaultID); err != nil {
+		t.Fatal(err)
+	}
+	assertAvatarCleared("delete avatar via vault file endpoint")
+
+	if err := files.ForceDeleteFile(createURLFile("avatar", true), f.vaultID); err != nil {
+		t.Fatal(err)
+	}
+	assertAvatarCleared("force delete avatar file")
+
+	if err := files.DeleteContactPhoto(createURLFile("photo", false), f.contactID, f.vaultID); err != nil {
+		t.Fatal(err)
+	}
+	f.expectNoPush(t, "delete non-avatar photo")
+}
