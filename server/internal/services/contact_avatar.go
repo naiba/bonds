@@ -77,8 +77,21 @@ func (s *ContactAvatarService) DeleteAvatar(contactID, vaultID, userID string) (
 // HTTP route must not Save an earlier contact snapshot after upload: a merge
 // may have deleted that source or filled the survivor's other profile fields.
 func (s *VaultFileService) UploadContactAvatar(contactID, vaultID, userID, filename, mimeType string, size int64, data io.Reader) (*dto.VaultFileResponse, error) {
-	return s.upload(vaultID, contactID, userID, "avatar", filename, mimeType, size, data, func(tx *gorm.DB, file *models.File) error {
+	result, err := s.upload(vaultID, contactID, userID, "avatar", filename, mimeType, size, data, func(tx *gorm.DB, file *models.File) error {
 		contact := models.Contact{ID: contactID, FileID: &file.ID}
 		return updateContactProfile(tx, &contact, vaultID, "file_id")
 	})
+	if err == nil {
+		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	}
+	return result, err
+}
+
+// DeleteContactAvatar is the HTTP entry point so avatar removal reaches DAV subscribers.
+func (s *VaultFileService) DeleteContactAvatar(contactID, vaultID, userID string) (*dto.ContactResponse, error) {
+	result, err := NewContactAvatarService(s.db).DeleteAvatar(contactID, vaultID, userID)
+	if err == nil {
+		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	}
+	return result, err
 }

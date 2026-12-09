@@ -20,9 +20,10 @@ var (
 )
 
 type VaultFileService struct {
-	db           *gorm.DB
-	uploadDir    string
-	feedRecorder *FeedRecorder
+	db             *gorm.DB
+	uploadDir      string
+	feedRecorder   *FeedRecorder
+	davPushService *DavPushService
 }
 
 func NewVaultFileService(db *gorm.DB, uploadDir string) *VaultFileService {
@@ -31,6 +32,10 @@ func NewVaultFileService(db *gorm.DB, uploadDir string) *VaultFileService {
 
 func (s *VaultFileService) SetFeedRecorder(fr *FeedRecorder) {
 	s.feedRecorder = fr
+}
+
+func (s *VaultFileService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
 }
 
 func (s *VaultFileService) UploadDir() string {

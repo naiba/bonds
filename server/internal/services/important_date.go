@@ -19,11 +19,16 @@ var singletonImportantDateInternalTypes = map[string]struct{}{
 }
 
 type ImportantDateService struct {
-	db *gorm.DB
+	db             *gorm.DB
+	davPushService *DavPushService
 }
 
 func NewImportantDateService(db *gorm.DB) *ImportantDateService {
 	return &ImportantDateService{db: db}
+}
+
+func (s *ImportantDateService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
 }
 
 func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantDateResponse, error) {
@@ -51,6 +56,9 @@ func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateI
 		result, err = NewImportantDateService(tx).create(contactID, vaultID, req)
 		return err
 	})
+	if err == nil {
+		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	}
 	return result, err
 }
 
@@ -130,6 +138,9 @@ func (s *ImportantDateService) Update(id uint, contactID, vaultID string, req dt
 		result, err = NewImportantDateService(tx).update(id, contactID, vaultID, req)
 		return err
 	})
+	if err == nil {
+		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	}
 	return result, err
 }
 
@@ -231,7 +242,7 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 }
 
 func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
 		// Deleting reminders before their date must not race a merge that moves
 		// the date before its reminders; both operations lock the parent first.
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
@@ -239,6 +250,10 @@ func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error 
 		}
 		return NewImportantDateService(tx).delete(id, contactID, vaultID)
 	})
+	if err == nil {
+		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	}
+	return err
 }
 
 func (s *ImportantDateService) delete(id uint, contactID, vaultID string) error {

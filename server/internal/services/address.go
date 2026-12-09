@@ -17,8 +17,9 @@ var ErrAddressNotFound = errors.New("address not found")
 var ErrAddressHistoryAmbiguous = errors.New("select a contact address history")
 
 type AddressService struct {
-	db           *gorm.DB
-	feedRecorder *FeedRecorder
+	db             *gorm.DB
+	feedRecorder   *FeedRecorder
+	davPushService *DavPushService
 
 	geocodingMu        sync.RWMutex
 	geocoder           Geocoder
@@ -31,6 +32,10 @@ func NewAddressService(db *gorm.DB) *AddressService {
 
 func (s *AddressService) SetFeedRecorder(fr *FeedRecorder) {
 	s.feedRecorder = fr
+}
+
+func (s *AddressService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
 }
 
 func (s *AddressService) SetGeocoder(g Geocoder) {
@@ -174,6 +179,7 @@ func (s *AddressService) Create(contactID, vaultID string, req dto.CreateAddress
 	if err != nil {
 		return nil, err
 	}
+	pushContactDetailChange(s.davPushService, vaultID, contactID)
 
 	// Coordinates the caller already knows are kept as given — spending a
 	// provider request to second-guess them would make POST and PUT disagree
@@ -253,6 +259,7 @@ func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID st
 	}
 
 	isPast := req.IsPastAddress || req.DateTo != nil
+	var linkedContactIDs []string
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		pivot.IsPastAddress = isPast
 		pivot.DateFrom = req.DateFrom
@@ -260,11 +267,16 @@ func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID st
 		if err := updateContactRecord(tx, pivot, contactID, vaultID, ErrAddressNotFound, "is_past_address", "date_from", "date_to"); err != nil {
 			return err
 		}
-		return tx.Model(&address).Select("line1", "line2", "city", "province", "postal_code", "country", "address_type_id", "latitude", "longitude", "updated_at").Updates(&address).Error
+		if err := tx.Model(&address).Select("line1", "line2", "city", "province", "postal_code", "country", "address_type_id", "latitude", "longitude", "updated_at").Updates(&address).Error; err != nil {
+			return err
+		}
+		// The address row can be shared, so every linked contact exports the edit.
+		return tx.Model(&models.ContactAddress{}).Distinct("contact_id").Where("address_id = ?", address.ID).Pluck("contact_id", &linkedContactIDs).Error
 	})
 	if err != nil {
 		return nil, err
 	}
+	pushContactDetailChange(s.davPushService, vaultID, linkedContactIDs...)
 
 	// Re-geocode when the address actually moved — and also when it has no
 	// coordinates at all, because "arrive back at the coordinates already
@@ -287,7 +299,7 @@ func (s *AddressService) DeleteHistory(id, historyID uint, contactID, vaultID st
 	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
 		return err
 	}
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
 		pivot, err := findContactAddress(tx, id, historyID, contactID)
 		if err != nil {
 			return err
@@ -303,6 +315,10 @@ func (s *AddressService) DeleteHistory(id, historyID uint, contactID, vaultID st
 		// the address; removing the shared row would silently erase their data.
 		return tx.Where("id = ? AND NOT EXISTS (?)", id, tx.Model(&models.ContactAddress{}).Select("1").Where("address_id = ?", id)).Delete(&models.Address{}).Error
 	})
+	if err == nil {
+		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	}
+	return err
 }
 
 func findContactAddress(db *gorm.DB, addressID, historyID uint, contactID string) (*models.ContactAddress, error) {
