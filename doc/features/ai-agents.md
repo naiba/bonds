@@ -42,7 +42,7 @@ Common personal-CRM tasks have dedicated tools, so a model does not need to disc
 | Tool | Purpose |
 |------|---------|
 | `find_contact` | Finds contacts by name. Every word must match a first, middle, last, maiden name, or nickname. Archived and unlisted contacts are included. |
-| `list_contact_options` | Lists ids for important date types, gift occasions, gift states, address types, genders, pronouns, and relationship types. |
+| `list_contact_options` | Lists ids for important date types, gift occasions, gift states, address types, genders, pronouns, relationship types, and contact information types (email, phone, social profiles). |
 | `create_contact` | Creates a contact. If `find_contact` would match the name, it fails and returns the candidates unless `allow_duplicate: true` is passed. |
 | `update_contact` | Changes name fields, gender, or pronoun. Omitted fields keep their current value. |
 | `merge_contacts` | Returns the merge preview and its `review_token`. With `confirm: true` and that token it merges the duplicate into the kept contact using the existing contact merge. The merge is rejected if either contact changed after the preview. |

@@ -127,11 +127,27 @@ func TestMCPTaskToolsCoverPersonalCRMWorkflow(t *testing.T) {
 	var options map[string][]struct {
 		ID    uint   `json:"id"`
 		Label string `json:"label"`
+		Type  string `json:"type"`
 	}
 	mustMCPTool(t, ts, token, "list_contact_options", map[string]interface{}{"vault_id": vault.ID}, &options)
-	for _, key := range []string{"important_date_types", "gift_occasions", "gift_states", "address_types", "genders", "pronouns", "relationship_types"} {
+	for _, key := range []string{"important_date_types", "gift_occasions", "gift_states", "address_types", "genders", "pronouns", "relationship_types", "contact_information_types"} {
 		if len(options[key]) == 0 {
 			t.Fatalf("list_contact_options must return %s, got %+v", key, options)
+		}
+	}
+	// Issue #324: adding contact information needs a type_id, so the options must expose every
+	// account contact information type with its id, label and kind (email/phone/social).
+	var infoTypes []models.ContactInformationType
+	if err := ts.db.Where("account_id = (SELECT account_id FROM vaults WHERE id = ?)", vault.ID).Order("id").Find(&infoTypes).Error; err != nil || len(infoTypes) == 0 {
+		t.Fatalf("load contact information types: %v (%d)", err, len(infoTypes))
+	}
+	if len(options["contact_information_types"]) != len(infoTypes) {
+		t.Fatalf("expected %d contact_information_types, got %+v", len(infoTypes), options["contact_information_types"])
+	}
+	for idx, infoType := range infoTypes {
+		got := options["contact_information_types"][idx]
+		if got.ID != infoType.ID || got.Label != *infoType.Name || got.Type != *infoType.Type {
+			t.Fatalf("contact_information_types[%d] = %+v, want id=%d label=%q type=%q", idx, got, infoType.ID, *infoType.Name, *infoType.Type)
 		}
 	}
 

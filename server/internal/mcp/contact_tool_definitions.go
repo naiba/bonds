@@ -51,7 +51,7 @@ func contactToolDefinitions() []toolDefinition {
 		{
 			Name:        "list_contact_options",
 			Title:       "List Contact Options",
-			Description: "List ids accepted by the contact tools in a vault: important date types, gift occasions, gift states, address types, genders, pronouns and relationship types.",
+			Description: "List ids accepted by the contact tools in a vault: important date types, gift occasions, gift states, address types, genders, pronouns, relationship types and contact information types (with their email/phone/social kind).",
 			InputSchema: objectSchema(map[string]interface{}{"vault_id": stringProp("Vault id.")}, []string{"vault_id"}),
 			Annotations: readOnlyAnnotations(),
 		},
