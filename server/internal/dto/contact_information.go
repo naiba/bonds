@@ -3,6 +3,7 @@ package dto
 import "time"
 
 type CreateContactInformationRequest struct {
+	// Contact information type id (email, phone, social...). MCP agents get valid ids from list_contact_options.
 	TypeID uint   `json:"type_id" validate:"required" example:"1"`
 	Data   string `json:"data" validate:"required" example:"+1-555-0123"`
 	Kind   string `json:"kind" example:"personal"`
@@ -17,6 +18,7 @@ type ContactInformationByIdentityMatch struct {
 }
 
 type UpdateContactInformationRequest struct {
+	// Contact information type id (email, phone, social...). MCP agents get valid ids from list_contact_options.
 	TypeID uint   `json:"type_id" validate:"required" example:"1"`
 	Data   string `json:"data" validate:"required" example:"+1-555-0123"`
 	Kind   string `json:"kind" example:"personal"`

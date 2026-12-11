@@ -468,6 +468,9 @@ func (t *ContactTools) addRelationship(authorization string, args addRelationshi
 type contactOption struct {
 	ID    uint   `json:"id"`
 	Label string `json:"label"`
+	// Type is the contact information kind (email, phone, social...), so agents can pick
+	// the right type_id without relying on localized labels.
+	Type string `json:"type,omitempty"`
 }
 
 func optionLabel(values ...*string) string {
@@ -480,7 +483,8 @@ func optionLabel(values ...*string) string {
 }
 
 // contactOptions lists the ids the write tools accept (date types, gift
-// occasions/states, relationship types, address types, genders, pronouns) for
+// occasions/states, relationship types, address types, genders, pronouns,
+// contact information types) for
 // the vault's account, so the model never has to guess or discover routes.
 func (t *ContactTools) contactOptions(userID string, args vaultArgs) toolResult {
 	if err := t.vaults.CheckUserVaultAccess(userID, args.VaultID, models.PermissionViewer); err != nil {
@@ -499,6 +503,7 @@ func (t *ContactTools) contactOptions(userID string, args vaultArgs) toolResult 
 		genders       []models.Gender
 		pronouns      []models.Pronoun
 		relationTypes []models.RelationshipType
+		infoTypes     []models.ContactInformationType
 	)
 	queries := []*gorm.DB{
 		t.db.Where("vault_id = ?", args.VaultID).Order("id").Find(&dateTypes),
@@ -509,6 +514,9 @@ func (t *ContactTools) contactOptions(userID string, args vaultArgs) toolResult 
 		t.db.Where("account_id = ?", accountID).Order("id").Find(&pronouns),
 		t.db.Joins("JOIN relationship_group_types ON relationship_group_types.id = relationship_types.relationship_group_type_id").
 			Where("relationship_group_types.account_id = ?", accountID).Order("relationship_types.id").Find(&relationTypes),
+		// Issue #324: the contactInformation action requires type_id, and without this list
+		// agents guessed id 1 (Email) for phones and social profiles.
+		t.db.Where("account_id = ?", accountID).Order("id").Find(&infoTypes),
 	}
 	for _, query := range queries {
 		if query.Error != nil {
@@ -517,7 +525,7 @@ func (t *ContactTools) contactOptions(userID string, args vaultArgs) toolResult 
 	}
 	options := map[string][]contactOption{
 		"important_date_types": {}, "gift_occasions": {}, "gift_states": {}, "address_types": {},
-		"genders": {}, "pronouns": {}, "relationship_types": {},
+		"genders": {}, "pronouns": {}, "relationship_types": {}, "contact_information_types": {},
 	}
 	for _, item := range dateTypes {
 		options["important_date_types"] = append(options["important_date_types"], contactOption{ID: item.ID, Label: item.Label})
@@ -543,6 +551,10 @@ func (t *ContactTools) contactOptions(userID string, args vaultArgs) toolResult 
 			label += " (reverse: " + reverse + ")"
 		}
 		options["relationship_types"] = append(options["relationship_types"], contactOption{ID: item.ID, Label: label})
+	}
+	for _, item := range infoTypes {
+		options["contact_information_types"] = append(options["contact_information_types"],
+			contactOption{ID: item.ID, Label: optionLabel(item.Name), Type: optionLabel(item.Type)})
 	}
 	return toolSuccess(options)
 }

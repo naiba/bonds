@@ -42,7 +42,7 @@ Tarefas comuns de CRM pessoal têm ferramentas próprias, para que o modelo não
 | Ferramenta | Finalidade |
 |------------|------------|
 | `find_contact` | Procura contatos pelo nome. Cada palavra deve corresponder ao nome, nome do meio, sobrenome, nome de solteira ou apelido. Inclui contatos arquivados e não listados. |
-| `list_contact_options` | Lista ids de tipos de datas importantes, ocasiões e estados de presentes, tipos de endereço, gêneros, pronomes e tipos de relacionamento. |
+| `list_contact_options` | Lista ids de tipos de datas importantes, ocasiões e estados de presentes, tipos de endereço, gêneros, pronomes, tipos de relacionamento e tipos de informação de contato (e-mail, telefone, redes sociais). |
 | `create_contact` | Cria um contato. Se `find_contact` encontrar o nome, falha e retorna os candidatos, a menos que `allow_duplicate: true` seja passado. |
 | `update_contact` | Altera campos de nome, gênero ou pronome. Campos omitidos mantêm o valor atual. |
 | `merge_contacts` | Retorna a pré-visualização da fusão e o seu `review_token`. Com `confirm: true` e esse token, funde o duplicado no contato mantido usando a fusão de contatos existente. A fusão é rejeitada se algum contato mudou após a pré-visualização. |
