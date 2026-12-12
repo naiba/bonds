@@ -547,6 +547,7 @@ export type { GithubComNaibaBondsInternalDtoDemographicBucket as DemographicBuck
 export type { GithubComNaibaBondsInternalDtoMapReportResponse as MapReportResponse } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoMapPoint as MapPoint } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoMapCountryItem as MapCountryItem } from "./generated/data-contracts";
+export type { GithubComNaibaBondsInternalDtoMapTileLayer as MapTileLayer } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoMapContactItem as MapContactItem } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoInteractionsReportResponse as InteractionsReportResponse } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoInteractionChannel as InteractionChannel } from "./generated/data-contracts";

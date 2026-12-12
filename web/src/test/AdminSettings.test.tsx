@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { App as AntApp, ConfigProvider } from "antd";
@@ -154,5 +154,31 @@ describe("AdminSettings", () => {
     expect(settings).toContainEqual({ key: "webauthn.rp_id", value: "bonds.example.com" });
     expect(settings).toContainEqual({ key: "webauthn.rp_display_name", value: "Bonds Passkeys" });
     expect(settings).toContainEqual({ key: "webauthn.rp_origins", value: "https://bonds.example.com" });
+  });
+
+  it("saves the street map tile source from its own section", async () => {
+    mockUseQuery.mockReturnValue({
+      data: [{ key: "app.name", value: "Bonds" }],
+      isLoading: false,
+    });
+    mockSettingsUpdate.mockResolvedValue({ data: {} });
+    const user = userEvent.setup();
+    renderAdminSettings();
+
+    await user.click(screen.getByText("Street map"));
+    expect(await screen.findByText(/Leave empty to keep the street map off/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Tile URL template"), {
+      target: { value: "https://tiles.example.com/{z}/{x}/{y}.png" },
+    });
+    fireEvent.change(screen.getByLabelText("Tile attribution"), {
+      target: { value: "© Example Tiles" },
+    });
+    await user.click(screen.getByRole("button", { name: "Save Settings" }));
+
+    await waitFor(() => expect(mockSettingsUpdate).toHaveBeenCalled());
+    const payload = mockSettingsUpdate.mock.calls[0][0] as { settings: { key: string; value: string }[] };
+    expect(payload.settings).toContainEqual({ key: "map.tile_url", value: "https://tiles.example.com/{z}/{x}/{y}.png" });
+    expect(payload.settings).toContainEqual({ key: "map.tile_attribution", value: "© Example Tiles" });
+    expect(payload.settings).toContainEqual({ key: "app.name", value: "Bonds" });
   });
 });

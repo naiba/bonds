@@ -406,6 +406,11 @@ func (h *AdminHandler) UpdateSettings(c *echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return response.BadRequest(c, "err.invalid_request_body", nil)
 	}
+	for _, item := range req.Settings {
+		if item.Key == services.MapTileURLSettingKey && services.ValidateMapTileURL(item.Value) != nil {
+			return response.BadRequest(c, "err.invalid_map_tile_url", nil)
+		}
+	}
 
 	if err := h.settingService.BulkSet(req.Settings); err != nil {
 		return response.InternalError(c, "err.failed_to_update_settings")

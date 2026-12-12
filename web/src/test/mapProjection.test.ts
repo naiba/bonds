@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as d3 from "d3";
-import { fitProjectionToPoints, fitTargets } from "@/components/mapProjection";
+import { fitProjectionToPoints, fitTargets, minimumZoomToShow } from "@/components/mapProjection";
 
 const W = 900;
 const H = 420;
@@ -74,6 +74,34 @@ describe("fitProjectionToPoints", () => {
     const before = projection.scale();
     fitProjectionToPoints(projection, [], W, H);
     expect(projection.scale()).toBe(before);
+  });
+});
+
+describe("minimumZoomToShow", () => {
+  it("lets a map fitted to one district zoom out to the whole world", () => {
+    // The reported case: pins about 1.3 km apart filled the canvas with one
+    // country polygon, and the zoom floor of 1 kept it that way.
+    const projection = finiteProjection([
+      { latitude: 51.5, longitude: -0.12 },
+      { latitude: 51.51, longitude: -0.11 },
+    ]);
+    const path = d3.geoPath(projection);
+    const world = { type: "Sphere" } as d3.GeoPermissibleObjects;
+    const minimum = minimumZoomToShow(path.bounds(world), W, H);
+
+    expect(minimum).toBeGreaterThan(0);
+    expect(minimum).toBeLessThan(0.01);
+    const [[x0, y0], [x1, y1]] = path.bounds(world);
+    expect((x1 - x0) * minimum).toBeLessThanOrEqual(W + 1e-6);
+    expect((y1 - y0) * minimum).toBeLessThanOrEqual(H + 1e-6);
+  });
+
+  it("never sets the floor above the fitted view", () => {
+    expect(minimumZoomToShow([[100, 100], [200, 150]], W, H)).toBe(1);
+  });
+
+  it("falls back to the fitted view for empty bounds", () => {
+    expect(minimumZoomToShow([[Infinity, Infinity], [-Infinity, -Infinity]], W, H)).toBe(1);
   });
 });
 

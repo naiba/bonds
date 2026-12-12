@@ -1,5 +1,6 @@
 {
   "err.invalid_request_body": "Corpo do pedido inválido",
+  "err.invalid_map_tile_url": "O URL dos mosaicos do mapa deve ser um endereço http(s) que contenha {z}, {x} e {y}",
   "err.validation_error": "Os dados fornecidos são inválidos.",
   "err.email_already_exists": "O email já existe",
   "err.failed_to_register": "Falha ao registar",

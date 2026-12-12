@@ -15,6 +15,7 @@ import {
   Tag,
   Segmented,
   Skeleton,
+  Alert,
 } from "antd";
 import {
   ArrowLeftOutlined,
@@ -41,6 +42,8 @@ import type {
 // The map pulls in d3 and a world outline; both stay out of the initial bundle
 // and load when the reports page is actually opened.
 const ContactMap = lazy(() => import("@/components/ContactMap"));
+// Leaflet and its tiles are only loaded when a reader switches to the street map.
+const StreetMap = lazy(() => import("@/components/StreetMap"));
 const InteractionCadence = lazy(
   () => import("@/components/InteractionCadence"),
 );
@@ -138,6 +141,13 @@ export default function VaultReports() {
     },
     enabled: !!vaultId,
   });
+  // The street map is offered only when an admin configured tiles and there are
+  // pins to put on them; otherwise the offline country map is the only view.
+  const [mapView, setMapView] = useState<"country" | "street">("country");
+  const [streetTilesUnavailable, setStreetTilesUnavailable] = useState(false);
+  const mapTileLayer = mapReport?.tile_layer;
+  const streetMapAvailable = !!mapTileLayer?.url_template && (mapReport?.points?.length ?? 0) > 0;
+  const showStreetMap = streetMapAvailable && mapView === "street" && !streetTilesUnavailable;
 
   const { data: demographics, isPending: demographicsPending } = useQuery({
     queryKey: ["vault", vaultId, "reports", "demographics"],
@@ -345,20 +355,55 @@ export default function VaultReports() {
             {t("vault.reports.map.title")}
           </span>
         }
+        extra={
+          streetMapAvailable && (
+            <Segmented
+              size="small"
+              value={showStreetMap ? "street" : "country"}
+              onChange={(value) => {
+                setMapView(value as "country" | "street");
+                // Choosing the street map again retries tiles that failed before.
+                setStreetTilesUnavailable(false);
+              }}
+              options={[
+                { label: t("vault.reports.map.view_country"), value: "country" },
+                { label: t("vault.reports.map.view_street"), value: "street" },
+              ]}
+            />
+          )
+        }
         style={{
           marginTop: 24,
           boxShadow: token.boxShadowTertiary,
           borderRadius: token.borderRadiusLG,
         }}
       >
-        <Suspense fallback={<Skeleton active />}>
-          <ContactMap
-            points={mapReport?.points ?? []}
-            countries={mapReport?.countries ?? []}
-            attribution={mapReport?.attribution ?? []}
-            onSelectContact={openContact}
-            loading={mapPending}
+        {streetMapAvailable && mapView === "street" && streetTilesUnavailable && (
+          <Alert
+            type="warning"
+            showIcon
+            title={t("vault.reports.map.tiles_unavailable")}
+            style={{ marginBottom: 12 }}
           />
+        )}
+        <Suspense fallback={<Skeleton active />}>
+          {showStreetMap && mapTileLayer ? (
+            <StreetMap
+              points={mapReport?.points ?? []}
+              tileLayer={mapTileLayer}
+              attribution={mapReport?.attribution ?? []}
+              onSelectContact={openContact}
+              onTilesUnavailable={() => setStreetTilesUnavailable(true)}
+            />
+          ) : (
+            <ContactMap
+              points={mapReport?.points ?? []}
+              countries={mapReport?.countries ?? []}
+              attribution={mapReport?.attribution ?? []}
+              onSelectContact={openContact}
+              loading={mapPending}
+            />
+          )}
         </Suspense>
         {/* Coordinates only exist where geocoding was configured when the
             address was saved, so say how many are actually plotted. */}

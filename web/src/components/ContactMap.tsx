@@ -4,7 +4,7 @@ import { Empty, Skeleton, Typography, theme } from "antd";
 import { useTranslation } from "react-i18next";
 import type { AddressAttribution, MapCountryItem, MapPoint } from "@/api";
 import { useElementWidth } from "@/hooks/useElementWidth";
-import { fitProjectionToPoints } from "@/components/mapProjection";
+import { fitProjectionToPoints, minimumZoomToShow } from "@/components/mapProjection";
 import { matchCountryName } from "@/utils/countryNames";
 
 const { Text } = Typography;
@@ -268,7 +268,10 @@ export default function ContactMap({ points, countries, attribution = [], height
 
     const zoom = d3
       .zoom<SVGSVGElement, unknown>()
-      .scaleExtent([1, 24])
+      // The lower bound used to be 1, the fitted view. With pins a kilometre
+      // apart that locked the reader inside one country polygon with no way
+      // to zoom out to a border or coastline.
+      .scaleExtent([minimumZoomToShow(path.bounds(world as unknown as d3.GeoPermissibleObjects), width, height), 24])
       .on("zoom", (event) => {
         root.attr("transform", event.transform.toString());
         // Keep dots and borders the same visual size however far in you go.

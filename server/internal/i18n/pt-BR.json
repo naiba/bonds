@@ -1,5 +1,6 @@
 {
   "err.invalid_request_body": "Corpo da requisição inválido",
+  "err.invalid_map_tile_url": "A URL dos blocos do mapa deve ser um endereço http(s) contendo {z}, {x} e {y}",
   "err.validation_error": "Os dados fornecidos são inválidos.",
   "err.email_already_exists": "E-mail já existe",
   "err.failed_to_register": "Falha ao registrar",

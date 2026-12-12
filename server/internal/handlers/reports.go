@@ -13,10 +13,11 @@ var _ dto.AddressReportItem
 type ReportHandler struct {
 	reportService  *services.ReportService
 	addressService *services.AddressService
+	settingService *services.SystemSettingService
 }
 
-func NewReportHandler(reportService *services.ReportService, addressService *services.AddressService) *ReportHandler {
-	return &ReportHandler{reportService: reportService, addressService: addressService}
+func NewReportHandler(reportService *services.ReportService, addressService *services.AddressService, settingService *services.SystemSettingService) *ReportHandler {
+	return &ReportHandler{reportService: reportService, addressService: addressService, settingService: settingService}
 }
 
 // Overview godoc

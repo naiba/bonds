@@ -236,7 +236,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	avatarHandler := NewAvatarHandler(db, vaultFileService)
 	companyHandler := NewCompanyHandler(companyService, contactJobService)
 	calendarHandler := NewCalendarHandler(calendarService, calendarICSService)
-	reportHandler := NewReportHandler(reportService, addressService)
+	reportHandler := NewReportHandler(reportService, addressService, systemSettingService)
 	feedHandler := NewFeedHandler(feedService)
 	preferenceHandler := NewPreferenceHandler(preferenceService)
 	notificationHandler := NewNotificationHandler(notificationService)
