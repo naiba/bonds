@@ -103,6 +103,28 @@ type addAddressArgs struct {
 	PostalCode    string `json:"postal_code"`
 	Country       string `json:"country"`
 	AddressTypeID *uint  `json:"address_type_id"`
+	// Latitude and Longitude are optional. When both are given the server
+	// keeps them and skips geocoding, as the REST create route does.
+	Latitude  *float64 `json:"latitude"`
+	Longitude *float64 `json:"longitude"`
+}
+
+// updateAddressArgs carries only what the caller wants to change: a nil field
+// keeps its stored value. The route is a full replace, so updateAddress reads
+// the address first and sends the merged record.
+type updateAddressArgs struct {
+	VaultID       string   `json:"vault_id"`
+	ContactID     string   `json:"contact_id"`
+	AddressID     uint     `json:"address_id"`
+	Line1         *string  `json:"line_1"`
+	Line2         *string  `json:"line_2"`
+	City          *string  `json:"city"`
+	Province      *string  `json:"province"`
+	PostalCode    *string  `json:"postal_code"`
+	Country       *string  `json:"country"`
+	AddressTypeID *uint    `json:"address_type_id"`
+	Latitude      *float64 `json:"latitude"`
+	Longitude     *float64 `json:"longitude"`
 }
 
 type addGiftArgs struct {
@@ -429,10 +451,75 @@ func (t *ContactTools) addAddress(authorization string, args addAddressArgs) too
 	payload := map[string]interface{}{
 		"line_1": args.Line1, "line_2": args.Line2, "city": args.City, "province": args.Province,
 		"postal_code": args.PostalCode, "country": args.Country, "address_type_id": args.AddressTypeID,
+		"latitude": args.Latitude, "longitude": args.Longitude,
 	}
 	var address map[string]interface{}
 	if err := t.route(authorization, http.MethodPost, contactPath(args.VaultID, args.ContactID)+"/addresses", payload, &address); err != nil {
 		return failure("add_address failed", err)
+	}
+	return toolSuccess(address)
+}
+
+// addressFields is one stored address as the list route returns it, holding
+// only the fields update_address carries over into its full-replace PUT.
+type addressFields struct {
+	ID            uint     `json:"id"`
+	Line1         string   `json:"line_1"`
+	Line2         string   `json:"line_2"`
+	City          string   `json:"city"`
+	Province      string   `json:"province"`
+	PostalCode    string   `json:"postal_code"`
+	Country       string   `json:"country"`
+	AddressTypeID *uint    `json:"address_type_id"`
+	Latitude      *float64 `json:"latitude"`
+	Longitude     *float64 `json:"longitude"`
+	IsPastAddress bool     `json:"is_past_address"`
+	DateFrom      *string  `json:"date_from"`
+	DateTo        *string  `json:"date_to"`
+}
+
+func (t *ContactTools) updateAddress(authorization string, args updateAddressArgs) toolResult {
+	path := contactPath(args.VaultID, args.ContactID)
+	var addresses []addressFields
+	if err := t.route(authorization, http.MethodGet, path+"/addresses", nil, &addresses); err != nil {
+		return failure("update_address failed", err)
+	}
+	var current *addressFields
+	for i := range addresses {
+		if addresses[i].ID == args.AddressID {
+			current = &addresses[i]
+			break
+		}
+	}
+	if current == nil {
+		return toolFailure("update_address failed", fmt.Sprintf("no address %d on this contact", args.AddressID))
+	}
+	payload := map[string]interface{}{
+		"line_1": current.Line1, "line_2": current.Line2, "city": current.City, "province": current.Province,
+		"postal_code": current.PostalCode, "country": current.Country, "address_type_id": current.AddressTypeID,
+		"latitude": current.Latitude, "longitude": current.Longitude,
+		"is_past_address": current.IsPastAddress, "date_from": current.DateFrom, "date_to": current.DateTo,
+	}
+	for field, value := range map[string]*string{
+		"line_1": args.Line1, "line_2": args.Line2, "city": args.City, "province": args.Province,
+		"postal_code": args.PostalCode, "country": args.Country,
+	} {
+		if value != nil {
+			payload[field] = *value
+		}
+	}
+	if args.AddressTypeID != nil {
+		payload["address_type_id"] = args.AddressTypeID
+	}
+	if args.Latitude != nil {
+		payload["latitude"] = args.Latitude
+	}
+	if args.Longitude != nil {
+		payload["longitude"] = args.Longitude
+	}
+	var address map[string]interface{}
+	if err := t.route(authorization, http.MethodPut, fmt.Sprintf("%s/addresses/%d", path, args.AddressID), payload, &address); err != nil {
+		return failure("update_address failed", err)
 	}
 	return toolSuccess(address)
 }
