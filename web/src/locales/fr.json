@@ -2096,7 +2096,7 @@
       "reload": "Recharger",
       "map": {
         "tile_url": "Modèle d’URL des tuiles",
-        "tile_url_hint": "Tuiles raster du plan des rues dans les rapports du coffre, sous forme d’URL http(s) avec {z}, {x} et {y}. Laissez vide pour désactiver le plan des rues ; la carte des rapports n’envoie alors aucune requête hors de ce serveur. Respectez la politique d’utilisation du fournisseur de tuiles.",
+        "tile_url_hint": "Tuiles raster du plan des rues dans les rapports du coffre, sous forme d’URL http(s) avec {z}, {x} et {y}. Laissez vide pour désactiver le plan des rues ; la carte des rapports n’envoie alors aucune requête hors de ce serveur. Respectez la politique d’utilisation du fournisseur de tuiles. Une clé d’API dans cette URL est envoyée au navigateur de chaque membre du coffre qui ouvre le plan des rues. Limitez la clé au domaine de ce site chez le fournisseur. *** conserve l’URL enregistrée.",
         "tile_attribution": "Attribution des tuiles",
         "tile_attribution_hint": "Mention exigée par le fournisseur de tuiles, affichée sur le plan des rues."
       }

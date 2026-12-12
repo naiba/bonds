@@ -140,3 +140,57 @@ func TestAdminSettingsRejectInvalidMapTileURL(t *testing.T) {
 		}
 	}
 }
+
+// Commercial tile templates carry an API key in the query string, so the admin
+// API must mask the stored URL like other credentials. Saving the masked value
+// back unchanged must keep the template instead of failing URL validation.
+func TestAdminSettingsMaskMapTileURLAndKeepItOnRoundTrip(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "map-tiles-secret@example.com")
+	vault := ts.createTestVault(t, token, "Tile Key Vault")
+	contact := ts.createTestContact(t, token, vault.ID, "Tile Key Contact")
+	rec := ts.doRequest(http.MethodPost,
+		"/api/vaults/"+vault.ID+"/contacts/"+contact.ID+"/addresses",
+		`{"line_1":"Synthetic Street","city":"Example City","country":"United Kingdom","latitude":51.5,"longitude":-0.12}`,
+		token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create address: expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	const keyedTemplate = "https://tiles.example.com/{z}/{x}/{y}.png?key=synthetic-tile-key"
+	body, _ := json.Marshal(map[string]any{"settings": []map[string]string{{"key": "map.tile_url", "value": keyedTemplate}}})
+	rec = ts.doRequest(http.MethodPut, "/api/admin/settings", string(body), token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save keyed tile url: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = ts.doRequest(http.MethodGet, "/api/admin/settings", "", token)
+	var settings struct {
+		Settings []struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(parseResponse(t, rec).Data, &settings); err != nil {
+		t.Fatalf("parse settings: %v", err)
+	}
+	maskedValue := ""
+	for _, setting := range settings.Settings {
+		if setting.Key == "map.tile_url" {
+			maskedValue = setting.Value
+		}
+	}
+	if maskedValue != "***" {
+		t.Fatalf("admin settings must mask the tile url, got %q", maskedValue)
+	}
+
+	rec = ts.doRequest(http.MethodPut, "/api/admin/settings",
+		`{"settings":[{"key":"map.tile_url","value":"***"},{"key":"map.tile_attribution","value":"© Example Tiles"}]}`, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("round-trip masked tile url: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	report := fetchMapTileLayerReport(t, ts, vault.ID, token)
+	if report.TileLayer == nil || report.TileLayer.URLTemplate != keyedTemplate || report.TileLayer.Attribution != "© Example Tiles" {
+		t.Fatalf("masked round-trip must keep the stored tile url, got %+v", report.TileLayer)
+	}
+}

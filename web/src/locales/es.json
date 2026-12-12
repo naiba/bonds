@@ -2096,7 +2096,7 @@
       "reload": "Recargar",
       "map": {
         "tile_url": "Plantilla de URL de teselas",
-        "tile_url_hint": "Teselas ráster para el mapa de calles de los informes de la bóveda, como URL http(s) con {z}, {x} e {y}. Déjalo vacío para desactivar el mapa de calles; el mapa de informes no enviará solicitudes fuera de este servidor. Respeta la política de uso del proveedor de teselas.",
+        "tile_url_hint": "Teselas ráster para el mapa de calles de los informes de la bóveda, como URL http(s) con {z}, {x} e {y}. Déjalo vacío para desactivar el mapa de calles; el mapa de informes no enviará solicitudes fuera de este servidor. Respeta la política de uso del proveedor de teselas. Una clave de API en esta URL se envía al navegador de cada miembro de la bóveda que abre el mapa de calles. Restringe la clave al dominio de este sitio en el proveedor. *** conserva la URL guardada.",
         "tile_attribution": "Atribución de teselas",
         "tile_attribution_hint": "Crédito que exige el proveedor de teselas, mostrado en el mapa de calles."
       }

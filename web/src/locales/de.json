@@ -2096,7 +2096,7 @@
       "reload": "Neu laden",
       "map": {
         "tile_url": "Kachel-URL-Vorlage",
-        "tile_url_hint": "Rasterkacheln für die Straßenkarte in den Tresor-Berichten, als http(s)-URL mit {z}, {x} und {y}. Leer lassen, um die Straßenkarte auszuschalten; die Berichtskarte sendet dann keine Anfrage außerhalb dieses Servers. Beachten Sie die Nutzungsrichtlinie des Kachelanbieters.",
+        "tile_url_hint": "Rasterkacheln für die Straßenkarte in den Tresor-Berichten, als http(s)-URL mit {z}, {x} und {y}. Leer lassen, um die Straßenkarte auszuschalten; die Berichtskarte sendet dann keine Anfrage außerhalb dieses Servers. Beachten Sie die Nutzungsrichtlinie des Kachelanbieters. Ein API-Schlüssel in dieser URL wird an den Browser jedes Tresormitglieds gesendet, das die Straßenkarte öffnet. Beschränken Sie den Schlüssel beim Anbieter auf die Domain dieser Website. *** behält die gespeicherte URL bei.",
         "tile_attribution": "Kachel-Quellenangabe",
         "tile_attribution_hint": "Vom Kachelanbieter verlangte Quellenangabe, die auf der Straßenkarte angezeigt wird."
       }

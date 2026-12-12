@@ -2096,7 +2096,7 @@
       "reload": "Recarregar",
       "map": {
         "tile_url": "Modelo de URL dos blocos",
-        "tile_url_hint": "Blocos raster do mapa de ruas nos relatórios do cofre, como URL http(s) com {z}, {x} e {y}. Deixe vazio para manter o mapa de ruas desativado; o mapa de relatórios não envia solicitações para fora deste servidor. Siga a política de uso do provedor de blocos.",
+        "tile_url_hint": "Blocos raster do mapa de ruas nos relatórios do cofre, como URL http(s) com {z}, {x} e {y}. Deixe vazio para manter o mapa de ruas desativado; o mapa de relatórios não envia solicitações para fora deste servidor. Siga a política de uso do provedor de blocos. Uma chave de API nesta URL é enviada ao navegador de cada membro do cofre que abre o mapa de ruas. Restrinja a chave ao domínio deste site no provedor. *** mantém a URL salva.",
         "tile_attribution": "Atribuição dos blocos",
         "tile_attribution_hint": "Crédito exigido pelo provedor de blocos, exibido no mapa de ruas."
       }

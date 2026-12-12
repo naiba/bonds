@@ -72,6 +72,7 @@ const KNOWN_SETTINGS: SettingDef[] = [
   // Street map tiles on the vault reports page. Empty URL keeps tiles off.
   {
     key: "map.tile_url",
+    type: "password",
     section: "map",
     placeholder: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
     hint: "admin.settings.map.tile_url_hint",
@@ -174,8 +175,10 @@ export default function AdminSettings() {
           </Form.Item>
         );
       case "password": {
-        const extra = def.key === "smtp.password" && initialSettings?.find(s => s.key === def.key)?.value === "***"
-          ? <Text type="secondary" style={{ display: "block", marginTop: 4 }}>{t("admin.settings.smtp.password_hint")}</Text>
+        const keepsStoredSecret = initialSettings?.find(s => s.key === def.key)?.value === "***";
+        const hintKey = def.hint ?? (def.key === "smtp.password" && keepsStoredSecret ? "admin.settings.smtp.password_hint" : undefined);
+        const extra = hintKey
+          ? <Text type="secondary" style={{ display: "block", marginTop: 4 }}>{t(hintKey)}</Text>
           : null;
         return (
           <Form.Item key={def.key} name={def.key} label={label} extra={extra}>

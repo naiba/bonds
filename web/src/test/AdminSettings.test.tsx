@@ -181,4 +181,27 @@ describe("AdminSettings", () => {
     expect(payload.settings).toContainEqual({ key: "map.tile_attribution", value: "© Example Tiles" });
     expect(payload.settings).toContainEqual({ key: "app.name", value: "Bonds" });
   });
+
+  it("hides a saved tile URL and sends the mask back unchanged", async () => {
+    mockUseQuery.mockReturnValue({
+      data: [
+        { key: "app.name", value: "Bonds" },
+        { key: "map.tile_url", value: "***" },
+      ],
+      isLoading: false,
+    });
+    mockSettingsUpdate.mockResolvedValue({ data: {} });
+    const user = userEvent.setup();
+    renderAdminSettings();
+
+    await user.click(screen.getByText("Street map"));
+    expect(await screen.findByText(/Restrict the key to this site's domain/)).toBeInTheDocument();
+    const tileURLInput = screen.getByLabelText("Tile URL template");
+    expect(tileURLInput).toHaveAttribute("type", "password");
+    await user.click(screen.getByRole("button", { name: "Save Settings" }));
+
+    await waitFor(() => expect(mockSettingsUpdate).toHaveBeenCalled());
+    const payload = mockSettingsUpdate.mock.calls[0][0] as { settings: { key: string; value: string }[] };
+    expect(payload.settings).toContainEqual({ key: "map.tile_url", value: "***" });
+  });
 });

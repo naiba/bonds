@@ -2096,7 +2096,7 @@
       "reload": "Reload",
       "map": {
         "tile_url": "Tile URL template",
-        "tile_url_hint": "Raster tiles for the street map on vault reports, as an http(s) URL with {z}, {x} and {y}. Leave empty to keep the street map off; the reports map then sends no request outside this server. Follow the tile provider's usage policy.",
+        "tile_url_hint": "Raster tiles for the street map on vault reports, as an http(s) URL with {z}, {x} and {y}. Leave empty to keep the street map off; the reports map then sends no request outside this server. Follow the tile provider's usage policy. An API key in this URL is sent to the browser of every vault member who opens the street map. Restrict the key to this site's domain at the provider. *** keeps the saved URL.",
         "tile_attribution": "Tile attribution",
         "tile_attribution_hint": "Credit the tile provider requires, shown on the street map."
       }
