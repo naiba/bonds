@@ -76,6 +76,37 @@ func TestMapReportTileLayerIsOptIn(t *testing.T) {
 	}
 }
 
+// Provider templates put Leaflet placeholders in the host ({s} subdomains) and
+// path ({r} retina suffix). These must be accepted and returned unchanged.
+func TestMapReportAcceptsLeafletPlaceholderTemplates(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "map-tiles-subdomains@example.com")
+	vault := ts.createTestVault(t, token, "Subdomain Tiles Vault")
+	contact := ts.createTestContact(t, token, vault.ID, "Subdomain Contact")
+	rec := ts.doRequest(http.MethodPost,
+		"/api/vaults/"+vault.ID+"/contacts/"+contact.ID+"/addresses",
+		`{"line_1":"Synthetic Street","city":"Example City","country":"United Kingdom","latitude":51.5,"longitude":-0.12}`,
+		token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create address: expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	for _, template := range []string{
+		"https://{s}.tile.example.com/{z}/{x}/{y}.png",
+		"https://{s}.basemaps.example.com/light_all/{z}/{x}/{y}{r}.png",
+	} {
+		body, _ := json.Marshal(map[string]any{"settings": []map[string]string{{"key": "map.tile_url", "value": template}}})
+		rec := ts.doRequest(http.MethodPut, "/api/admin/settings", string(body), token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tile url %q: expected 200, got %d: %s", template, rec.Code, rec.Body.String())
+		}
+		report := fetchMapTileLayerReport(t, ts, vault.ID, token)
+		if report.TileLayer == nil || report.TileLayer.URLTemplate != template {
+			t.Fatalf("tile url %q must be returned unchanged, got %+v", template, report.TileLayer)
+		}
+	}
+}
+
 func TestAdminSettingsRejectInvalidMapTileURL(t *testing.T) {
 	ts := setupTestServer(t)
 	token, _ := ts.registerTestUser(t, "map-tiles-invalid@example.com")

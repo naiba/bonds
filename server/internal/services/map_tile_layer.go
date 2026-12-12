@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -18,8 +19,12 @@ const (
 
 var ErrInvalidMapTileURL = errors.New("invalid map tile url")
 
+// leafletPlaceholder matches Leaflet template variables such as {s}, {z} or {r}.
+var leafletPlaceholder = regexp.MustCompile(`\{[A-Za-z_-]+\}`)
+
 // ValidateMapTileURL accepts an empty value (tiles off) or an http(s) XYZ
-// template containing {z}, {x} and {y}.
+// template containing {z}, {x} and {y}. Leaflet also expands {s} (subdomain)
+// in the host and {r} in the path.
 func ValidateMapTileURL(template string) error {
 	template = strings.TrimSpace(template)
 	if template == "" {
@@ -30,7 +35,10 @@ func ValidateMapTileURL(template string) error {
 			return ErrInvalidMapTileURL
 		}
 	}
-	parsed, err := url.Parse(template)
+	// url.Parse rejects "{" in a host name, so "https://{s}.tile..." failed even
+	// though providers document it. Placeholders are replaced with a plain
+	// letter before parsing; only the scheme and host shape are checked.
+	parsed, err := url.Parse(leafletPlaceholder.ReplaceAllString(template, "a"))
 	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
 		return ErrInvalidMapTileURL
 	}
