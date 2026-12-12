@@ -10,6 +10,10 @@ func integerProp(description string) map[string]interface{} {
 	return map[string]interface{}{"type": "integer", "description": description}
 }
 
+func numberProp(description string) map[string]interface{} {
+	return map[string]interface{}{"type": "number", "description": description}
+}
+
 func booleanProp(description string) map[string]interface{} {
 	return map[string]interface{}{"type": "boolean", "description": description}
 }
@@ -123,12 +127,28 @@ func contactToolDefinitions() []toolDefinition {
 		{
 			Name:        "add_address",
 			Title:       "Add Address",
-			Description: "Add an address to a contact.",
+			Description: "Add an address to a contact. Pass latitude and longitude when you know the exact point; the server then keeps that pair and does not geocode the text.",
 			InputSchema: objectSchema(contactProps(map[string]interface{}{
 				"line_1": stringProp(""), "line_2": stringProp(""), "city": stringProp(""), "province": stringProp(""),
 				"postal_code": stringProp(""), "country": stringProp(""),
 				"address_type_id": integerProp("Optional address type id from list_contact_options."),
+				"latitude":        numberProp("Optional exact latitude, -90 to 90. Send with longitude."),
+				"longitude":       numberProp("Optional exact longitude, -180 to 180. Send with latitude."),
 			}), []string{"vault_id", "contact_id"}),
+			Annotations: writeAnnotations(false),
+		},
+		{
+			Name:        "update_address",
+			Title:       "Update Address",
+			Description: "Change an address that already exists. Fields you leave out keep their stored value. Send latitude and longitude together to correct the pin.",
+			InputSchema: objectSchema(contactProps(map[string]interface{}{
+				"address_id": integerProp("Address id from the contact's address list."),
+				"line_1":     stringProp(""), "line_2": stringProp(""), "city": stringProp(""), "province": stringProp(""),
+				"postal_code": stringProp(""), "country": stringProp(""),
+				"address_type_id": integerProp("Optional address type id from list_contact_options."),
+				"latitude":        numberProp("Optional exact latitude, -90 to 90. Send with longitude."),
+				"longitude":       numberProp("Optional exact longitude, -180 to 180. Send with latitude."),
+			}), []string{"vault_id", "contact_id", "address_id"}),
 			Annotations: writeAnnotations(false),
 		},
 		{
@@ -187,6 +207,8 @@ func (t *ContactTools) Call(name string, raw json.RawMessage, userID, authorizat
 		return decodeAndRun(name, raw, func(a contactDateArgs) toolResult { return t.addImportantDate(authorization, a) }), true
 	case "add_address":
 		return decodeAndRun(name, raw, func(a addAddressArgs) toolResult { return t.addAddress(authorization, a) }), true
+	case "update_address":
+		return decodeAndRun(name, raw, func(a updateAddressArgs) toolResult { return t.updateAddress(authorization, a) }), true
 	case "add_gift":
 		return decodeAndRun(name, raw, func(a addGiftArgs) toolResult { return t.addGift(authorization, a) }), true
 	case "add_relationship":
