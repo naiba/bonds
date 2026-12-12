@@ -320,7 +320,12 @@
         "address_count_one": "{{count}} morada",
         "contact_count": "{{count}} contactos",
         "contact_count_one": "{{count}} contacto",
-        "geocoded_summary": "{{geocoded}} de {{total}} moradas têm coordenadas e aparecem como pontos; as restantes são contadas por país."
+        "geocoded_summary": "{{geocoded}} de {{total}} moradas têm coordenadas e aparecem como pontos; as restantes são contadas por país.",
+        "view_country": "Vista por países",
+        "view_street": "Mapa de ruas",
+        "tiles_unavailable": "Não foi possível carregar os mosaicos do mapa de ruas. A mostrar a vista por países.",
+        "street_hint": "Desloque para ampliar, arraste para mover. Clique num grupo para ampliar e num marcador para ver quem lá vive.",
+        "street_aria_label": "Mapa de ruas dos endereços dos contactos"
       },
       "demographics": {
         "title": "Quem são",
@@ -1993,6 +1998,7 @@
       "section_smtp": "E-mail SMTP",
       "section_webauthn": "WebAuthn",
       "section_geocoding": "Geocodificação",
+      "section_map": "Mapa de ruas",
       "section_storage": "Armazenamento",
       "section_backup": "Cópia de Segurança",
       "app": {
@@ -2087,7 +2093,13 @@
       "rebuild_index_description": "Re-indexar todos os contactos e notas para pesquisa de texto completo. Use isto se os resultados de pesquisa parecerem incompletos ou incorretos.",
       "rebuild_index_success": "Índice de pesquisa reconstruído: {{contacts}} contactos, {{notes}} notas indexadas",
       "load_failed": "Não foi possível carregar as definições do sistema",
-      "reload": "Recarregar"
+      "reload": "Recarregar",
+      "map": {
+        "tile_url": "Modelo de URL dos mosaicos",
+        "tile_url_hint": "Mosaicos raster do mapa de ruas nos relatórios do cofre, como URL http(s) com {z}, {x} e {y}. Deixe vazio para manter o mapa de ruas desativado; o mapa de relatórios não envia pedidos para fora deste servidor. Siga a política de utilização do fornecedor de mosaicos. Uma chave de API neste URL é enviada para o navegador de cada membro do cofre que abre o mapa de ruas. Restrinja a chave ao domínio deste site no fornecedor. *** mantém o URL guardado.",
+        "tile_attribution": "Atribuição dos mosaicos",
+        "tile_attribution_hint": "Crédito exigido pelo fornecedor de mosaicos, apresentado no mapa de ruas."
+      }
     }
   },
   "verify_email": {

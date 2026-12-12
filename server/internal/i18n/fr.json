@@ -1,5 +1,6 @@
 {
   "err.invalid_request_body": "Corps de la demande invalide",
+  "err.invalid_map_tile_url": "L’URL des tuiles de carte doit être une adresse http(s) contenant {z}, {x} et {y}",
   "err.validation_error": "Les données fournies n'étaient pas valides.",
   "err.email_already_exists": "L'e-mail existe déjà",
   "err.failed_to_register": "Échec de l'inscription",

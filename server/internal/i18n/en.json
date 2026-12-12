@@ -1,6 +1,7 @@
 {
   "err.ambiguous_vcard_employment": "The vCard employment is ambiguous. Use one clearly paired organization and title, or edit the employment in Bonds.",
   "err.invalid_request_body": "Invalid request body",
+  "err.invalid_map_tile_url": "Map tile URL must be an http(s) address containing {z}, {x} and {y}",
   "err.validation_error": "The given data was invalid.",
 
   "err.email_already_exists": "Email already exists",

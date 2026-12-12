@@ -25,6 +25,8 @@ const RedactedSecretValue = "***"
 // SETTINGS_ENC_KEY is configured and redacted from admin reads.
 var SecretSettingKeys = map[string]bool{
 	"smtp.password": true,
+	// Commercial tile templates embed the provider API key in the query string.
+	"map.tile_url": true,
 }
 
 func IsSecretKey(key string) bool {

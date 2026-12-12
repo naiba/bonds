@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConfigProvider, App as AntApp } from "antd";
 import { MemoryRouter } from "react-router-dom";
@@ -47,6 +48,37 @@ vi.mock("react-router-dom", async () => ({
 }));
 
 import VaultReports from "@/pages/vault/VaultReports";
+
+// Leaflet needs a real layout engine; the street map's own behaviour is
+// covered in StreetMap.test.tsx. Here it only has to report a tile failure.
+vi.mock("@/components/StreetMap", () => ({
+  default: ({ tileLayer, onTilesUnavailable }: { tileLayer: { url_template: string }; onTilesUnavailable: () => void }) => (
+    <div data-testid="street-map" data-tile-url={tileLayer.url_template}>
+      <button type="button" onClick={onTilesUnavailable}>
+        simulate tile failure
+      </button>
+    </div>
+  ),
+}));
+
+const geocodedMapReport = {
+  total_addresses: 1,
+  geocoded_count: 1,
+  points: [
+    {
+      address_id: 1,
+      latitude: 51.5,
+      longitude: -0.12,
+      city: "Example City",
+      country: "United Kingdom",
+      contacts: [{ contact_id: "contact-1", contact_name: "Ada Example" }],
+    },
+  ],
+  countries: [
+    { country: "United Kingdom", address_count: 1, contact_count: 1, geocoded: 1 },
+  ],
+  attribution: [],
+};
 
 function renderPage(ui: ReactNode) {
   const client = new QueryClient({
@@ -236,6 +268,64 @@ describe("VaultReports", () => {
     expect(
       await screen.findByRole("link", { name: "© OpenStreetMap contributors" }),
     ).toHaveAttribute("href", "https://www.openstreetmap.org/copyright");
+  });
+
+  it("offers no street map when no tile source is configured", async () => {
+    mocks.map.mockResolvedValue({ data: geocodedMapReport });
+    renderPage(<VaultReports />);
+
+    expect(await screen.findByRole("img", { name: "Map of contact addresses" })).toBeInTheDocument();
+    expect(screen.queryByText("Street map")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("street-map")).not.toBeInTheDocument();
+  });
+
+  it("offers no street map when nothing has coordinates", async () => {
+    mocks.map.mockResolvedValue({
+      data: {
+        ...geocodedMapReport,
+        geocoded_count: 0,
+        points: [],
+        tile_layer: { url_template: "https://tiles.example.com/{z}/{x}/{y}.png", attribution: "© Example Tiles" },
+      },
+    });
+    renderPage(<VaultReports />);
+
+    expect(await screen.findByRole("img", { name: "Map of contact addresses" })).toBeInTheDocument();
+    expect(screen.queryByText("Street map")).not.toBeInTheDocument();
+  });
+
+  it("switches to the street map and falls back to the country map when tiles fail", async () => {
+    const user = userEvent.setup();
+    mocks.map.mockResolvedValue({
+      data: {
+        ...geocodedMapReport,
+        tile_layer: { url_template: "https://tiles.example.com/{z}/{x}/{y}.png", attribution: "© Example Tiles" },
+      },
+    });
+    renderPage(<VaultReports />);
+
+    // The country map stays the default view even with tiles configured.
+    expect(await screen.findByRole("img", { name: "Map of contact addresses" })).toBeInTheDocument();
+    await user.click(await screen.findByText("Street map"));
+
+    const streetMap = await screen.findByTestId("street-map");
+    expect(streetMap).toHaveAttribute("data-tile-url", "https://tiles.example.com/{z}/{x}/{y}.png");
+    expect(screen.queryByRole("img", { name: "Map of contact addresses" })).not.toBeInTheDocument();
+
+    await user.click(within(streetMap).getByRole("button", { name: "simulate tile failure" }));
+
+    expect(
+      await screen.findByText("Street map tiles could not be loaded. Showing the country overview."),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("street-map")).not.toBeInTheDocument();
+    expect(await screen.findByRole("img", { name: "Map of contact addresses" })).toBeInTheDocument();
+
+    // Choosing the street map again retries the tiles.
+    await user.click(screen.getByText("Street map"));
+    expect(await screen.findByTestId("street-map")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Street map tiles could not be loaded. Showing the country overview."),
+    ).not.toBeInTheDocument();
   });
 
   it("shows mood notes and hours slept in the mood history", async () => {

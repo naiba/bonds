@@ -320,7 +320,12 @@
         "address_count_one": "{{count}} Adresse",
         "contact_count": "{{count}} Kontakte",
         "contact_count_one": "{{count}} Kontakt",
-        "geocoded_summary": "{{geocoded}} von {{total}} Adressen haben Koordinaten und erscheinen als Markierung; der Rest wird nach Land gezählt."
+        "geocoded_summary": "{{geocoded}} von {{total}} Adressen haben Koordinaten und erscheinen als Markierung; der Rest wird nach Land gezählt.",
+        "view_country": "Länderübersicht",
+        "view_street": "Straßenkarte",
+        "tiles_unavailable": "Die Kacheln der Straßenkarte konnten nicht geladen werden. Die Länderübersicht wird angezeigt.",
+        "street_hint": "Zum Zoomen scrollen, zum Verschieben ziehen. Eine Gruppe anklicken, um hineinzuzoomen, eine Nadel, um zu sehen, wer dort wohnt.",
+        "street_aria_label": "Straßenkarte der Kontaktadressen"
       },
       "demographics": {
         "title": "Wer sie sind",
@@ -1993,6 +1998,7 @@
       "section_smtp": "SMTP-E-Mail",
       "section_webauthn": "WebAuthn",
       "section_geocoding": "Geocodierung",
+      "section_map": "Straßenkarte",
       "section_storage": "Speicher",
       "section_backup": "Backup",
       "app": {
@@ -2087,7 +2093,13 @@
       "rebuild_index_description": "Alle Kontakte und Notizen für die Volltextsuche neu indizieren. Verwenden Sie dies, wenn Suchergebnisse unvollständig oder fehlerhaft erscheinen.",
       "rebuild_index_success": "Suchindex neu aufgebaut: {{contacts}} Kontakte, {{notes}} Notizen indiziert",
       "load_failed": "Die Systemeinstellungen konnten nicht geladen werden",
-      "reload": "Neu laden"
+      "reload": "Neu laden",
+      "map": {
+        "tile_url": "Kachel-URL-Vorlage",
+        "tile_url_hint": "Rasterkacheln für die Straßenkarte in den Tresor-Berichten, als http(s)-URL mit {z}, {x} und {y}. Leer lassen, um die Straßenkarte auszuschalten; die Berichtskarte sendet dann keine Anfrage außerhalb dieses Servers. Beachten Sie die Nutzungsrichtlinie des Kachelanbieters. Ein API-Schlüssel in dieser URL wird an den Browser jedes Tresormitglieds gesendet, das die Straßenkarte öffnet. Beschränken Sie den Schlüssel beim Anbieter auf die Domain dieser Website. *** behält die gespeicherte URL bei.",
+        "tile_attribution": "Kachel-Quellenangabe",
+        "tile_attribution_hint": "Vom Kachelanbieter verlangte Quellenangabe, die auf der Straßenkarte angezeigt wird."
+      }
     }
   },
   "verify_email": {

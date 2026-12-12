@@ -6,6 +6,7 @@ import (
 	"github.com/labstack/echo/v5"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/middleware"
+	"github.com/naiba/bonds/internal/services"
 	"github.com/naiba/bonds/pkg/response"
 )
 
@@ -54,6 +55,7 @@ func (h *ReportHandler) Map(c *echo.Context) error {
 	}
 	if data.GeocodedCount > 0 {
 		data.Attribution = h.addressService.Attribution()
+		data.TileLayer = services.MapTileLayer(h.settingService)
 	}
 	return response.OK(c, data)
 }

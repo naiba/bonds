@@ -1,5 +1,6 @@
 {
   "err.invalid_request_body": "Ungültiger Anfragekörper",
+  "err.invalid_map_tile_url": "Die Kachel-URL der Karte muss eine http(s)-Adresse mit {z}, {x} und {y} sein",
   "err.validation_error": "Die angegebenen Daten waren ungültig.",
 
   "err.email_already_exists": "E-Mail-Adresse existiert bereits",

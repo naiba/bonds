@@ -1,5 +1,6 @@
 {
   "err.invalid_request_body": "Cuerpo de solicitud inválido",
+  "err.invalid_map_tile_url": "La URL de teselas del mapa debe ser una dirección http(s) que contenga {z}, {x} e {y}",
   "err.validation_error": "Los datos proporcionados no son válidos.",
   "err.email_already_exists": "El correo electrónico ya existe",
   "err.failed_to_register": "Error al registrarse",

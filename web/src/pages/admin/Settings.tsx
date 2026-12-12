@@ -68,6 +68,21 @@ const KNOWN_SETTINGS: SettingDef[] = [
   // Backup
   { key: "backup.cron", section: "backup" },
   { key: "backup.retention", type: "number", section: "backup" },
+
+  // Street map tiles on the vault reports page. Empty URL keeps tiles off.
+  {
+    key: "map.tile_url",
+    type: "password",
+    section: "map",
+    placeholder: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    hint: "admin.settings.map.tile_url_hint",
+  },
+  {
+    key: "map.tile_attribution",
+    section: "map",
+    placeholder: "© OpenStreetMap contributors",
+    hint: "admin.settings.map.tile_attribution_hint",
+  },
 ];
 
 const SECTIONS = [
@@ -77,6 +92,7 @@ const SECTIONS = [
   "smtp",
   "webauthn",
   "geocoding",
+  "map",
   "storage",
   "backup",
 ] as const;
@@ -159,8 +175,10 @@ export default function AdminSettings() {
           </Form.Item>
         );
       case "password": {
-        const extra = def.key === "smtp.password" && initialSettings?.find(s => s.key === def.key)?.value === "***"
-          ? <Text type="secondary" style={{ display: "block", marginTop: 4 }}>{t("admin.settings.smtp.password_hint")}</Text>
+        const keepsStoredSecret = initialSettings?.find(s => s.key === def.key)?.value === "***";
+        const hintKey = def.hint ?? (def.key === "smtp.password" && keepsStoredSecret ? "admin.settings.smtp.password_hint" : undefined);
+        const extra = hintKey
+          ? <Text type="secondary" style={{ display: "block", marginTop: 4 }}>{t(hintKey)}</Text>
           : null;
         return (
           <Form.Item key={def.key} name={def.key} label={label} extra={extra}>
@@ -199,7 +217,12 @@ export default function AdminSettings() {
         );
       default:
         return (
-          <Form.Item key={def.key} name={def.key} label={label}>
+          <Form.Item
+            key={def.key}
+            name={def.key}
+            label={label}
+            extra={def.hint ? <Text type="secondary" style={{ display: "block", marginTop: 4 }}>{t(def.hint)}</Text> : undefined}
+          >
             <Input placeholder={ph} />
           </Form.Item>
         );

@@ -406,6 +406,15 @@ func (h *AdminHandler) UpdateSettings(c *echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return response.BadRequest(c, "err.invalid_request_body", nil)
 	}
+	for _, item := range req.Settings {
+		// The admin read path masks map.tile_url as "***", and BulkSet keeps the
+		// stored template for that value. Validating "***" as a URL would reject
+		// every save of an unchanged settings page.
+		keepsStoredTileURL := item.Value == services.RedactedSecretValue
+		if item.Key == services.MapTileURLSettingKey && !keepsStoredTileURL && services.ValidateMapTileURL(item.Value) != nil {
+			return response.BadRequest(c, "err.invalid_map_tile_url", nil)
+		}
+	}
 
 	if err := h.settingService.BulkSet(req.Settings); err != nil {
 		return response.InternalError(c, "err.failed_to_update_settings")

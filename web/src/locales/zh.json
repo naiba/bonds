@@ -320,7 +320,12 @@
         "address_count_one": "{{count}} 个地址",
         "contact_count": "{{count}} 位联系人",
         "contact_count_one": "{{count}} 位联系人",
-        "geocoded_summary": "{{total}} 个地址中有 {{geocoded}} 个带坐标并显示为标记，其余按国家统计。"
+        "geocoded_summary": "{{total}} 个地址中有 {{geocoded}} 个带坐标并显示为标记，其余按国家统计。",
+        "view_country": "国家概览",
+        "view_street": "街道地图",
+        "tiles_unavailable": "街道地图瓦片加载失败，已切换为国家概览。",
+        "street_hint": "滚动缩放，拖动平移。点击分组放大，点击图钉查看住在这里的联系人。",
+        "street_aria_label": "联系人地址街道地图"
       },
       "demographics": {
         "title": "他们是谁",
@@ -1993,6 +1998,7 @@
       "section_smtp": "SMTP 邮件",
       "section_webauthn": "WebAuthn 通行密钥",
       "section_geocoding": "地理编码",
+      "section_map": "街道地图",
       "section_storage": "存储",
       "section_backup": "备份",
       "app": {
@@ -2087,7 +2093,13 @@
       "rebuild_index_description": "重新索引所有联系人和笔记以供全文搜索。当搜索结果不完整或不正确时使用。",
       "rebuild_index_success": "搜索索引已重建：已索引 {{contacts}} 个联系人，{{notes}} 条笔记",
       "load_failed": "系统设置加载失败",
-      "reload": "重新加载"
+      "reload": "重新加载",
+      "map": {
+        "tile_url": "瓦片地址模板",
+        "tile_url_hint": "报表页街道地图使用的栅格瓦片，填写包含 {z}、{x}、{y} 的 http(s) 地址。留空则不启用街道地图，报表地图不会向本服务器以外发出请求。请遵守瓦片服务商的使用政策。地址中的 API key 会发送到每个打开街道地图的 vault 成员的浏览器。请在服务商处把 key 限制为本站域名。*** 表示保留已保存的地址。",
+        "tile_attribution": "瓦片署名",
+        "tile_attribution_hint": "瓦片服务商要求的署名，显示在街道地图上。"
+      }
     }
   },
   "verify_email": {

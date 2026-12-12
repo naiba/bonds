@@ -320,7 +320,12 @@
         "address_count_one": "{{count}} dirección",
         "contact_count": "{{count}} contactos",
         "contact_count_one": "{{count}} contacto",
-        "geocoded_summary": "{{geocoded}} de {{total}} direcciones tienen coordenadas y aparecen como puntos; el resto se cuenta por país."
+        "geocoded_summary": "{{geocoded}} de {{total}} direcciones tienen coordenadas y aparecen como puntos; el resto se cuenta por país.",
+        "view_country": "Vista por países",
+        "view_street": "Mapa de calles",
+        "tiles_unavailable": "No se pudieron cargar las teselas del mapa de calles. Se muestra la vista por países.",
+        "street_hint": "Desplázate para hacer zoom y arrastra para moverte. Haz clic en un grupo para acercarte y en un marcador para ver quién vive allí.",
+        "street_aria_label": "Mapa de calles de las direcciones de los contactos"
       },
       "demographics": {
         "title": "Quiénes son",
@@ -1993,6 +1998,7 @@
       "section_smtp": "Correo SMTP",
       "section_webauthn": "WebAuthn",
       "section_geocoding": "Geocodificación",
+      "section_map": "Mapa de calles",
       "section_storage": "Almacenamiento",
       "section_backup": "Copia de seguridad",
       "app": {
@@ -2087,7 +2093,13 @@
       "rebuild_index_description": "Vuelve a indexar todos los contactos y notas para la búsqueda de texto completo. Usa esto si los resultados parecen incompletos o incorrectos.",
       "rebuild_index_success": "Índice de búsqueda reconstruido: {{contacts}} contactos, {{notes}} notas indexados",
       "load_failed": "No se pudieron cargar los ajustes del sistema",
-      "reload": "Recargar"
+      "reload": "Recargar",
+      "map": {
+        "tile_url": "Plantilla de URL de teselas",
+        "tile_url_hint": "Teselas ráster para el mapa de calles de los informes de la bóveda, como URL http(s) con {z}, {x} e {y}. Déjalo vacío para desactivar el mapa de calles; el mapa de informes no enviará solicitudes fuera de este servidor. Respeta la política de uso del proveedor de teselas. Una clave de API en esta URL se envía al navegador de cada miembro de la bóveda que abre el mapa de calles. Restringe la clave al dominio de este sitio en el proveedor. *** conserva la URL guardada.",
+        "tile_attribution": "Atribución de teselas",
+        "tile_attribution_hint": "Crédito que exige el proveedor de teselas, mostrado en el mapa de calles."
+      }
     }
   },
   "verify_email": {

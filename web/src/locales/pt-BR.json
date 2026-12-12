@@ -320,7 +320,12 @@
         "address_count_one": "{{count}} endereço",
         "contact_count": "{{count}} contatos",
         "contact_count_one": "{{count}} contato",
-        "geocoded_summary": "{{geocoded}} de {{total}} endereços têm coordenadas e aparecem como pontos; o restante é contado por país."
+        "geocoded_summary": "{{geocoded}} de {{total}} endereços têm coordenadas e aparecem como pontos; o restante é contado por país.",
+        "view_country": "Visão por países",
+        "view_street": "Mapa de ruas",
+        "tiles_unavailable": "Não foi possível carregar os blocos do mapa de ruas. Exibindo a visão por países.",
+        "street_hint": "Role para ampliar, arraste para mover. Clique em um grupo para ampliar e em um marcador para ver quem mora ali.",
+        "street_aria_label": "Mapa de ruas dos endereços dos contatos"
       },
       "demographics": {
         "title": "Quem eles são",
@@ -1993,6 +1998,7 @@
       "section_smtp": "E-mail SMTP",
       "section_webauthn": "WebAuthn",
       "section_geocoding": "Geocodificação",
+      "section_map": "Mapa de ruas",
       "section_storage": "Armazenamento",
       "section_backup": "Backup",
       "app": {
@@ -2087,7 +2093,13 @@
       "rebuild_index_description": "Reindexe todos os contatos e anotações para busca de texto completo. Use isto se os resultados da pesquisa parecerem incompletos ou incorretos.",
       "rebuild_index_success": "Índice de pesquisa recriado: {{contacts}} contatos, {{notes}} anotações indexadas",
       "load_failed": "Não foi possível carregar as configurações do sistema",
-      "reload": "Recarregar"
+      "reload": "Recarregar",
+      "map": {
+        "tile_url": "Modelo de URL dos blocos",
+        "tile_url_hint": "Blocos raster do mapa de ruas nos relatórios do cofre, como URL http(s) com {z}, {x} e {y}. Deixe vazio para manter o mapa de ruas desativado; o mapa de relatórios não envia solicitações para fora deste servidor. Siga a política de uso do provedor de blocos. Uma chave de API nesta URL é enviada ao navegador de cada membro do cofre que abre o mapa de ruas. Restrinja a chave ao domínio deste site no provedor. *** mantém a URL salva.",
+        "tile_attribution": "Atribuição dos blocos",
+        "tile_attribution_hint": "Crédito exigido pelo provedor de blocos, exibido no mapa de ruas."
+      }
     }
   },
   "verify_email": {

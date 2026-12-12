@@ -1,6 +1,7 @@
 {
   "err.ambiguous_vcard_employment": "vCard 就业信息存在歧义。请明确配对公司与职位，或在 Bonds 中编辑就业信息。",
   "err.invalid_request_body": "无效的请求体",
+  "err.invalid_map_tile_url": "地图瓦片地址必须是包含 {z}、{x}、{y} 的 http(s) 地址",
   "err.validation_error": "提交的数据无效。",
 
   "err.email_already_exists": "邮箱已存在",

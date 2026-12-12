@@ -69,6 +69,16 @@ type MapReportResponse struct {
 	Points         []MapPoint           `json:"points"`
 	Countries      []MapCountryItem     `json:"countries"`
 	Attribution    []AddressAttribution `json:"attribution"`
+	// TileLayer is present only when an instance admin configured street map
+	// tiles. Without it the page draws the offline country map only.
+	TileLayer *MapTileLayer `json:"tile_layer,omitempty"`
+}
+
+// MapTileLayer is an XYZ raster tile source for the street map view.
+type MapTileLayer struct {
+	URLTemplate string `json:"url_template" example:"https://tile.openstreetmap.org/{z}/{x}/{y}.png"`
+	// Attribution is plain text the tile provider requires to be displayed.
+	Attribution string `json:"attribution" example:"© OpenStreetMap contributors"`
 }
 
 // --- Interactions -----------------------------------------------------------

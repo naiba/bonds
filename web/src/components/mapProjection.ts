@@ -4,6 +4,25 @@ import * as d3 from "d3";
 export type MapFitPoint = { latitude: number; longitude: number };
 
 /**
+ * The smallest zoom factor that still shows everything within `bounds`.
+ *
+ * The map is fitted to the pins, so when they are all in one district the
+ * fitted view is a single country polygon with no border or coastline in
+ * sight. Zooming out must be allowed down to the whole world, otherwise the
+ * reader cannot tell where the pins are. Never above 1: the fitted view itself
+ * always stays reachable.
+ */
+export function minimumZoomToShow(
+  bounds: [[number, number], [number, number]],
+  width: number,
+  height: number,
+): number {
+  const [[x0, y0], [x1, y1]] = bounds;
+  const fit = Math.min(width / (x1 - x0), height / (y1 - y0));
+  return Number.isFinite(fit) && fit > 0 ? Math.min(1, fit) : 1;
+}
+
+/**
  * How much of the world a map shows when it has only one location to frame.
  *
  * Wide enough to recognise where you are: a couple of degrees fills the canvas

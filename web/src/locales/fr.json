@@ -320,7 +320,12 @@
         "address_count_one": "{{count}} adresse",
         "contact_count": "{{count}} contacts",
         "contact_count_one": "{{count}} contact",
-        "geocoded_summary": "{{geocoded}} adresses sur {{total}} ont des coordonnées et apparaissent en points ; les autres sont comptées par pays."
+        "geocoded_summary": "{{geocoded}} adresses sur {{total}} ont des coordonnées et apparaissent en points ; les autres sont comptées par pays.",
+        "view_country": "Vue par pays",
+        "view_street": "Plan des rues",
+        "tiles_unavailable": "Les tuiles du plan des rues n’ont pas pu être chargées. La vue par pays est affichée.",
+        "street_hint": "Faites défiler pour zoomer, glissez pour vous déplacer. Cliquez sur un groupe pour zoomer et sur un repère pour voir qui y habite.",
+        "street_aria_label": "Plan des rues des adresses des contacts"
       },
       "demographics": {
         "title": "Qui ils sont",
@@ -1993,6 +1998,7 @@
       "section_smtp": "SMTP E-mail",
       "section_webauthn": "WebAuthn",
       "section_geocoding": "Géocodage",
+      "section_map": "Plan des rues",
       "section_storage": "Stockage",
       "section_backup": "Sauvegarde",
       "app": {
@@ -2087,7 +2093,13 @@
       "rebuild_index_description": "Réindexez tous les contacts et notes pour la recherche en texte intégral. Utilisez-le si les résultats de la recherche semblent incomplets ou incorrects.",
       "rebuild_index_success": "Index de recherche reconstruit : {{contacts}} contacts, {{notes}} notes indexées",
       "load_failed": "Impossible de charger les paramètres système",
-      "reload": "Recharger"
+      "reload": "Recharger",
+      "map": {
+        "tile_url": "Modèle d’URL des tuiles",
+        "tile_url_hint": "Tuiles raster du plan des rues dans les rapports du coffre, sous forme d’URL http(s) avec {z}, {x} et {y}. Laissez vide pour désactiver le plan des rues ; la carte des rapports n’envoie alors aucune requête hors de ce serveur. Respectez la politique d’utilisation du fournisseur de tuiles. Une clé d’API dans cette URL est envoyée au navigateur de chaque membre du coffre qui ouvre le plan des rues. Limitez la clé au domaine de ce site chez le fournisseur. *** conserve l’URL enregistrée.",
+        "tile_attribution": "Attribution des tuiles",
+        "tile_attribution_hint": "Mention exigée par le fournisseur de tuiles, affichée sur le plan des rues."
+      }
     }
   },
   "verify_email": {
