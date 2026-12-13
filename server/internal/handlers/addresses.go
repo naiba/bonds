@@ -76,6 +76,9 @@ func (h *AddressHandler) Create(c *echo.Context) error {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
 		}
+		if errors.Is(err, services.ErrAddressEmpty) {
+			return response.BadRequest(c, "err.address_empty", nil)
+		}
 		return response.InternalError(c, "err.failed_to_create_address")
 	}
 	return response.Created(c, address)
@@ -140,6 +143,9 @@ func (h *AddressHandler) Update(c *echo.Context) error {
 		}
 		if errors.Is(err, services.ErrAddressNotFound) {
 			return response.NotFound(c, "err.address_not_found")
+		}
+		if errors.Is(err, services.ErrAddressEmpty) {
+			return response.BadRequest(c, "err.address_empty", nil)
 		}
 		return response.InternalError(c, "err.failed_to_update_address")
 	}

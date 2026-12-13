@@ -2495,6 +2495,57 @@ func TestAddressCreate_Success(t *testing.T) {
 	}
 }
 
+// Issue #332: every address part is optional, but an address without any
+// text is rejected with a readable 400 instead of being stored empty.
+func TestAddressCreate_PartialAndEmpty(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "address-partial@example.com")
+	vault := ts.createTestVault(t, token, "Address Vault")
+	contact := ts.createTestContact(t, token, vault.ID, "John")
+	path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID + "/addresses"
+
+	rec := ts.doRequest(http.MethodPost, path, `{"country":"Austria"}`, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for a country-only address, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID      uint   `json:"id"`
+		Country string `json:"country"`
+		City    string `json:"city"`
+	}
+	if err := json.Unmarshal(parseResponse(t, rec).Data, &created); err != nil {
+		t.Fatalf("decode address: %v", err)
+	}
+	if created.Country != "Austria" || created.City != "" {
+		t.Fatalf("expected only the country to be stored, got %+v", created)
+	}
+
+	rec = ts.doRequest(http.MethodPost, path, `{"line_1":" ","city":""}`, token)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for an empty address, got %d: %s", rec.Code, rec.Body.String())
+	}
+	resp := parseResponse(t, rec)
+	if resp.Success || resp.Error == nil || resp.Error.Message != "Enter at least one address field." {
+		t.Fatalf("expected the localized empty-address error, got %s", rec.Body.String())
+	}
+
+	rec = ts.doRequest(http.MethodPut, fmt.Sprintf("%s/%d", path, created.ID), `{"country":""}`, token)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when an update clears every field, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = ts.doRequest(http.MethodGet, path, "", token)
+	var addresses []struct {
+		Country string `json:"country"`
+	}
+	if err := json.Unmarshal(parseResponse(t, rec).Data, &addresses); err != nil {
+		t.Fatalf("decode addresses: %v", err)
+	}
+	if len(addresses) != 1 || addresses[0].Country != "Austria" {
+		t.Fatalf("expected the single country-only address to remain unchanged, got %+v", addresses)
+	}
+}
+
 // ==================== Important Dates ====================
 
 func TestImportantDateCreate_Success(t *testing.T) {

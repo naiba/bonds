@@ -687,3 +687,30 @@ func TestCreateAddressKeepsCallerCoordinates(t *testing.T) {
 		t.Fatalf("no provider request should be spent on known coordinates, got %d", len(geocoder.queries))
 	}
 }
+
+// Issue #332: a partial address is geocoded from whatever parts it has, and
+// an address with only a second line asks the provider nothing.
+func TestCreatePartialAddressGeocodesAvailableParts(t *testing.T) {
+	svc, contactID, vaultID := setupAddressTest(t)
+	geocoder := &stubGeocoder{latitude: 53.5511, longitude: 9.9937}
+	svc.SetGeocoder(geocoder)
+
+	created, err := svc.Create(contactID, vaultID, dto.CreateAddressRequest{City: "Hamburg", Country: "Germany"})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if len(geocoder.queries) != 1 || geocoder.queries[0] != "Hamburg, Germany" {
+		t.Fatalf("expected one query %q, got %q", "Hamburg, Germany", geocoder.queries)
+	}
+	latitude, longitude := storedCoordinates(t, svc, created.ID)
+	if latitude == nil || longitude == nil || *latitude != 53.5511 || *longitude != 9.9937 {
+		t.Fatalf("expected coordinates from the partial query, got %v %v", latitude, longitude)
+	}
+
+	if _, err := svc.Create(contactID, vaultID, dto.CreateAddressRequest{Line2: "Building B"}); err != nil {
+		t.Fatalf("Create with only line 2 failed: %v", err)
+	}
+	if len(geocoder.queries) != 1 {
+		t.Fatalf("expected no provider request for a line-2-only address, got %q", geocoder.queries)
+	}
+}

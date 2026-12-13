@@ -46,12 +46,12 @@ import {
 import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 interface AddressFormValues {
-  readonly line_1: string;
+  readonly line_1?: string;
   readonly line_2?: string;
-  readonly city: string;
+  readonly city?: string;
   readonly province?: string;
   readonly postal_code?: string;
-  readonly country: string;
+  readonly country?: string;
   readonly is_past_address?: boolean;
   readonly date_from?: Dayjs | null;
   readonly date_to?: Dayjs | null;
@@ -103,6 +103,15 @@ function osmPageUrl(address: GeocodedAddress): string {
   const { latitude, longitude } = address;
   return `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}#map=15/${latitude}/${longitude}`;
 }
+
+const ADDRESS_TEXT_FIELDS = [
+  "line_1",
+  "line_2",
+  "city",
+  "province",
+  "postal_code",
+  "country",
+] as const;
 
 export default function AddressesModule({
   vaultId,
@@ -472,15 +481,7 @@ export default function AddressesModule({
           // fire this for setFieldsValue, so choosing a suggestion does not
           // immediately discard its own coordinates.
           onValuesChange={(changed: Partial<AddressFormValues>) => {
-            const addressFields = [
-              "line_1",
-              "line_2",
-              "city",
-              "province",
-              "postal_code",
-              "country",
-            ] as const;
-            if (addressFields.some((field) => field in changed)) {
+            if (ADDRESS_TEXT_FIELDS.some((field) => field in changed)) {
               form.setFieldsValue({
                 latitude: undefined,
                 longitude: undefined,
@@ -513,10 +514,28 @@ export default function AddressesModule({
               })
             }
           />
+          {/* Issue #332: only a rough location is often known ("lives in
+              Hamburg"), so no single part is required. Line 1 carries the one
+              rule left — at least one part must be filled — and re-checks it
+              whenever another part changes. The server enforces the same rule. */}
           <Form.Item
             name="line_1"
             label={t("modules.addresses.address_line_1")}
-            rules={[{ required: true }]}
+            dependencies={ADDRESS_TEXT_FIELDS.filter(
+              (field) => field !== "line_1",
+            )}
+            rules={[
+              ({ getFieldValue }) => ({
+                validator: () =>
+                  ADDRESS_TEXT_FIELDS.some((field) =>
+                    String(getFieldValue(field) ?? "").trim(),
+                  )
+                    ? Promise.resolve()
+                    : Promise.reject(
+                        new Error(t("modules.addresses.at_least_one_field")),
+                      ),
+              }),
+            ]}
           >
             <Input />
           </Form.Item>
@@ -526,11 +545,7 @@ export default function AddressesModule({
           >
             <Input />
           </Form.Item>
-          <Form.Item
-            name="city"
-            label={t("modules.addresses.city")}
-            rules={[{ required: true }]}
-          >
+          <Form.Item name="city" label={t("modules.addresses.city")}>
             <Input />
           </Form.Item>
           <Form.Item name="province" label={t("modules.addresses.province")}>
@@ -542,11 +557,7 @@ export default function AddressesModule({
           >
             <Input />
           </Form.Item>
-          <Form.Item
-            name="country"
-            label={t("modules.addresses.country")}
-            rules={[{ required: true }]}
-          >
+          <Form.Item name="country" label={t("modules.addresses.country")}>
             <Input />
           </Form.Item>
           {/* Registered but invisible: antd's onFinish only hands over values
