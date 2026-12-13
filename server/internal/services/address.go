@@ -16,6 +16,20 @@ import (
 var ErrAddressNotFound = errors.New("address not found")
 var ErrAddressHistoryAmbiguous = errors.New("select a contact address history")
 
+// ErrAddressEmpty rejects an address without any text. Every single part is
+// optional (issue #332: often only a city or a country is known), so this is
+// the only rule left; coordinates alone are not shown anywhere as an address.
+var ErrAddressEmpty = errors.New("address has no text")
+
+func addressTextIsBlank(parts ...string) bool {
+	for _, part := range parts {
+		if strings.TrimSpace(part) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 type AddressService struct {
 	db             *gorm.DB
 	feedRecorder   *FeedRecorder
@@ -122,6 +136,9 @@ func (s *AddressService) List(contactID, vaultID string) ([]dto.AddressResponse,
 }
 
 func (s *AddressService) Create(contactID, vaultID string, req dto.CreateAddressRequest) (*dto.AddressResponse, error) {
+	if addressTextIsBlank(req.Line1, req.Line2, req.City, req.Province, req.PostalCode, req.Country) {
+		return nil, ErrAddressEmpty
+	}
 	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
 		return nil, err
 	}
@@ -197,6 +214,9 @@ func (s *AddressService) Update(id uint, contactID, vaultID string, req dto.Upda
 }
 
 func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID string, req dto.UpdateAddressRequest) (*dto.AddressResponse, error) {
+	if addressTextIsBlank(req.Line1, req.Line2, req.City, req.Province, req.PostalCode, req.Country) {
+		return nil, ErrAddressEmpty
+	}
 	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
 		return nil, err
 	}

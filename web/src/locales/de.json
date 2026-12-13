@@ -1061,6 +1061,7 @@
       "province": "Bundesland / Kanton",
       "postal_code": "Postleitzahl",
       "country": "Land",
+      "at_least_one_field": "Geben Sie mindestens ein Adressfeld ein.",
       "is_primary": "Primär",
       "view_map": "Karte ansehen",
       "map_title": "Karte",

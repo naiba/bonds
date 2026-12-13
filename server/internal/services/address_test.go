@@ -1,6 +1,7 @@
 package services
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -218,5 +219,62 @@ func TestAddressNotFound(t *testing.T) {
 	err = svc.Delete(9999, contactID, vaultID)
 	if err != ErrAddressNotFound {
 		t.Errorf("Expected ErrAddressNotFound, got %v", err)
+	}
+}
+
+// Issue #332: only a rough location is often known, so every address part is
+// optional; an address with no text at all still carries no information.
+func TestCreateAddressAcceptsPartialAddress(t *testing.T) {
+	svc, contactID, vaultID := setupAddressTest(t)
+
+	address, err := svc.Create(contactID, vaultID, dto.CreateAddressRequest{City: "Hamburg"})
+	if err != nil {
+		t.Fatalf("Create with only a city failed: %v", err)
+	}
+	if address.City != "Hamburg" || address.Line1 != "" || address.Country != "" {
+		t.Fatalf("expected only city to be stored, got line1=%q city=%q country=%q", address.Line1, address.City, address.Country)
+	}
+
+	countryOnly, err := svc.Create(contactID, vaultID, dto.CreateAddressRequest{Country: "Austria"})
+	if err != nil {
+		t.Fatalf("Create with only a country failed: %v", err)
+	}
+	if countryOnly.Country != "Austria" || countryOnly.City != "" {
+		t.Fatalf("expected only country to be stored, got city=%q country=%q", countryOnly.City, countryOnly.Country)
+	}
+}
+
+func TestCreateAddressRejectsEmptyAddress(t *testing.T) {
+	svc, contactID, vaultID := setupAddressTest(t)
+
+	_, err := svc.Create(contactID, vaultID, dto.CreateAddressRequest{Line1: "  ", City: "\t"})
+	if !errors.Is(err, ErrAddressEmpty) {
+		t.Fatalf("expected ErrAddressEmpty, got %v", err)
+	}
+	addresses, err := svc.List(contactID, vaultID)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(addresses) != 0 {
+		t.Fatalf("expected no address to be stored, got %d", len(addresses))
+	}
+}
+
+func TestUpdateAddressRejectsClearingEveryField(t *testing.T) {
+	svc, contactID, vaultID := setupAddressTest(t)
+
+	created, err := svc.Create(contactID, vaultID, dto.CreateAddressRequest{City: "Hamburg"})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if _, err := svc.Update(created.ID, contactID, vaultID, dto.UpdateAddressRequest{}); !errors.Is(err, ErrAddressEmpty) {
+		t.Fatalf("expected ErrAddressEmpty, got %v", err)
+	}
+	updated, err := svc.Update(created.ID, contactID, vaultID, dto.UpdateAddressRequest{Country: "Germany"})
+	if err != nil {
+		t.Fatalf("Update to only a country failed: %v", err)
+	}
+	if updated.Country != "Germany" || updated.City != "" {
+		t.Fatalf("expected only country after update, got city=%q country=%q", updated.City, updated.Country)
 	}
 }

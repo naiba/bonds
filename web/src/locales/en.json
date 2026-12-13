@@ -1061,6 +1061,7 @@
       "province": "Province / State",
       "postal_code": "Postal Code",
       "country": "Country",
+      "at_least_one_field": "Enter at least one address field.",
       "is_primary": "Primary",
       "view_map": "View map",
       "map_title": "Map",

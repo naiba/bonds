@@ -1061,6 +1061,7 @@
       "province": "Província / Estado",
       "postal_code": "Código Postal",
       "country": "País",
+      "at_least_one_field": "Preencha pelo menos um campo da morada.",
       "is_primary": "Principal",
       "view_map": "Ver mapa",
       "map_title": "Mapa",

@@ -1061,6 +1061,7 @@
       "province": "省份 / 州",
       "postal_code": "邮编",
       "country": "国家",
+      "at_least_one_field": "请至少填写一个地址字段。",
       "is_primary": "主要地址",
       "view_map": "查看地图",
       "map_title": "地图",
