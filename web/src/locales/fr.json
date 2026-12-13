@@ -959,6 +959,8 @@
       "deleted": "Remarque supprimée",
       "more_actions": "Plus d'actions",
       "open_full_editor": "Ouvrir l'éditeur complet",
+      "move_up": "Monter",
+      "move_down": "Descendre",
       "inline_editor_label": "Modifier le texte de la note",
       "inline_edit_hint": "Cliquez pour modifier. Ctrl+Entrée enregistre, Échap annule",
       "empty_body_restored": "Une note ne peut pas être vide. Le texte précédent a été restauré.",

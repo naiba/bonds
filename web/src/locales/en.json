@@ -959,6 +959,8 @@
       "deleted": "Note deleted",
       "more_actions": "More actions",
       "open_full_editor": "Open full editor",
+      "move_up": "Move up",
+      "move_down": "Move down",
       "inline_editor_label": "Edit note text",
       "inline_edit_hint": "Click to edit. Ctrl+Enter saves, Esc cancels",
       "empty_body_restored": "A note cannot be empty. The previous text was restored.",

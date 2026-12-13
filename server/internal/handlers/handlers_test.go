@@ -1784,6 +1784,73 @@ func TestNoteDelete_Success(t *testing.T) {
 	}
 }
 
+// Issue #331: notes are reordered one place at a time through the move route.
+func TestNoteMove_ReordersList(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "note-move@example.com")
+	vault := ts.createTestVault(t, token, "Note Move Vault")
+	contact := ts.createTestContact(t, token, vault.ID, "John")
+	basePath := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID + "/notes"
+
+	ids := map[string]string{}
+	for _, title := range []string{"First", "Second"} {
+		rec := ts.doRequest(http.MethodPost, basePath, `{"title":"`+title+`","body":"text"}`, token)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", title, rec.Code, rec.Body.String())
+		}
+		var note struct {
+			ID uint `json:"id"`
+		}
+		if err := json.Unmarshal(parseResponse(t, rec).Data, &note); err != nil {
+			t.Fatalf("decode note: %v", err)
+		}
+		ids[title] = fmt.Sprint(note.ID)
+	}
+	listTitles := func() []string {
+		var notes []struct {
+			Title string `json:"title"`
+		}
+		if err := json.Unmarshal(parseResponse(t, ts.doRequest(http.MethodGet, basePath, "", token)).Data, &notes); err != nil {
+			t.Fatalf("decode notes: %v", err)
+		}
+		titles := make([]string, len(notes))
+		for i, note := range notes {
+			titles[i] = note.Title
+		}
+		return titles
+	}
+	// Both notes are created within the same second; the newer id lists first.
+	if got := fmt.Sprint(listTitles()); got != "[Second First]" {
+		t.Fatalf("expected newest first before moving, got %s", got)
+	}
+
+	rec := ts.doRequest(http.MethodPost, basePath+"/"+ids["First"]+"/move", `{"direction":"up"}`, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var moved struct {
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(parseResponse(t, rec).Data, &moved); err != nil || moved.Title != "First" {
+		t.Fatalf("expected the moved note in the response, got %s", rec.Body.String())
+	}
+	if got := fmt.Sprint(listTitles()); got != "[First Second]" {
+		t.Fatalf("expected the moved note first, got %s", got)
+	}
+
+	rec = ts.doRequest(http.MethodPost, basePath+"/"+ids["First"]+"/move", `{"direction":"sideways"}`, token)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for an unknown direction, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = ts.doRequest(http.MethodPost, basePath+"/999999/move", `{"direction":"up"}`, token)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for an unknown note, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := fmt.Sprint(listTitles()); got != "[First Second]" {
+		t.Fatalf("rejected moves changed the order: %s", got)
+	}
+}
+
 // ==================== Tasks ====================
 
 func TestTaskCreate_Success(t *testing.T) {

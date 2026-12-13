@@ -16,6 +16,11 @@ type UpdateNoteRequest struct {
 	EmotionID  *uint  `json:"emotion_id" example:"1"`
 }
 
+// MoveNoteRequest moves a note one place up or down in its contact's list.
+type MoveNoteRequest struct {
+	Direction string `json:"direction" validate:"required,oneof=up down" example:"up" enums:"up,down"`
+}
+
 type NoteResponse struct {
 	ID           uint      `json:"id" example:"1"`
 	ContactID    string    `json:"contact_id" example:"550e8400-e29b-41d4-a716-446655440000"`

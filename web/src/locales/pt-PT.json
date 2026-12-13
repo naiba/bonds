@@ -959,6 +959,8 @@
       "deleted": "Nota eliminada",
       "more_actions": "Mais ações",
       "open_full_editor": "Abrir editor completo",
+      "move_up": "Mover para cima",
+      "move_down": "Mover para baixo",
       "inline_editor_label": "Editar texto da nota",
       "inline_edit_hint": "Clique para editar. Ctrl+Enter guarda, Esc cancela",
       "empty_body_restored": "Uma nota não pode ficar vazia. O texto anterior foi reposto.",

@@ -959,6 +959,8 @@
       "deleted": "Notiz gelöscht",
       "more_actions": "Weitere Aktionen",
       "open_full_editor": "Vollständigen Editor öffnen",
+      "move_up": "Nach oben",
+      "move_down": "Nach unten",
       "inline_editor_label": "Notiztext bearbeiten",
       "inline_edit_hint": "Zum Bearbeiten klicken. Strg+Enter speichert, Esc bricht ab",
       "empty_body_restored": "Eine Notiz darf nicht leer sein. Der vorherige Text wurde wiederhergestellt.",

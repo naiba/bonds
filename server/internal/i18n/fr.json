@@ -50,6 +50,7 @@
   "err.invalid_note_id": "ID de note invalide",
   "err.note_not_found": "Remarque introuvable",
   "err.failed_to_update_note": "Échec de la mise à jour de la note",
+  "err.failed_to_move_note": "Impossible de déplacer la note",
   "err.failed_to_delete_note": "Échec de la suppression de la note",
   "err.failed_to_list_reminders": "Échec de la liste des rappels",
   "err.failed_to_create_reminder": "Échec de la création du rappel",

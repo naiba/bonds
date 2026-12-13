@@ -537,6 +537,17 @@ func TestViewerCanReadNotes(t *testing.T) {
 	}
 }
 
+func TestViewerCannotMoveNote(t *testing.T) {
+	ts, adminToken, viewerToken, vaultID, contactID := setupViewerTest(t)
+	noteID := createTestNote(t, ts, adminToken, vaultID, contactID)
+
+	path := fmt.Sprintf("/api/vaults/%s/contacts/%s/notes/%s/move", vaultID, contactID, noteID)
+	rec := ts.doRequest(http.MethodPost, path, `{"direction":"down"}`, viewerToken)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for Viewer moving a note, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestViewerCannotCreateNote(t *testing.T) {
 	ts, _, viewerToken, vaultID, contactID := setupViewerTest(t)
 

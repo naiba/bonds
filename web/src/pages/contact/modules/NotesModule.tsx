@@ -19,6 +19,8 @@ import {
   EditOutlined,
   DeleteOutlined,
   MoreOutlined,
+  ArrowUpOutlined,
+  ArrowDownOutlined,
 } from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/api";
@@ -82,6 +84,13 @@ type UpdateNoteMutationOperation = CreateNoteMutationOperation & {
 
 type DeleteNoteMutationOperation = NoteMutationScope & {
   readonly noteId: number;
+};
+
+type MoveNoteMutationOperation = NoteMutationScope & {
+  readonly noteId: number;
+  readonly direction: "up" | "down";
+  // 移到相邻页时跟过去，让用户仍能看到这条笔记；null 表示留在当前页。
+  readonly followToPage: number | null;
 };
 
 type InlineNoteDraft = {
@@ -212,6 +221,8 @@ export default function NotesModule({
   });
   const notes: Note[] = notesResponse?.items ?? [];
   const total = notesResponse?.meta?.total ?? notes.length;
+  const listPage = notesResponse?.meta?.page ?? currentPage;
+  const listPageSize = notesResponse?.meta?.per_page ?? pageSize;
   const targetAvailable =
     target !== undefined && notes.some((note: Note) => note.id === target.id);
 
@@ -339,6 +350,27 @@ export default function NotesModule({
     onError: (e: APIError) => message.error(e.message),
   });
 
+  const moveMutation = useMutation({
+    mutationFn: (operation: MoveNoteMutationOperation) =>
+      api.notes.contactsNotesMoveCreate(
+        operation.vaultId,
+        operation.contactId,
+        operation.noteId,
+        { direction: operation.direction },
+      ),
+    onSuccess: async (_data, operation) => {
+      await queryClient.invalidateQueries({ queryKey: operation.queryKey });
+      if (
+        operation.followToPage !== null &&
+        !inlineSavingRef.current &&
+        !hasVisibleUnsavedDraft()
+      ) {
+        setCurrentPage(operation.followToPage);
+      }
+    },
+    onError: (e: APIError) => message.error(e.message),
+  });
+
   function resetForm() {
     setAdding(false);
     setEditingId(null);
@@ -436,6 +468,36 @@ export default function NotesModule({
     );
   }
 
+  // 顺序在服务端按整个联系人的笔记列表保存，所以首尾按全局位置判断，跨页同样适用。
+  function noteCanMoveUp(indexOnPage: number): boolean {
+    return (listPage - 1) * listPageSize + indexOnPage > 0;
+  }
+
+  function noteCanMoveDown(indexOnPage: number): boolean {
+    return (listPage - 1) * listPageSize + indexOnPage < total - 1;
+  }
+
+  function moveNote(note: Note, indexOnPage: number, direction: "up" | "down") {
+    if (note.id === undefined || moveMutation.isPending) return;
+    const lastIndexOnPage = notes.length - 1;
+    let followToPage: number | null = null;
+    if (direction === "up" && indexOnPage === 0 && listPage > 1) {
+      followToPage = listPage - 1;
+    } else if (
+      direction === "down" &&
+      indexOnPage === lastIndexOnPage &&
+      listPage * listPageSize < total
+    ) {
+      followToPage = listPage + 1;
+    }
+    moveMutation.mutate({
+      ...mutationScope(),
+      noteId: note.id,
+      direction,
+      followToPage,
+    });
+  }
+
   function confirmDelete(note: Note) {
     if (note.id === undefined) return;
     const noteId = note.id;
@@ -500,7 +562,7 @@ export default function NotesModule({
           emptyText: <Empty description={t("modules.notes.no_notes")} />,
         }}
         split={false}
-        renderItem={(note: Note) => (
+        renderItem={(note: Note, indexOnPage: number) => (
           <List.Item
             data-source-record={
               note.id ? sourceRecordKey("Note", note.id) : undefined
@@ -533,6 +595,30 @@ export default function NotesModule({
                             label: t("modules.notes.open_full_editor"),
                             onClick: () => startEdit(note),
                           },
+                          ...(noteCanMoveUp(indexOnPage)
+                            ? [
+                                {
+                                  key: "move-up",
+                                  icon: <ArrowUpOutlined />,
+                                  label: t("modules.notes.move_up"),
+                                  disabled: moveMutation.isPending,
+                                  onClick: () =>
+                                    moveNote(note, indexOnPage, "up"),
+                                },
+                              ]
+                            : []),
+                          ...(noteCanMoveDown(indexOnPage)
+                            ? [
+                                {
+                                  key: "move-down",
+                                  icon: <ArrowDownOutlined />,
+                                  label: t("modules.notes.move_down"),
+                                  disabled: moveMutation.isPending,
+                                  onClick: () =>
+                                    moveNote(note, indexOnPage, "down"),
+                                },
+                              ]
+                            : []),
                           { type: "divider" },
                           {
                             key: "delete",
