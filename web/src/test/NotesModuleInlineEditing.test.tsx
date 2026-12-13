@@ -138,6 +138,48 @@ describe("NotesModule inline editing", () => {
     ).not.toBeInTheDocument();
   });
 
+  // Issue #330: Enter in a list item continues the list, as in most Markdown
+  // editors; Shift+Enter and lines outside lists keep the plain newline.
+  it("continues Markdown lists on Enter and ends them on an empty item", async () => {
+    const user = userEvent.setup();
+    renderNotes();
+
+    const editor = (await startInlineEdit(user)) as HTMLTextAreaElement;
+    await user.type(
+      editor,
+      "{Enter}- one{Enter}two{Enter}{Enter}    - nested{Enter}",
+    );
+    expect(editor).toHaveValue(
+      "Works at **Acme** since 2021\n- one\n- two\n    - nested\n    - ",
+    );
+    expect(editor.selectionStart).toBe(editor.value.length);
+
+    await user.keyboard("{Enter}");
+    expect(editor).toHaveValue(
+      "Works at **Acme** since 2021\n- one\n- two\n    - nested\n- ",
+    );
+    await user.keyboard("{Enter}");
+    expect(editor).toHaveValue(
+      "Works at **Acme** since 2021\n- one\n- two\n    - nested\n",
+    );
+
+    // "[[" types a literal "[" in user-event.
+    await user.type(
+      editor,
+      "1. [[x] done{Enter}next{Shift>}{Enter}{/Shift}more",
+    );
+    await user.click(document.body);
+
+    await waitFor(() =>
+      expect(api.notes.contactsNotesUpdate).toHaveBeenCalledTimes(1),
+    );
+    expect(vi.mocked(api.notes.contactsNotesUpdate).mock.calls[0][3]).toEqual({
+      title: "Work",
+      body: "Works at **Acme** since 2021\n- one\n- two\n    - nested\n1. [x] done\n2. [ ] next\nmore",
+      body_format: "markdown",
+    });
+  }, 20_000);
+
   it("saves once with Ctrl+Enter even though the editor then loses focus", async () => {
     const user = userEvent.setup();
     renderNotes();
