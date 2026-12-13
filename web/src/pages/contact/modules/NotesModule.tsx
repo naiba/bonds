@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { TextAreaRef } from "antd/es/input/TextArea";
 import {
@@ -35,6 +36,11 @@ import {
   plainTextToMarkdown,
   plainTextToSafeHTML,
 } from "@/components/markdown/markdownFormat";
+import {
+  applyMarkdownTextReplacement,
+  continueMarkdownList,
+} from "@/components/markdown/markdownListContinuation";
+import type { MarkdownTextReplacement } from "@/components/markdown/markdownListContinuation";
 import type { NormalizedFeedSource } from "@/utils/feedSourceLink";
 import { invalidateFeedQueries } from "@/utils/queryInvalidation";
 import {
@@ -92,6 +98,38 @@ function noteBodyAsMarkdown(note: Note): string {
 
 function isSaveShortcut(event: KeyboardEvent): boolean {
   return event.key === "Enter" && (event.ctrlKey || event.metaKey);
+}
+
+// 只有不带修饰键的 Enter 续写列表；Shift+Enter 保持普通换行，输入法组字时的 Enter 属于输入法。
+function isListContinuationKey(event: KeyboardEvent): boolean {
+  return (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !event.nativeEvent.isComposing &&
+    event.keyCode !== 229
+  );
+}
+
+// 优先用浏览器的编辑命令替换文本，这样 Ctrl+Z 还能撤销自动补出的列表符号（它触发的
+// input 事件会经 onChange 更新草稿）。浏览器不支持或结果不符时，直接写入草稿。
+function replaceTextareaRange(
+  textarea: HTMLTextAreaElement,
+  replacement: MarkdownTextReplacement,
+  writeDraft: (value: string) => void,
+): void {
+  const expected = applyMarkdownTextReplacement(textarea.value, replacement);
+  textarea.setSelectionRange(replacement.from, replacement.to);
+  const applied =
+    typeof document.execCommand === "function" &&
+    (replacement.insert === ""
+      ? document.execCommand("delete")
+      : document.execCommand("insertText", false, replacement.insert)) &&
+    textarea.value === expected;
+  if (!applied) flushSync(() => writeDraft(expected));
+  textarea.setSelectionRange(replacement.caret, replacement.caret);
 }
 
 // 鼠标点击时把渲染文本中的点击位置映射到 Markdown 源码；键盘进入或无法定位时放在末尾。
@@ -552,6 +590,18 @@ export default function NotesModule({
                         } else if (isSaveShortcut(event)) {
                           event.preventDefault();
                           commitInlineEdit(note);
+                        } else if (isListContinuationKey(event)) {
+                          const textarea = event.currentTarget;
+                          const replacement = continueMarkdownList(
+                            textarea.value,
+                            textarea.selectionStart,
+                            textarea.selectionEnd,
+                          );
+                          if (!replacement) return;
+                          event.preventDefault();
+                          replaceTextareaRange(textarea, replacement, (value) =>
+                            setInlineDraft({ ...inlineDraft, body: value }),
+                          );
                         }
                       }}
                     />

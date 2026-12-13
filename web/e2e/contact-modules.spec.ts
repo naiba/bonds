@@ -182,6 +182,62 @@ test.describe("Contact Modules - Notes", () => {
     await expect(inlineEditor).toHaveCount(0);
   });
 
+  // Issue #330: in a real browser the continuation goes through the editing
+  // commands, so Ctrl+Z also undoes the inserted marker.
+  test("continues Markdown lists in the inline editor", async ({ page }) => {
+    await setupVault(page, "note-list-continuation");
+    await goToContacts(page);
+    await createContact(page, "List", "Writer");
+    await navigateToTab(page, "Notes and records", true);
+
+    const notesCard = page.locator(".ant-card").filter({ hasText: /^Notes/ });
+    await notesCard.getByRole("button", { name: /add/i }).click();
+    const modal = page.locator(".ant-modal").filter({ hasText: /add note/i });
+    await modal
+      .getByRole("textbox", { name: /write your note/i })
+      .pressSequentially("Shopping list", { delay: 50 });
+    const creation = page.waitForResponse(
+      (resp) =>
+        resp.url().includes("/notes") && resp.request().method() === "POST",
+    );
+    await modal.getByRole("button", { name: /save/i }).click();
+    expect((await creation).status()).toBe(201);
+    await modal.waitFor({ state: "hidden" });
+
+    await notesCard.getByText("Shopping list").click();
+    const inlineEditor = notesCard.getByRole("textbox", {
+      name: "Edit note text",
+    });
+    await expect(inlineEditor).toBeFocused();
+    await inlineEditor.fill("Shopping list");
+    await inlineEditor.press("Control+End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("- milk");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("eggs");
+    await page.keyboard.press("Enter");
+    await expect(inlineEditor).toHaveValue("Shopping list\n- milk\n- eggs\n- ");
+
+    await page.keyboard.press("Control+z");
+    await expect(inlineEditor).toHaveValue("Shopping list\n- milk\n- eggs");
+
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await expect(inlineEditor).toHaveValue("Shopping list\n- milk\n- eggs\n");
+    await page.keyboard.type("done");
+
+    const update = page.waitForResponse(
+      (resp) =>
+        resp.url().includes("/notes/") && resp.request().method() === "PUT",
+    );
+    await inlineEditor.press("Control+Enter");
+    const updated = await update;
+    expect(updated.status()).toBe(200);
+    expect((await updated.json()).data.body).toBe(
+      "Shopping list\n- milk\n- eggs\ndone",
+    );
+  });
+
   test("should delete a note", async ({ page }) => {
     await setupVault(page, "note-delete");
     await goToContacts(page);
