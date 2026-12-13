@@ -73,6 +73,7 @@
   "err.invalid_note_id": "Invalid note ID",
   "err.note_not_found": "Note not found",
   "err.failed_to_update_note": "Failed to update note",
+  "err.failed_to_move_note": "Failed to move note",
   "err.failed_to_delete_note": "Failed to delete note",
 
   "err.failed_to_list_reminders": "Failed to list reminders",

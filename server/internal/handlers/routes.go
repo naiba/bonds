@@ -481,6 +481,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	notes.POST("", noteHandler.Create, requireEditor)
 	notes.PUT("/:id", noteHandler.Update, requireEditor)
 	notes.DELETE("/:id", noteHandler.Delete, requireEditor)
+	notes.POST("/:id/move", noteHandler.Move, requireEditor)
 
 	reminders := contactSub.Group("/reminders")
 	reminders.GET("", reminderHandler.List)

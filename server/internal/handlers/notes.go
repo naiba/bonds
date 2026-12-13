@@ -158,6 +158,57 @@ func (h *NoteHandler) Update(c *echo.Context) error {
 	return response.OK(c, note)
 }
 
+// Move godoc
+//
+//	@Summary		Move a note
+//	@Description	Move a note one place up or down in the contact's note list. The order is kept on the server and works across pages. Moving the first note up or the last note down changes nothing. The note's timestamps do not change.
+//	@Tags			notes
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			vault_id	path		string				true	"Vault ID"
+//	@Param			contact_id	path		string				true	"Contact ID"
+//	@Param			id			path		integer				true	"Note ID"
+//	@Param			request		body		dto.MoveNoteRequest	true	"Direction"
+//	@Success		200			{object}	response.APIResponse{data=dto.NoteResponse}
+//	@Failure		400			{object}	response.APIResponse
+//	@Failure		401			{object}	response.APIResponse
+//	@Failure		404			{object}	response.APIResponse
+//	@Failure		422			{object}	response.APIResponse
+//	@Failure		500			{object}	response.APIResponse
+//	@Router			/vaults/{vault_id}/contacts/{contact_id}/notes/{id}/move [post]
+func (h *NoteHandler) Move(c *echo.Context) error {
+	contactID := c.Param("contact_id")
+	vaultID := c.Param("vault_id")
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		return response.BadRequest(c, "err.invalid_note_id", nil)
+	}
+
+	var req dto.MoveNoteRequest
+	if err := c.Bind(&req); err != nil {
+		return response.BadRequest(c, "err.invalid_request_body", nil)
+	}
+	if err := validateRequest(req); err != nil {
+		return response.ValidationError(c, map[string]string{"validation": err.Error()})
+	}
+
+	note, err := h.noteService.Move(uint(id), contactID, vaultID, req.Direction)
+	if err != nil {
+		if errors.Is(err, services.ErrInvalidNoteMoveDirection) {
+			return response.ValidationError(c, map[string]string{"validation": err.Error()})
+		}
+		if errors.Is(err, services.ErrContactNotFound) {
+			return response.NotFound(c, "err.contact_not_found")
+		}
+		if errors.Is(err, services.ErrNoteNotFound) {
+			return response.NotFound(c, "err.note_not_found")
+		}
+		return response.InternalError(c, "err.failed_to_move_note")
+	}
+	return response.OK(c, note)
+}
+
 // Delete godoc
 //
 //	@Summary		Delete a note

@@ -16,6 +16,9 @@ type Note struct {
 	HappenedAt *time.Time `json:"happened_at"`
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
+	// Position is the user's own order within the contact (issue #331). NULL
+	// means never reordered: such notes list first, newest first.
+	Position *int `json:"position"`
 
 	Contact Contact  `json:"contact,omitempty" gorm:"foreignKey:ContactID"`
 	Vault   Vault    `json:"vault,omitempty" gorm:"foreignKey:VaultID"`

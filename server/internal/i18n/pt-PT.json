@@ -50,6 +50,7 @@
   "err.invalid_note_id": "ID de nota inválido",
   "err.note_not_found": "Nota não encontrada",
   "err.failed_to_update_note": "Falha ao atualizar nota",
+  "err.failed_to_move_note": "Não foi possível mover a nota",
   "err.failed_to_delete_note": "Falha ao eliminar nota",
   "err.failed_to_list_reminders": "Falha ao listar lembretes",
   "err.failed_to_create_reminder": "Falha ao criar lembrete",

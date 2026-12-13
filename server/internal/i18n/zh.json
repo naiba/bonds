@@ -73,6 +73,7 @@
   "err.invalid_note_id": "无效的笔记ID",
   "err.note_not_found": "笔记未找到",
   "err.failed_to_update_note": "更新笔记失败",
+  "err.failed_to_move_note": "移动笔记失败",
   "err.failed_to_delete_note": "删除笔记失败",
 
   "err.failed_to_list_reminders": "获取提醒列表失败",

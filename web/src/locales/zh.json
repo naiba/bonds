@@ -959,6 +959,8 @@
       "deleted": "笔记已删除",
       "more_actions": "更多操作",
       "open_full_editor": "打开完整编辑器",
+      "move_up": "上移",
+      "move_down": "下移",
       "inline_editor_label": "编辑笔记内容",
       "inline_edit_hint": "点击编辑。Ctrl+Enter 保存，Esc 取消",
       "empty_body_restored": "笔记内容不能为空，已恢复原文。",

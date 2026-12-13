@@ -38,6 +38,12 @@ func mergeContactAssociations(tx *gorm.DB, sourceID, targetID string) error {
 			return err
 		}
 	}
+	// A note's position orders it within the duplicate's list only; kept, it
+	// would interleave arbitrarily with the target's own order. Without one the
+	// merged notes list first, newest first, like any note never reordered.
+	if err := tx.Model(&models.Note{}).Where("contact_id = ?", sourceID).UpdateColumn("position", nil).Error; err != nil {
+		return err
+	}
 	// Keep individual records (even similar ones): notes, typed facts, address
 	// history, jobs, events and scheduled reminders carry independent information.
 	for _, model := range []any{

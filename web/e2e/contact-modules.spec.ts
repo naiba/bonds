@@ -238,6 +238,53 @@ test.describe("Contact Modules - Notes", () => {
     );
   });
 
+  // Issue #331: the order is stored on the server and survives a reload.
+  test("moves notes up and down", async ({ page }) => {
+    await setupVault(page, "note-move");
+    await goToContacts(page);
+    await createContact(page, "Order", "Keeper");
+    await navigateToTab(page, "Notes and records", true);
+
+    const notesCard = page.locator(".ant-card").filter({ hasText: /^Notes/ });
+    for (const title of ["Older note", "Newer note"]) {
+      await notesCard.getByRole("button", { name: /add/i }).click();
+      const modal = page.locator(".ant-modal").filter({ hasText: /add note/i });
+      await modal.getByPlaceholder("Title (optional)").fill(title);
+      await modal
+        .getByRole("textbox", { name: /write your note/i })
+        .pressSequentially(`${title} body`, { delay: 30 });
+      const creation = page.waitForResponse(
+        (resp) =>
+          resp.url().includes("/notes") && resp.request().method() === "POST",
+      );
+      await modal.getByRole("button", { name: /save/i }).click();
+      expect((await creation).status()).toBe(201);
+      await modal.waitFor({ state: "hidden" });
+    }
+
+    const titles = notesCard.locator(".ant-list-item-meta-title");
+    await expect(titles).toHaveText(["Newer note", "Older note"]);
+
+    const older = notesCard
+      .locator(".ant-list-item")
+      .filter({ hasText: "Older note" });
+    await older.getByRole("button", { name: "More actions" }).click();
+    await expect(
+      page.getByRole("menuitem", { name: "Move down" }),
+    ).toHaveCount(0);
+    const move = page.waitForResponse(
+      (resp) =>
+        resp.url().includes("/move") && resp.request().method() === "POST",
+    );
+    await page.getByRole("menuitem", { name: "Move up" }).click();
+    expect((await move).status()).toBe(200);
+    await expect(titles).toHaveText(["Older note", "Newer note"]);
+
+    await page.reload();
+    await navigateToTab(page, "Notes and records", true);
+    await expect(titles).toHaveText(["Older note", "Newer note"]);
+  });
+
   test("should delete a note", async ({ page }) => {
     await setupVault(page, "note-delete");
     await goToContacts(page);
