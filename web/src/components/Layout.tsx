@@ -1,10 +1,6 @@
 import React from "react";
 import { Outlet, useNavigate, useLocation, useParams } from "react-router-dom";
-import {
-  formatContactName,
-  formatContactInitials,
-  useNameOrder,
-} from "@/utils/nameFormat";
+import { formatContactName, formatContactInitials, useNameOrder } from "@/utils/nameFormat";
 import {
   Layout as AntLayout,
   Dropdown,
@@ -98,8 +94,7 @@ export default function Layout() {
   });
   const { data: accounts } = useQuery({
     queryKey: ["auth", "accounts", user?.id],
-    queryFn: async (): Promise<AccountMembership[]> =>
-      (await api.auth.accountsList()).data ?? [],
+    queryFn: async (): Promise<AccountMembership[]> => (await api.auth.accountsList()).data ?? [],
     enabled: !!user,
   });
 
@@ -109,182 +104,72 @@ export default function Layout() {
     ? [
         // Core
         [
-          {
-            key: `/vaults/${vaultId}`,
-            icon: <DashboardOutlined />,
-            label: t("nav.dashboard"),
-          },
-          {
-            key: `/vaults/${vaultId}/contacts`,
-            icon: <TeamOutlined />,
-            label: t("nav.contacts"),
-          },
-          {
-            key: `/vaults/${vaultId}/graph`,
-            icon: <ShareAltOutlined />,
-            label: t("nav.graph"),
-          },
+          { key: `/vaults/${vaultId}`, icon: <DashboardOutlined />, label: t("nav.dashboard") },
+          { key: `/vaults/${vaultId}/contacts`, icon: <TeamOutlined />, label: t("nav.contacts") },
+          { key: `/vaults/${vaultId}/graph`, icon: <ShareAltOutlined />, label: t("nav.graph") },
         ],
         // Content
         [
-          {
-            key: `/vaults/${vaultId}/journals`,
-            icon: <EditOutlined />,
-            label: t("nav.journal"),
-            visible: currentVault?.show_journal_tab,
-          },
-          {
-            key: `/vaults/${vaultId}/groups`,
-            icon: <UsergroupAddOutlined />,
-            label: t("nav.groups"),
-            visible: currentVault?.show_group_tab,
-          },
-          {
-            key: `/vaults/${vaultId}/calendar`,
-            icon: <CalendarOutlined />,
-            label: t("nav.calendar"),
-            visible: currentVault?.show_calendar_tab,
-          },
+          { key: `/vaults/${vaultId}/journals`, icon: <EditOutlined />, label: t("nav.journal"), visible: currentVault?.show_journal_tab },
+          { key: `/vaults/${vaultId}/groups`, icon: <UsergroupAddOutlined />, label: t("nav.groups"), visible: currentVault?.show_group_tab },
+          { key: `/vaults/${vaultId}/calendar`, icon: <CalendarOutlined />, label: t("nav.calendar"), visible: currentVault?.show_calendar_tab },
         ],
         // Management
         [
-          {
-            key: `/vaults/${vaultId}/tasks`,
-            icon: <CheckSquareOutlined />,
-            label: t("nav.tasks"),
-            visible: currentVault?.show_tasks_tab,
-          },
-          {
-            key: `/vaults/${vaultId}/reports`,
-            icon: <BarChartOutlined />,
-            label: t("nav.reports"),
-            visible: currentVault?.show_reports_tab,
-          },
-          {
-            key: `/vaults/${vaultId}/files`,
-            icon: <FileOutlined />,
-            label: t("nav.files"),
-            visible: currentVault?.show_files_tab,
-          },
+          { key: `/vaults/${vaultId}/tasks`, icon: <CheckSquareOutlined />, label: t("nav.tasks"), visible: currentVault?.show_tasks_tab },
+          { key: `/vaults/${vaultId}/reports`, icon: <BarChartOutlined />, label: t("nav.reports"), visible: currentVault?.show_reports_tab },
+          { key: `/vaults/${vaultId}/files`, icon: <FileOutlined />, label: t("nav.files"), visible: currentVault?.show_files_tab },
         ],
         // Activity
         [
-          {
-            key: `/vaults/${vaultId}/reminders`,
-            icon: <BellOutlined />,
-            label: t("nav.reminders"),
-          },
-          {
-            key: `/vaults/${vaultId}/dav-subscriptions`,
-            icon: <CloudServerOutlined />,
-            label: t("nav.davSubscriptions"),
-            visible: currentVault?.current_user_permission === 100,
-          },
-          {
-            key: `/vaults/${vaultId}/settings`,
-            icon: <SettingOutlined />,
-            label: t("nav.settings"),
-            visible: currentVault?.current_user_permission === 100,
-          },
+          { key: `/vaults/${vaultId}/reminders`, icon: <BellOutlined />, label: t("nav.reminders") },
+          { key: `/vaults/${vaultId}/dav-subscriptions`, icon: <CloudServerOutlined />, label: t("nav.davSubscriptions"), visible: currentVault?.current_user_permission === 100 },
+          { key: `/vaults/${vaultId}/settings`, icon: <SettingOutlined />, label: t("nav.settings"), visible: currentVault?.current_user_permission === 100 },
         ],
       ]
         // The duplicated static lists ignored vault visibility; only explicit false hides an entry during loading.
-        .map((group) =>
-          group.filter(
-            (item) => !("visible" in item) || item.visible !== false,
-          ),
-        )
+        .map((group) => group.filter((item) => !("visible" in item) || item.visible !== false))
         .filter((group) => group.length > 0)
     : [];
 
   const vaultNavItems = vaultNavGroups.flat();
 
-  const activeVaultKey =
-    vaultNavItems
-      .slice()
-      .sort((a, b) => b.key.length - a.key.length)
-      .find((item) => location.pathname.startsWith(item.key))?.key ?? "";
+  const activeVaultKey = vaultNavItems
+    .slice()
+    .sort((a, b) => b.key.length - a.key.length)
+    .find((item) => location.pathname.startsWith(item.key))?.key ?? "";
 
   const userMenuItems: MenuProps["items"] = [
     ...(accounts && accounts.length > 1
       ? [
-          {
-            type: "group" as const,
-            label: t("nav.accounts"),
-            children: accounts
-              .filter((membership) => !!membership.account_id)
-              .map((membership) => ({
-                key: `account:${membership.account_id}`,
-                label: `${t("nav.account")} · ${membership.account_id?.slice(0, 8)}${membership.account_id === user?.account_id ? " ✓" : ""}`,
-              })),
-          },
+          { type: "group" as const, label: t("nav.accounts"), children: accounts.filter((membership) => !!membership.account_id).map((membership) => ({
+            key: `account:${membership.account_id}`,
+            label: `${t("nav.account")} · ${membership.account_id?.slice(0, 8)}${membership.account_id === user?.account_id ? " ✓" : ""}`,
+          })) },
           { type: "divider" as const },
         ]
       : []),
     { key: "/settings", icon: <SettingOutlined />, label: t("nav.account") },
-    {
-      key: "/settings/preferences",
-      icon: <ControlOutlined />,
-      label: t("nav.preferences"),
-    },
-    {
-      key: "/settings/notifications",
-      icon: <BellOutlined />,
-      label: t("nav.notifications"),
-    },
+    { key: "/settings/preferences", icon: <ControlOutlined />, label: t("nav.preferences") },
+    { key: "/settings/notifications", icon: <BellOutlined />, label: t("nav.notifications") },
     ...(user?.is_admin
-      ? [
-          {
-            key: "/settings/personalize",
-            icon: <EditOutlined />,
-            label: t("nav.personalize"),
-          },
-        ]
+      ? [{ key: "/settings/personalize", icon: <EditOutlined />, label: t("nav.personalize") }]
       : []),
-    {
-      key: "/settings/users",
-      icon: <UserSwitchOutlined />,
-      label: t("nav.users"),
-    },
+    { key: "/settings/users", icon: <UserSwitchOutlined />, label: t("nav.users") },
     { key: "/settings/2fa", icon: <LockOutlined />, label: t("nav.twoFactor") },
-    {
-      key: "/settings/invitations",
-      icon: <MailOutlined />,
-      label: t("nav.invitations"),
-    },
-    {
-      key: "/settings/webauthn",
-      icon: <LockOutlined />,
-      label: t("nav.webauthn"),
-    },
+    { key: "/settings/invitations", icon: <MailOutlined />, label: t("nav.invitations") },
+    { key: "/settings/webauthn", icon: <LockOutlined />, label: t("nav.webauthn") },
     { key: "/settings/oauth", icon: <LinkOutlined />, label: t("nav.oauth") },
-    {
-      key: "/settings/storage",
-      icon: <CloudServerOutlined />,
-      label: t("nav.storage"),
-    },
-    {
-      key: "/settings/tokens",
-      icon: <KeyOutlined />,
-      label: t("nav.api_tokens"),
-    },
+    { key: "/settings/storage", icon: <CloudServerOutlined />, label: t("nav.storage") },
+    { key: "/settings/tokens", icon: <KeyOutlined />, label: t("nav.api_tokens") },
     ...(user?.is_instance_administrator
       ? [
           { type: "divider" as const },
-          {
-            key: "/admin/users",
-            icon: <CrownOutlined />,
-            label: t("nav.admin"),
-          },
+          { key: "/admin/users", icon: <CrownOutlined />, label: t("nav.admin") },
         ]
       : []),
     { type: "divider" as const },
-    {
-      key: "logout",
-      icon: <LogoutOutlined />,
-      label: t("nav.logout"),
-      danger: true,
-    },
+    { key: "logout", icon: <LogoutOutlined />, label: t("nav.logout"), danger: true },
   ];
 
   const nextThemeMode = () => {
@@ -294,14 +179,10 @@ export default function Layout() {
     api.preferences
       .preferencesUpdate({ theme: next })
       .then(() =>
-        queryClient.invalidateQueries({
-          queryKey: ["settings", "preferences"],
-        }),
+        queryClient.invalidateQueries({ queryKey: ["settings", "preferences"] }),
       )
       .catch(() =>
-        queryClient.invalidateQueries({
-          queryKey: ["settings", "preferences"],
-        }),
+        queryClient.invalidateQueries({ queryKey: ["settings", "preferences"] }),
       );
   };
 
@@ -313,9 +194,7 @@ export default function Layout() {
         <Header
           style={{
             background: token.Layout?.headerBg || token.colorBgContainer,
-            borderBottom: isInVault
-              ? "none"
-              : `1px solid ${token.colorBorderSecondary}`,
+            borderBottom: isInVault ? "none" : `1px solid ${token.colorBorderSecondary}`,
             padding: "0 16px",
             display: "flex",
             alignItems: "center",
@@ -328,15 +207,7 @@ export default function Layout() {
           }}
         >
           {/* Left side: breadcrumb + search — allow shrinking on mobile */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              minWidth: 0,
-              flex: 1,
-            }}
-          >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
             <div
               style={{
                 display: "flex",
@@ -354,43 +225,13 @@ export default function Layout() {
               className="nav-breadcrumb-trigger"
               onClick={() => navigate("/vaults")}
             >
-              <span
-                style={{
-                  fontWeight: 600,
-                  color: token.colorText,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  flexShrink: 1,
-                  maxWidth: 120,
-                }}
-              >
+              <span style={{ fontWeight: 600, color: token.colorText, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 1, maxWidth: 120 }}>
                 {formatContactName(nameOrder, user ?? {})}
               </span>
               {isInVault && vaultId && (
                 <>
-                  <span
-                    style={{
-                      color: token.colorTextQuaternary,
-                      fontSize: 11,
-                      margin: "0 2px",
-                      fontWeight: 400,
-                    }}
-                  >
-                    /
-                  </span>
-                  <span
-                    style={{
-                      color: token.colorTextSecondary,
-                      fontWeight: 500,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      flex: 1,
-                      minWidth: 0,
-                      maxWidth: "max-content",
-                    }}
-                  >
+                  <span style={{ color: token.colorTextQuaternary, fontSize: 11, margin: "0 2px", fontWeight: 400 }}>/</span>
+                  <span style={{ color: token.colorTextSecondary, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0, maxWidth: "max-content" }}>
                     {currentVault?.name || t("nav.vault")}
                   </span>
                 </>
@@ -400,21 +241,9 @@ export default function Layout() {
           </div>
 
           {/* Right side: actions — hidden on mobile when search is expanded */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              flexShrink: 0,
-            }}
-          >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
             <Tooltip title={themeModeLabels[themeMode]}>
-              <Button
-                type="text"
-                size="small"
-                icon={themeModeIcons[themeMode]}
-                onClick={nextThemeMode}
-              />
+              <Button type="text" size="small" icon={themeModeIcons[themeMode]} onClick={nextThemeMode} />
             </Tooltip>
             <LanguageSwitcher />
             <Dropdown
@@ -428,9 +257,7 @@ export default function Layout() {
                     const accountID = key.slice("account:".length);
                     if (accountID === user?.account_id) return;
                     try {
-                      const response = await api.auth.switchAccountCreate({
-                        account_id: accountID,
-                      });
+                      const response = await api.auth.switchAccountCreate({ account_id: accountID });
                       if (response.data?.token) {
                         setExternalToken(response.data.token);
                         navigate("/vaults");
@@ -547,13 +374,8 @@ export default function Layout() {
           minWidth: 0,
         }}
       >
-        {/* The relationship graph is a canvas: it uses the whole width. */}
-        <div
-          style={{
-            maxWidth: isGraphPage ? "none" : 1600,
-            margin: "0 auto",
-          }}
-        >
+        {/* The relationship graph is a canvas: a width cap only hides nodes. */}
+        <div style={{ maxWidth: isGraphPage ? "none" : 1600, margin: "0 auto" }}>
           <Outlet />
         </div>
       </Content>
@@ -568,24 +390,10 @@ export default function Layout() {
         }}
       >
         © {new Date().getFullYear()}{" "}
-        <a
-          href="https://github.com/naiba/bonds"
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ color: token.colorTextTertiary }}
-        >
-          Bonds
-        </a>
+        <a href="https://github.com/naiba/bonds" target="_blank" rel="noopener noreferrer" style={{ color: token.colorTextTertiary }}>Bonds</a>
         {` ${__APP_VERSION__}`}
         {" by "}
-        <a
-          href="https://nai.ba"
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ color: token.colorTextTertiary }}
-        >
-          naiba
-        </a>
+        <a href="https://nai.ba" target="_blank" rel="noopener noreferrer" style={{ color: token.colorTextTertiary }}>naiba</a>
       </div>
     </AntLayout>
   );

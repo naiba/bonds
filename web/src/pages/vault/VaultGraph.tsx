@@ -9,6 +9,7 @@ import {
 import { useParams, useNavigate } from "react-router-dom";
 import {
   Card,
+  ConfigProvider,
   Typography,
   Button,
   Select,
@@ -41,8 +42,6 @@ const { Title, Text } = Typography;
 const NODE_LIMITS = [400, 1000, 2500, 5000];
 const DEFAULT_NODE_LIMIT = 1000;
 
-// Room kept under the canvas for the graph's own legend and the count tags.
-const BELOW_CANVAS = 110;
 const MIN_CANVAS_HEIGHT = 420;
 
 interface VaultGraphFacetValue {
@@ -78,6 +77,8 @@ export default function VaultGraph() {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [canvasHeight, setCanvasHeight] = useState(620);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  // iPhone Safari has no Element.requestFullscreen: offer no button there.
+  const [canFullscreen] = useState(() => document.fullscreenEnabled === true);
 
   // Same query key as the canvas below, so the page and the drawing share one
   // request rather than each fetching the vault graph separately.
@@ -108,24 +109,53 @@ export default function VaultGraph() {
   const selectFacet = (key: string, values: string[]) =>
     setFilters((current) => ({ ...current, [key]: values }));
 
-  // The canvas takes whatever height the viewport has left below the controls,
-  // so the graph fills the screen instead of sitting in a fixed-size box.
+  // The canvas takes the height the viewport has left once everything above
+  // and below it is in view, so the graph fills the screen without the page
+  // scrolling. In full screen the card itself is the scrolling box.
   const measureCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const top = canvas.getBoundingClientRect().top;
-    const next = Math.max(
-      MIN_CANVAS_HEIGHT,
-      Math.floor(window.innerHeight - top - BELOW_CANVAS),
+    const card = cardRef.current;
+    if (!canvas || !card) return;
+    const fullscreen = document.fullscreenElement === card;
+    const scroller = fullscreen ? card : document.documentElement;
+    // Positions are taken in the scroller's content, whatever its scroll offset.
+    const origin = fullscreen
+      ? card.getBoundingClientRect().top - card.scrollTop
+      : document.documentElement.getBoundingClientRect().top;
+    const canvasBox = canvas.getBoundingClientRect();
+
+    // The content under the canvas (count tags, paddings, the app footer) has a
+    // fixed height, but a min-height layout pads it with empty space whenever
+    // the page is shorter than the viewport. A fixed allowance for it left the
+    // page scrolling; measure it with the page forced taller than the viewport.
+    const spacer = scroller.clientHeight;
+    const previousMargin = canvas.style.marginBottom;
+    canvas.style.marginBottom = `${spacer}px`;
+    const below = Math.max(
+      0,
+      scroller.scrollHeight -
+        (canvas.getBoundingClientRect().bottom - origin) -
+        spacer,
     );
-    setCanvasHeight((current) =>
-      Math.abs(current - next) > 4 ? next : current,
-    );
+    canvas.style.marginBottom = previousMargin;
+
+    const top = canvasBox.top - origin;
+    setCanvasHeight((current) => {
+      // The graph's own legend sits inside the canvas wrapper, under the SVG.
+      const legend = Math.max(0, canvasBox.height - current);
+      const next = Math.max(
+        MIN_CANVAS_HEIGHT,
+        Math.floor(scroller.clientHeight - top - legend - below),
+      );
+      return Math.abs(current - next) > 4 ? next : current;
+    });
   }, []);
 
+  // The graph data decides whether the canvas or a placeholder is shown and how
+  // many count tags wrap below it, so it is measured again once it arrives.
   useLayoutEffect(() => {
     measureCanvas();
-  }, [measureCanvas, isFullscreen, facets.length, hasSelection]);
+  }, [measureCanvas, isFullscreen, facets.length, hasSelection, summary]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -146,12 +176,22 @@ export default function VaultGraph() {
   }, [measureCanvas]);
 
   const toggleFullscreen = () => {
-    if (document.fullscreenElement) {
-      void document.exitFullscreen();
-    } else {
-      void cardRef.current?.requestFullscreen();
-    }
+    const request = document.fullscreenElement
+      ? document.exitFullscreen()
+      : cardRef.current?.requestFullscreen();
+    // The browser may refuse (permissions policy, no user activation). An
+    // unhandled refusal was an uncaught error; the state follows the browser.
+    request?.catch(() =>
+      setIsFullscreen(document.fullscreenElement === cardRef.current),
+    );
   };
+
+  // Only the full screen element is painted. Popups portalled to document.body
+  // (filter dropdowns, the limit selector, tooltips) were invisible there.
+  const getFullscreenPopupContainer = useCallback(
+    () => cardRef.current ?? document.body,
+    [],
+  );
 
   return (
     <div style={{ width: "100%", paddingBottom: 16 }}>
@@ -190,134 +230,148 @@ export default function VaultGraph() {
             : undefined
         }
       >
-        <Card styles={{ body: { paddingTop: 12 } }}>
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 8,
-              marginBottom: 12,
-            }}
-          >
-            <Space size={[8, 8]} wrap>
-              {facets.map((facet) => (
+        <ConfigProvider
+          getPopupContainer={
+            isFullscreen ? getFullscreenPopupContainer : undefined
+          }
+        >
+          <Card styles={{ body: { paddingTop: 12 } }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+                marginBottom: 12,
+              }}
+            >
+              <Space size={[8, 8]} wrap>
+                {facets.map((facet) => (
+                  <Select
+                    key={facet.key}
+                    mode="multiple"
+                    allowClear
+                    size="small"
+                    maxTagCount="responsive"
+                    // Responsive tags must measure against a stable width: an
+                    // auto-sized Select can oscillate between a tag and "+1".
+                    style={{ width: 220, maxWidth: "100%" }}
+                    value={[...(filters[facet.key] ?? [])]}
+                    onChange={(values: string[]) =>
+                      selectFacet(facet.key, values)
+                    }
+                    placeholder={t(`vault.graph.facet.${facet.key}`)}
+                    aria-label={t(`vault.graph.facet.${facet.key}`)}
+                    options={facet.values.map((value) => ({
+                      value: value.value,
+                      label: `${value.label} (${value.count})`,
+                    }))}
+                  />
+                ))}
+                {hasSelection && (
+                  <Button
+                    size="small"
+                    type="link"
+                    onClick={() => setFilters({})}
+                  >
+                    {t("vault.graph.clearFilters")}
+                  </Button>
+                )}
+              </Space>
+
+              <Space size={8}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {t("vault.graph.limitLabel")}
+                </Text>
                 <Select
-                  key={facet.key}
-                  mode="multiple"
-                  allowClear
                   size="small"
-                  maxTagCount="responsive"
-                  // Responsive tags must measure against a stable width: an
-                  // auto-sized Select can oscillate between a tag and "+1".
-                  style={{ width: 220, maxWidth: "100%" }}
-                  value={[...(filters[facet.key] ?? [])]}
-                  onChange={(values: string[]) =>
-                    selectFacet(facet.key, values)
-                  }
-                  placeholder={t(`vault.graph.facet.${facet.key}`)}
-                  aria-label={t(`vault.graph.facet.${facet.key}`)}
-                  options={facet.values.map((value) => ({
-                    value: value.value,
-                    label: `${value.label} (${value.count})`,
+                  value={limit}
+                  onChange={setLimit}
+                  style={{ width: 110 }}
+                  aria-label={t("vault.graph.limitLabel")}
+                  options={NODE_LIMITS.map((value) => ({
+                    value,
+                    label: t("vault.graph.limitOption", { count: value }),
                   }))}
                 />
-              ))}
-              {hasSelection && (
-                <Button size="small" type="link" onClick={() => setFilters({})}>
-                  {t("vault.graph.clearFilters")}
-                </Button>
-              )}
-            </Space>
-
-            <Space size={8}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {t("vault.graph.limitLabel")}
-              </Text>
-              <Select
-                size="small"
-                value={limit}
-                onChange={setLimit}
-                style={{ width: 110 }}
-                aria-label={t("vault.graph.limitLabel")}
-                options={NODE_LIMITS.map((value) => ({
-                  value,
-                  label: t("vault.graph.limitOption", { count: value }),
-                }))}
-              />
-              <Tooltip
-                title={t(
-                  isFullscreen
-                    ? "vault.graph.exitFullscreen"
-                    : "vault.graph.fullscreen",
+                {canFullscreen && (
+                  <Tooltip
+                    title={t(
+                      isFullscreen
+                        ? "vault.graph.exitFullscreen"
+                        : "vault.graph.fullscreen",
+                    )}
+                  >
+                    <Button
+                      size="small"
+                      icon={
+                        isFullscreen ? (
+                          <FullscreenExitOutlined />
+                        ) : (
+                          <FullscreenOutlined />
+                        )
+                      }
+                      onClick={toggleFullscreen}
+                      aria-label={t(
+                        isFullscreen
+                          ? "vault.graph.exitFullscreen"
+                          : "vault.graph.fullscreen",
+                      )}
+                    />
+                  </Tooltip>
                 )}
-              >
-                <Button
-                  size="small"
-                  icon={
-                    isFullscreen ? (
-                      <FullscreenExitOutlined />
-                    ) : (
-                      <FullscreenOutlined />
-                    )
-                  }
-                  onClick={toggleFullscreen}
-                  aria-label={t(
-                    isFullscreen
-                      ? "vault.graph.exitFullscreen"
-                      : "vault.graph.fullscreen",
-                  )}
-                />
-              </Tooltip>
-            </Space>
-          </div>
+              </Space>
+            </div>
 
-          <div ref={canvasRef}>
-            <NetworkGraph
-              vaultId={vaultId}
-              limit={limit}
-              filters={filters}
-              height={canvasHeight}
-              emptyDescription={t(
-                hasSelection
-                  ? "vault.graph.emptyFiltered"
-                  : "vault.graph.empty",
-              )}
-            />
-          </div>
+            <div ref={canvasRef}>
+              <NetworkGraph
+                vaultId={vaultId}
+                limit={limit}
+                filters={filters}
+                height={canvasHeight}
+                emptyDescription={t(
+                  hasSelection
+                    ? "vault.graph.emptyFiltered"
+                    : "vault.graph.empty",
+                )}
+              />
+            </div>
 
-          {/* What is not on the canvas matters as much as what is, so the counts
+            {/* What is not on the canvas matters as much as what is, so the counts
             that were left out are stated rather than silently dropped. */}
-          <Space size={[8, 8]} wrap style={{ marginTop: 4 }}>
-            <Tag color="blue">
-              {t("vault.graph.drawn", { count: drawnContacts })}
-            </Tag>
-            {(summary?.components ?? 0) > 1 && (
-              <Tag>
-                {t("vault.graph.clusters", { count: summary?.components ?? 0 })}
+            <Space size={[8, 8]} wrap style={{ marginTop: 4 }}>
+              <Tag color="blue">
+                {t("vault.graph.drawn", { count: drawnContacts })}
               </Tag>
-            )}
-            {filteredOut > 0 && (
-              <Tag color="purple">
-                {t("vault.graph.filteredOut", { count: filteredOut })}
-              </Tag>
-            )}
-            {isolatedContacts > 0 && (
-              <Tag>
-                {t("vault.graph.isolated", { count: isolatedContacts })}
-              </Tag>
-            )}
-            {externalRelationships > 0 && (
-              <Tag>
-                {t("vault.graph.external", { count: externalRelationships })}
-              </Tag>
-            )}
-            {summary?.truncated && (
-              <Tag color="orange">{t("vault.graph.truncated")}</Tag>
-            )}
-          </Space>
-        </Card>
+              {(summary?.components ?? 0) > 1 && (
+                <Tag>
+                  {t("vault.graph.clusters", {
+                    count: summary?.components ?? 0,
+                  })}
+                </Tag>
+              )}
+              {filteredOut > 0 && (
+                <Tag color="purple">
+                  {t("vault.graph.filteredOut", { count: filteredOut })}
+                </Tag>
+              )}
+              {isolatedContacts > 0 && (
+                <Tag>
+                  {t("vault.graph.isolated", { count: isolatedContacts })}
+                </Tag>
+              )}
+              {externalRelationships > 0 && (
+                <Tag>
+                  {t("vault.graph.external", { count: externalRelationships })}
+                </Tag>
+              )}
+              {summary?.truncated && (
+                <Tag color="orange">{t("vault.graph.truncated")}</Tag>
+              )}
+            </Space>
+          </Card>
+        </ConfigProvider>
       </div>
     </div>
   );

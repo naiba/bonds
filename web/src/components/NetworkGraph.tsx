@@ -1,4 +1,10 @@
-import { useRef, useEffect, useState, useCallback } from "react";
+import {
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useCallback,
+} from "react";
 import * as d3 from "d3";
 import { Spin, Empty, Typography, theme } from "antd";
 import { useNavigate } from "react-router-dom";
@@ -13,6 +19,7 @@ import {
 } from "@/components/networkGraphQueryKey";
 import type { VaultGraphFilters } from "@/components/networkGraphQueryKey";
 import { graphEdgeLabelForNode } from "@/components/networkGraphRelations";
+import { useElementWidth } from "@/hooks/useElementWidth";
 
 const { Text } = Typography;
 
@@ -76,11 +83,20 @@ function NetworkGraphCanvas({
   emptyDescription,
 }: NetworkGraphProps) {
   const svgRef = useRef<SVGSVGElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const {
+    ref: containerRef,
+    nodeRef: containerNodeRef,
+    width: containerWidth,
+  } = useElementWidth();
+  // The drawing reads the canvas size when it is built; later size changes go
+  // through resizeViewportRef so they never rebuild it (see the resize effect).
+  const heightRef = useRef(height);
+  const resizeViewportRef = useRef<
+    ((width: number, height: number) => void) | null
+  >(null);
   const [selectedNodes, setSelectedNodes] = useState<string[]>([]);
   const [kinship, setKinship] = useState<KinshipResult | null>(null);
   const [kinshipLoading, setKinshipLoading] = useState(false);
-  const [measuredWidth, setMeasuredWidth] = useState(0);
   const { token } = theme.useToken();
   const navigate = useNavigate();
   const { t } = useTranslation();
@@ -145,35 +161,25 @@ function NetworkGraphCanvas({
     return typeof node === "string" ? node : node.id;
   }, []);
 
-  // Track the container width so the layout follows the available space
-  // (window resize, fullscreen) instead of keeping the width it was born with.
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-    setMeasuredWidth(container.clientWidth);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const observer = new ResizeObserver(() => {
-      clearTimeout(timer);
-      timer = setTimeout(() => setMeasuredWidth(container.clientWidth), 150);
-    });
-    observer.observe(container);
-    return () => {
-      clearTimeout(timer);
-      observer.disconnect();
-    };
-  }, [graphData]);
+  useLayoutEffect(() => {
+    heightRef.current = height;
+  }, [height]);
 
   useEffect(() => {
-    if (!graphData || !svgRef.current || !containerRef.current) return;
+    if (!graphData || !svgRef.current || !containerNodeRef.current) return;
     if (!graphData.nodes?.length) return;
 
-    const container = containerRef.current;
-    const width = measuredWidth || container.clientWidth;
+    // Read the size from the DOM rather than from state: the measured width
+    // arrives one render after the canvas mounts, and the page sizes the height
+    // after its first layout. Depending on either redrew the whole graph (and
+    // restarted the force layout) right after the first drawing.
+    let width = containerNodeRef.current.clientWidth;
+    let canvasHeight = heightRef.current;
     const isMobile = width < 600;
 
     const svg = d3.select(svgRef.current);
     svg.selectAll("*").remove();
-    svg.attr("viewBox", `0 0 ${width} ${height}`);
+    svg.attr("viewBox", `0 0 ${width} ${canvasHeight}`);
 
     const textColor = token.colorText;
     const edgeColor = token.colorBorder;
@@ -364,11 +370,11 @@ function NetworkGraphCanvas({
           .distance(linkDistance),
       )
       .force("charge", d3.forceManyBody().strength(chargeStrength))
-      .force("center", d3.forceCenter(width / 2, height / 2))
+      .force("center", d3.forceCenter(width / 2, canvasHeight / 2))
       .force("collision", d3.forceCollide().radius(nodeRadius + 10));
 
-    // Large vaults spread far beyond the canvas; once the layout settles, zoom
-    // out just enough for every node to be visible.
+    // Large vaults spread far beyond the canvas: zoom out just enough for every
+    // node to be visible, until the reader takes over the view.
     const fitToView = () => {
       if (userMovedView || nodes.length === 0) return;
       const xs = nodes.map((n) => n.x ?? 0);
@@ -381,13 +387,24 @@ function NetworkGraphCanvas({
       const scale = Math.min(
         1,
         width / Math.max(maxX - minX, 1),
-        height / Math.max(maxY - minY, 1),
+        canvasHeight / Math.max(maxY - minY, 1),
       );
       const transform = d3.zoomIdentity
-        .translate(width / 2, height / 2)
+        .translate(width / 2, canvasHeight / 2)
         .scale(Math.max(scale, 0.05))
         .translate(-(minX + maxX) / 2, -(minY + maxY) / 2);
       svg.call(zoom.transform, transform);
+    };
+
+    resizeViewportRef.current = (nextWidth, nextHeight) => {
+      if (nextWidth === width && nextHeight === canvasHeight) return;
+      width = nextWidth;
+      canvasHeight = nextHeight;
+      svg.attr("viewBox", `0 0 ${width} ${canvasHeight}`);
+      // forceCenter only acts on ticks, so moving it leaves a settled layout
+      // where it is; only a running layout drifts to the new middle.
+      simulation.force("center", d3.forceCenter(width / 2, canvasHeight / 2));
+      fitToView();
     };
     // Re-fit while the layout is still moving, then once more when it settles.
     let ticks = 0;
@@ -423,6 +440,7 @@ function NetworkGraphCanvas({
     });
 
     return () => {
+      resizeViewportRef.current = null;
       simulation.stop();
     };
   }, [
@@ -434,11 +452,21 @@ function NetworkGraphCanvas({
     token.colorInfo,
     navigate,
     vaultId,
-    height,
-    measuredWidth,
+    containerNodeRef,
     getNodeId,
     fetchKinship,
   ]);
+
+  // Window resizes and full screen change the canvas size. Moving the viewport
+  // keeps the reader's zoom, pan and dragged nodes; a redraw would discard them.
+  useEffect(() => {
+    const container = containerNodeRef.current;
+    if (!container) return;
+    resizeViewportRef.current?.(
+      containerWidth || container.clientWidth,
+      height,
+    );
+  }, [containerWidth, height, containerNodeRef]);
 
   useEffect(() => {
     if (!svgRef.current || !graphData) return;
