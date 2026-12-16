@@ -17,8 +17,13 @@ import (
 	"github.com/naiba/bonds/pkg/response"
 	"gorm.io/gorm"
 
-	_ "github.com/naiba/bonds/docs"
+	"github.com/naiba/bonds/docs"
 )
+
+// docs/package.go is committed so go mod tidy works without generated code;
+// referencing the generated SwaggerInfo keeps a build that skipped `swag init`
+// failing loudly instead of serving an empty Swagger UI.
+var _ = docs.SwaggerInfo
 
 func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version string, backupReloader func(), mailerOverride ...services.Mailer) {
 	e.Use(middleware.SecurityHeaders())
