@@ -387,11 +387,15 @@ function NetworkGraphCanvas({
         .translate(width / 2, height / 2)
         .scale(Math.max(scale, 0.05))
         .translate(-(minX + maxX) / 2, -(minY + maxY) / 2);
-      svg.transition().duration(400).call(zoom.transform, transform);
+      svg.call(zoom.transform, transform);
     };
+    // Re-fit while the layout is still moving, then once more when it settles.
+    let ticks = 0;
     simulation.on("end", fitToView);
 
     simulation.on("tick", () => {
+      ticks += 1;
+      if (ticks % 5 === 0) fitToView();
       link
         .attr("x1", (d) => (d.source as GraphNode).x ?? 0)
         .attr("y1", (d) => (d.source as GraphNode).y ?? 0)
