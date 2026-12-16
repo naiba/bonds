@@ -1,6 +1,6 @@
 module github.com/naiba/bonds
 
-go 1.27
+go 1.26.0
 
 // Preserve structured ORG components and URI values until upstream provides equivalent codecs.
 replace github.com/emersion/go-vcard => ./third_party/go-vcard
@@ -23,7 +23,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.54
 	github.com/microcosm-cc/bluemonday v1.0.27
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	github.com/nicholas-fedor/shoutrrr v0.26.0
+	github.com/nicholas-fedor/shoutrrr v0.18.0
 	github.com/pquerna/otp v1.5.0
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/swaggo/files/v2 v2.0.2
@@ -119,8 +119,4 @@ require (
 	golang.org/x/time v0.15.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	mellium.im/reader v0.1.0 // indirect
-	mellium.im/sasl v0.3.2 // indirect
-	mellium.im/xmlstream v0.15.4 // indirect
-	mellium.im/xmpp v0.23.0 // indirect
 )
