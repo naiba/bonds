@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # shoutrrr 0.19 起要求 Go 1.27，CI 和 Dockerfile 还是 Go 1.26；升级 Go 时删掉这条
+      - dependency-name: "github.com/nicholas-fedor/shoutrrr"
+        versions: [">=0.19.0"]
     groups:
       go-dependencies:
         patterns:
@@ -20,6 +24,16 @@ updates:
       - dependency-name: "typescript"
         update-types:
           - "version-update:semver-major"
+      # antd 6.7 让 NotesModule 翻页和 RelationshipsModule 弹窗测试失败，需要先改代码再升级
+      - dependency-name: "antd"
+        versions: [">=6.7.0"]
+      # leaflet.markercluster 2.0 去掉了 StreetMap 用的 L.markerClusterGroup，需要先改代码再升级
+      - dependency-name: "leaflet.markercluster"
+        update-types:
+          - "version-update:semver-major"
+      # axios 1.21+ 下联系人页读不到已保存的 enable_alternative_calendar，日历和后台设置 e2e 失败；查明原因后再升级
+      - dependency-name: "axios"
+        versions: [">=1.21.0"]
     groups:
       web-dependencies:
         patterns:
