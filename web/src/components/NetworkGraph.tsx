@@ -1,4 +1,10 @@
-import { useRef, useEffect, useState, useCallback } from "react";
+import {
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useCallback,
+} from "react";
 import * as d3 from "d3";
 import { Spin, Empty, Typography, theme } from "antd";
 import { useNavigate } from "react-router-dom";
@@ -13,6 +19,7 @@ import {
 } from "@/components/networkGraphQueryKey";
 import type { VaultGraphFilters } from "@/components/networkGraphQueryKey";
 import { graphEdgeLabelForNode } from "@/components/networkGraphRelations";
+import { useElementWidth } from "@/hooks/useElementWidth";
 
 const { Text } = Typography;
 
@@ -76,7 +83,17 @@ function NetworkGraphCanvas({
   emptyDescription,
 }: NetworkGraphProps) {
   const svgRef = useRef<SVGSVGElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const {
+    ref: containerRef,
+    nodeRef: containerNodeRef,
+    width: containerWidth,
+  } = useElementWidth();
+  // The drawing reads the canvas size when it is built; later size changes go
+  // through resizeViewportRef so they never rebuild it (see the resize effect).
+  const heightRef = useRef(height);
+  const resizeViewportRef = useRef<
+    ((width: number, height: number) => void) | null
+  >(null);
   const [selectedNodes, setSelectedNodes] = useState<string[]>([]);
   const [kinship, setKinship] = useState<KinshipResult | null>(null);
   const [kinshipLoading, setKinshipLoading] = useState(false);
@@ -144,17 +161,25 @@ function NetworkGraphCanvas({
     return typeof node === "string" ? node : node.id;
   }, []);
 
+  useLayoutEffect(() => {
+    heightRef.current = height;
+  }, [height]);
+
   useEffect(() => {
-    if (!graphData || !svgRef.current || !containerRef.current) return;
+    if (!graphData || !svgRef.current || !containerNodeRef.current) return;
     if (!graphData.nodes?.length) return;
 
-    const container = containerRef.current;
-    const width = container.clientWidth;
+    // Read the size from the DOM rather than from state: the measured width
+    // arrives one render after the canvas mounts, and the page sizes the height
+    // after its first layout. Depending on either redrew the whole graph (and
+    // restarted the force layout) right after the first drawing.
+    let width = containerNodeRef.current.clientWidth;
+    let canvasHeight = heightRef.current;
     const isMobile = width < 600;
 
     const svg = d3.select(svgRef.current);
     svg.selectAll("*").remove();
-    svg.attr("viewBox", `0 0 ${width} ${height}`);
+    svg.attr("viewBox", `0 0 ${width} ${canvasHeight}`);
 
     const textColor = token.colorText;
     const edgeColor = token.colorBorder;
@@ -173,13 +198,17 @@ function NetworkGraphCanvas({
 
     const g = svg.append("g");
 
+    let userMovedView = false;
     const zoom = d3
       .zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.5, 3])
+      .scaleExtent([0.05, 4])
       .on("zoom", (event: d3.D3ZoomEvent<SVGSVGElement, unknown>) => {
+        // A sourceEvent means the reader zoomed or panned by hand: from then
+        // on the canvas is theirs and the auto-fit below leaves it alone.
+        if (event.sourceEvent) userMovedView = true;
         g.attr("transform", event.transform.toString());
       });
-    svg.call(zoom);
+    svg.call(zoom).on("dblclick.zoom", null);
 
     svg.on("click", (event: MouseEvent) => {
       if (event.target === svgRef.current) {
@@ -316,6 +345,7 @@ function NetworkGraphCanvas({
       .on(
         "drag",
         (event: d3.D3DragEvent<SVGGElement, GraphNode, GraphNode>, d) => {
+          userMovedView = true;
           d.fx = event.x;
           d.fy = event.y;
         },
@@ -340,10 +370,49 @@ function NetworkGraphCanvas({
           .distance(linkDistance),
       )
       .force("charge", d3.forceManyBody().strength(chargeStrength))
-      .force("center", d3.forceCenter(width / 2, height / 2))
+      .force("center", d3.forceCenter(width / 2, canvasHeight / 2))
       .force("collision", d3.forceCollide().radius(nodeRadius + 10));
 
+    // Large vaults spread far beyond the canvas: zoom out just enough for every
+    // node to be visible, until the reader takes over the view.
+    const fitToView = () => {
+      if (userMovedView || nodes.length === 0) return;
+      const xs = nodes.map((n) => n.x ?? 0);
+      const ys = nodes.map((n) => n.y ?? 0);
+      const pad = nodeRadius + 40;
+      const minX = Math.min(...xs) - pad;
+      const maxX = Math.max(...xs) + pad;
+      const minY = Math.min(...ys) - pad;
+      const maxY = Math.max(...ys) + pad;
+      const scale = Math.min(
+        1,
+        width / Math.max(maxX - minX, 1),
+        canvasHeight / Math.max(maxY - minY, 1),
+      );
+      const transform = d3.zoomIdentity
+        .translate(width / 2, canvasHeight / 2)
+        .scale(Math.max(scale, 0.05))
+        .translate(-(minX + maxX) / 2, -(minY + maxY) / 2);
+      svg.call(zoom.transform, transform);
+    };
+
+    resizeViewportRef.current = (nextWidth, nextHeight) => {
+      if (nextWidth === width && nextHeight === canvasHeight) return;
+      width = nextWidth;
+      canvasHeight = nextHeight;
+      svg.attr("viewBox", `0 0 ${width} ${canvasHeight}`);
+      // forceCenter only acts on ticks, so moving it leaves a settled layout
+      // where it is; only a running layout drifts to the new middle.
+      simulation.force("center", d3.forceCenter(width / 2, canvasHeight / 2));
+      fitToView();
+    };
+    // Re-fit while the layout is still moving, then once more when it settles.
+    let ticks = 0;
+    simulation.on("end", fitToView);
+
     simulation.on("tick", () => {
+      ticks += 1;
+      if (ticks % 5 === 0) fitToView();
       link
         .attr("x1", (d) => (d.source as GraphNode).x ?? 0)
         .attr("y1", (d) => (d.source as GraphNode).y ?? 0)
@@ -371,6 +440,7 @@ function NetworkGraphCanvas({
     });
 
     return () => {
+      resizeViewportRef.current = null;
       simulation.stop();
     };
   }, [
@@ -382,10 +452,21 @@ function NetworkGraphCanvas({
     token.colorInfo,
     navigate,
     vaultId,
-    height,
+    containerNodeRef,
     getNodeId,
     fetchKinship,
   ]);
+
+  // Window resizes and full screen change the canvas size. Moving the viewport
+  // keeps the reader's zoom, pan and dragged nodes; a redraw would discard them.
+  useEffect(() => {
+    const container = containerNodeRef.current;
+    if (!container) return;
+    resizeViewportRef.current?.(
+      containerWidth || container.clientWidth,
+      height,
+    );
+  }, [containerWidth, height, containerNodeRef]);
 
   useEffect(() => {
     if (!svgRef.current || !graphData) return;

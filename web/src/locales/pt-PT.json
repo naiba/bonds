@@ -382,6 +382,8 @@
       "empty": "Nenhum par de contactos deste cofre tem relação ainda",
       "emptyFiltered": "Não há dois contactos que correspondam a este filtro e estejam relacionados",
       "limitLabel": "Desenhar até",
+      "fullscreen": "Ecrã inteiro",
+      "exitFullscreen": "Sair do ecrã inteiro",
       "limitOption": "{{count}} contactos",
       "clearFilters": "Limpar filtros",
       "facet": {

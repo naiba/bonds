@@ -76,6 +76,7 @@ export default function Layout() {
   };
 
   const isInVault = !!location.pathname.match(/^\/vaults\/[^/]+(\/|$)/);
+  const isGraphPage = /^\/vaults\/[^/]+\/graph\/?$/.test(location.pathname);
 
   const { data: currentVault } = useQuery({
     queryKey: ["vaults", vaultId],
@@ -373,7 +374,8 @@ export default function Layout() {
           minWidth: 0,
         }}
       >
-        <div style={{ maxWidth: 1600, margin: "0 auto" }}>
+        {/* The relationship graph is a canvas: a width cap only hides nodes. */}
+        <div style={{ maxWidth: isGraphPage ? "none" : 1600, margin: "0 auto" }}>
           <Outlet />
         </div>
       </Content>

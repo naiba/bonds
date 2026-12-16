@@ -3,7 +3,7 @@ import { useState } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App as AntApp, ConfigProvider } from "antd";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import VaultGraph from "@/pages/vault/VaultGraph";
 import NetworkGraph from "@/components/NetworkGraph";
 import {
@@ -216,11 +216,7 @@ describe("NetworkGraph in vault mode", () => {
           <button onClick={() => setFilters({ label: ["3"] })}>
             change graph
           </button>
-          <NetworkGraph
-            vaultId="vault-1"
-            limit={1000}
-            filters={filters}
-          />
+          <NetworkGraph vaultId="vault-1" limit={1000} filters={filters} />
         </>
       );
     }
@@ -331,5 +327,213 @@ describe("vaultGraphQueryKey", () => {
     expect(vaultGraphURL("vault-1", 400, { label: [], group: [""] })).toBe(
       "/vaults/vault-1/relationships/graph?limit=400",
     );
+  });
+});
+
+// The Fullscreen API is not in jsdom. These helpers stand in for a browser that
+// supports it, and remove the stand-in after each test.
+function installFullscreenSupport(
+  request: (element: HTMLElement) => Promise<void>,
+) {
+  let fullscreenElement: Element | null = null;
+  Object.defineProperty(document, "fullscreenEnabled", {
+    configurable: true,
+    get: () => true,
+  });
+  Object.defineProperty(document, "fullscreenElement", {
+    configurable: true,
+    get: () => fullscreenElement,
+  });
+  const enterFullscreen = (element: HTMLElement) => {
+    fullscreenElement = element;
+    document.dispatchEvent(new Event("fullscreenchange"));
+  };
+  const requestFullscreen = vi.fn(function (this: HTMLElement) {
+    return request(this).then(enterFullscreen.bind(null, this));
+  });
+  Object.defineProperty(HTMLElement.prototype, "requestFullscreen", {
+    configurable: true,
+    value: requestFullscreen,
+  });
+  Object.defineProperty(document, "exitFullscreen", {
+    configurable: true,
+    value: vi.fn(() => {
+      fullscreenElement = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+      return Promise.resolve();
+    }),
+  });
+  return requestFullscreen;
+}
+
+function removeFullscreenSupport() {
+  for (const key of [
+    "fullscreenEnabled",
+    "fullscreenElement",
+    "exitFullscreen",
+  ]) {
+    Reflect.deleteProperty(document, key);
+  }
+  Reflect.deleteProperty(HTMLElement.prototype, "requestFullscreen");
+}
+
+describe("VaultGraph full screen", () => {
+  afterEach(removeFullscreenSupport);
+
+  // iPhone Safari has no Element.requestFullscreen; a button there would throw.
+  it("offers no full screen button where the browser cannot go full screen", async () => {
+    httpMocks.get.mockResolvedValue(graphResponse());
+
+    renderWithProviders(<VaultGraph />);
+
+    await screen.findByText("2 contacts drawn");
+    expect(
+      screen.queryByRole("button", { name: "Full screen" }),
+    ).not.toBeInTheDocument();
+  });
+
+  // Only the full screen element and its descendants are painted. Dropdowns
+  // portalled to document.body were invisible there.
+  it("keeps dropdowns inside the full screen element", async () => {
+    httpMocks.get.mockResolvedValue(graphResponse());
+    const requestFullscreen = installFullscreenSupport(() => Promise.resolve());
+
+    renderWithProviders(<VaultGraph />);
+    await screen.findByText("2 contacts drawn");
+
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    expect(
+      await screen.findByRole("button", { name: "Exit full screen" }),
+    ).toBeInTheDocument();
+    expect(requestFullscreen).toHaveBeenCalledTimes(1);
+
+    const fullscreenElement = document.fullscreenElement;
+    expect(fullscreenElement).not.toBeNull();
+    fireEvent.mouseDown(screen.getByRole("combobox"));
+    const option = await screen.findByTitle("2500 contacts");
+    expect(fullscreenElement!.contains(option)).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
+    expect(
+      await screen.findByRole("button", { name: "Full screen" }),
+    ).toBeInTheDocument();
+    expect(document.exitFullscreen).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays on the page when the browser refuses full screen", async () => {
+    httpMocks.get.mockResolvedValue(graphResponse());
+    installFullscreenSupport(() => Promise.resolve());
+    // Records whether the page attached a rejection handler: an unhandled
+    // refusal surfaces as an uncaught error in the browser console.
+    class RefusedRequest extends Promise<void> {
+      static handled = false;
+      then<TResult1 = void, TResult2 = never>(
+        onFulfilled?:
+          ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+        onRejected?:
+          ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+      ): Promise<TResult1 | TResult2> {
+        if (onRejected) RefusedRequest.handled = true;
+        return super.then(onFulfilled, onRejected);
+      }
+    }
+    // A plain function: vi.fn would attach its own handler to the result.
+    let requests = 0;
+    Object.defineProperty(HTMLElement.prototype, "requestFullscreen", {
+      configurable: true,
+      value: () => {
+        requests += 1;
+        return new RefusedRequest((_resolve, reject) =>
+          reject(new TypeError("Permissions check failed")),
+        );
+      },
+    });
+
+    renderWithProviders(<VaultGraph />);
+    await screen.findByText("2 contacts drawn");
+
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    await waitFor(() => expect(requests).toBe(1));
+
+    expect(RefusedRequest.handled).toBe(true);
+    expect(document.fullscreenElement).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Full screen" }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("NetworkGraph sizing", () => {
+  // Every drawing clears the SVG and appends a fresh top-level <g> to it.
+  function countDrawings() {
+    let drawings = 0;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if ((record.target as Element).tagName !== "svg") continue;
+        for (const added of Array.from(record.addedNodes)) {
+          if ((added as Element).tagName === "g") drawings += 1;
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return {
+      get count() {
+        return drawings;
+      },
+      stop: () => observer.disconnect(),
+    };
+  }
+
+  // A redraw restarts the force layout and drops the reader's zoom, pan and
+  // dragged nodes, so a new canvas size must only move the viewport.
+  it("keeps the drawing when the canvas is resized", async () => {
+    httpMocks.get.mockResolvedValue(graphResponse());
+
+    function Harness() {
+      const [height, setHeight] = useState(400);
+      return (
+        <>
+          <button onClick={() => setHeight(600)}>grow</button>
+          <NetworkGraph vaultId="vault-1" limit={1000} height={height} />
+        </>
+      );
+    }
+
+    const { container } = renderWithProviders(<Harness />);
+    await screen.findByText("Click two nodes to calculate kinship");
+    const svg = container.querySelector("svg") as SVGSVGElement;
+    await waitFor(() => expect(svg.querySelector(":scope > g")).not.toBeNull());
+    const drawing = svg.querySelector(":scope > g");
+
+    fireEvent.click(screen.getByText("grow"));
+
+    await waitFor(() => expect(svg.getAttribute("viewBox")).toMatch(/ 600$/));
+    expect(svg.querySelector(":scope > g")).toBe(drawing);
+    expect(svg.style.height).toBe("600px");
+  });
+
+  // In a browser the canvas has a width from its first render; jsdom reports 0.
+  // A width that only arrives in a later render used to trigger a second draw.
+  it("draws the vault graph once when the page first sizes its canvas", async () => {
+    httpMocks.get.mockResolvedValue(graphResponse());
+    const clientWidth = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(800);
+    const drawings = countDrawings();
+
+    try {
+      const { container } = renderWithProviders(<VaultGraph />);
+      await screen.findByText("Click two nodes to calculate kinship");
+      await waitFor(() =>
+        expect(container.querySelector("svg[viewBox] > g")).not.toBeNull(),
+      );
+      // Give the page time to finish measuring; nothing may draw again.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      expect(drawings.count).toBe(1);
+    } finally {
+      drawings.stop();
+      clientWidth.mockRestore();
+    }
   });
 });

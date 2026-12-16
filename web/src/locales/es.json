@@ -382,6 +382,8 @@
       "empty": "Todavía no hay dos contactos relacionados en esta bóveda",
       "emptyFiltered": "No hay dos contactos que coincidan con este filtro y estén relacionados",
       "limitLabel": "Dibujar hasta",
+      "fullscreen": "Pantalla completa",
+      "exitFullscreen": "Salir de pantalla completa",
       "limitOption": "{{count}} contactos",
       "clearFilters": "Borrar filtros",
       "facet": {

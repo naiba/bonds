@@ -70,14 +70,22 @@ vi.mock("@/api", () => ({
   },
 }));
 
-function renderLayout() {
+function renderLayout(path = "/vaults/vault-1") {
   return render(
     <ConfigProvider>
       <AntApp>
-        <MemoryRouter initialEntries={["/vaults/vault-1"]}>
+        <MemoryRouter initialEntries={[path]}>
           <Routes>
             <Route element={<Layout />}>
               <Route path="/vaults/:id" element={<div>Vault content</div>} />
+              <Route
+                path="/vaults/:id/graph"
+                element={<div>Graph canvas</div>}
+              />
+              <Route
+                path="/vaults/:id/graph-notes"
+                element={<div>Graph notes</div>}
+              />
             </Route>
           </Routes>
         </MemoryRouter>
@@ -104,6 +112,36 @@ describe("Layout scrolling", () => {
 
     const overflow = (content as HTMLElement).style.overflow;
     expect(overflow === "" || overflow === "visible").toBe(true);
+  });
+});
+
+describe("Layout content width", () => {
+  beforeEach(() => {
+    mockUseQuery.mockReset();
+    mockUseQuery.mockReturnValue({ data: undefined, isLoading: false });
+    authState.isAdmin = false;
+  });
+
+  it("caps ordinary pages at a readable width", () => {
+    renderLayout("/vaults/vault-1");
+    expect(
+      screen.getByText("Vault content").parentElement?.style.maxWidth,
+    ).toBe("1600px");
+  });
+
+  // The relationship graph is a canvas: a width cap only hides nodes.
+  it("gives the relationship graph the whole width", () => {
+    renderLayout("/vaults/vault-1/graph");
+    expect(screen.getByText("Graph canvas").parentElement?.style.maxWidth).toBe(
+      "none",
+    );
+  });
+
+  it("matches the graph route exactly, not routes that merely start with it", () => {
+    renderLayout("/vaults/vault-1/graph-notes");
+    expect(screen.getByText("Graph notes").parentElement?.style.maxWidth).toBe(
+      "1600px",
+    );
   });
 });
 
