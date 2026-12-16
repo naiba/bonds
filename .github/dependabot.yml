@@ -31,6 +31,9 @@ updates:
       - dependency-name: "leaflet.markercluster"
         update-types:
           - "version-update:semver-major"
+      # axios 1.21+ 下联系人页读不到已保存的 enable_alternative_calendar，日历和后台设置 e2e 失败；查明原因后再升级
+      - dependency-name: "axios"
+        versions: [">=1.21.0"]
     groups:
       web-dependencies:
         patterns:
