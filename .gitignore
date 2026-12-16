@@ -13,7 +13,8 @@ server/internal/frontend/dist/*
 *.log
 *.test
 .DS_Store
-server/docs/
+server/docs/*
+!server/docs/package.go
 web/src/api/generated/
 web/playwright-report/
 web/test-results/

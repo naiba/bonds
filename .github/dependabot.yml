@@ -10,7 +10,8 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "npm"
+  # web/ 和 doc/ 只有 bun.lock：npm_and_yarn 生态无法更新它，每次都报 misconfigured_tooling
+  - package-ecosystem: "bun"
     directory: "/web"
     schedule:
       interval: "weekly"
@@ -24,7 +25,8 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "npm"
+  # web/ 和 doc/ 只有 bun.lock：npm_and_yarn 生态无法更新它，每次都报 misconfigured_tooling
+  - package-ecosystem: "bun"
     directory: "/doc"
     schedule:
       interval: "weekly"
