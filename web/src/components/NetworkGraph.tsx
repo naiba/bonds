@@ -80,6 +80,7 @@ function NetworkGraphCanvas({
   const [selectedNodes, setSelectedNodes] = useState<string[]>([]);
   const [kinship, setKinship] = useState<KinshipResult | null>(null);
   const [kinshipLoading, setKinshipLoading] = useState(false);
+  const [measuredWidth, setMeasuredWidth] = useState(0);
   const { token } = theme.useToken();
   const navigate = useNavigate();
   const { t } = useTranslation();
@@ -144,12 +145,30 @@ function NetworkGraphCanvas({
     return typeof node === "string" ? node : node.id;
   }, []);
 
+  // Track the container width so the layout follows the available space
+  // (window resize, fullscreen) instead of keeping the width it was born with.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    setMeasuredWidth(container.clientWidth);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const observer = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => setMeasuredWidth(container.clientWidth), 150);
+    });
+    observer.observe(container);
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [graphData]);
+
   useEffect(() => {
     if (!graphData || !svgRef.current || !containerRef.current) return;
     if (!graphData.nodes?.length) return;
 
     const container = containerRef.current;
-    const width = container.clientWidth;
+    const width = measuredWidth || container.clientWidth;
     const isMobile = width < 600;
 
     const svg = d3.select(svgRef.current);
@@ -173,13 +192,17 @@ function NetworkGraphCanvas({
 
     const g = svg.append("g");
 
+    let userMovedView = false;
     const zoom = d3
       .zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.5, 3])
+      .scaleExtent([0.05, 4])
       .on("zoom", (event: d3.D3ZoomEvent<SVGSVGElement, unknown>) => {
+        // A sourceEvent means the reader zoomed or panned by hand: from then
+        // on the canvas is theirs and the auto-fit below leaves it alone.
+        if (event.sourceEvent) userMovedView = true;
         g.attr("transform", event.transform.toString());
       });
-    svg.call(zoom);
+    svg.call(zoom).on("dblclick.zoom", null);
 
     svg.on("click", (event: MouseEvent) => {
       if (event.target === svgRef.current) {
@@ -316,6 +339,7 @@ function NetworkGraphCanvas({
       .on(
         "drag",
         (event: d3.D3DragEvent<SVGGElement, GraphNode, GraphNode>, d) => {
+          userMovedView = true;
           d.fx = event.x;
           d.fy = event.y;
         },
@@ -342,6 +366,30 @@ function NetworkGraphCanvas({
       .force("charge", d3.forceManyBody().strength(chargeStrength))
       .force("center", d3.forceCenter(width / 2, height / 2))
       .force("collision", d3.forceCollide().radius(nodeRadius + 10));
+
+    // Large vaults spread far beyond the canvas; once the layout settles, zoom
+    // out just enough for every node to be visible.
+    const fitToView = () => {
+      if (userMovedView || nodes.length === 0) return;
+      const xs = nodes.map((n) => n.x ?? 0);
+      const ys = nodes.map((n) => n.y ?? 0);
+      const pad = nodeRadius + 40;
+      const minX = Math.min(...xs) - pad;
+      const maxX = Math.max(...xs) + pad;
+      const minY = Math.min(...ys) - pad;
+      const maxY = Math.max(...ys) + pad;
+      const scale = Math.min(
+        1,
+        width / Math.max(maxX - minX, 1),
+        height / Math.max(maxY - minY, 1),
+      );
+      const transform = d3.zoomIdentity
+        .translate(width / 2, height / 2)
+        .scale(Math.max(scale, 0.05))
+        .translate(-(minX + maxX) / 2, -(minY + maxY) / 2);
+      svg.transition().duration(400).call(zoom.transform, transform);
+    };
+    simulation.on("end", fitToView);
 
     simulation.on("tick", () => {
       link
@@ -383,6 +431,7 @@ function NetworkGraphCanvas({
     navigate,
     vaultId,
     height,
+    measuredWidth,
     getNodeId,
     fetchKinship,
   ]);

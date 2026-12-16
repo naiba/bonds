@@ -382,6 +382,8 @@
       "empty": "此保险库中尚无相互关联的联系人",
       "emptyFiltered": "没有两个符合此筛选条件的联系人彼此相关",
       "limitLabel": "最多绘制",
+      "fullscreen": "全屏",
+      "exitFullscreen": "退出全屏",
       "limitOption": "{{count}} 位联系人",
       "clearFilters": "清除筛选",
       "facet": {

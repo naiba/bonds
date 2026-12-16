@@ -382,6 +382,8 @@
       "empty": "Aucun contact de ce coffre n'est encore lié à un autre",
       "emptyFiltered": "Aucun couple de contacts ne correspond à ce filtre tout en étant lié",
       "limitLabel": "Afficher jusqu'à",
+      "fullscreen": "Plein écran",
+      "exitFullscreen": "Quitter le plein écran",
       "limitOption": "{{count}} contacts",
       "clearFilters": "Effacer les filtres",
       "facet": {

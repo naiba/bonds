@@ -382,6 +382,8 @@
       "empty": "No two contacts in this vault are related yet",
       "emptyFiltered": "No two contacts match this filter and each other",
       "limitLabel": "Draw up to",
+      "fullscreen": "Full screen",
+      "exitFullscreen": "Exit full screen",
       "limitOption": "{{count}} contacts",
       "clearFilters": "Clear filters",
       "facet": {

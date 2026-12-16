@@ -382,6 +382,8 @@
       "empty": "In diesem Tresor stehen noch keine zwei Kontakte in Beziehung",
       "emptyFiltered": "Keine zwei Kontakte entsprechen diesem Filter und stehen zugleich in Beziehung",
       "limitLabel": "Darstellen bis zu",
+      "fullscreen": "Vollbild",
+      "exitFullscreen": "Vollbild beenden",
       "limitOption": "{{count}} Kontakte",
       "clearFilters": "Filter zurücksetzen",
       "facet": {
