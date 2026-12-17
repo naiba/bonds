@@ -16,7 +16,8 @@ ENV VITE_APP_VERSION=${VERSION}
 
 WORKDIR /build/web
 COPY web/package.json web/bun.lock ./
-RUN bun install --frozen
+# Bun 1.4 rejects the abbreviated --frozen flag.
+RUN bun install --frozen-lockfile
 COPY web/ .
 COPY --from=swagger /build/docs/swagger.json /build/server/docs/swagger.json
 RUN bun run gen:api && bun run build
