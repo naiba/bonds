@@ -70,6 +70,15 @@ async function loginUser(
   await page.waitForLoadState('networkidle');
 }
 
+async function saveAdminSettings(page: import('@playwright/test').Page) {
+  // Reloading an already idle page can cancel the PUT before it reaches the server.
+  const saved = page.waitForResponse((response) =>
+    response.url().endsWith('/api/admin/settings') && response.request().method() === 'PUT',
+  );
+  await page.getByRole('button', { name: 'Save Settings' }).click();
+  expect((await saved).status()).toBe(200);
+}
+
 test.describe('Login Page Improvements', () => {
   test('login page shows version in footer', async ({ page }) => {
     await page.goto('/login');
@@ -296,8 +305,7 @@ test.describe('Admin Features', () => {
     await appNameInput.clear();
     await appNameInput.fill('Test Bonds App');
 
-    await page.getByRole('button', { name: 'Save Settings' }).click();
-    await page.waitForLoadState('networkidle');
+    await saveAdminSettings(page);
 
     await page.reload();
     await page.waitForLoadState('networkidle');
@@ -325,8 +333,7 @@ test.describe('Admin Features', () => {
     await passwordInput.clear();
     await passwordInput.fill('my-secret-smtp-password');
 
-    await page.getByRole('button', { name: 'Save Settings' }).click();
-    await page.waitForLoadState('networkidle');
+    await saveAdminSettings(page);
 
     // Reload page to verify redaction and hint
     await page.reload();
@@ -345,8 +352,7 @@ test.describe('Admin Features', () => {
     await reloadedPasswordInput.clear();
     await reloadedPasswordInput.fill('***');
 
-    await page.getByRole('button', { name: 'Save Settings' }).click();
-    await page.waitForLoadState('networkidle');
+    await saveAdminSettings(page);
 
     await page.reload();
     await page.waitForLoadState('networkidle');

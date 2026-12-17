@@ -17,8 +17,14 @@ async function enableAlternativeCalendar(page: import('@playwright/test').Page) 
   if (isChecked !== 'true') {
     await toggle.click();
   }
+  // networkidle may already be satisfied before the form dispatches the PUT.
+  const saved = page.waitForResponse((response) =>
+    response.url().endsWith('/api/settings/preferences') && response.request().method() === 'PUT',
+  );
   await page.getByRole('button', { name: /save/i }).click();
-  await page.waitForLoadState('networkidle');
+  const response = await saved;
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toMatchObject({ data: { enable_alternative_calendar: true } });
 }
 
 async function setupContactPage(page: import('@playwright/test').Page) {

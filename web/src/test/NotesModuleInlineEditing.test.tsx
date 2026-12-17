@@ -582,13 +582,14 @@ describe("NotesModule inline editing", () => {
     );
 
     // 第一次点击先让编辑框失焦并重试保存；保存中翻页被拦下。
-    await user.click(screen.getByTitle("2"));
+    // Ant Design 6.7 handles clicks on the page button, not its titled list item.
+    await user.click(screen.getByRole("button", { name: "Page 2" }));
     await waitFor(() => expect(appMessageMock.error).toHaveBeenCalledTimes(2));
     expect(api.notes.contactsNotesUpdate).toHaveBeenCalledTimes(2);
     expect(screen.queryByText("Has a dog named Rex")).not.toBeInTheDocument();
 
     // 重试仍失败后再点翻页：提示并把焦点还给仍可见的草稿。
-    await user.click(screen.getByTitle("2"));
+    await user.click(screen.getByRole("button", { name: "Page 2" }));
     expect(appMessageMock.warning).toHaveBeenCalledWith(
       "Save or cancel (Esc) the note you are editing first.",
     );
@@ -602,7 +603,7 @@ describe("NotesModule inline editing", () => {
     ).toBe(false);
 
     await user.keyboard("{Escape}");
-    await user.click(screen.getByTitle("2"));
+    await user.click(screen.getByRole("button", { name: "Page 2" }));
     expect(await screen.findByText("Has a dog named Rex")).toBeInTheDocument();
     expect(screen.queryByText("Acme")).not.toBeInTheDocument();
   });

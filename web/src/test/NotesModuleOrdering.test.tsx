@@ -161,7 +161,8 @@ describe("NotesModule ordering", () => {
     renderNotes();
 
     await screen.findByText("Note 1");
-    await user.click(screen.getByTitle("2"));
+    // Ant Design 6.7 handles clicks on the page button, not its titled list item.
+    await user.click(screen.getByRole("button", { name: "Page 2" }));
     const menu = await openActionsOf(user, "Note 16");
     // Note 16 is the last note overall, but not the first: only "Move up".
     expect(within(menu).queryByText("Move down")).not.toBeInTheDocument();

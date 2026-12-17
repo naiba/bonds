@@ -1,10 +1,8 @@
 import { useEffect, useRef } from "react";
-// leaflet.markercluster extends the Leaflet object in place, so Leaflet is
-// imported as that object rather than as a namespace snapshot.
 import L from "leaflet";
-import "leaflet.markercluster";
+// v2 exports the cluster group directly instead of patching the Leaflet namespace.
+import { MarkerClusterGroup } from "leaflet.markercluster";
 import "leaflet/dist/leaflet.css";
-import "leaflet.markercluster/dist/MarkerCluster.css";
 import "leaflet.markercluster/dist/MarkerCluster.Default.css";
 import { Typography, theme } from "antd";
 import { useTranslation } from "react-i18next";
@@ -94,7 +92,7 @@ export default function StreetMap({
 
     // Nearby pins collapse into a counted cluster until the reader zooms in, so
     // a street with ten households stays readable at city zoom.
-    const clusters = L.markerClusterGroup();
+    const clusters = new MarkerClusterGroup();
     for (const point of points) {
       const marker = L.marker([point.latitude ?? 0, point.longitude ?? 0], { icon: pinIcon });
       const popup = document.createElement("div");
