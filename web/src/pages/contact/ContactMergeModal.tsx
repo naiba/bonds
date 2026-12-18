@@ -18,7 +18,9 @@ import {
 import { useTranslation } from "react-i18next";
 import { api } from "@/api";
 import type { APIError, ContactMergePreview } from "@/api";
-import { useDateFormat, formatDate } from "@/utils/dateFormat";
+import { useDateFormat } from "@/utils/dateFormat";
+import { formatCalendarDay } from "@/utils/dateOnlyInput";
+import { formatContactFirstMetDisplay } from "@/utils/contactFirstMet";
 import { formatImportantDateDisplay } from "@/utils/importantDateDisplay";
 import { refreshMostConsultedProjections } from "@/utils/mostConsultedProjection";
 
@@ -115,12 +117,14 @@ export default function ContactMergeModal({
       number | null,
       string | null,
     ] = JSON.parse(value);
-    if (timestamp) return formatDate(timestamp, dateFormats);
-    if (year && month && day)
-      return formatDate(
-        `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
+    // First met is a calendar date even when stored as midnight UTC.
+    if (timestamp)
+      return formatContactFirstMetDisplay(
+        { first_met_at: timestamp },
         dateFormats,
       );
+    if (year && month && day)
+      return formatCalendarDay(year, month, day, dateFormats);
     return t("contact.merge.partial_date", {
       year: year ?? "—",
       month: month ?? "—",

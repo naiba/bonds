@@ -1,97 +1,111 @@
 import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
 import type { ImportantDate } from "@/api";
-import { getCalendarSystem } from "@/utils/calendar";
-import type { CalendarType } from "@/utils/calendar";
+import { formatLunarMonthDay } from "@/utils/calendar";
+import {
+  calendarDateFromParts,
+  formatCalendarDay,
+} from "@/utils/dateOnlyInput";
 import type { DateFormatVariants } from "@/utils/dateFormat";
+import { inferImportantDatePrecision } from "@/utils/importantDatePrecision";
 
-function inferDisplayPrecision(date: ImportantDate): string {
-  if (date.date_precision) {
-    return date.date_precision;
+// Yearless lunar dates only have a storage projection in month/day. The
+// original fields are the month and day the user sees in the editor.
+export function formatImportantMonthDay(
+  date: ImportantDate,
+  formats: DateFormatVariants,
+): string {
+  if (date.month == null || date.day == null) return "";
+  if (
+    date.year == null &&
+    date.calendar_type === "lunar" &&
+    date.original_month != null &&
+    date.original_day != null
+  ) {
+    return formatLunarMonthDay(date.original_month, date.original_day);
   }
-
-  if (date.day != null && date.month != null && date.year != null) {
-    return "full";
-  }
-
-  if (date.day == null && date.month != null && date.year != null) {
-    return "month";
-  }
-
-  if (date.day == null && date.month == null && date.year != null) {
-    return "year";
-  }
-
-  if (date.day != null && date.month != null && date.year == null) {
-    return "month_day";
-  }
-
-  return "";
+  return formatCalendarDay(null, date.month, date.day, formats);
 }
 
-export function computeImportantDateAge(date: ImportantDate, reference: Dayjs = dayjs()): number | null {
+export function computeImportantDateAge(
+  date: ImportantDate,
+  reference: Dayjs = dayjs(),
+): number | null {
   if (date.year == null || date.month == null || date.day == null) return null;
 
-  const birth = dayjs(new Date(date.year, date.month - 1, date.day));
-  if (!birth.isValid() || birth.isAfter(reference)) return null;
+  const birth = calendarDateFromParts(date.year, date.month, date.day);
+  if (!birth.isValid()) return null;
 
   let age = reference.year() - birth.year();
-  if (reference.month() < birth.month() || (reference.month() === birth.month() && reference.date() < birth.date())) {
+  if (
+    reference.month() < birth.month() ||
+    (reference.month() === birth.month() && reference.date() < birth.date())
+  ) {
     age -= 1;
   }
 
   return age >= 0 ? age : null;
 }
 
-export function formatImportantDateDisplay(date: ImportantDate, formats: DateFormatVariants): string {
-  const precision = inferDisplayPrecision(date);
-  if (
-    precision === "full"
-    && date.calendar_type
-    && date.calendar_type !== "gregorian"
-    && date.original_month != null
-    && date.original_day != null
-    && date.original_year != null
-  ) {
-    const calendar = getCalendarSystem(date.calendar_type as CalendarType);
-    const originalDate = calendar.formatDate({
-      day: date.original_day,
-      month: date.original_month,
-      year: date.original_year,
-    });
-    const gregorianDate = date.year != null && date.month != null && date.day != null
-      ? dayjs(new Date(date.year, date.month - 1, date.day)).format(formats.full)
-      : "";
-    return gregorianDate ? `${originalDate} (${gregorianDate})` : originalDate;
-  }
-
-  if (precision === "full" && date.year != null && date.month != null && date.day != null) {
-    return dayjs(new Date(date.year, date.month - 1, date.day)).format(formats.full);
+export function formatImportantDateDisplay(
+  date: ImportantDate,
+  formats: DateFormatVariants,
+): string {
+  const precision = inferImportantDatePrecision(date);
+  if (precision === "full") {
+    const gregorianDate =
+      date.year != null && date.month != null && date.day != null
+        ? formatCalendarDay(date.year, date.month, date.day, formats)
+        : "";
+    if (
+      date.calendar_type === "lunar" &&
+      date.original_month != null &&
+      date.original_day != null
+    ) {
+      const originalDate = formatLunarMonthDay(
+        date.original_month,
+        date.original_day,
+      );
+      return gregorianDate
+        ? `${originalDate} (${gregorianDate})`
+        : originalDate;
+    }
+    return gregorianDate;
   }
 
   if (precision === "month" && date.year != null && date.month != null) {
-    return dayjs(new Date(date.year, date.month - 1, 1)).format(formats.monthYear);
+    return calendarDateFromParts(date.year, date.month, 1).format(
+      formats.monthYear,
+    );
   }
 
   if (precision === "year" && date.year != null) {
     return String(date.year);
   }
 
-  if (precision === "month_day" && date.month != null && date.day != null) {
-    return dayjs(new Date(2000, date.month - 1, date.day)).format(formats.short);
+  if (precision === "month_day") {
+    return formatImportantMonthDay(date, formats);
   }
 
   return "";
 }
 
-export function computeAgeAtImportantDate(subjectDate: ImportantDate | undefined, referenceDate: ImportantDate | undefined): number | null {
+export function computeAgeAtImportantDate(
+  subjectDate: ImportantDate | undefined,
+  referenceDate: ImportantDate | undefined,
+): number | null {
   if (
-    !subjectDate
-    || referenceDate?.year == null
-    || referenceDate.month == null
-    || referenceDate.day == null
-  ) return null;
+    !subjectDate ||
+    referenceDate?.year == null ||
+    referenceDate.month == null ||
+    referenceDate.day == null
+  )
+    return null;
 
-  const reference = dayjs(new Date(referenceDate.year, referenceDate.month - 1, referenceDate.day));
+  const reference = calendarDateFromParts(
+    referenceDate.year,
+    referenceDate.month,
+    referenceDate.day,
+  );
   return computeImportantDateAge(subjectDate, reference);
 }

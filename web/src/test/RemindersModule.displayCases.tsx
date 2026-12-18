@@ -10,6 +10,19 @@ import {
 } from "./remindersModuleTestHarness";
 
 describe("RemindersModule display", () => {
+  it("shows the original yearless lunar leap month without assuming a year", () => {
+    const date = {
+      ...mockReminders[1],
+      year: null,
+      original_year: null,
+      original_month: -6,
+      original_day: 15,
+    };
+    setReminderQueryResult({ data: [date], isLoading: false });
+    renderRemindersModule();
+    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+  });
+
   it("renders title and add button", () => {
     renderRemindersModule();
     expect(screen.getByText("Reminders")).toBeInTheDocument();
@@ -26,6 +39,30 @@ describe("RemindersModule display", () => {
     renderRemindersModule();
     expect(screen.getByText("Call Mom")).toBeInTheDocument();
     expect(screen.getByText("Lunar Bday")).toBeInTheDocument();
+  });
+
+  it("keeps full, leap-day and lunar reminders on their saved dates", ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv("TZ", "Asia/Shanghai");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    setReminderPreferencesResult({
+      data: { timezone: "America/New_York", date_format: "DD/MM/YYYY" },
+    });
+    setReminderQueryResult({
+      data: [
+        { ...mockReminders[0], month: 1, day: 1 },
+        { ...mockReminders[0], id: 3, year: null, month: 2, day: 29 },
+        mockReminders[1],
+      ],
+      isLoading: false,
+    });
+    renderRemindersModule();
+    expect(screen.getByText("01/01/2025")).toBeInTheDocument();
+    expect(screen.getByText("29/02")).toBeInTheDocument();
+    expect(screen.getByText("正月十五 (12/02/2025)")).toBeInTheDocument();
   });
 
   it("reveals a directly targeted reminder with the stable source marker", async () => {

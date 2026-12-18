@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
@@ -10,6 +10,20 @@ import {
 } from "./importantDatesModuleTestHarness";
 
 describe("ImportantDatesModule display", () => {
+  it("shows the original yearless lunar leap month without assuming a year", () => {
+    const date = {
+      ...mockDates[1],
+      year: null,
+      original_year: null,
+      original_month: -6,
+      original_day: 15,
+    };
+    renderImportantDatesModule({
+      datesReturn: { data: [date], isLoading: false },
+    });
+    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+  });
+
   it("renders title and add button", () => {
     renderImportantDatesModule();
     expect(screen.getByText("Important Dates")).toBeInTheDocument();
@@ -40,6 +54,36 @@ describe("ImportantDatesModule display", () => {
     renderImportantDatesModule();
     expect(screen.getByText("Birthday")).toBeInTheDocument();
     expect(screen.queryByText("gregorian")).not.toBeInTheDocument();
+  });
+
+  it("keeps the saved day even when the browser skipped that local date", async ({
+    onTestFinished,
+  }) => {
+    // Samoa crossed the date line on Dec 30, 2011. Local midnight rolled to Dec 31.
+    vi.stubEnv("TZ", "Pacific/Apia");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    expect(new Date(2011, 11, 30).getDate()).toBe(31);
+    Object.assign(mockPrefsReturn as object, {
+      data: { date_format: "DD/MM/YYYY", timezone: "America/New_York" },
+    });
+    const user = userEvent.setup();
+    renderImportantDatesModule({
+      datesReturn: {
+        data: [{ ...mockDates[0], year: 2011, month: 12, day: 30 }],
+        isLoading: false,
+      },
+    });
+    expect(screen.getByText("30/12/2011")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "edit" }));
+    expect(
+      JSON.parse(screen.getByTestId("calendar-picker-value").textContent ?? ""),
+    ).toMatchObject({
+      year: 2011,
+      month: 12,
+      day: 30,
+    });
   });
 
   it("shows age next to birthdate when contact is alive", () => {

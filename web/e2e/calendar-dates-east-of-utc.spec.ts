@@ -172,3 +172,62 @@ test("a month and day reminder keeps its day on the vault dashboard", async ({ p
     new RegExp(monthAbbreviations[target.month - 1] + " 0?" + target.day + "(?!\\d)"),
   );
 });
+
+test("a saved important date matches its editor and linked reminder across New Year", async ({
+  page,
+}) => {
+  const vaultURL = await setupVault(page, "birthday-calendar-day");
+  await createContact(page, vaultURL, "Birthday");
+  const sections = page.getByRole("navigation", { name: "Contact sections" });
+  const profile = sections.getByRole("button", { name: "Profile and contact" });
+  await profile.click();
+  const dates = page
+    .locator(".ant-card")
+    .filter({ hasText: "Important Dates" });
+  await expect(dates).toBeVisible();
+  // Start on January 2 and explicitly pick January 1 in the date editor.
+  await page.clock.setFixedTime(new Date("2025-01-02T04:00:00Z"));
+  await dates.getByRole("button", { name: /add/i }).click();
+  const modal = page.locator(".ant-modal:visible");
+  await modal
+    .locator(".ant-form-item")
+    .filter({ hasText: "Date Type" })
+    .locator(".ant-select")
+    .click();
+  await page
+    .locator(".ant-select-dropdown:visible .ant-select-item-option")
+    .filter({ hasText: "Birthdate" })
+    .click();
+  const fields = modal.locator(".ant-space-compact .ant-select");
+  await pickVirtualisedOption(page, fields.nth(2), /^1$/);
+  await modal.locator(".ant-modal-header").click();
+  await expect(fields).toHaveText(["2025", "January", "1"]);
+  await expect(modal.getByRole("switch")).toBeChecked();
+  const saved = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/dates") &&
+      response.request().method() === "POST",
+  );
+  await modal.getByRole("button", { name: /ok/i }).click();
+  const response = await saved;
+  expect(response.ok()).toBe(true);
+  const birthday = { year: 2025, month: 1, day: 1, remind_me: true };
+  expect(response.request().postDataJSON()).toMatchObject(birthday);
+  expect((await response.json()).data).toMatchObject(birthday);
+  const displayedDate = dates.getByText("Jan 1, 2025", { exact: true });
+  await expect(displayedDate).toBeVisible();
+  await page.reload();
+  await profile.click();
+  await expect(displayedDate).toBeVisible();
+  await dates.getByRole("button", { name: /edit/i }).click();
+  await expect(fields).toHaveText(["2025", "January", "1"]);
+  await modal.getByRole("button", { name: /cancel/i }).click();
+  await sections
+    .getByRole("button", { name: "Notes and records", exact: true })
+    .click();
+  const reminders = page.locator(".ant-card").filter({ hasText: "Reminders" });
+  await expect(reminders.getByText("Birthdate")).toBeVisible();
+  await expect(
+    reminders.getByText("Jan 1, 2025", { exact: true }),
+  ).toBeVisible();
+});

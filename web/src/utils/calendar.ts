@@ -1,4 +1,4 @@
-import { Solar, Lunar, LunarYear, LunarMonth } from "lunar-javascript";
+import { Solar, Lunar, LunarYear, LunarMonth, LunarUtil } from "lunar-javascript";
 
 export type CalendarType = "gregorian" | "lunar";
 
@@ -28,6 +28,16 @@ const LUNAR_MONTH_NAMES = [
   "\u6b63", "\u4e8c", "\u4e09", "\u56db", "\u4e94", "\u516d",
   "\u4e03", "\u516b", "\u4e5d", "\u5341", "\u5341\u4e00", "\u814a",
 ];
+
+// A lunar leap month may not exist in an arbitrary year. Its name and
+// the day label need no year or Gregorian conversion.
+export function formatLunarMonthDay(month: number, day: number): string {
+  const monthName =
+    LUNAR_MONTH_NAMES[Math.abs(month) - 1] ?? String(Math.abs(month));
+  return (
+    (month < 0 ? "闰" : "") + monthName + "月" + (LunarUtil.DAY[day] ?? day)
+  );
+}
 
 const gregorianSystem: CalendarSystem = {
   type: "gregorian",
@@ -60,14 +70,7 @@ const lunarSystem: CalendarSystem = {
     return { day: lunar.getDay(), month: lunar.getMonth(), year: lunar.getYear() };
   },
 
-  formatDate: (date) => {
-    const absMonth = date.month < 0 ? -date.month : date.month;
-    const isLeap = date.month < 0;
-    const lunar = Lunar.fromYmd(date.year, date.month, date.day);
-    const prefix = isLeap ? "\u95f0" : "";
-    const monthName = LUNAR_MONTH_NAMES[absMonth - 1] ?? String(absMonth);
-    return `${prefix}${monthName}\u6708${lunar.getDayInChinese()}`;
-  },
+  formatDate: (date) => formatLunarMonthDay(date.month, date.day),
 
   getMonths: (year) => {
     const months: MonthOption[] = [];

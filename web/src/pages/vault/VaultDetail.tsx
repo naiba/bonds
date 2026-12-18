@@ -8,6 +8,7 @@ import {
 } from "react-router-dom";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
 import { useDateFormat, formatShortDate } from "@/utils/dateFormat";
+import { formatImportantMonthDay } from "@/utils/importantDateDisplay";
 import { formatShortDateOnly } from "@/utils/dateOnlyInput";
 import {
   Typography,
@@ -1641,12 +1642,7 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
                   style={{ fontSize: 12, flexShrink: 0, marginLeft: 8 }}
                 >
                   {/* 使用用户日期格式偏好，而非硬编码 M/D 格式（fix #65） */}
-                  {r.month && r.day
-                    ? formatShortDateOnly(
-                        `2000-${String(r.month).padStart(2, "0")}-${String(r.day).padStart(2, "0")}`,
-                        dateFormats,
-                      )
-                    : ""}
+                  {formatImportantMonthDay(r, dateFormats)}
                 </Text>
               </div>
             );

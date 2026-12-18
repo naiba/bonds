@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   buildContactFirstMetRequest,
   contactFirstMetToCalendarDate,
+  formatContactFirstMetDisplay,
 } from "@/utils/contactFirstMet";
 
 // "First met" is a calendar date stored as midnight UTC. Reading it back as a
@@ -40,4 +41,26 @@ describe("first met date west of UTC", () => {
       first_met_at: "2024-03-10T00:00:00Z",
     });
   });
+});
+
+it("keeps first met on the stored day even if local midnight did not exist", ({
+  onTestFinished,
+}) => {
+  vi.stubEnv("TZ", "Pacific/Apia");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const formats = {
+    full: "YYYY-MM-DD",
+    short: "MM-DD",
+    monthYear: "YYYY-MM",
+    dateTime: "YYYY-MM-DD HH:mm",
+    dateTimeFull: "YYYY-MM-DD HH:mm:ss",
+  };
+  expect(
+    formatContactFirstMetDisplay(
+      { first_met_at: "2011-12-30T00:00:00Z" },
+      formats,
+    ),
+  ).toBe("2011-12-30");
 });

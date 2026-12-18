@@ -1,7 +1,7 @@
 import type { CreateContactRequest, Contact, UpdateContactRequest } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import type { DateFormatVariants } from "@/utils/dateFormat";
-import dayjs from "dayjs";
+import { calendarDateFromParts, formatCalendarDay } from "@/utils/dateOnlyInput";
 
 type ContactFirstMetPrecision = "full" | "month" | "year";
 
@@ -102,23 +102,29 @@ export function contactFirstMetToCalendarDate(contact: Pick<Contact, "first_met_
   };
 }
 
-export function formatContactFirstMetDisplay(contact: Pick<Contact, "first_met_at" | "first_met_date_precision" | "first_met_year" | "first_met_month" | "first_met_day">, formats: DateFormatVariants): string {
-  const precision = inferContactFirstMetPrecision(contact);
-  if (!precision) {
-    return "";
+export function formatContactFirstMetDisplay(
+  contact: Pick<
+    Contact,
+    | "first_met_at"
+    | "first_met_date_precision"
+    | "first_met_year"
+    | "first_met_month"
+    | "first_met_day"
+  >,
+  formats: DateFormatVariants,
+): string {
+  // Use the editor's calendar fields. Parsing a local midnight can skip a day.
+  const value = contactFirstMetToCalendarDate(contact);
+  if (value?.year == null) return "";
+  if (value.datePrecision === "year") return String(value.year);
+  if (value.month == null) return "";
+  if (value.datePrecision === "month") {
+    return calendarDateFromParts(value.year, value.month, 1).format(
+      formats.monthYear,
+    );
   }
-
-  if (precision === "year" && contact.first_met_year != null) {
-    return String(contact.first_met_year);
-  }
-
-  if (precision === "month" && contact.first_met_year != null && contact.first_met_month != null) {
-    return dayjs(new Date(contact.first_met_year, contact.first_met_month - 1, 1)).format(formats.monthYear);
-  }
-
-  if (precision === "full" && contact.first_met_at) {
-    const dateInput = contact.first_met_at.slice(0, 10);
-    return dayjs(dateInput).format(formats.full);
+  if (value.day != null) {
+    return formatCalendarDay(value.year, value.month, value.day, formats);
   }
 
   return "";

@@ -9,6 +9,8 @@ declare module "lunar-javascript" {
     toYmd(): string;
   }
 
+  export const LunarUtil: { readonly DAY: readonly string[] };
+
   export class Lunar {
     static fromYmd(year: number, month: number, day: number): Lunar;
     static fromDate(date: Date): Lunar;

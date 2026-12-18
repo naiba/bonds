@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll } from "vitest";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { App as AntApp, ConfigProvider } from "antd";
 import VaultReminders from "@/pages/vault/VaultReminders";
@@ -45,6 +46,52 @@ function renderVaultReminders() {
 }
 
 describe("VaultReminders", () => {
+  it("shows the original lunar month and day for yearless reminders", () => {
+    mockUseQuery.mockReturnValue({
+      data: [
+        {
+          id: 1,
+          label: "Lunar birthday",
+          calendar_type: "lunar",
+          month: 10,
+          day: 6,
+          original_month: 8,
+          original_day: 15,
+        },
+        { id: 2, label: "Leap day", month: 2, day: 29 },
+      ],
+      isLoading: false,
+    });
+    renderVaultReminders();
+    expect(screen.getByText("八月十五")).toBeVisible();
+    expect(screen.getByText("Feb 29")).toBeVisible();
+    expect(screen.queryByText("Oct 6")).not.toBeInTheDocument();
+  });
+
+  it("displays and sorts consecutive saved dates even when the browser skipped a day", async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv("TZ", "Pacific/Apia");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const user = userEvent.setup();
+    mockUseQuery.mockReturnValue({
+      data: [
+        { id: 1, label: "Last day", year: 2011, month: 12, day: 31 },
+        { id: 2, label: "Day before", year: 2011, month: 12, day: 30 },
+      ],
+      isLoading: false,
+    });
+    renderVaultReminders();
+    await user.click(screen.getByText("Date"));
+    const rows = screen.getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("Day before");
+    expect(rows[1]).toHaveTextContent("Dec 30, 2011");
+    expect(rows[2]).toHaveTextContent("Last day");
+    expect(rows[2]).toHaveTextContent("Dec 31, 2011");
+  });
+
   it("renders loading state", () => {
     mockUseQuery.mockReturnValue({ data: [], isLoading: true });
     renderVaultReminders();
@@ -61,6 +108,8 @@ describe("VaultReminders", () => {
     mockUseQuery.mockReturnValue({ data: [], isLoading: false });
     renderVaultReminders();
     // Page heading and empty hero title may both contain the text
-    expect(screen.getAllByText("All Reminders").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("All Reminders").length).toBeGreaterThanOrEqual(
+      1,
+    );
   });
 });
