@@ -168,16 +168,15 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 		// Editors lock the parent before replacing pending rows. Lock the
 		// reminder, then channel, before touching the schedule too. Taking
 		// the schedule first can deadlock after the message has gone out.
-		lock := clause.Locking{Strength: "NO KEY UPDATE"}
 		var reminder models.ContactReminder
-		if err := tx.Clauses(lock).First(&reminder, scheduled.ContactReminderID).Error; err != nil {
+		if err := reminderWrite(tx).First(&reminder, scheduled.ContactReminderID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
 			}
 			return err
 		}
 		var channel models.UserNotificationChannel
-		if err := tx.Clauses(lock).Preload("User").First(&channel, scheduled.UserNotificationChannelID).Error; err != nil {
+		if err := reminderWrite(tx).Preload("User").First(&channel, scheduled.UserNotificationChannelID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
 			}
@@ -282,8 +281,11 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 	if !ok {
 		return nil
 	}
-	next := models.ContactReminderScheduled{UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID, ScheduledAt: nextSchedule.UTC()}
-	if err := db.Create(&next).Error; err != nil {
+	next, err := undeliveredReminderSchedule(db, reminder, channel, nextSchedule, start)
+	if err != nil || next == nil {
+		return err
+	}
+	if err := db.Create(next).Error; err != nil {
 		return fmt.Errorf("create next schedule: %w", err)
 	}
 	return nil

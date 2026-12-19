@@ -39,7 +39,7 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 
 func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID string, now time.Time) error {
 	var user models.User
-	if err := db.Select("id", "timezone").Preload("NotificationChannels", "active = ?", true).First(&user, "id = ?", userID).Error; err != nil {
+	if err := reminderWrite(db).Select("id", "timezone").Preload("NotificationChannels", "active = ?", true).First(&user, "id = ?", userID).Error; err != nil {
 		return fmt.Errorf("load new member: %w", err)
 	}
 	local := now.In(userLocation(&user))

@@ -7,7 +7,6 @@ import (
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 var (
@@ -104,35 +103,40 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 		return nil, err
 	}
 	var reminder models.ContactReminder
-	if err := s.db.Preload("SelectedUsers").Where("id = ? AND contact_id = ?", id, contactID).First(&reminder).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrReminderNotFound
-		}
-		return nil, err
-	}
-	audience, selectedUserIDs, err := reminderAudienceForUpdate(req, &reminder)
-	if err != nil {
-		return nil, err
-	}
-	// An editor that only exposes the recurrence unit must not reset
-	// an imported interval. An explicit zero still selects the default.
-	if req.FrequencyNumber == nil && req.Type == reminder.Type {
-		req.FrequencyNumber = reminder.FrequencyNumber
-	}
-	req.FrequencyNumber = normalizeReminderFrequency(req.FrequencyNumber)
-	previous := reminder
-	reminder.Label = req.Label
-	reminder.Day = req.Day
-	reminder.Month = req.Month
-	reminder.Year = req.Year
-	reminder.Type = req.Type
-	reminder.FrequencyNumber = req.FrequencyNumber
-	reminder.Audience = audience
-	if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
-		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {
-		return nil, err
-	}
+	var selectedUserIDs []string
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		// Read the previous date under the write lock. Another editor can
+		// commit a different date while a stale form waits to save its label.
+		if err := reminderWrite(tx).Preload("SelectedUsers").Where("id = ? AND contact_id = ?", id, contactID).First(&reminder).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReminderNotFound
+			}
+			return err
+		}
+		var audience string
+		var err error
+		audience, selectedUserIDs, err = reminderAudienceForUpdate(req, &reminder)
+		if err != nil {
+			return err
+		}
+		// An editor that only exposes the recurrence unit must not reset
+		// an imported interval. An explicit zero still selects the default.
+		if req.FrequencyNumber == nil && req.Type == reminder.Type {
+			req.FrequencyNumber = reminder.FrequencyNumber
+		}
+		req.FrequencyNumber = normalizeReminderFrequency(req.FrequencyNumber)
+		previous := reminder
+		reminder.Label = req.Label
+		reminder.Day = req.Day
+		reminder.Month = req.Month
+		reminder.Year = req.Year
+		reminder.Type = req.Type
+		reminder.FrequencyNumber = req.FrequencyNumber
+		reminder.Audience = audience
+		if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
+			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {
+			return err
+		}
 		if err := validateReminderAudienceUsers(tx, vaultID, audience, selectedUserIDs); err != nil {
 			return err
 		}
@@ -203,11 +207,14 @@ func normalizeReminderFrequency(frequency *int) *int {
 // Direct reminder removal retains delivery history, as before.
 func deleteReminderDependents(tx, reminders *gorm.DB, keepHistory bool) error {
 	var ids []uint
-	if err := reminders.Model(&models.ContactReminder{}).Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).Order("id").Pluck("id", &ids).Error; err != nil {
+	if err := reminderWrite(reminders).Model(&models.ContactReminder{}).Order("id").Pluck("id", &ids).Error; err != nil {
 		return err
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	if err := lockReminderRecipients(tx, ids); err != nil {
+		return err
 	}
 	schedules := tx.Where("contact_reminder_id IN ?", ids)
 	if keepHistory {

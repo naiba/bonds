@@ -311,7 +311,7 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 		return nil
 	}
 	var existing models.ContactReminder
-	err := s.db.Where("contact_id = ? AND important_date_id = ?", contactID, date.ID).First(&existing).Error
+	err := reminderWrite(s.db).Where("contact_id = ? AND important_date_id = ?", contactID, date.ID).First(&existing).Error
 	if err == nil {
 		previous := existing
 		existing.Label = date.Label

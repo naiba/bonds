@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emersion/go-ical"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
@@ -177,5 +178,156 @@ func TestReminderDeliveryBeforeChannelEdit(t *testing.T) {
 	}
 	if len(m.calls) != 1 || pending != 0 || ptrToStr(got.PreferredTime) != "23:59" || got.Fails != 0 {
 		t.Errorf("deliveries=%d pending=%d preferred=%s failures=%d", len(m.calls), pending, ptrToStr(got.PreferredTime), got.Fails)
+	}
+}
+
+// Keep the first edit uncommitted until PostgreSQL confirms the second
+// writer is waiting. Both requests originate from the same initial form.
+func TestReminderConcurrentEditors(t *testing.T) {
+	for _, test := range []struct {
+		first, second string
+		day, hour     int
+	}{
+		{"date", "reminder_label", 1, 9},
+		{"time", "channel_label", 1, 9},
+		{"time", "date", 2, 18},
+		{"date", "time", 2, 18},
+		{"date", "enable", 2, 9},
+		{"enable", "date", 2, 9},
+		{"date", "timezone", 2, 9},
+		{"timezone", "date", 2, 9},
+		{"timezone", "restore_zone", 1, 9},
+	} {
+		t.Run(test.first+"_then_"+test.second, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			if ctx.db.Dialector.Name() != "postgres" {
+				t.Skip("requires PostgreSQL row locks")
+			}
+			ch := reminderChannelForTest(t, ctx)
+			if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).Update("timezone", "UTC").Error; err != nil {
+				t.Fatal(err)
+			}
+			// Enabling starts with no pending row for either editor to lock.
+			active := test.first != "enable" && test.second != "enable"
+			if err := ctx.db.Model(&ch).Updates(map[string]any{"preferred_time": "09:00", "active": active, "verified_at": time.Now()}).Error; err != nil {
+				t.Fatal(err)
+			}
+			r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "one_time", Year: new(2099), Month: new(1), Day: new(1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			edit := func(db *gorm.DB, field string) error {
+				switch field {
+				case "date", "reminder_label":
+					day := 1
+					if field == "date" {
+						day = 2
+					}
+					_, err := NewReminderService(db).Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: "Edited visit", Type: r.Type, Year: r.Year, Month: r.Month, Day: &day})
+					return err
+				case "enable":
+					_, err := NewNotificationService(db).Toggle(ch.ID, ctx.userID)
+					return err
+				case "timezone", "restore_zone":
+					zone := "Asia/Shanghai"
+					if field == "restore_zone" {
+						zone = "UTC"
+					}
+					return NewPreferenceService(db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: zone})
+				case "time", "channel_label":
+					hour := "09:00"
+					if field == "time" {
+						hour = "18:00"
+					}
+					_, err := NewNotificationService(db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Label: "Edited channel", Content: ch.Content, PreferredTime: hour})
+					return err
+				default:
+					return errors.New("unknown edit")
+				}
+			}
+			var done chan error
+			err = ctx.db.Transaction(func(tx *gorm.DB) error {
+				var pid int
+				if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+					return err
+				}
+				if err := edit(tx, test.first); err != nil {
+					return err
+				}
+				done = make(chan error, 1)
+				go func() { done <- edit(ctx.db, test.second) }()
+				return waitForReminderLockConflict(ctx.db, pid)
+			})
+			if done != nil {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			loc := time.UTC
+			if (test.first == "timezone" || test.second == "timezone") && test.second != "restore_zone" {
+				loc = time.FixedZone("Shanghai", 8*3600)
+			}
+			want := time.Date(2099, 1, test.day, test.hour, 0, 0, 0, loc)
+			var stored models.ContactReminder
+			if err := ctx.db.First(&stored, r.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			assertOptionalInt(t, "saved day", stored.Day, &test.day)
+			if got := ptrToStr(reminderChannelForTest(t, ctx).PreferredTime); got != want.Format("15:04") {
+				t.Errorf("saved time %s, want %s", got, want.Format("15:04"))
+			}
+			if dt := exportedReminder(t, ctx, r.ID).Get(ical.PropDateTimeStart); dt == nil || dt.Value != want.Format("20060102") {
+				t.Errorf("DTSTART %v, want %s", dt, want.Format("20060102"))
+			}
+			row := onlyPendingReminder(t, ctx, r.ID)
+			if row.UserNotificationChannelID != ch.ID || !row.ScheduledAt.Equal(want) {
+				t.Errorf("pending channel %d at %v, want channel %d at %v", row.UserNotificationChannelID, row.ScheduledAt, ch.ID, want)
+			}
+		})
+	}
+}
+
+// Two instances can both discover the same unscheduled important date.
+func TestReminderConcurrentBackfill(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	if ctx.db.Dialector.Name() != "postgres" {
+		t.Skip("requires PostgreSQL row locks")
+	}
+	birthday, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{
+		Label: "Birthday", Year: new(1990), Month: new(1), Day: new(1), RemindMe: new(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reminder models.ContactReminder
+	if err := ctx.db.Where("important_date_id = ?", birthday.ID).First(&reminder).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := deletePendingReminders(ctx.db, "contact_reminder_id = ?", reminder.ID); err != nil {
+		t.Fatal(err)
+	}
+	var done chan struct{}
+	err = ctx.db.Transaction(func(tx *gorm.DB) error {
+		var pid int
+		if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+			return err
+		}
+		BackfillImportantDateReminderSchedules(tx)
+		done = make(chan struct{})
+		go func() { defer close(done); BackfillImportantDateReminderSchedules(ctx.db) }()
+		return waitForReminderLockConflict(ctx.db, pid)
+	})
+	if done != nil {
+		<-done
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := onlyPendingReminder(t, ctx, reminder.ID)
+	if row.UserNotificationChannelID != reminderChannelForTest(t, ctx).ID || row.ScheduledAt.UTC().Format("01-02 15:04") != "01-01 09:00" {
+		t.Errorf("wrong birthday delivery %d %v", row.UserNotificationChannelID, row.ScheduledAt)
 	}
 }

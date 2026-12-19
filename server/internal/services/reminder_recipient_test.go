@@ -270,3 +270,157 @@ func TestReminderStartOnJoiningWithoutActiveChannel(t *testing.T) {
 		}
 	})
 }
+
+func TestReminderUpgradeWithoutSchedules(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	ch := reminderChannelForTest(t, ctx)
+	if _, err := NewNotificationService(ctx.db).Toggle(ch.ID, ctx.userID); err != nil {
+		t.Fatal(err)
+	}
+	atReminderTime(t, "2026-12-19 12:00", func(t *testing.T) {
+		// Before recipient starts existed, a paused channel left no schedule
+		// from which to recover the creation day after a timezone change.
+		r := models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: "one_time", Month: new(12), Day: new(19)}
+		if err := ctx.db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+		BackfillImportantDateReminderSchedules(ctx.db)
+		if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "Pacific/Kiritimati"}); err != nil {
+			t.Fatal(err)
+		}
+		BackfillImportantDateReminderSchedules(ctx.db)
+		if _, err := NewNotificationService(ctx.db).Create(ctx.userID, dto.CreateNotificationChannelRequest{Type: "telegram", Content: "12345", PreferredTime: "18:00"}); err != nil {
+			t.Fatal(err)
+		}
+		if dt := exportedReminder(t, ctx, r.ID).Get(ical.PropDateTimeStart); dt == nil || dt.Value != "20261219" {
+			t.Errorf("DTSTART after migration: %v", dt)
+		}
+		var count int64
+		if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ?", r.ID).Count(&count).Error; err != nil || count != 0 {
+			t.Errorf("expired event has %d schedules: %v", count, err)
+		}
+	})
+}
+
+func TestReminderUpgradeChannelHistory(t *testing.T) {
+	for _, scenario := range []struct {
+		kind, upgrade string
+		wantSecond    string
+	}{
+		{"one_time", "2027-04-02 08:00", ""},
+		{"one_time", "2026-12-21 18:01", ""},
+		{"one_time", "2026-12-21 18:00", "2026-12-19 18:00"},
+		{"one_time", "2026-12-19 10:02", "2026-12-19 18:00"},
+		{"recurring_year", "2026-12-19 10:02", "2026-12-19 18:00"},
+	} {
+		t.Run(scenario.kind+"_"+scenario.upgrade, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			later := addEveningChannel(t, ctx)
+			if err := ctx.db.Model(&ch).Update("preferred_time", "18:00").Error; err != nil {
+				t.Fatal(err)
+			}
+			atReminderTime(t, scenario.upgrade, func(t *testing.T) {
+				morning := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+				r := models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: scenario.kind, Month: new(12), Day: new(19), CreatedAt: morning.Add(-time.Hour)}
+				if err := ctx.db.Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				history := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: morning, TriggeredAt: new(morning.Add(time.Minute))}
+				if err := ctx.db.Create(&history).Error; err != nil {
+					t.Fatal(err)
+				}
+				evening := morning.Add(9 * time.Hour)
+				if scenario.kind == "recurring_year" {
+					// The old preference editor rebuilt the already delivered birthday.
+					duplicate := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: evening}
+					if err := ctx.db.Create(&duplicate).Error; err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					// Legacy channels could split a single occurrence across two years.
+					evening = evening.AddDate(1, 0, 0)
+				}
+				other := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: later.ID, ScheduledAt: evening}
+				if err := ctx.db.Create(&other).Error; err != nil {
+					t.Fatal(err)
+				}
+				for range 2 {
+					BackfillImportantDateReminderSchedules(ctx.db)
+				}
+				var pending []models.ContactReminderScheduled
+				if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Find(&pending).Error; err != nil {
+					t.Fatal(err)
+				}
+				want := map[uint]string{}
+				if scenario.wantSecond != "" {
+					want[later.ID] = scenario.wantSecond
+				}
+				if scenario.kind == "recurring_year" {
+					want[ch.ID] = "2027-12-19 18:00"
+				}
+				if len(pending) != len(want) {
+					t.Errorf("pending rows=%d, want %d", len(pending), len(want))
+				}
+				for _, p := range pending {
+					if got := p.ScheduledAt.UTC().Format("2006-01-02 15:04"); got != want[p.UserNotificationChannelID] {
+						t.Errorf("channel %d scheduled %s, want %s", p.UserNotificationChannelID, got, want[p.UserNotificationChannelID])
+					}
+					delete(want, p.UserNotificationChannelID)
+				}
+				m := &mockMailer{}
+				time.Sleep(8 * time.Hour)
+				NewReminderSchedulerService(ctx.db, m, nil).ProcessDueReminders()
+				if scenario.wantSecond == "" {
+					if len(m.calls) != 0 {
+						t.Errorf("sent %d expired notifications", len(m.calls))
+					}
+				} else if len(m.calls) != 1 || m.calls[0].To != later.Content {
+					t.Errorf("expected only the second channel, got %+v", m.calls)
+				}
+			})
+		})
+	}
+}
+
+func TestReminderUpgradeMissingRecipientStarts(t *testing.T) {
+	ctx := setupReminderAudienceTest(t)
+	member := ctx.createVaultMember(t, "selected@example.test")
+	atReminderTime(t, "2026-01-01 01:30", func(t *testing.T) {
+		if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.ownerID, dto.UpdateTimezoneRequest{Timezone: "America/New_York"}); err != nil {
+			t.Fatal(err)
+		}
+		weekly := models.ContactReminder{ContactID: ctx.contactID, Type: "recurring_week", Label: "Weekly", Month: new(12), Day: new(31)}
+		if err := ctx.db.Create(&weekly).Error; err != nil {
+			t.Fatal(err)
+		}
+		// The other recipient has already migrated and subsequently changed zones.
+		existing := models.ContactReminderStart{ContactReminderID: weekly.ID, UserID: member, StartDate: "2024-12-31"}
+		if err := ctx.db.Create(&existing).Error; err != nil {
+			t.Fatal(err)
+		}
+		lunar := models.ContactReminder{ContactID: ctx.contactID, Type: "one_time", Label: "Mid-Autumn", Audience: models.ReminderAudienceSelectedUsers, Year: new(2000), Month: new(9), Day: new(12), CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(15)}
+		if err := ctx.db.Create(&lunar).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := replaceReminderSelectedUsers(ctx.db, lunar.ID, []string{member}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			BackfillImportantDateReminderSchedules(ctx.db)
+		}
+		var starts []models.ContactReminderStart
+		if err := ctx.db.Find(&starts).Error; err != nil {
+			t.Fatal(err)
+		}
+		want := map[uint]map[string]string{weekly.ID: {ctx.ownerID: "2025-12-31", member: existing.StartDate}, lunar.ID: {member: "2026-09-25"}}
+		if len(starts) != 3 {
+			t.Fatalf("unexpected recipient starts: %+v", starts)
+		}
+		for _, start := range starts {
+			if expected := want[start.ContactReminderID][start.UserID]; expected != start.StartDate {
+				t.Errorf("unexpected start %+v, want %s", start, expected)
+			}
+		}
+	})
+}

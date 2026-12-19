@@ -291,46 +291,46 @@ func TestYearlessLunarCalendarUsesOnlyViewerSchedules(t *testing.T) {
 	ctx := setupReminderAudienceTest(t)
 	member := ctx.createVaultMember(t, "member-calendar@example.com")
 	channel := ctx.createActiveChannel(t, member)
-	saved, err := ctx.service.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
-		Label: "Mid-Autumn", Type: "one_time", CalendarType: "lunar", OriginalMonth: intPtr(8), OriginalDay: intPtr(15),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The owner has no active channels. Simulate a later channel activation
-	// for the member so an unscoped schedule query would return the wrong year.
-	edited := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	if err := ctx.db.Model(&models.ContactReminder{}).Where("id = ?", saved.ID).UpdateColumn("updated_at", edited).Error; err != nil {
-		t.Fatal(err)
-	}
-	delivery := time.Date(2028, 10, 3, 9, 0, 0, 0, time.UTC)
-	result := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND user_notification_channel_id = ?", saved.ID, channel.ID).Update("scheduled_at", delivery)
-	if result.Error != nil || result.RowsAffected != 1 {
-		t.Fatalf("update member's schedule: %v (%d rows)", result.Error, result.RowsAffected)
-	}
-	for _, viewer := range []struct {
-		id               string
-		year, month, day int
-	}{
-		{ctx.ownerID, 2027, 9, 15}, {member, 2028, 10, 3},
-	} {
-		for _, year := range []int{2027, 2028} {
-			cal, err := NewCalendarService(ctx.db).GetCalendar(ctx.vaultID, viewer.id, 0, year, "en")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if year != viewer.year {
-				if len(cal.Reminders) != 0 {
-					t.Errorf("unexpected occurrence for %s in %d", viewer.id, year)
-				}
-				continue
-			}
-			if len(cal.Reminders) != 1 {
-				t.Fatalf("missing occurrence in %d", year)
-			}
-			item := cal.Reminders[0]
-			assertOptionalInt(t, "month", item.Month, &viewer.month)
-			assertOptionalInt(t, "day", item.Day, &viewer.day)
+	// Creation persists each recipient's start. Updating the row later
+	// cannot move it back to a different test year.
+	atReminderTime(t, "2026-12-01 00:00", func(t *testing.T) {
+		saved, err := ctx.service.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Mid-Autumn", Type: "one_time", CalendarType: "lunar", OriginalMonth: intPtr(8), OriginalDay: intPtr(15),
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		// The owner has no active channels. Simulate a later channel activation
+		// for the member so an unscoped schedule query would return the wrong year.
+		delivery := time.Date(2028, 10, 3, 9, 0, 0, 0, time.UTC)
+		result := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND user_notification_channel_id = ?", saved.ID, channel.ID).Update("scheduled_at", delivery)
+		if result.Error != nil || result.RowsAffected != 1 {
+			t.Fatalf("update member's schedule: %v (%d rows)", result.Error, result.RowsAffected)
+		}
+		for _, viewer := range []struct {
+			id               string
+			year, month, day int
+		}{
+			{ctx.ownerID, 2027, 9, 15}, {member, 2028, 10, 3},
+		} {
+			for _, year := range []int{2027, 2028} {
+				cal, err := NewCalendarService(ctx.db).GetCalendar(ctx.vaultID, viewer.id, 0, year, "en")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if year != viewer.year {
+					if len(cal.Reminders) != 0 {
+						t.Errorf("unexpected occurrence for %s in %d", viewer.id, year)
+					}
+					continue
+				}
+				if len(cal.Reminders) != 1 {
+					t.Fatalf("missing occurrence in %d", year)
+				}
+				item := cal.Reminders[0]
+				assertOptionalInt(t, "month", item.Month, &viewer.month)
+				assertOptionalInt(t, "day", item.Day, &viewer.day)
+			}
+		}
+	})
 }

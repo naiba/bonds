@@ -95,7 +95,7 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 				return err
 			}
 			quickFactFilesToDelete = filesToDelete
-			if err := rescheduleMovedContactReminders(tx, uniqueContactIDs); err != nil {
+			if err := rescheduleMovedContactReminders(tx, uniqueContactIDs, currentVaultID); err != nil {
 				return err
 			}
 			if err := moveFullyOwnedTasks(tx, uniqueContactIDs, targetVaultID); err != nil {
@@ -430,9 +430,9 @@ func findMatchingQuickFactTemplate(tx *gorm.DB, targetVaultID string, translatio
 	return &id, nil
 }
 
-func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string) error {
+func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVaultID string) error {
 	var reminders []models.ContactReminder
-	if err := tx.Where("contact_id IN ?", contactIDs).Find(&reminders).Error; err != nil {
+	if err := reminderWrite(tx).Where("contact_id IN ?", contactIDs).Order("id").Find(&reminders).Error; err != nil {
 		return err
 	}
 	if len(reminders) == 0 {
@@ -441,6 +441,9 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string) error {
 	reminderIDs := make([]uint, len(reminders))
 	for i := range reminders {
 		reminderIDs[i] = reminders[i].ID
+	}
+	if err := lockReminderRecipients(tx, reminderIDs, sourceVaultID); err != nil {
+		return err
 	}
 	// Reuse the local start only for recipients still eligible in the target vault.
 	if err := deletePendingReminders(tx, "contact_reminder_id IN ?", reminderIDs); err != nil {

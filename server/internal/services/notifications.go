@@ -10,7 +10,6 @@ import (
 	"github.com/naiba/bonds/internal/i18n"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 var (
@@ -69,7 +68,15 @@ func (s *NotificationService) Create(userID string, req dto.CreateNotificationCh
 		ch.VerifiedAt = new(time.Now())
 		ch.Active = true
 	}
-	if err := s.saveChannel(&ch, true); err != nil {
+	if err := s.withReminderRecipient(userID, func(tx *gorm.DB) error {
+		if err := tx.Create(&ch).Error; err != nil {
+			return err
+		}
+		if !ch.Active {
+			return nil
+		}
+		return scheduleAllContactReminders(tx, ch.ID, userID)
+	}); err != nil {
 		return nil, err
 	}
 	if req.Type == "email" && s.mailer != nil {
@@ -82,145 +89,131 @@ func (s *NotificationService) Create(userID string, req dto.CreateNotificationCh
 	return &resp, nil
 }
 
-// Persist the channel together with its pending deliveries. Saving it
-// first would make retries see an unchanged preference after a failed rebuild.
-func (s *NotificationService) saveChannel(ch *models.UserNotificationChannel, rebuild bool, fields ...string) error {
+// Channel creation and edits share the recipient lock with date and
+// timezone edits, even if there is no pending row to lock yet.
+func (s *NotificationService) withReminderRecipient(userID string, write func(*gorm.DB) error) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if ch.ID == 0 {
-			if err := tx.Create(ch).Error; err != nil {
-				return err
-			}
-		} else {
-			// A successful retry may have reset Fails since the editor read
-			// the channel. Only write the fields this operation owns.
-			result := tx.Model(ch).Clauses(clause.Returning{}).Select(fields).Updates(ch)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected == 0 {
-				return ErrNotificationChannelNotFound
-			}
-		}
-		if !ch.Active || !rebuild {
-			return nil
-		}
-		if err := deletePendingReminders(tx, "user_notification_channel_id = ?", ch.ID); err != nil {
-			return err
-		}
-		return scheduleAllContactReminders(tx, ch.ID, *ch.UserID)
-	})
-}
-
-func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotificationChannelRequest) (*dto.NotificationChannelResponse, error) {
-	var ch models.UserNotificationChannel
-	if err := s.db.Where("id = ? AND user_id = ?", id, userID).First(&ch).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotificationChannelNotFound
-		}
-		return nil, err
-	}
-
-	contentChanged := ch.Content != req.Content
-	preferredTimeChanged := ptrToStr(ch.PreferredTime) != req.PreferredTime
-
-	ch.Label = strPtrOrNil(req.Label)
-	ch.Content = req.Content
-	ch.PreferredTime = strPtrOrNil(req.PreferredTime)
-	fields := []string{"label", "content", "preferred_time"}
-
-	if contentChanged && ch.Type == "email" {
-		token := uuid.New().String()
-		ch.VerificationToken = &token
-		ch.VerifiedAt = nil
-		ch.Active = false
-		ch.Fails = 0
-		fields = append(fields, "verification_token", "verified_at", "active", "fails")
-	}
-
-	if err := s.saveChannel(&ch, preferredTimeChanged, fields...); err != nil {
-		return nil, err
-	}
-
-	if contentChanged && ch.Type == "email" {
-		if s.mailer != nil {
-			locale := s.loadUserLocale(userID)
-			subject, body := notificationVerificationContent(s.getAppURL(), ch.ID, *ch.VerificationToken, locale)
-			_ = s.mailer.Send(req.Content, subject, body)
-		}
-	}
-
-	resp := toNotificationChannelResponse(&ch)
-	return &resp, nil
-}
-
-func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationChannelResponse, error) {
-	var ch models.UserNotificationChannel
-	if err := s.db.Where("id = ? AND user_id = ?", id, userID).First(&ch).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotificationChannelNotFound
-		}
-		return nil, err
-	}
-	if !ch.Active {
-		// 邮件渠道必须先证明地址归属才能启用。提醒内容由用户自己填写，
-		// 不验证就能启用的话，任何账号都能让本实例向任意邮箱发送任意内容。
-		if ch.Type == "email" && ch.VerifiedAt == nil {
-			verified, err := s.verifyOwnAccountAddress(&ch, userID)
-			if err != nil {
-				return nil, err
-			}
-			if !verified {
-				s.resendChannelVerification(&ch, userID)
-				return nil, ErrNotificationChannelNotVerified
-			}
-		}
-		// 连续失败被自动停用的渠道，手动重新启用时要清零失败计数，
-		// 否则下一次失败就会立刻再次被停用。
-		ch.Fails = 0
-	}
-	ch.Active = !ch.Active
-	fields := []string{"active"}
-	if ch.Active {
-		fields = append(fields, "verified_at", "fails")
-	}
-	if err := s.saveChannel(&ch, true, fields...); err != nil {
-		return nil, err
-	}
-	resp := toNotificationChannelResponse(&ch)
-	return &resp, nil
-}
-
-func (s *NotificationService) Delete(id uint, userID string) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		var ch models.UserNotificationChannel
-		if err := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).Where("id = ? AND user_id = ?", id, userID).First(&ch).Error; err != nil {
+		var user models.User
+		if err := reminderWrite(tx).Select("id").First(&user, "id = ?", userID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrNotificationChannelNotFound
 			}
 			return err
 		}
-		if err := deletePendingReminders(tx, "user_notification_channel_id = ?", id); err != nil {
-			return err
-		}
-		return tx.Delete(&ch).Error
+		return write(tx)
 	})
 }
 
-func (s *NotificationService) Verify(id uint, userID, token string) error {
+func (s *NotificationService) editChannel(id uint, userID string, edit func(*gorm.DB, *models.UserNotificationChannel) error) (*models.UserNotificationChannel, error) {
 	var ch models.UserNotificationChannel
-	if err := s.db.Where("id = ? AND user_id = ?", id, userID).First(&ch).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotificationChannelNotFound
+	err := s.withReminderRecipient(userID, func(tx *gorm.DB) error {
+		// Read the latest preference before deciding whether to rebuild. A
+		// concurrent edit may have committed while this request waited.
+		if err := reminderWrite(tx).Where("id = ? AND user_id = ?", id, userID).First(&ch).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotificationChannelNotFound
+			}
+			return err
 		}
+		return edit(tx, &ch)
+	})
+	return &ch, err
+}
+
+// Save and reschedule in the same transaction. A failed rebuild must
+// leave both the previous preference and its deliveries intact.
+func saveChannel(tx *gorm.DB, ch *models.UserNotificationChannel, rebuild bool, fields ...string) error {
+	if err := tx.Model(ch).Select(fields).Updates(ch).Error; err != nil {
 		return err
 	}
-	if ch.VerificationToken == nil || *ch.VerificationToken != token {
-		return ErrInvalidVerificationToken
+	if !ch.Active || !rebuild {
+		return nil
 	}
-	now := time.Now()
-	ch.VerifiedAt = &now
-	ch.Active = true
-	return s.saveChannel(&ch, true, "verified_at", "active")
+	if err := deletePendingReminders(tx, "user_notification_channel_id = ?", ch.ID); err != nil {
+		return err
+	}
+	return scheduleAllContactReminders(tx, ch.ID, *ch.UserID)
+}
+
+func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotificationChannelRequest) (*dto.NotificationChannelResponse, error) {
+	var verifyEmail bool
+	ch, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
+		verifyEmail = ch.Type == "email" && ch.Content != req.Content
+		preferredTimeChanged := ptrToStr(ch.PreferredTime) != req.PreferredTime
+		ch.Label = strPtrOrNil(req.Label)
+		ch.Content = req.Content
+		ch.PreferredTime = strPtrOrNil(req.PreferredTime)
+		fields := []string{"label", "content", "preferred_time"}
+		if verifyEmail {
+			ch.VerificationToken = new(uuid.New().String())
+			ch.VerifiedAt = nil
+			ch.Active = false
+			ch.Fails = 0
+			fields = append(fields, "verification_token", "verified_at", "active", "fails")
+		}
+		return saveChannel(tx, ch, preferredTimeChanged, fields...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if verifyEmail {
+		s.resendChannelVerification(ch, userID)
+	}
+	resp := toNotificationChannelResponse(ch)
+	return &resp, nil
+}
+
+func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationChannelResponse, error) {
+	ch, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
+		if ch.Active {
+			ch.Active = false
+			return saveChannel(tx, ch, false, "active")
+		}
+		// 邮件渠道必须先证明地址归属才能启用。
+		if ch.Type == "email" && ch.VerifiedAt == nil {
+			verified, err := verifyOwnAccountAddress(tx, ch, userID)
+			if err != nil {
+				return err
+			}
+			if !verified {
+				return ErrNotificationChannelNotVerified
+			}
+		}
+		// 手动重新启用后，不能让下一次失败立刻再次停用渠道。
+		ch.Fails = 0
+		ch.Active = true
+		return saveChannel(tx, ch, true, "active", "verified_at", "fails")
+	})
+	if errors.Is(err, ErrNotificationChannelNotVerified) {
+		s.resendChannelVerification(ch, userID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	resp := toNotificationChannelResponse(ch)
+	return &resp, nil
+}
+
+func (s *NotificationService) Delete(id uint, userID string) error {
+	_, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
+		if err := deletePendingReminders(tx, "user_notification_channel_id = ?", id); err != nil {
+			return err
+		}
+		return tx.Delete(ch).Error
+	})
+	return err
+}
+
+func (s *NotificationService) Verify(id uint, userID, token string) error {
+	_, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
+		if ch.VerificationToken == nil || *ch.VerificationToken != token {
+			return ErrInvalidVerificationToken
+		}
+		ch.VerifiedAt = new(time.Now())
+		ch.Active = true
+		return saveChannel(tx, ch, true, "verified_at", "active")
+	})
+	return err
 }
 
 func (s *NotificationService) SendTest(id uint, userID string) error {
@@ -292,15 +285,17 @@ func (s *NotificationService) ListLogs(id uint, userID string) ([]dto.Notificati
 }
 
 func (s *NotificationService) ScheduleAllContactReminders(channelID uint, userID string) error {
-	return scheduleAllContactReminders(s.db, channelID, userID)
+	return s.withReminderRecipient(userID, func(tx *gorm.DB) error {
+		return scheduleAllContactReminders(tx, channelID, userID)
+	})
 }
 
 // verifyOwnAccountAddress 把“地址就是该用户已验证的登录邮箱”视为已证明归属，
 // 并把渠道标记为已验证。这也是 SMTP 配置之前创建的渠道（当时发不出验证邮件）
 // 仍能启用的途径。
-func (s *NotificationService) verifyOwnAccountAddress(ch *models.UserNotificationChannel, userID string) (bool, error) {
+func verifyOwnAccountAddress(tx *gorm.DB, ch *models.UserNotificationChannel, userID string) (bool, error) {
 	var user models.User
-	if err := s.db.First(&user, "id = ?", userID).Error; err != nil {
+	if err := tx.First(&user, "id = ?", userID).Error; err != nil {
 		return false, err
 	}
 	// EmailVerifiedAt 也会在未证明归属时被填上（见 User.EmailOwnershipUnproven），

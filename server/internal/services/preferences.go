@@ -311,7 +311,7 @@ func (s *PreferenceService) UpdateAll(userID string, req dto.UpdatePreferencesRe
 
 func userTimezonePreferenceChanged(db *gorm.DB, userID, timezone string) (bool, error) {
 	var user models.User
-	if err := db.Select("timezone").First(&user, "id = ?", userID).Error; err != nil {
+	if err := reminderWrite(db).Select("timezone").First(&user, "id = ?", userID).Error; err != nil {
 		return false, err
 	}
 	if user.Timezone == nil {
@@ -326,7 +326,7 @@ func userTimezonePreferenceChanged(db *gorm.DB, userID, timezone string) (bool, 
 
 func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
 	var channelIDs []uint
-	if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ? AND active = ?", userID, true).Pluck("id", &channelIDs).Error; err != nil {
+	if err := reminderWrite(db).Model(&models.UserNotificationChannel{}).Where("user_id = ? AND active = ?", userID, true).Order("id").Pluck("id", &channelIDs).Error; err != nil {
 		return err
 	}
 	if len(channelIDs) == 0 {
