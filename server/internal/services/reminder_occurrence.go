@@ -115,9 +115,13 @@ func recordReminderDateChange(r, previous *models.ContactReminder) bool {
 	same := func(a, b *int) bool { return a == b || a != nil && b != nil && *a == *b }
 	changed := (r.Type == "one_time") != (previous.Type == "one_time") ||
 		!same(ReminderSourceYear(r), ReminderSourceYear(previous)) || r.CalendarType != previous.CalendarType
+	// Two lunar years can project to the same Gregorian year. If the
+	// source month/day is missing, scheduling uses the stored month/day.
 	if r.CalendarType == string(calendarPkg.Lunar) {
-		changed = changed || !same(r.OriginalMonth, previous.OriginalMonth) || !same(r.OriginalDay, previous.OriginalDay)
-	} else {
+		changed = changed || !same(r.OriginalYear, previous.OriginalYear) ||
+			!same(r.OriginalMonth, previous.OriginalMonth) || !same(r.OriginalDay, previous.OriginalDay)
+	}
+	if r.CalendarType != string(calendarPkg.Lunar) || r.OriginalMonth == nil || r.OriginalDay == nil {
 		changed = changed || !same(r.Month, previous.Month) || !same(r.Day, previous.Day)
 	}
 	if r.Type != "one_time" || ReminderSourceYear(r) != nil {
@@ -190,8 +194,10 @@ func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
 	if r.DateChangedAt != nil && day.Before(civilDay(r.DateChangedAt.UTC().Add(-12*time.Hour))) {
 		return false
 	}
-	if year := ReminderSourceYear(r); year != nil && *year != day.Year() {
-		return false
+	// A dated one-off matches its exact projection, even when a different
+	// lunar year has another anniversary in the same Gregorian year.
+	if ReminderSourceYear(r) != nil {
+		return day.Equal(reminderSeriesStart(r, day))
 	}
 	for _, candidate := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, day.Year()) {
 		if candidate.Equal(day) {

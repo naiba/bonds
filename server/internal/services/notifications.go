@@ -209,6 +209,11 @@ func (s *NotificationService) Verify(id uint, userID, token string) error {
 		if ch.VerificationToken == nil || *ch.VerificationToken != token {
 			return ErrInvalidVerificationToken
 		}
+		// Reopening a valid link must not reactivate a paused channel or
+		// replace a due delivery (including one awaiting a retry).
+		if ch.VerifiedAt != nil {
+			return nil
+		}
 		ch.VerifiedAt = new(time.Now())
 		ch.Active = true
 		return saveChannel(tx, ch, true, "verified_at", "active")

@@ -158,15 +158,7 @@ func TestReminderUpgradeConsumedOneTime(t *testing.T) {
 	ctx := setupImportantDateTest(t)
 	ch := reminderChannelForTest(t, ctx)
 	later := addEveningChannel(t, ctx)
-	if err := ctx.db.Migrator().DropTable(&models.ContactReminderStart{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ctx.db.Migrator().DropColumn(&models.ContactReminderScheduled{}, "start_date"); err != nil {
-		t.Fatal(err)
-	}
-	if err := ctx.db.Migrator().DropColumn(&models.ContactReminder{}, "date_changed_at"); err != nil {
-		t.Fatal(err)
-	}
+	useLegacyReminderSchema(t, ctx.db)
 	atReminderTime(t, "2026-12-19 10:02", func(t *testing.T) {
 		created := time.Now().Add(-122 * time.Minute)
 		sent := created.Add(61 * time.Minute)

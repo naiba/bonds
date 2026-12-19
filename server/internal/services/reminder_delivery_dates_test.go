@@ -396,3 +396,121 @@ func TestNotificationPreferenceRebuildIsAtomic(t *testing.T) {
 		t.Errorf("inconsistent retry: scheduled %s", actual)
 	}
 }
+
+// Lunar 11/15 of two consecutive years lands in the same Gregorian year.
+// Neither editor may leave the January delivery attached to the December date.
+func TestReminderLunarDateEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		linked, legacy bool
+	}{
+		{"linked_year", true, false}, {"standalone_year", false, false},
+		{"linked_projected_day", true, true}, {"standalone_projected_day", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-01-01 08:00", func(t *testing.T) {
+				before := dto.CreateImportantDateRequest{
+					Label: "Visit", CalendarType: "lunar", DatePrecision: "full", RemindMe: new(true),
+					Year: new(2026), Month: new(1), Day: new(3), OriginalYear: new(2025), OriginalMonth: new(11), OriginalDay: new(15),
+				}
+				after := dto.UpdateImportantDateRequest(before)
+				after.OriginalYear, after.Month, after.Day = new(2026), new(12), new(23)
+				if tc.legacy {
+					before = dto.CreateImportantDateRequest{Label: "Visit", CalendarType: "lunar", DatePrecision: "month_day", Month: new(6), Day: new(10), RemindMe: new(true)}
+					after = dto.UpdateImportantDateRequest(before)
+					after.Day = new(15)
+				}
+				oldDay := time.Date(2026, time.Month(*before.Month), *before.Day, 9, 0, 0, 0, time.UTC)
+				newDay := time.Date(2026, time.Month(*after.Month), *after.Day, 9, 0, 0, 0, time.UTC)
+				svc := NewReminderService(ctx.db)
+				var id uint
+				if tc.linked {
+					date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, before)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var r models.ContactReminder
+					if err := ctx.db.First(&r, "important_date_id = ?", date.ID).Error; err != nil {
+						t.Fatal(err)
+					}
+					id = r.ID
+					if !onlyPendingReminder(t, ctx, id).ScheduledAt.Equal(oldDay) {
+						t.Fatal("wrong original linked schedule")
+					}
+					if _, err := ctx.svc.Update(date.ID, ctx.contactID, ctx.vaultID, after); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: before.Label, Type: "one_time", CalendarType: before.CalendarType,
+						Year: before.Year, Month: before.Month, Day: before.Day, OriginalYear: before.OriginalYear, OriginalMonth: before.OriginalMonth, OriginalDay: before.OriginalDay})
+					if err != nil {
+						t.Fatal(err)
+					}
+					id = r.ID
+					if !onlyPendingReminder(t, ctx, id).ScheduledAt.Equal(oldDay) {
+						t.Fatal("wrong original standalone schedule")
+					}
+					if _, err := svc.Update(id, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: after.Label, Type: r.Type, CalendarType: after.CalendarType,
+						Year: after.Year, Month: after.Month, Day: after.Day, OriginalYear: after.OriginalYear, OriginalMonth: after.OriginalMonth, OriginalDay: after.OriginalDay}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				saved, err := svc.List(ctx.contactID, ctx.vaultID)
+				if err != nil || len(saved) != 1 || saved[0].ID != id || saved[0].Month == nil || *saved[0].Month != *after.Month || saved[0].Day == nil || *saved[0].Day != *after.Day {
+					t.Fatalf("edited reminder: %+v, %v", saved, err)
+				}
+				if !tc.legacy && (saved[0].OriginalYear == nil || *saved[0].OriginalYear != 2026) {
+					t.Error("lost original year")
+				}
+				if got := onlyPendingReminder(t, ctx, id).ScheduledAt; !got.Equal(newDay) {
+					t.Errorf("pending %s, want %s", got, newDay)
+				}
+				items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+				if err != nil || len(items) != 1 || ptrToStr(items[0].NextOccurrence) != newDay.Format(time.DateOnly) {
+					t.Errorf("dashboard: %+v, %v", items, err)
+				}
+				if dt := exportedReminder(t, ctx, id).Get(ical.PropDateTimeStart); dt == nil || dt.Value != newDay.Format("20060102") {
+					t.Errorf("DTSTART %v", dt)
+				}
+				mailer := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mailer, nil)
+				for want, day := range []time.Time{oldDay, newDay} {
+					view, err := NewCalendarService(ctx.db).GetCalendarDay(ctx.vaultID, ctx.userID, day.Year(), int(day.Month()), day.Day(), "en")
+					if err != nil || len(view.Reminders) != want {
+						t.Errorf("calendar on %s: %+v %v", day, view, err)
+					}
+					time.Sleep(day.Add(time.Minute).Sub(time.Now()))
+					scheduler.ProcessDueReminders()
+					if len(mailer.calls) != want {
+						t.Errorf("through %s: sent %d, want %d", day, len(mailer.calls), want)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestReminderDeliveredLunarYearEditWhilePaused(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-01-03 08:00", func(t *testing.T) {
+		svc := NewReminderService(ctx.db)
+		r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "one_time", CalendarType: "lunar", OriginalYear: new(2025), OriginalMonth: new(11), OriginalDay: new(15)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(61 * time.Minute)
+		m := &mockMailer{}
+		NewReminderSchedulerService(ctx.db, m, nil).ProcessDueReminders()
+		if len(m.calls) != 1 {
+			t.Fatal("missing January delivery")
+		}
+		if _, err := NewNotificationService(ctx.db).Toggle(reminderChannelForTest(t, ctx).ID, ctx.userID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: r.Label, Type: r.Type, CalendarType: r.CalendarType, OriginalYear: new(2026), OriginalMonth: new(11), OriginalDay: new(15)}); err != nil {
+			t.Fatal(err)
+		}
+		checkOnlyReminderDay(t, ctx, r.ID, "2026-12-23")
+	})
+}

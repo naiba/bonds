@@ -109,15 +109,39 @@ func backfillReminderStarts(db *gorm.DB) error {
 // interval. Correct off-series deliveries in place before cron can advance
 // from them. Preserve valid late deliveries, their IDs and all history.
 func reconcileReminderSchedules(db *gorm.DB) error {
+	// Batch by parent, not schedule. Old concurrent editors could leave
+	// several rows for one occurrence on opposite sides of a batch boundary.
+	var reminders []models.ContactReminder
+	legacy := db.Model(&models.ContactReminderScheduled{}).Select("contact_reminder_id").Where("start_date IS NULL")
+	return db.Select("id").Where("id IN (?)", legacy).FindInBatches(&reminders, 100, func(batch *gorm.DB, _ int) error {
+		for _, reminder := range reminders {
+			if err := batch.Transaction(func(tx *gorm.DB) error {
+				var current models.ContactReminder
+				result := reminderWrite(tx).Where("id = ?", reminder.ID).Limit(1).Find(&current)
+				if result.Error != nil || result.RowsAffected == 0 {
+					return result.Error
+				}
+				if err := lockReminderRecipients(tx, []uint{current.ID}); err != nil {
+					return err
+				}
+				return reconcileReminderDeliveries(tx, &current)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}).Error
+}
+
+func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 	var rows []models.ContactReminderScheduled
-	return db.Preload("ContactReminder").Preload("UserNotificationChannel.User").
-		Where("start_date IS NULL").
+	return db.Preload("UserNotificationChannel.User").
+		Where("contact_reminder_id = ? AND start_date IS NULL", r.ID).
 		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
 			for i := range rows {
 				row := &rows[i]
 				ch := &row.UserNotificationChannel
-				r := &row.ContactReminder
-				if ch.User == nil || r.ID == 0 {
+				if ch.User == nil {
 					continue
 				}
 				loc := userLocation(ch.User)
@@ -151,6 +175,17 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 				if err != nil {
 					return err
 				}
+				if pending != nil {
+					// Keep an existing on-day retry ahead of a corrected copy.
+					// Earlier corrections are visible in this same transaction.
+					first, err := pendingOnReminderDay(tx, r.ID, ch.ID, civilDay(pending.ScheduledAt.In(loc)), loc)
+					if err != nil {
+						return err
+					}
+					if first != nil && first.ID != row.ID {
+						pending = nil
+					}
+				}
 				if pending == nil || (!candidate.Equal(local) && expiredOneTimeReminder(r, candidate, time.Now())) {
 					if err := update.Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 						return err
@@ -163,6 +198,29 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 			}
 			return nil
 		}).Error
+}
+
+// Call under the reminder and recipient or channel locks. Midnight can
+// occur twice or be skipped. Check the actual local day of each instant
+// in delivery order so we keep the first retry even across a clock change.
+func pendingOnReminderDay(db *gorm.DB, reminderID, channelID uint, day time.Time, loc *time.Location) (*models.ContactReminderScheduled, error) {
+	rows, err := db.Model(&models.ContactReminderScheduled{}).
+		Where("contact_reminder_id = ? AND user_notification_channel_id = ? AND triggered_at IS NULL", reminderID, channelID).
+		Order("scheduled_at, id").Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pending models.ContactReminderScheduled
+		if err := db.ScanRows(rows, &pending); err != nil {
+			return nil, err
+		}
+		if civilDay(pending.ScheduledAt.In(loc)).Equal(day) {
+			return &pending, nil
+		}
+	}
+	return nil, rows.Err()
 }
 
 // A timezone or preference change can remove every pending row. The
