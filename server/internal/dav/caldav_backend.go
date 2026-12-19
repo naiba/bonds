@@ -2,6 +2,8 @@ package dav
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -124,7 +126,7 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 		if err != nil {
 			return nil, err
 		}
-		return importantDateToCalendarObject(&importantDate, userID, nameOrder), nil
+		return importantDateToCalendarObject(&importantDate, userID, nameOrder)
 	}
 
 	// Try tasks
@@ -185,7 +187,11 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 				dates[i].UUID = &uid
 				b.db.Model(&dates[i]).Update("uuid", uid)
 			}
-			objects = append(objects, *importantDateToCalendarObject(&dates[i], userID, nameOrder))
+			object, err := importantDateToCalendarObject(&dates[i], userID, nameOrder)
+			if err != nil {
+				return nil, err
+			}
+			objects = append(objects, *object)
 		}
 	}
 
@@ -314,13 +320,8 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		if err != nil {
 			return nil, calendarWriteError(err)
 		}
-		existing = *updated
-		return &caldav.CalendarObject{
-			Path:    path,
-			ModTime: existing.UpdatedAt,
-			ETag:    fmt.Sprintf("%d", existing.UpdatedAt.Unix()),
-			Data:    buildCalendarFromImportantDate(&existing, ""),
-		}, nil
+		updated.Contact = existing.Contact
+		return calendarObjectForWrite(updated, path, userID, nameOrder)
 	}
 
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -333,6 +334,10 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no contacts in vault"))
 	}
 
+	nameOrder, err := services.GetUserNameOrder(b.db, userID)
+	if err != nil {
+		return nil, err
+	}
 	importantDate := models.ContactImportantDate{
 		ContactID: contact.ID,
 		UUID:      &uid,
@@ -354,12 +359,8 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		return nil, calendarWriteError(err)
 	}
 
-	return &caldav.CalendarObject{
-		Path:    path,
-		ModTime: importantDate.UpdatedAt,
-		ETag:    fmt.Sprintf("%d", importantDate.UpdatedAt.Unix()),
-		Data:    buildCalendarFromImportantDate(&importantDate, ""),
-	}, nil
+	importantDate.Contact = contact
+	return calendarObjectForWrite(&importantDate, path, userID, nameOrder)
 }
 
 func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Component, vaultID, userID string) (*caldav.CalendarObject, error) {
@@ -505,8 +506,18 @@ func (b *CalDAVBackend) verifyVaultWriteAccess(userID, vaultID string) error {
 	return nil
 }
 
-// importantDateToCalendarObject converts a ContactImportantDate to a CalDAV CalendarObject.
-func importantDateToCalendarObject(d *models.ContactImportantDate, userID, nameOrder string) *caldav.CalendarObject {
+// A PUT can supply its own path. Its representation and validator must
+// still agree with a subsequent GET or REPORT.
+func calendarObjectForWrite(d *models.ContactImportantDate, path, userID, nameOrder string) (*caldav.CalendarObject, error) {
+	obj, err := importantDateToCalendarObject(d, userID, nameOrder)
+	if err != nil {
+		return nil, err
+	}
+	obj.Path = path
+	return obj, nil
+}
+
+func importantDateToCalendarObject(d *models.ContactImportantDate, userID, nameOrder string) (*caldav.CalendarObject, error) {
 	uid := ""
 	if d.UUID != nil {
 		uid = *d.UUID
@@ -519,13 +530,19 @@ func importantDateToCalendarObject(d *models.ContactImportantDate, userID, nameO
 	}
 
 	cal := buildCalendarFromImportantDate(d, summary)
+	// Both the rolling lunar RDATE window and a yearless DTSTART can
+	// change without a database write. Hash the same bytes DAV serves.
+	hash := sha256.New()
+	if err := ical.NewEncoder(hash).Encode(cal); err != nil {
+		return nil, fmt.Errorf("encode CalDAV important date: %w", err)
+	}
 
 	return &caldav.CalendarObject{
 		Path:    "/dav/calendars/" + userID + "/" + d.Contact.VaultID + "/" + uid + ".ics",
 		ModTime: d.UpdatedAt,
-		ETag:    fmt.Sprintf("%d", d.UpdatedAt.Unix()),
+		ETag:    hex.EncodeToString(hash.Sum(nil)),
 		Data:    cal,
-	}
+	}, nil
 }
 
 // taskToCalendarObject converts a ContactTask to a CalDAV CalendarObject.
@@ -562,7 +579,7 @@ func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary stri
 	}
 	event.Props.SetText(ical.PropUID, uid)
 	event.Props.SetText(ical.PropSummary, summary)
-	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt)
+	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt.UTC())
 
 	services.SetImportantDateRecurrence(event, d, 10)
 

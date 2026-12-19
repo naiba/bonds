@@ -98,8 +98,10 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 	}
 	for i := range reminders {
 		reminder := &reminders[i]
+		previous := *reminder
 		reminder.Year, reminder.Month, reminder.Day = birthday.Year, birthday.Month, birthday.Day
-		if err := updateContactRecord(db, reminder, current.ID, current.VaultID, ErrReminderNotFound, "year", "month", "day"); err != nil {
+		recordReminderDateChange(reminder, &previous)
+		if err := updateContactRecord(db, reminder, current.ID, current.VaultID, ErrReminderNotFound, "date_changed_at", "year", "month", "day"); err != nil {
 			return err
 		}
 		if err := reschedulePendingReminder(db, reminder); err != nil {

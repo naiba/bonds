@@ -9,7 +9,13 @@ import (
 
 func TestAutoMigrateLegacyReminderScheduleDates(t *testing.T) {
 	db := openMigrationTestDB(t)
-	if err := db.Migrator().CreateTable(&models.Account{}, &models.ContactReminderScheduled{}); err != nil {
+	if err := db.Migrator().CreateTable(&models.Account{}, &models.ContactReminder{}, &models.ContactReminderScheduled{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().DropColumn(&models.ContactReminder{}, "date_changed_at"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO contact_reminders (id,contact_id,label,type,month,day) VALUES (2,'contact','Visit','one_time',9,25)").Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Migrator().DropColumn(&models.ContactReminderScheduled{}, "start_date"); err != nil {
@@ -21,6 +27,13 @@ func TestAutoMigrateLegacyReminderScheduleDates(t *testing.T) {
 	for range 2 {
 		if err := AutoMigrate(db); err != nil {
 			t.Fatal(err)
+		}
+		var reminder models.ContactReminder
+		if err := db.Select("id, date_changed_at, month, day, year").First(&reminder, 2).Error; err != nil {
+			t.Fatal(err)
+		}
+		if reminder.DateChangedAt != nil || reminder.Year != nil || reminder.Month == nil || *reminder.Month != 9 || reminder.Day == nil || *reminder.Day != 25 {
+			t.Errorf("migration changed yearless one-off %+v", reminder)
 		}
 		var row models.ContactReminderScheduled
 		if err := db.Select("id, start_date, scheduled_at, triggered_at").First(&row).Error; err != nil {

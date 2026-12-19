@@ -139,7 +139,7 @@ func icsImportantDateEvent(d *models.ContactImportantDate, contactName string) *
 	event := ical.NewComponent(ical.CompEvent)
 	event.Props.SetText(ical.PropUID, icsUID(d.UUID, "important-date", d.ID))
 	event.Props.SetText(ical.PropSummary, icsImportantDateSummary(d, contactName))
-	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt)
+	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt.UTC())
 
 	SetImportantDateRecurrence(event, d, 50)
 

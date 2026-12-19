@@ -55,8 +55,12 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 	}
 	now := time.Now().In(loc)
 	for _, row := range rows {
-		if _, ok := dates[row.ContactReminderID]; ok {
-			continue
+		// Rows are ordered by channel activity and time. A failed
+		// morning attempt stays pending but cannot hide a later delivery.
+		if prev, ok := dates[row.ContactReminderID]; ok {
+			if !prev.date.Before(now) || !row.Active || row.TriggeredAt != nil || row.ScheduledAt.Before(now) {
+				continue
+			}
 		}
 		r := byID[row.ContactReminderID]
 		local := row.ScheduledAt.In(loc)
@@ -65,6 +69,10 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 			// A past delivery is history only for its own definition. In
 			// particular, turning off a channel must not hide a date edit.
 			start = civilDay(local)
+			if !row.Active && row.TriggeredAt == nil {
+				start = storedSeriesStart(r, row.StartDate, now)
+				local = scheduleFromStart(r, row.PreferredTime, now, start)
+			}
 			if row.TriggeredAt != nil {
 				var matches bool
 				start, matches = deliveredReminderDay(r, &row.ContactReminderScheduled, loc)
@@ -89,15 +97,8 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		}
 		// No active channel (or not a recipient). Resolve the same civil day
 		// without consulting another member's notifications.
-		from := now
-		if r.Type == "one_time" && !r.UpdatedAt.IsZero() {
-			from = r.UpdatedAt.In(loc)
-		}
-		start := reminderSeriesStart(r, from)
-		date := scheduleFromStart(r, nil, from, start)
-		if r.Type == "one_time" {
-			start = civilDay(date)
-		}
+		start := reminderSeriesStart(r, now)
+		date := scheduleFromStart(r, nil, now, start)
 		// A missing channel does not turn a one-time date into an anniversary.
 		dates[r.ID] = reminderSchedule{date: date, start: start}
 	}
@@ -115,6 +116,29 @@ func isYearlessLunarReminder(r *models.ContactReminder) bool {
 	return r.CalendarType == string(calendarPkg.Lunar) && r.OriginalYear == nil && r.OriginalMonth != nil && r.OriginalDay != nil
 }
 
+// Only a change of the source date or conversion to a one-off selects
+// a new occurrence. CreatedAt remains the default for unedited dates.
+func recordReminderDateChange(r, previous *models.ContactReminder) {
+	if r.Type != "one_time" || ReminderSourceYear(r) != nil {
+		r.DateChangedAt = nil
+		return
+	}
+	monthDay := func(r *models.ContactReminder) (month, day int) {
+		if isYearlessLunarReminder(r) {
+			return *r.OriginalMonth, *r.OriginalDay
+		}
+		if r.Month != nil && r.Day != nil {
+			return *r.Month, *r.Day
+		}
+		return 0, 0
+	}
+	m, d := monthDay(r)
+	oldMonth, oldDay := monthDay(previous)
+	if previous.Type != r.Type || ReminderSourceYear(previous) != nil || isYearlessLunarReminder(previous) != isYearlessLunarReminder(r) || m != oldMonth || d != oldDay {
+		r.DateChangedAt = new(time.Now().UTC())
+	}
+}
+
 // A pending delivery moves whenever the scheduler runs. Anchor the series
 // to the source year, or to creation for month/day-only records. Imported
 // records can carry a source timestamp earlier than their local insertion.
@@ -124,6 +148,9 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	origin := r.CreatedAt.In(fallback.Location())
 	if !r.UpdatedAt.IsZero() && (origin.IsZero() || r.UpdatedAt.Before(origin)) {
 		origin = r.UpdatedAt.In(fallback.Location())
+	}
+	if r.DateChangedAt != nil && r.Type == "one_time" {
+		origin = r.DateChangedAt.In(fallback.Location())
 	}
 	if origin.IsZero() {
 		origin = fallback
@@ -137,7 +164,13 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 		}
 	}
 	year, month, day := dateParts(r.Year, r.Month, r.Day, origin.Year())
-	return gregorianDay(year, month, day)
+	start := gregorianDay(year, month, day)
+	// Choose the day once. A channel whose preferred hour has already
+	// passed today must not move the event to the following year.
+	if r.Type == "one_time" && ReminderSourceYear(r) == nil && start.Before(civilDay(origin)) {
+		return gregorianDay(year+1, month, day)
+	}
+	return start
 }
 
 func reminderMonthDay(r *models.ContactReminder, start time.Time) int {
@@ -163,6 +196,11 @@ func storedSeriesStart(r *models.ContactReminder, saved *string, fallback time.T
 }
 
 func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
+	// A new one-off can reuse an older series' month and day. Reject
+	// anchors predating the edit even in the westernmost time zone.
+	if r.DateChangedAt != nil && day.Before(civilDay(r.DateChangedAt.UTC().Add(-12*time.Hour))) {
+		return false
+	}
 	if year := ReminderSourceYear(r); year != nil && *year != day.Year() {
 		return false
 	}
@@ -175,21 +213,34 @@ func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
 }
 
 func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminderScheduled, loc *time.Location) (time.Time, bool) {
-	day := civilDay(row.ScheduledAt.In(loc))
+	local := row.ScheduledAt.In(loc)
+	day := civilDay(local)
+	matches := func(candidate time.Time) bool {
+		if r.Type == "one_time" {
+			if r.DateChangedAt != nil && row.TriggeredAt != nil && row.TriggeredAt.Before(*r.DateChangedAt) {
+				return candidate.Equal(reminderSeriesStart(r, local))
+			}
+			return matchesReminderDate(r, candidate)
+		}
+		// A birthday's year is the start of its series. Check the actual
+		// occurrence, including intervals, instead of requiring that year.
+		start := reminderSeriesStart(r, local)
+		return civilDay(scheduleFromStart(r, nil, candidate, start)).Equal(candidate)
+	}
 	if row.StartDate != nil {
 		if stored, err := time.Parse(time.DateOnly, *row.StartDate); err == nil {
-			return stored, matchesReminderDate(r, stored)
+			return stored, matches(stored)
 		}
 	}
 	// Legacy deliveries lack the original timezone. Only infer a different
 	// civil day if the saved date actually falls within the UTC-12..UTC+14
 	// range of this instant. A recorded local day always wins over inference.
-	if !matchesReminderDate(r, day) {
+	if !matches(day) {
 		// At 10:00–11:59 UTC the two extremes are on different sides
 		// of the UTC date, so all three days are possible.
 		for _, offset := range []int{-12, 0, 14} {
 			possible := civilDay(row.ScheduledAt.UTC().Add(time.Duration(offset) * time.Hour))
-			if matchesReminderDate(r, possible) {
+			if matches(possible) {
 				return possible, true
 			}
 		}

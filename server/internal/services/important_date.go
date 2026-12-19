@@ -313,6 +313,7 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 	var existing models.ContactReminder
 	err := s.db.Where("contact_id = ? AND important_date_id = ?", contactID, date.ID).First(&existing).Error
 	if err == nil {
+		previous := existing
 		existing.Label = date.Label
 		existing.Day = date.Day
 		existing.Month = date.Month
@@ -321,7 +322,8 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 		existing.OriginalDay = date.OriginalDay
 		existing.OriginalMonth = date.OriginalMonth
 		existing.OriginalYear = date.OriginalYear
-		if err := s.db.Model(&existing).Select("label", "day", "month", "year", "calendar_type", "original_day", "original_month", "original_year", "updated_at").Updates(&existing).Error; err != nil {
+		recordReminderDateChange(&existing, &previous)
+		if err := s.db.Model(&existing).Select("date_changed_at", "label", "day", "month", "year", "calendar_type", "original_day", "original_month", "original_year", "updated_at").Updates(&existing).Error; err != nil {
 			return err
 		}
 		return reschedulePendingReminder(s.db, &existing)

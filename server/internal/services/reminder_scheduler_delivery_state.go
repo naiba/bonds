@@ -11,6 +11,7 @@ import (
 	"github.com/naiba/bonds/internal/i18n"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderScheduled) {
@@ -169,18 +170,25 @@ func (s *ReminderSchedulerService) sendReminder(channel *models.UserNotification
 
 func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder, subject, body string, now time.Time) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body}).Error; err != nil {
-			return fmt.Errorf("create success log: %w", err)
-		}
 		// Once consumed, this row represents the delivered day, even if a
 		// weekly reminder is later edited into a one-off. Keep the original
 		// pending start in memory for the successor in this transaction.
-		updates := map[string]any{
-			"triggered_at": now,
-			"start_date":   scheduled.ScheduledAt.In(userLocation(channel.User)).Format(time.DateOnly),
+		day := scheduled.ScheduledAt.In(userLocation(channel.User)).Format(time.DateOnly)
+		result := tx.Model(&models.ContactReminderScheduled{}).Where("id = ? AND triggered_at IS NULL", scheduled.ID).
+			Updates(map[string]any{"triggered_at": now, "start_date": day})
+		if result.Error != nil {
+			return fmt.Errorf("mark schedule triggered: %w", result.Error)
 		}
-		if err := tx.Model(&models.ContactReminderScheduled{}).Where("id = ? AND triggered_at IS NULL", scheduled.ID).Updates(updates).Error; err != nil {
-			return fmt.Errorf("mark schedule triggered: %w", err)
+		if result.RowsAffected == 0 {
+			// Sending runs outside the transaction. A rebuild may have
+			// replaced the pending row while the mailer was in flight.
+			recorded, err := recordRebuiltDelivery(tx, scheduled, day, now)
+			if err != nil || !recorded {
+				return err
+			}
+		}
+		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body}).Error; err != nil {
+			return fmt.Errorf("create success log: %w", err)
 		}
 		if channel.Fails > 0 {
 			if err := tx.Model(channel).Update("fails", 0).Error; err != nil {
@@ -199,8 +207,49 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 		}).Error; err != nil {
 			return fmt.Errorf("update reminder tracking: %w", err)
 		}
+		if result.RowsAffected == 0 {
+			return nil // The replacement, if any, owns the next delivery.
+		}
 		return rescheduleRecurringReminder(tx, scheduled, channel, reminder)
 	})
+}
+
+// Preserve a successful delivery without reviving deleted reminders or
+// advancing an already consumed row. A different date may be an edit or
+// the next occurrence, so only consume a replacement for the same day.
+func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, day string, now time.Time) (bool, error) {
+	var reminder models.ContactReminder
+	var channel models.UserNotificationChannel
+	if err := tx.First(&reminder, sent.ContactReminderID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := tx.Preload("User").First(&channel, sent.UserNotificationChannelID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	history := models.ContactReminderScheduled{ID: sent.ID, UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID,
+		ScheduledAt: sent.ScheduledAt, StartDate: &day, TriggeredAt: &now, CreatedAt: sent.CreatedAt}
+	insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&history)
+	if insert.Error != nil || insert.RowsAffected == 0 {
+		return false, insert.Error
+	}
+
+	var pending models.ContactReminderScheduled
+	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("contact_reminder_id = ? AND user_notification_channel_id = ? AND triggered_at IS NULL", reminder.ID, channel.ID).Limit(1).Find(&pending)
+	if result.Error != nil || result.RowsAffected == 0 || pending.ScheduledAt.In(userLocation(channel.User)).Format(time.DateOnly) != day {
+		return true, result.Error
+	}
+	deleted := tx.Where("id = ? AND triggered_at IS NULL", pending.ID).Delete(&models.ContactReminderScheduled{})
+	if deleted.Error != nil || deleted.RowsAffected == 0 {
+		return true, deleted.Error
+	}
+	return true, rescheduleRecurringReminder(tx, &pending, &channel, &reminder)
 }
 
 func (s *ReminderSchedulerService) handleFailure(scheduled *models.ContactReminderScheduled, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
