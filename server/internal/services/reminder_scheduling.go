@@ -59,50 +59,55 @@ func BackfillImportantDateReminderSchedules(db *gorm.DB) {
 	}
 }
 
-// A paused recipient may have no schedule at all. Capture their local
-// start before a timezone change can reinterpret the creation timestamp.
-// Look up only missing recipients, including those of partially migrated vaults.
+// Keep the same audience boundary for startup recovery and the final
+// delivery check. A stored schedule alone does not grant vault access.
+func reminderRecipients(db *gorm.DB) *gorm.DB {
+	return db.Table("contact_reminders AS r").
+		Joins("JOIN contacts c ON c.id = r.contact_id AND c.deleted_at IS NULL").
+		Joins("JOIN user_vault v ON v.vault_id = c.vault_id").
+		Where("r.audience IN ? OR (r.audience = ? AND EXISTS (SELECT 1 FROM contact_reminder_selected_users a WHERE a.contact_reminder_id = r.id AND a.user_id = v.user_id))",
+			[]string{"", models.ReminderAudienceAllVaultUsers}, models.ReminderAudienceSelectedUsers)
+}
+
+// A paused recipient may have no schedule at all. Seek only missing
+// starts, including those of partially migrated vaults.
 func backfillReminderStarts(db *gorm.DB) error {
-	var reminders []models.ContactReminder
-	return db.Where("month IS NOT NULL AND day IS NOT NULL").
-		Where("year IS NULL OR (year = ? AND calendar_type = ? AND original_year IS NULL)", calendarProjectionReferenceYear, "lunar").
-		FindInBatches(&reminders, 100, func(tx *gorm.DB, _ int) error {
-			byID := make(map[uint]*models.ContactReminder, len(reminders))
-			ids := make([]uint, 0, len(reminders))
-			for i := range reminders {
-				r := &reminders[i]
-				if ReminderSourceYear(r) == nil {
-					ids = append(ids, r.ID)
-					byID[r.ID] = r
-				}
+	var last models.ContactReminderStart
+	for {
+		query := reminderRecipients(db).Select("r.id AS contact_reminder_id, v.user_id").
+			Where("(r.month IS NOT NULL AND r.day IS NOT NULL) OR (r.calendar_type = ? AND r.original_month IS NOT NULL AND r.original_day IS NOT NULL)", "lunar").
+			Where("r.year IS NULL OR (r.year = ? AND r.calendar_type = ? AND r.original_year IS NULL)", calendarProjectionReferenceYear, "lunar").
+			Where("NOT EXISTS (SELECT 1 FROM contact_reminder_starts s WHERE s.contact_reminder_id = r.id AND s.user_id = v.user_id)")
+		if last.ContactReminderID != 0 {
+			query = query.Where("(r.id, v.user_id) > (?, ?)", last.ContactReminderID, last.UserID)
+		}
+		var missing models.ContactReminderStart
+		result := query.Order("r.id, v.user_id").Limit(1).Find(&missing)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		last = missing
+		// Discovery is optimistic. A deletion, move or edit can commit
+		// before insertion. Re-read parent then recipient under the same
+		// locks as deletion, in one transaction even on SQLite.
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			var r models.ContactReminder
+			parent := reminderWrite(tx).Where("id = ?", missing.ContactReminderID).Limit(1).Find(&r)
+			if parent.Error != nil || parent.RowsAffected == 0 || ReminderSourceYear(&r) != nil {
+				return parent.Error
 			}
-			if len(ids) == 0 {
-				return nil
+			var user models.User
+			members := reminderRecipients(tx).Select("v.user_id").Where("r.id = ?", r.ID)
+			recipient := reminderWrite(tx).Select("id", "timezone").Where("id = ? AND id IN (?)", missing.UserID, members).Limit(1).Find(&user)
+			if recipient.Error != nil || recipient.RowsAffected == 0 {
+				return recipient.Error
 			}
-			var recipients []struct {
-				ReminderID uint
-				UserID     string
-				Timezone   *string
-			}
-			if err := tx.Table("contact_reminders AS r").
-				Select("r.id AS reminder_id, u.id AS user_id, u.timezone").
-				Joins("JOIN contacts c ON c.id = r.contact_id AND c.deleted_at IS NULL").
-				Joins("JOIN user_vault v ON v.vault_id = c.vault_id").
-				Joins("JOIN users u ON u.id = v.user_id").
-				Where("r.id IN ?", ids).
-				Where("r.audience IN ? OR EXISTS (SELECT 1 FROM contact_reminder_selected_users a WHERE a.contact_reminder_id = r.id AND a.user_id = u.id)", []string{"", models.ReminderAudienceAllVaultUsers}).
-				Where("NOT EXISTS (SELECT 1 FROM contact_reminder_starts s WHERE s.contact_reminder_id = r.id AND s.user_id = u.id)").
-				Scan(&recipients).Error; err != nil {
-				return err
-			}
-			for _, recipient := range recipients {
-				user := models.User{ID: recipient.UserID, Timezone: recipient.Timezone}
-				if _, err := ensureReminderStart(tx, byID[recipient.ReminderID], &user, time.Now().In(userLocation(&user))); err != nil {
-					return err
-				}
-			}
-			return nil
-		}).Error
+			_, err := ensureReminderStart(tx, &r, &user, time.Now().In(userLocation(&user)))
+			return err
+		}); err != nil {
+			return err
+		}
+	}
 }
 
 // Earlier schedulers could pick the next calendar year regardless of
@@ -134,6 +139,13 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 }
 
 func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
+	// Older imports could materialize a pending January 1 from a missing
+	// initial date. Keep the editable reminder and any delivery history.
+	if !hasReminderDate(r) {
+		if err := deletePendingReminders(db, "contact_reminder_id = ?", r.ID); err != nil {
+			return err
+		}
+	}
 	// Establish local history first, even when imported IDs put a pending
 	// row before the delivery it might replace. Both passes share the lock.
 	var rows []models.ContactReminderScheduled
@@ -170,9 +182,6 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 				start, err := ensureReminderStart(tx, r, ch.User, local)
 				if err != nil {
 					return err
-				}
-				if r.Day == nil || r.Month == nil {
-					continue
 				}
 				update = update.Where("triggered_at IS NULL AND scheduled_at = ?", row.ScheduledAt)
 				midnight := atLocalReminderTime(local, 0, 0, loc)
@@ -239,7 +248,7 @@ func pendingOnReminderDay(db *gorm.DB, reminderID, channelID uint, day time.Time
 // A timezone or preference change can remove every pending row. The
 // original local day must outlive those rows and be shared by new channels.
 func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.User, local time.Time) (time.Time, error) {
-	if ReminderSourceYear(r) != nil || user == nil || r.Month == nil || r.Day == nil {
+	if ReminderSourceYear(r) != nil || user == nil || !hasReminderDate(r) {
 		return reminderSeriesStart(r, local), nil
 	}
 	var saved models.ContactReminderStart
@@ -260,6 +269,12 @@ func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.Us
 		if legacy != nil {
 			start = storedSeriesStart(r, legacy, local)
 		}
+	} else if r.DateChangedAt == nil && r.UpdatedAt.After(r.CreatedAt) {
+		var err error
+		start, err = legacyRecurringStart(db, r, user.ID, local, start)
+		if err != nil {
+			return time.Time{}, err
+		}
 	}
 	saved = models.ContactReminderStart{ContactReminderID: r.ID, UserID: user.ID, StartDate: start.Format(time.DateOnly)}
 	inserted := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&saved)
@@ -275,6 +290,60 @@ func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.Us
 		return storedSeriesStart(r, &current.StartDate, local), nil
 	}
 	return start, nil
+}
+
+// Legacy deliveries also changed UpdatedAt. Use the earliest schedule
+// creation that explains both its own delivery and the pending day. A
+// successor may be years later and must not become the series start.
+func legacyRecurringStart(db *gorm.DB, r *models.ContactReminder, userID string, local, original time.Time) (time.Time, error) {
+	rows, err := db.Table("contact_reminder_scheduled AS s").
+		Select("s.created_at, s.scheduled_at, s.triggered_at").
+		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
+		Where("s.contact_reminder_id = ? AND c.user_id = ? AND s.start_date IS NULL", r.ID, userID).
+		Order("s.triggered_at IS NOT NULL, s.created_at, s.id").Rows()
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer rows.Close()
+	onSeries := func(start, day time.Time) bool {
+		return civilDay(scheduleFromStart(r, nil, day, start)).Equal(day)
+	}
+	var pending, created time.Time
+	for rows.Next() {
+		var row models.ContactReminderScheduled
+		if err := db.ScanRows(rows, &row); err != nil {
+			return time.Time{}, err
+		}
+		day := civilDay(row.ScheduledAt.In(local.Location()))
+		if row.TriggeredAt == nil {
+			// Other recipients can update the parent after this channel
+			// already scheduled its successor.
+			pending, created = day, row.CreatedAt
+			continue
+		}
+		if pending.IsZero() {
+			break
+		}
+		series := *r
+		series.DateChangedAt = &row.CreatedAt
+		start := reminderSeriesStart(&series, local)
+		if onSeries(start, day) && onSeries(start, pending) {
+			return start, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return time.Time{}, err
+	}
+	// With no matching history, require an actual edit and a pending
+	// delivery consistent with the edited date before changing years.
+	if !pending.IsZero() && !created.Before(r.UpdatedAt) && (r.LastTriggeredAt == nil || r.UpdatedAt.After(*r.LastTriggeredAt)) {
+		edited := *r
+		edited.DateChangedAt = &r.UpdatedAt
+		if start := reminderSeriesStart(&edited, local); onSeries(start, pending) {
+			return start, nil
+		}
+	}
+	return original, nil
 }
 
 // Lock parents before their schedules. NO KEY UPDATE allows foreign-key
@@ -374,6 +443,9 @@ func expiredOneTimeReminder(r *models.ContactReminder, scheduled, now time.Time)
 // already fired. Deduplicate by recipient channel and occurrence day, not
 // the preferred hour or the reminder's aggregate last-triggered timestamp.
 func pendingReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, local, start time.Time) (*models.ContactReminderScheduled, error) {
+	if !hasReminderDate(r) {
+		return nil, nil
+	}
 	instant := scheduleFromStart(r, ch.PreferredTime, local, start)
 	return undeliveredReminderSchedule(db, r, ch, instant, start)
 }

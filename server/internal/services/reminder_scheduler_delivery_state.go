@@ -54,7 +54,15 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	// Commit the attempt against this exact instant as the last step before
 	// dispatch. A conditional write serializes with both SQLite and Postgres
 	// editors without holding their locks across external I/O.
-	attempt := pendingDelivery(s.db, current).UpdateColumn("updated_at", time.Now().UTC())
+	// A channel can be paused or its owner removed after the preload.
+	// Verify the destination and current audience in the attempt itself.
+	eligibleChannels := reminderRecipients(s.db).Select("ch.id").
+		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
+		Where("r.id = ? AND ch.id = ? AND ch.user_id = ? AND ch.active = ?", reminder.ID, channel.ID, channel.UserID, true).
+		Where("ch.type = ? AND ch.content = ?", channel.Type, channel.Content)
+	attempt := pendingDelivery(s.db, current).
+		Where("contact_reminder_id = ? AND user_notification_channel_id IN (?)", reminder.ID, eligibleChannels).
+		UpdateColumn("updated_at", time.Now().UTC())
 	if attempt.Error != nil {
 		log.Printf("[reminder-scheduler] Start delivery for scheduled reminder %d: %v", current.ID, attempt.Error)
 		return

@@ -102,6 +102,10 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	reminderItems := make([]dto.CalendarReminderItem, 0, len(reminders))
 	for i := range reminders {
 		r := &reminders[i]
+		schedule, ok := schedules[r.ID]
+		if !ok {
+			continue
+		}
 		item := dto.CalendarReminderItem{
 			ID:            r.ID,
 			ContactID:     r.ContactID,
@@ -117,7 +121,6 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			Type:          r.Type,
 			CreatedAt:     r.CreatedAt,
 		}
-		schedule := schedules[r.ID]
 		start := schedule.start
 		switch r.Type {
 		case "one_time":

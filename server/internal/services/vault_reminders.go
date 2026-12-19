@@ -64,7 +64,7 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 		}
 		// Keep history in the full list, but never let past or consumed
 		// occurrences displace an upcoming reminder on the dashboard.
-		if next := dates[r.ID]; !next.delivered && !next.date.Before(now) {
+		if next, ok := dates[r.ID]; ok && !next.delivered && !next.date.Before(now) {
 			result[i].NextOccurrence = new(next.date.Format(time.DateOnly))
 		}
 	}

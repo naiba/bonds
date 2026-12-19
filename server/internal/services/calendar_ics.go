@@ -68,7 +68,9 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 		}
 		for i := range reminders {
 			r := &reminders[i]
-			cal.Children = append(cal.Children, icsReminderEvent(r, schedules[r.ID].start))
+			if schedule, ok := schedules[r.ID]; ok {
+				cal.Children = append(cal.Children, icsReminderEvent(r, schedule.start))
+			}
 		}
 	}
 

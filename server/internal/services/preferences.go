@@ -304,24 +304,35 @@ func (s *PreferenceService) updatePreferences(userID string, updates map[string]
 }
 
 func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string, previous, next *time.Location) error {
-	var channelIDs []uint
-	if err := reminderWrite(db).Model(&models.UserNotificationChannel{}).Where("user_id = ? AND active = ?", userID, true).Order("id").Pluck("id", &channelIDs).Error; err != nil {
+	var channels []models.UserNotificationChannel
+	if err := reminderWrite(db).Select("id", "preferred_time").Where("user_id = ? AND active = ?", userID, true).Order("id").Find(&channels).Error; err != nil {
 		return err
 	}
-	if len(channelIDs) == 0 {
+	if len(channels) == 0 {
 		return nil
 	}
-	// Aliases may differ in spelling, and two zones sharing today's offset
-	// may differ at a future DST transition. Keep each unchanged wall time,
-	// including overdue retries that future-only scheduling cannot restore.
+	channelIDs := make([]uint, 0, len(channels))
+	preferred := make(map[uint]*string, len(channels))
+	for _, channel := range channels {
+		channelIDs = append(channelIDs, channel.ID)
+		preferred[channel.ID] = channel.PreferredTime
+	}
+	// Resolve the requested wall time in both zones. The offsets at an
+	// already shifted instant can agree even if only one zone skipped
+	// midnight. Preserve unchanged deliveries, including overdue retries.
 	var rows []models.ContactReminderScheduled
-	if err := db.Select("id", "scheduled_at").Where("user_notification_channel_id IN ? AND triggered_at IS NULL", channelIDs).
+	if err := db.Select("id", "user_notification_channel_id", "scheduled_at", "start_date").Where("user_notification_channel_id IN ? AND triggered_at IS NULL", channelIDs).
 		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
 			var changed []uint
 			for _, row := range rows {
-				_, before := row.ScheduledAt.In(previous).Zone()
-				_, after := row.ScheduledAt.In(next).Zone()
-				if before != after {
+				day, err := time.Parse(time.DateOnly, ptrToStr(row.StartDate))
+				if err != nil {
+					day = civilDay(row.ScheduledAt.In(previous))
+				}
+				hour, minute := parsePreferredNotificationTime(preferred[row.UserNotificationChannelID])
+				before := atLocalReminderTime(day, hour, minute, previous)
+				after := atLocalReminderTime(day, hour, minute, next)
+				if !before.Equal(after) {
 					changed = append(changed, row.ID)
 				}
 			}

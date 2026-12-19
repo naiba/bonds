@@ -158,7 +158,7 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			}
 		}
 		// A label edit must not grant the catch-up grace period again.
-		if !dateChanged && !audienceChanged && previous.Type == reminder.Type && reminderInterval(&previous) == reminderInterval(&reminder) {
+		if !dateChanged && !audienceChanged && reminderInterval(&previous) == reminderInterval(&reminder) {
 			return nil
 		}
 		return rescheduleEditedReminder(tx, &reminder, dateChanged)

@@ -31,11 +31,17 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 	var oneTime []uint
 	for i := range reminders {
 		r := &reminders[i]
+		if !hasReminderDate(r) {
+			continue
+		}
 		byID[r.ID] = r
 		ids = append(ids, r.ID)
 		if r.Type == "one_time" {
 			oneTime = append(oneTime, r.ID)
 		}
+	}
+	if len(ids) == 0 {
+		return dates, nil
 	}
 	var saved []models.ContactReminderStart
 	if err := db.Where("user_id = ? AND contact_reminder_id IN ?", userID, ids).Find(&saved).Error; err != nil {
@@ -92,7 +98,7 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 	}
 	for i := range reminders {
 		r := &reminders[i]
-		if _, ok := dates[r.ID]; ok {
+		if _, ok := dates[r.ID]; ok || !hasReminderDate(r) {
 			continue
 		}
 		// No active channel (or not a recipient). Resolve the same civil day
@@ -103,6 +109,13 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		dates[r.ID] = reminderSchedule{date: date, start: start}
 	}
 	return dates, nil
+}
+
+// An import can retain a reminder without an initial date. Calendar
+// defaults such as January 1 must never turn that record into an event.
+func hasReminderDate(r *models.ContactReminder) bool {
+	return r.Month != nil && r.Day != nil ||
+		r.CalendarType == string(calendarPkg.Lunar) && r.OriginalMonth != nil && r.OriginalDay != nil
 }
 
 func reminderInterval(r *models.ContactReminder) int {
@@ -116,11 +129,11 @@ func isYearlessLunarReminder(r *models.ContactReminder) bool {
 	return r.CalendarType == string(calendarPkg.Lunar) && r.OriginalYear == nil && r.OriginalMonth != nil && r.OriginalDay != nil
 }
 
-// Only a change of the source date or conversion to a one-off selects
-// a new occurrence. CreatedAt remains the default for unedited dates.
+// Changing units starts a new series even when the month/day stays
+// unchanged. A previous year's anniversary can fall on another weekday.
 func recordReminderDateChange(r, previous *models.ContactReminder) bool {
 	same := func(a, b *int) bool { return a == b || a != nil && b != nil && *a == *b }
-	changed := (r.Type == "one_time") != (previous.Type == "one_time") ||
+	changed := r.Type != previous.Type ||
 		!same(ReminderSourceYear(r), ReminderSourceYear(previous)) || r.CalendarType != previous.CalendarType
 	// Two lunar years can project to the same Gregorian year. If the
 	// source month/day is missing, scheduling uses the stored month/day.
@@ -156,6 +169,14 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	}
 	if origin.IsZero() {
 		origin = fallback
+	}
+	if !hasReminderDate(r) {
+		return time.Time{}
+	}
+	if r.CalendarType == string(calendarPkg.Lunar) && r.OriginalYear != nil && r.OriginalMonth != nil && r.OriginalDay != nil && (r.Month == nil || r.Day == nil) {
+		if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
+			return projectLunarDtStart(converter, r.OriginalDay, r.OriginalMonth, r.OriginalYear, time.Time{}, origin.Year())
+		}
 	}
 	if isYearlessLunarReminder(r) {
 		if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
@@ -256,7 +277,7 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 			}
 			// A later channel edit makes its hour uncertain. When the
 			// reminder was edited too, keep the known local delivery.
-			if ch.UpdatedAt.After(*row.TriggeredAt) && r.UpdatedAt.After(*row.TriggeredAt) && r.Type == "one_time" {
+			if ch.UpdatedAt.After(*row.TriggeredAt) && r.UpdatedAt.After(*row.TriggeredAt) {
 				return day, false
 			}
 			// Tomorrow can be in range too. Require a feasible offset
