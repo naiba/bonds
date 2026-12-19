@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { pickCalendarOption } from './calendar-picker';
 
 let counter = 0;
 
@@ -127,8 +128,7 @@ test.describe('Calendar System', () => {
     const compactSelects = modal.locator('.ant-space-compact .ant-select');
     await expect(compactSelects).toHaveCount(3, { timeout: 5000 });
 
-    await compactSelects.nth(1).click();
-    await page.locator('.ant-select-dropdown').last().locator('.ant-select-item-option').first().click();
+    await pickCalendarOption(page, compactSelects.nth(1), /^八月$/);
     await modal.locator('.ant-modal-header').click();
 
     await modal.getByRole('button', { name: /ok/i }).click();
@@ -157,8 +157,7 @@ test.describe('Calendar System', () => {
     const compactSelects = modal.locator('.ant-space-compact .ant-select');
     await expect(compactSelects).toHaveCount(3, { timeout: 5000 });
 
-    await compactSelects.nth(1).click();
-    await page.locator('.ant-select-dropdown').last().locator('.ant-select-item-option').first().click();
+    await pickCalendarOption(page, compactSelects.nth(1), /^八月$/);
     await modal.locator('.ant-modal-header').click();
 
     const freqFormItem = modal.locator('.ant-form-item').filter({ hasText: /frequency/i });

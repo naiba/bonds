@@ -50,7 +50,7 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 	var rows []models.ContactReminderScheduled
 	return db.Preload("ContactReminder").Preload("UserNotificationChannel.User").
 		Where("start_date IS NULL").
-		Where("EXISTS (SELECT 1 FROM contact_reminders r WHERE r.id = contact_reminder_scheduled.contact_reminder_id AND ((r.type = ? AND triggered_at IS NOT NULL) OR (r.type <> ? AND triggered_at IS NULL)))", "one_time", "one_time").
+		Where("EXISTS (SELECT 1 FROM contact_reminders r WHERE r.id = contact_reminder_scheduled.contact_reminder_id AND ((r.type = ? AND (triggered_at IS NOT NULL OR r.year IS NOT NULL)) OR (r.type <> ? AND triggered_at IS NULL)))", "one_time", "one_time").
 		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
 			for i := range rows {
 				row := &rows[i]
@@ -63,16 +63,19 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 				local := row.ScheduledAt.In(loc)
 				update := tx.Model(&models.ContactReminderScheduled{}).Where("id = ? AND start_date IS NULL", row.ID)
 				if row.TriggeredAt != nil {
-					if err := update.UpdateColumn("start_date", local.Format(time.DateOnly)).Error; err != nil {
+					day, _ := deliveredReminderDay(r, row, loc)
+					if err := update.UpdateColumn("start_date", day.Format(time.DateOnly)).Error; err != nil {
 						return err
 					}
 					continue
 				}
-				if r.Day == nil || r.Month == nil {
+				// An explicit lunar year pins a one-off to its converted
+				// Gregorian date. A yearless one-off already chose its year.
+				if r.Day == nil || r.Month == nil || (r.Type == "one_time" && ReminderSourceYear(r) == nil) {
 					continue
 				}
 				start := reminderSeriesStart(r, local)
-				midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
+				midnight := atLocalReminderTime(local, 0, 0, loc)
 				expected := scheduleFromStart(r, ch.PreferredTime, midnight, start)
 				changes := map[string]any{}
 				if ReminderSourceYear(r) == nil {
@@ -134,29 +137,25 @@ func scheduleReminderWithStarts(db *gorm.DB, reminder *models.ContactReminder, s
 		return nil
 	}
 	var channels []models.UserNotificationChannel
-	if err := db.Preload("User").Where("user_id IN ? AND active = ?", userIDs, true).Find(&channels).Error; err != nil {
+	if err := db.Preload("User").Where("user_id IN ?", userIDs).Find(&channels).Error; err != nil {
 		return err
 	}
 	for index := range channels {
 		channel := &channels[index]
-		pending := newReminderSchedule(reminder, channel, time.Now(), starts)
-		if reminder.Type == "one_time" {
-			// 早已过期的一次性提醒不再排期。导入历史数据、把联系人移到别的 Vault、
-			// 改了渠道的偏好时间后再编辑，都会带着过去的日期走到这里；排进去就会被
-			// 调度器当成“到点了”立刻发出，等于重发旧提醒。留一天余量，是为了当天
-			// 偏好时间已过才创建的提醒仍然能补发。
-			if pending.ScheduledAt.Before(time.Now().Add(-expiredOneTimeReminderGrace)) {
-				continue
-			}
-			delivered, err := oneTimeAlreadyDelivered(db, reminder, channel)
-			if err != nil {
-				return err
-			}
-			if delivered {
-				continue
-			}
+		// Keep an existing paused series through edits or moves, but
+		// never create new deliveries for inactive channels.
+		if !channel.Active && (reminder.Type == "one_time" || ReminderSourceYear(reminder) != nil || starts[reminderChannel{reminder.ID, channel.ID}] == nil) {
+			continue
 		}
-		if err := db.Create(&pending).Error; err != nil {
+		now := time.Now()
+		pending, err := pendingReminderSchedule(db, reminder, channel, now, starts)
+		if err != nil {
+			return err
+		}
+		if pending == nil || (reminder.Type == "one_time" && pending.ScheduledAt.Before(now.Add(-expiredOneTimeReminderGrace))) {
+			continue
+		}
+		if err := db.Create(pending).Error; err != nil {
 			return err
 		}
 	}
@@ -165,6 +164,41 @@ func scheduleReminderWithStarts(db *gorm.DB, reminder *models.ContactReminder, s
 
 func calcInitialSchedule(reminder *models.ContactReminder, preferredTime *string, location *time.Location) time.Time {
 	return calcInitialScheduleAt(reminder, preferredTime, location, time.Now().In(location))
+}
+
+// Rebuilding a schedule can move a send time past "now" on a day that
+// already fired. Deduplicate by recipient channel and occurrence day, not
+// the preferred hour or the reminder's aggregate last-triggered timestamp.
+func pendingReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, now time.Time, starts reminderStarts) (*models.ContactReminderScheduled, error) {
+	if r.Type == "one_time" {
+		delivered, err := oneTimeAlreadyDelivered(db, r, ch)
+		if err != nil || delivered {
+			return nil, err
+		}
+	}
+	row := newReminderSchedule(r, ch, now, starts)
+	if r.Type != "one_time" {
+		loc := userLocation(ch.User)
+		day := civilDay(row.ScheduledAt.In(loc))
+		var count int64
+		err := db.Model(&models.ContactReminderScheduled{}).
+			Where("user_notification_channel_id = ? AND contact_reminder_id = ? AND triggered_at IS NOT NULL", ch.ID, r.ID).
+			Where("start_date = ? OR (start_date IS NULL AND scheduled_at >= ? AND scheduled_at < ?)", day.Format(time.DateOnly),
+				atLocalReminderTime(day, 0, 0, loc).UTC(), atLocalReminderTime(day.AddDate(0, 0, 1), 0, 0, loc).UTC()).
+			Count(&count).Error
+		if err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			start := storedSeriesStart(r, row.StartDate, now.In(loc))
+			next, ok := nextScheduleFromStart(r, ch.PreferredTime, row.ScheduledAt, loc, start)
+			if !ok {
+				return nil, nil
+			}
+			row.ScheduledAt = next.UTC()
+		}
+	}
+	return &row, nil
 }
 
 func oneTimeAlreadyDelivered(db *gorm.DB, r *models.ContactReminder, channel *models.UserNotificationChannel) (bool, error) {
@@ -197,16 +231,33 @@ func calcInitialScheduleAt(r *models.ContactReminder, preferredTime *string, loc
 	return scheduleFromStart(r, preferredTime, now, reminderSeriesStart(r, now))
 }
 
+// Some time zones skip midnight. Go can resolve a missing wall time to
+// the previous day. Move it forward by the gap, leaving the preference
+// unchanged for the next occurrence.
+func atLocalReminderTime(day time.Time, hour, minute int, loc *time.Location) time.Time {
+	y, m, d := day.Date()
+	local := time.Date(y, m, d, hour, minute, 0, 0, loc)
+	if local.Hour() == hour && local.Minute() == minute && local.Day() == d {
+		return local
+	}
+	want := time.Date(y, m, d, hour, minute, 0, 0, time.UTC)
+	wall := time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), local.Minute(), 0, 0, time.UTC)
+	if wall.Before(want) {
+		return local.Add(want.Sub(wall))
+	}
+	return local
+}
+
 func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, start time.Time) time.Time {
 	location := now.Location()
 	hour, minute := parsePreferredNotificationTime(preferredTime)
 	atPreferredTime := func(day time.Time) time.Time {
-		return time.Date(day.Year(), day.Month(), day.Day(), hour, minute, 0, 0, location)
+		return atLocalReminderTime(day, hour, minute, location)
 	}
 	if r.Type == "one_time" {
 		if isYearlessLunarReminder(r) {
 			if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
-				if gd, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, now.AddDate(0, 0, -1)); err == nil {
+				if gd, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, civilDay(now).AddDate(0, 0, -1)); err == nil {
 					return atPreferredTime(calendarDay(gd))
 				}
 			}

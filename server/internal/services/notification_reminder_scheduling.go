@@ -111,26 +111,23 @@ func reminderAudienceIncludesUser(db *gorm.DB, reminder *models.ContactReminder,
 }
 
 func ensureFuturePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, now time.Time, starts reminderStarts) error {
-	if reminder.Type == "one_time" {
-		delivered, err := oneTimeAlreadyDelivered(db, reminder, channel)
-		if err != nil || delivered {
-			return err
-		}
+	pending, err := pendingReminderSchedule(db, reminder, channel, now, starts)
+	if err != nil || pending == nil {
+		return err
 	}
-	pending := newReminderSchedule(reminder, channel, now, starts)
 	// Joining after an occurrence became due must not retroactively authorize a catch-up delivery.
 	if !pending.ScheduledAt.After(now) {
 		return nil
 	}
 	var existing models.ContactReminderScheduled
-	err := db.Where("user_notification_channel_id = ? AND contact_reminder_id = ? AND triggered_at IS NULL", channel.ID, reminder.ID).First(&existing).Error
+	err = db.Where("user_notification_channel_id = ? AND contact_reminder_id = ? AND triggered_at IS NULL", channel.ID, reminder.ID).First(&existing).Error
 	if err == nil {
 		return nil
 	}
 	if err != nil && err != gorm.ErrRecordNotFound {
 		return fmt.Errorf("pending schedule load: %w", err)
 	}
-	if err := db.Create(&pending).Error; err != nil {
+	if err := db.Create(pending).Error; err != nil {
 		return fmt.Errorf("pending schedule create: %w", err)
 	}
 	return nil

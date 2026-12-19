@@ -64,33 +64,39 @@ func (s *NotificationService) Create(userID string, req dto.CreateNotificationCh
 		PreferredTime:     strPtrOrNil(req.PreferredTime),
 		VerificationToken: &token,
 	}
-	if err := s.db.Create(&ch).Error; err != nil {
+	if req.Type != "email" {
+		ch.VerifiedAt = new(time.Now())
+		ch.Active = true
+	}
+	if err := s.saveChannel(&ch, true); err != nil {
 		return nil, err
 	}
-
-	if req.Type == "email" {
-		if s.mailer != nil {
-			locale := s.loadUserLocale(userID)
-			subject, body := notificationVerificationContent(s.getAppURL(), ch.ID, token, locale)
-			_ = s.mailer.Send(req.Content, subject, body)
-		}
-	} else {
-		now := time.Now()
-		ch.VerifiedAt = &now
-		ch.Active = true
-		if err := s.db.Model(&ch).Updates(map[string]interface{}{
-			"verified_at": now,
-			"active":      true,
-		}).Error; err != nil {
-			return nil, err
-		}
-		if err := s.ScheduleAllContactReminders(ch.ID, userID); err != nil {
-			return nil, err
-		}
+	if req.Type == "email" && s.mailer != nil {
+		locale := s.loadUserLocale(userID)
+		subject, body := notificationVerificationContent(s.getAppURL(), ch.ID, token, locale)
+		_ = s.mailer.Send(req.Content, subject, body)
 	}
 
 	resp := toNotificationChannelResponse(&ch)
 	return &resp, nil
+}
+
+// Persist the channel together with its pending deliveries. Saving it
+// first would make retries see an unchanged preference after a failed rebuild.
+func (s *NotificationService) saveChannel(ch *models.UserNotificationChannel, rebuild bool) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(ch).Error; err != nil {
+			return err
+		}
+		if !ch.Active || !rebuild {
+			return nil
+		}
+		starts, err := takePendingStarts(tx, "user_notification_channel_id = ?", ch.ID)
+		if err != nil {
+			return err
+		}
+		return scheduleAllContactReminders(tx, ch.ID, *ch.UserID, starts)
+	})
 }
 
 func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotificationChannelRequest) (*dto.NotificationChannelResponse, error) {
@@ -117,7 +123,7 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 		ch.Fails = 0
 	}
 
-	if err := s.db.Save(&ch).Error; err != nil {
+	if err := s.saveChannel(&ch, preferredTimeChanged); err != nil {
 		return nil, err
 	}
 
@@ -126,17 +132,6 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 			locale := s.loadUserLocale(userID)
 			subject, body := notificationVerificationContent(s.getAppURL(), ch.ID, *ch.VerificationToken, locale)
 			_ = s.mailer.Send(req.Content, subject, body)
-		}
-	}
-	if ch.Active && preferredTimeChanged {
-		if err := s.db.Transaction(func(tx *gorm.DB) error {
-			starts, err := takePendingStarts(tx, "user_notification_channel_id = ?", ch.ID)
-			if err != nil {
-				return err
-			}
-			return scheduleAllContactReminders(tx, ch.ID, userID, starts)
-		}); err != nil {
-			return nil, err
 		}
 	}
 
@@ -170,11 +165,8 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 		ch.Fails = 0
 	}
 	ch.Active = !ch.Active
-	if err := s.db.Save(&ch).Error; err != nil {
+	if err := s.saveChannel(&ch, true); err != nil {
 		return nil, err
-	}
-	if ch.Active {
-		_ = s.ScheduleAllContactReminders(ch.ID, userID)
 	}
 	resp := toNotificationChannelResponse(&ch)
 	return &resp, nil
@@ -205,10 +197,7 @@ func (s *NotificationService) Verify(id uint, userID, token string) error {
 	now := time.Now()
 	ch.VerifiedAt = &now
 	ch.Active = true
-	if err := s.db.Save(&ch).Error; err != nil {
-		return err
-	}
-	return s.ScheduleAllContactReminders(ch.ID, *ch.UserID)
+	return s.saveChannel(&ch, true)
 }
 
 func (s *NotificationService) SendTest(id uint, userID string) error {

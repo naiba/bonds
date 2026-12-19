@@ -98,6 +98,7 @@ func TestCalendarWithDates(t *testing.T) {
 	reminder := &models.ContactReminder{
 		ContactID: contact.ID,
 		Label:     "Call Jane",
+		Year:      &year,
 		Day:       &day,
 		Month:     &month,
 		Type:      "one_time",
@@ -405,6 +406,7 @@ func TestCalendarUsesVaultNameOrderOverride(t *testing.T) {
 	if err := db.Create(&models.ContactReminder{
 		ContactID: contact.ID,
 		Label:     "Call Jane",
+		Year:      &year,
 		Day:       &day,
 		Month:     &month,
 		Type:      "one_time",

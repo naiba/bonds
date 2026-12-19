@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { pickCalendarOption } from "./calendar-picker";
 
 let counter = 0;
 
@@ -809,22 +810,9 @@ test.describe("Vault Reminders Page", () => {
     const compactSelects = modal.locator(".ant-space-compact .ant-select");
     await expect(compactSelects).toHaveCount(2, { timeout: 5000 });
 
-    await compactSelects.nth(0).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, compactSelects.nth(0), /^January$/);
     await modal.locator(".ant-modal-header").click();
-
-    await compactSelects.nth(1).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, compactSelects.nth(1), /^1$/);
     await modal.locator(".ant-modal-header").click();
 
     const freqFormItem = modal
@@ -844,7 +832,13 @@ test.describe("Vault Reminders Page", () => {
         resp.url().includes("/reminders") && resp.request().method() === "POST",
     );
     await page.locator(".ant-modal-footer .ant-btn-primary").click();
-    await reminderResp;
+    const resp = await reminderResp;
+    expect(resp.status()).toBe(201);
+    expect(resp.request().postDataJSON()).toMatchObject({
+      month: 1,
+      day: 1,
+      type: "recurring_year",
+    });
 
     await expect(remindersCard.getByText("Test Vault Reminder")).toBeVisible({
       timeout: 10000,
@@ -861,6 +855,9 @@ test.describe("Vault Reminders Page", () => {
     await expect(page.getByText("Test Vault Reminder")).toBeVisible({
       timeout: 10000,
     });
+    await expect(
+      page.getByRole("row").filter({ hasText: "Test Vault Reminder" }),
+    ).toContainText(/Jan 1(?!\d)/);
     await expect(page.getByText("ReminderTest")).toBeVisible({
       timeout: 10000,
     });

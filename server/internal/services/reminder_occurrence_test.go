@@ -136,84 +136,90 @@ func TestCalendarYearlessLunarOneTimeReminder(t *testing.T) {
 }
 
 func TestLunarReminderFrequencyInCalendarAndICS(t *testing.T) {
-	for _, tc := range []struct{ kind, rule string }{
-		{"recurring_week", "FREQ=WEEKLY;INTERVAL=2"},
-		{"recurring_month", "FREQ=MONTHLY;INTERVAL=2"},
-		{"recurring_year", ""},
+	for _, tc := range []struct{ kind, rule, second, third string }{
+		{"recurring_week", "FREQ=WEEKLY;INTERVAL=2", "2026-10-09", "2026-10-23"},
+		{"recurring_month", "FREQ=MONTHLY;INTERVAL=2", "2026-11-25", "2027-01-25"},
+		{"recurring_year", "", "2028-10-03", "2030-09-12"},
 	} {
-		t.Run(tc.kind, func(t *testing.T) {
-			ctx := setupImportantDateTest(t)
-			month, day, interval := 8, 15, 2
-			r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
-				Label: "Mid-Autumn", Type: tc.kind, CalendarType: "lunar", OriginalMonth: &month, OriginalDay: &day, FrequencyNumber: &interval,
+		for _, clock := range []string{"08:00", "18:00"} {
+			t.Run(tc.kind+"/"+clock, func(t *testing.T) {
+				ctx := setupImportantDateTest(t)
+				atReminderTime(t, "2026-09-25 "+clock, func(t *testing.T) {
+					month, day, interval := 8, 15, 2
+					r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+						Label: "Mid-Autumn", Type: tc.kind, CalendarType: "lunar", OriginalMonth: &month, OriginalDay: &day, FrequencyNumber: &interval,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					row := onlyPendingReminder(t, ctx, r.ID)
+					// Mid-Autumn remains DTSTART even when today's preferred
+					// hour has passed and the first pending send is later.
+					delivery := func(day string) time.Time {
+						dt, err := time.Parse("2006-01-02 15:04", day+" 09:00")
+						if err != nil {
+							t.Fatal(err)
+						}
+						return dt
+					}
+					start, next := delivery("2026-09-25"), delivery(tc.second)
+					pending, successor := start, next
+					if clock == "18:00" {
+						pending, successor = next, delivery(tc.third)
+					}
+					if !row.ScheduledAt.Equal(pending) {
+						t.Errorf("first pending delivery %s, want %s", row.ScheduledAt, pending)
+					}
+					props := exportedReminder(t, ctx, r.ID)
+					if dt := props.Get(ical.PropDateTimeStart); dt == nil || dt.Value != start.Format("20060102") {
+						t.Errorf("DTSTART = %v, want %s", dt, start)
+					}
+					rule, dates := props.Get(ical.PropRecurrenceRule), props.Get(ical.PropRecurrenceDates)
+					if tc.rule != "" {
+						if rule == nil || rule.Value != tc.rule || dates != nil {
+							t.Errorf("want %s without annual RDATE, got %v, has RDATE %t", tc.rule, rule, dates != nil)
+						}
+					} else if rule != nil || dates == nil || !strings.HasPrefix(dates.Value, start.Format("20060102")+","+next.Format("20060102")+",") {
+						t.Errorf("expected lunar occurrences %s, %s, got %v", start, next, dates)
+					}
+					calendar := NewCalendarService(ctx.db)
+					for _, date := range []time.Time{start, next} {
+						result, err := calendar.GetCalendarDay(ctx.vaultID, ctx.userID, date.Year(), int(date.Month()), date.Day(), "en")
+						if err != nil || len(result.Reminders) != 1 || result.Reminders[0].ID != r.ID {
+							t.Errorf("missing %s on %v: %+v %v", tc.kind, date, result, err)
+						}
+					}
+					skipped := start.AddDate(0, 0, 7)
+					if tc.kind == "recurring_month" {
+						skipped = start.AddDate(0, 1, 0)
+					}
+					if tc.kind == "recurring_year" {
+						skipped = start.AddDate(1, 0, 0)
+					}
+					listing, err := calendar.GetCalendar(ctx.vaultID, ctx.userID, 0, skipped.Year(), "en")
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, item := range listing.Reminders {
+						if tc.kind == "recurring_year" || (*item.Month == int(skipped.Month()) && *item.Day == skipped.Day()) {
+							t.Errorf("unexpected occurrence in skipped interval: %+v", item)
+						}
+					}
+					NewReminderSchedulerService(ctx.db, &mockMailer{}, nil).processOne(&row)
+					after := exportedReminder(t, ctx, r.ID)
+					if dt := after.Get(ical.PropDateTimeStart); dt == nil || dt.Value != start.Format("20060102") {
+						t.Errorf("delivery changed series start: %v", dt)
+					}
+					historical, err := calendar.GetCalendarDay(ctx.vaultID, ctx.userID, start.Year(), int(start.Month()), start.Day(), "en")
+					if err != nil || len(historical.Reminders) != 1 {
+						t.Errorf("delivery removed original occurrence: %+v %v", historical, err)
+					}
+					if actual := onlyPendingReminder(t, ctx, r.ID).ScheduledAt; !actual.Equal(successor) {
+						t.Errorf("next delivery %s, want %s", actual, successor)
+					}
+				})
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			row := onlyPendingReminder(t, ctx, r.ID)
-			start := row.ScheduledAt.UTC()
-			next := start.AddDate(0, 0, 14)
-			if tc.kind == "recurring_month" {
-				next = start.AddDate(0, interval, 0)
-				if start.Day() > 28 {
-					tc.rule = fmt.Sprintf("FREQ=MONTHLY;BYMONTHDAY=%d,-1;BYSETPOS=1;INTERVAL=2", start.Day())
-				}
-			} else if tc.kind == "recurring_year" {
-				converter, _ := calendarPkg.Get(calendarPkg.Lunar)
-				projected, err := converter.ToGregorian(calendarPkg.DateInfo{Year: start.Year() + interval, Month: month, Day: day})
-				if err != nil {
-					t.Fatal(err)
-				}
-				next = time.Date(projected.Year, time.Month(projected.Month), projected.Day, start.Hour(), start.Minute(), 0, 0, time.UTC)
-			}
-			props := exportedReminder(t, ctx, r.ID)
-			if dt := props.Get(ical.PropDateTimeStart); dt == nil || dt.Value != start.Format("20060102") {
-				t.Errorf("DTSTART = %v, want %s", dt, start)
-			}
-			rule, dates := props.Get(ical.PropRecurrenceRule), props.Get(ical.PropRecurrenceDates)
-			if tc.rule != "" {
-				if rule == nil || rule.Value != tc.rule || dates != nil {
-					t.Errorf("want %s without annual RDATE, got %v, has RDATE %t", tc.rule, rule, dates != nil)
-				}
-			} else if rule != nil || dates == nil || !strings.HasPrefix(dates.Value, start.Format("20060102")+","+next.Format("20060102")+",") {
-				t.Errorf("expected lunar occurrences %s, %s, got %v", start, next, dates)
-			}
-			calendar := NewCalendarService(ctx.db)
-			for _, date := range []time.Time{start, next} {
-				result, err := calendar.GetCalendarDay(ctx.vaultID, ctx.userID, date.Year(), int(date.Month()), date.Day(), "en")
-				if err != nil || len(result.Reminders) != 1 || result.Reminders[0].ID != r.ID {
-					t.Errorf("missing %s on %v: %+v %v", tc.kind, date, result, err)
-				}
-			}
-			skipped := start.AddDate(0, 0, 7)
-			if tc.kind == "recurring_month" {
-				skipped = start.AddDate(0, 1, 0)
-			}
-			if tc.kind == "recurring_year" {
-				skipped = start.AddDate(1, 0, 0)
-			}
-			listing, err := calendar.GetCalendar(ctx.vaultID, ctx.userID, 0, skipped.Year(), "en")
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, item := range listing.Reminders {
-				if tc.kind == "recurring_year" || (*item.Month == int(skipped.Month()) && *item.Day == skipped.Day()) {
-					t.Errorf("unexpected occurrence in skipped interval: %+v", item)
-				}
-			}
-			NewReminderSchedulerService(ctx.db, &mockMailer{}, nil).processOne(&row)
-			after := exportedReminder(t, ctx, r.ID)
-			if dt := after.Get(ical.PropDateTimeStart); dt == nil || dt.Value != start.Format("20060102") {
-				t.Errorf("delivery changed series start: %v", dt)
-			}
-			historical, err := calendar.GetCalendarDay(ctx.vaultID, ctx.userID, start.Year(), int(start.Month()), start.Day(), "en")
-			if err != nil || len(historical.Reminders) != 1 {
-				t.Errorf("delivery removed original occurrence: %+v %v", historical, err)
-			}
-			if actual := onlyPendingReminder(t, ctx, r.ID).ScheduledAt; !actual.Equal(next) {
-				t.Errorf("next delivery %s, want %s", actual, next)
-			}
-		})
+		}
 	}
 }
 

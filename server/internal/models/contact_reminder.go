@@ -48,9 +48,9 @@ type ContactReminderScheduled struct {
 	UserNotificationChannelID uint      `json:"user_notification_channel_id" gorm:"not null;index"`
 	ContactReminderID         uint      `json:"contact_reminder_id" gorm:"not null;index"`
 	ScheduledAt               time.Time `json:"scheduled_at" gorm:"not null"`
-	// The recipient's civil series start for a yearless recurrence, or
-	// the local day of a consumed one-off. Neither survives a timezone
-	// change in scheduled_at alone. Older schedules can lack this value.
+	// Pending yearless series: recipient's original local start date.
+	// Delivered rows: local date of that occurrence. UTC scheduled_at
+	// alone cannot recover either after the recipient changes timezone.
 	StartDate   *string    `json:"-" gorm:"size:10"`
 	TriggeredAt *time.Time `json:"triggered_at"`
 	CreatedAt   time.Time  `json:"created_at"`

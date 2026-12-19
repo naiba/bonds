@@ -41,6 +41,7 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	var scheduled []models.ContactReminderScheduled
 	err := s.db.
 		Where("scheduled_at <= ? AND triggered_at IS NULL", now).
+		Where("user_notification_channel_id IN (?)", s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("active = ?", true)).
 		Preload("ContactReminder.Contact").
 		Preload("UserNotificationChannel.User").
 		Find(&scheduled).Error

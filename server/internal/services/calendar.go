@@ -121,9 +121,6 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 		start := schedule.start
 		switch r.Type {
 		case "one_time":
-			if schedule.floating {
-				break
-			}
 			if year > 0 && start.Year() != year {
 				continue
 			}

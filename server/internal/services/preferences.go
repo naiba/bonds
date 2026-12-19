@@ -326,7 +326,8 @@ func userTimezonePreferenceChanged(db *gorm.DB, userID, timezone string) (bool, 
 
 func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
 	var channelIDs []uint
-	if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ?", userID).Pluck("id", &channelIDs).Error; err != nil {
+	// Paused channels keep their series anchor until reactivation.
+	if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ? AND active = ?", userID, true).Pluck("id", &channelIDs).Error; err != nil {
 		return err
 	}
 	if len(channelIDs) == 0 {
@@ -336,13 +337,7 @@ func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
 	if err != nil {
 		return err
 	}
-	var activeChannelIDs []uint
-	if err := db.Model(&models.UserNotificationChannel{}).
-		Where("id IN ? AND active = ?", channelIDs, true).
-		Pluck("id", &activeChannelIDs).Error; err != nil {
-		return err
-	}
-	for _, channelID := range activeChannelIDs {
+	for _, channelID := range channelIDs {
 		if err := scheduleAllContactReminders(db, channelID, userID, starts); err != nil {
 			return err
 		}

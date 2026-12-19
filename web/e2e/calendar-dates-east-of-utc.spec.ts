@@ -1,4 +1,5 @@
-import { test, expect, type Locator, type Page } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
+import { pickCalendarOption } from "./calendar-picker";
 
 // Calendar dates must not move when the browser is east of UTC. Every case here
 // runs in Asia/Shanghai (UTC+8), where "local midnight" and "this morning" are
@@ -63,25 +64,6 @@ function shanghaiDate(instant: Date) {
   return { year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() + 1, day: shifted.getUTCDate() };
 }
 
-// The option lists are virtualised: later months and days are not in the page
-// until the list is scrolled to them.
-// The list opens at its current value (e.g. today's day), so the target can be
-// above the rendered window: scrolling only downwards never found day 1 near the
-// end of a month. Arrow keys move the active option, scroll the virtual list and
-// wrap around at the end, so every option is reached from any starting value.
-async function pickVirtualisedOption(page: Page, select: Locator, label: RegExp) {
-  await select.click();
-  const active = page.locator(".ant-select-dropdown:visible").last().locator(".ant-select-item-option-active");
-  for (let moves = 0; moves < 64; moves++) {
-    if (label.test((await active.textContent()) ?? "")) {
-      await page.keyboard.press("Enter");
-      return;
-    }
-    await page.keyboard.press("ArrowDown");
-  }
-  throw new Error("option " + label + " not reachable");
-}
-
 test("a loan's due date picked in the morning is the day that is shown", async ({ page }) => {
   // 07:30 in Shanghai: the same instant is 23:30 of the previous day in UTC.
   const today = shanghaiDate(new Date());
@@ -139,9 +121,9 @@ test("a month and day reminder keeps its day on the vault dashboard", async ({ p
   await modal.getByText("Month & day", { exact: true }).click();
   const compactSelects = modal.locator(".ant-space-compact .ant-select");
   await expect(compactSelects).toHaveCount(2, { timeout: 5000 });
-  await pickVirtualisedOption(page, compactSelects.nth(0), new RegExp("^" + monthNames[target.month - 1] + "$"));
+  await pickCalendarOption(page, compactSelects.nth(0), new RegExp("^" + monthNames[target.month - 1] + "$"));
   await modal.locator(".ant-modal-header").click();
-  await pickVirtualisedOption(page, compactSelects.nth(1), new RegExp("^0?" + target.day + "$"));
+  await pickCalendarOption(page, compactSelects.nth(1), new RegExp("^0?" + target.day + "$"));
   await modal.locator(".ant-modal-header").click();
   await expect(compactSelects.nth(0)).toContainText(monthNames[target.month - 1]);
   await expect(compactSelects.nth(1)).toContainText(new RegExp("^0?" + target.day + "$"));

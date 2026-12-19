@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { pickCalendarOption } from "./calendar-picker";
 
 let counter = 0;
 
@@ -397,22 +398,9 @@ test.describe("Contact Modules - Reminders", () => {
     const compactSelects = modal.locator(".ant-space-compact .ant-select");
     await expect(compactSelects).toHaveCount(2, { timeout: 5000 });
 
-    await compactSelects.nth(0).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, compactSelects.nth(0), /^January$/);
     await modal.locator(".ant-modal-header").click();
-
-    await compactSelects.nth(1).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, compactSelects.nth(1), /^1$/);
     await modal.locator(".ant-modal-header").click();
 
     const freqFormItem = modal
@@ -433,7 +421,12 @@ test.describe("Contact Modules - Reminders", () => {
     );
     await page.locator(".ant-modal-footer .ant-btn-primary").click();
     const resp = await responsePromise;
-    expect(resp.status()).toBeLessThan(400);
+    expect(resp.status()).toBe(201);
+    expect(resp.request().postDataJSON()).toMatchObject({
+      month: 1,
+      day: 1,
+      type: "recurring_year",
+    });
 
     await expect(remindersCard.getByText("Birthday reminder")).toBeVisible({
       timeout: 10000,

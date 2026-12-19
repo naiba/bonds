@@ -11,7 +11,6 @@ import (
 type reminderSchedule struct {
 	date      time.Time
 	start     time.Time
-	floating  bool
 	delivered bool
 }
 
@@ -40,16 +39,21 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 			oneTime = append(oneTime, r.ID)
 		}
 	}
-	var rows []models.ContactReminderScheduled
+	var rows []struct {
+		models.ContactReminderScheduled
+		Active        bool
+		PreferredTime *string
+	}
 	if err := db.Table("contact_reminder_scheduled AS s").
-		Select("s.contact_reminder_id, s.scheduled_at, s.triggered_at, s.start_date").
+		Select("s.contact_reminder_id, s.scheduled_at, s.triggered_at, s.start_date, c.active, c.preferred_time").
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("c.user_id = ? AND s.contact_reminder_id IN ?", userID, ids).
-		Where("(s.triggered_at IS NULL AND c.active = ?) OR (s.triggered_at IS NOT NULL AND s.contact_reminder_id IN ?)", true, oneTime).
-		Order("s.triggered_at IS NOT NULL, s.triggered_at DESC, s.scheduled_at ASC").
+		Where("(s.triggered_at IS NULL AND (c.active = ? OR s.start_date IS NOT NULL)) OR (s.triggered_at IS NOT NULL AND s.contact_reminder_id IN ?)", true, oneTime).
+		Order("s.triggered_at IS NOT NULL, c.active DESC, s.triggered_at DESC, s.scheduled_at ASC").
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}
+	now := time.Now().In(loc)
 	for _, row := range rows {
 		if _, ok := dates[row.ContactReminderID]; ok {
 			continue
@@ -63,17 +67,21 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 			start = civilDay(local)
 			if row.TriggeredAt != nil {
 				var matches bool
-				start, matches = deliveredReminderDay(r, &row, loc)
+				start, matches = deliveredReminderDay(r, &row.ContactReminderScheduled, loc)
 				if !matches {
 					continue
 				}
 			}
 		} else {
 			start = storedSeriesStart(r, row.StartDate, local)
+			if !row.Active {
+				// The paused channel's UTC send time can be stale after
+				// a timezone change. Only its local start remains valid.
+				local = scheduleFromStart(r, row.PreferredTime, now, start)
+			}
 		}
 		dates[row.ContactReminderID] = reminderSchedule{date: local, start: start, delivered: row.TriggeredAt != nil}
 	}
-	now := time.Now().In(loc)
 	for i := range reminders {
 		r := &reminders[i]
 		if _, ok := dates[r.ID]; ok {
@@ -90,11 +98,8 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		if r.Type == "one_time" {
 			start = civilDay(date)
 		}
-		// Untouched legacy Gregorian one-offs with no schedule have no
-		// known year. An edited occurrence must never repeat annually.
-		floating := r.Type == "one_time" && r.Year == nil && !isYearlessLunarReminder(r) &&
-			r.NumberTimesTriggered == 0 && r.UpdatedAt.Equal(r.CreatedAt)
-		dates[r.ID] = reminderSchedule{date: date, start: start, floating: floating}
+		// A missing channel does not turn a one-time date into an anniversary.
+		dates[r.ID] = reminderSchedule{date: date, start: start}
 	}
 	return dates, nil
 }
@@ -125,7 +130,7 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	}
 	if isYearlessLunarReminder(r) {
 		if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
-			first, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, origin.AddDate(0, 0, -1))
+			first, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, civilDay(origin).AddDate(0, 0, -1))
 			if err == nil {
 				return calendarDay(first)
 			}
@@ -173,10 +178,24 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 	day := civilDay(row.ScheduledAt.In(loc))
 	if row.StartDate != nil {
 		if stored, err := time.Parse(time.DateOnly, *row.StartDate); err == nil {
-			day = stored
+			return stored, matchesReminderDate(r, stored)
 		}
 	}
-	return day, matchesReminderDate(r, day)
+	// Legacy deliveries lack the original timezone. Only infer a different
+	// civil day if the saved date actually falls within the UTC-12..UTC+14
+	// range of this instant. A recorded local day always wins over inference.
+	if !matchesReminderDate(r, day) {
+		// At 10:00–11:59 UTC the two extremes are on different sides
+		// of the UTC date, so all three days are possible.
+		for _, offset := range []int{-12, 0, 14} {
+			possible := civilDay(row.ScheduledAt.UTC().Add(time.Duration(offset) * time.Hour))
+			if matchesReminderDate(r, possible) {
+				return possible, true
+			}
+		}
+		return day, false
+	}
+	return day, true
 }
 
 // Jump to the requested window rather than scanning from the start of a

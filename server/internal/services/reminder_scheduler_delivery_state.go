@@ -29,6 +29,11 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		return
 	}
 	if !eligible {
+		// A channel paused between the scan and this check still needs
+		// its yearless series start when the owner enables it again.
+		if !current.UserNotificationChannel.Active && current.UserNotificationChannel.UserID != nil && current.StartDate != nil {
+			return
+		}
 		// Materialized schedules are not authorization: membership and audience may change after scheduling.
 		if err := s.discardIneligibleSchedule(current.ID); err != nil {
 			log.Printf("[reminder-scheduler] Discard ineligible scheduled reminder %d: %v", current.ID, err)
@@ -167,13 +172,14 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body}).Error; err != nil {
 			return fmt.Errorf("create success log: %w", err)
 		}
-		// Record the actual local date before a later timezone or preferred
-		// hour change makes adjacent-day edits ambiguous.
-		updates := map[string]any{"triggered_at": now}
-		if reminder.Type == "one_time" {
-			updates["start_date"] = scheduled.ScheduledAt.In(userLocation(channel.User)).Format(time.DateOnly)
+		// Once consumed, this row represents the delivered day, even if a
+		// weekly reminder is later edited into a one-off. Keep the original
+		// pending start in memory for the successor in this transaction.
+		updates := map[string]any{
+			"triggered_at": now,
+			"start_date":   scheduled.ScheduledAt.In(userLocation(channel.User)).Format(time.DateOnly),
 		}
-		if err := tx.Model(scheduled).Where("triggered_at IS NULL").Updates(updates).Error; err != nil {
+		if err := tx.Model(&models.ContactReminderScheduled{}).Where("id = ? AND triggered_at IS NULL", scheduled.ID).Updates(updates).Error; err != nil {
 			return fmt.Errorf("mark schedule triggered: %w", err)
 		}
 		if channel.Fails > 0 {
@@ -247,6 +253,9 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 	// 频率小于 1 时“下一次”会等于（甚至早于）本次，调度器每一轮都会重发同一条提醒。
 	// 接口层已拒绝这种取值，这里兜底的是历史数据和导入数据（Monica 导出里可能是 0）。
 	frequency := reminderInterval(reminder)
+	// Advance calendar days before attaching the preferred time. AddDate
+	// in the recipient's zone can itself land in a skipped hour.
+	base = civilDay(base.In(location))
 	var next time.Time
 	switch reminder.Type {
 	case "recurring_week":
@@ -255,7 +264,7 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 		day := reminderMonthDay(reminder, start)
 		next = addMonthsOnAnchorDay(base, frequency, &day)
 	case "recurring_year":
-		if yearly, ok := calcNextYearlySchedule(reminder, base, location); ok {
+		if yearly, ok := calcNextYearlySchedule(reminder, base, time.UTC); ok {
 			next = yearly
 		} else {
 			next = addMonthsOnAnchorDay(base, 12*frequency, reminder.Day)
@@ -264,7 +273,7 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 		return time.Time{}, false
 	}
 	hour, minute := parsePreferredNotificationTime(preferredTime)
-	return time.Date(next.Year(), next.Month(), next.Day(), hour, minute, 0, 0, location), true
+	return atLocalReminderTime(next, hour, minute, location), true
 }
 
 func calcNextYearlySchedule(reminder *models.ContactReminder, now time.Time, location *time.Location) (time.Time, bool) {
@@ -290,7 +299,7 @@ func calcNextYearlySchedule(reminder *models.ContactReminder, now time.Time, loc
 			return time.Time{}, false
 		}
 	}
-	return time.Date(next.Year, time.Month(next.Month), next.Day, now.Hour(), now.Minute(), 0, 0, location), true
+	return atLocalReminderTime(calendarDay(next), now.Hour(), now.Minute(), location), true
 }
 
 // addMonthsOnAnchorDay 把 base 往后推 months 个月，日子取提醒自己的锚点日，

@@ -442,11 +442,13 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string) error {
 	for i := range reminders {
 		reminderIDs[i] = reminders[i].ID
 	}
-	if err := tx.Where("contact_reminder_id IN ? AND triggered_at IS NULL", reminderIDs).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
+	// Reuse the local start only for recipients still eligible in the target vault.
+	starts, err := takePendingStarts(tx, "contact_reminder_id IN ?", reminderIDs)
+	if err != nil {
 		return err
 	}
 	for i := range reminders {
-		if err := scheduleReminderForVaultUsers(tx, &reminders[i]); err != nil {
+		if err := scheduleReminderWithStarts(tx, &reminders[i], starts); err != nil {
 			return err
 		}
 	}
