@@ -129,11 +129,13 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 		}
 	}
 	if ch.Active && preferredTimeChanged {
-		if err := s.db.Where("user_notification_channel_id = ? AND triggered_at IS NULL", ch.ID).
-			Delete(&models.ContactReminderScheduled{}).Error; err != nil {
-			return nil, err
-		}
-		if err := s.ScheduleAllContactReminders(ch.ID, userID); err != nil {
+		if err := s.db.Transaction(func(tx *gorm.DB) error {
+			starts, err := takePendingStarts(tx, "user_notification_channel_id = ?", ch.ID)
+			if err != nil {
+				return err
+			}
+			return scheduleAllContactReminders(tx, ch.ID, userID, starts)
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -278,7 +280,7 @@ func (s *NotificationService) ListLogs(id uint, userID string) ([]dto.Notificati
 }
 
 func (s *NotificationService) ScheduleAllContactReminders(channelID uint, userID string) error {
-	return scheduleAllContactReminders(s.db, channelID, userID)
+	return scheduleAllContactReminders(s.db, channelID, userID, nil)
 }
 
 // verifyOwnAccountAddress 把“地址就是该用户已验证的登录邮箱”视为已证明归属，

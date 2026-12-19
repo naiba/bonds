@@ -173,8 +173,18 @@ export default function RemindersModule({
           form={form}
           layout="vertical"
           onFinish={(values) => {
+            // The picker edits the unit only. Preserve intervals imported
+            // from Monica or set via the API when the unit stays the same.
+            const original = reminders.find((item) => item.id === editingId);
+            const frequencyNumber =
+              original?.type === values.frequency
+                ? original.frequency_number
+                : undefined;
             saveMutation.mutate({
-              ...createContactSaveMutationOperation(editingId, values),
+              ...createContactSaveMutationOperation(editingId, {
+                ...values,
+                ...(frequencyNumber != null && { frequencyNumber }),
+              }),
               source: scope,
               listQueryKey: qk,
               affectedScopes,

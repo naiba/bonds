@@ -167,7 +167,13 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body}).Error; err != nil {
 			return fmt.Errorf("create success log: %w", err)
 		}
-		if err := tx.Model(scheduled).Where("triggered_at IS NULL").Update("triggered_at", now).Error; err != nil {
+		// Record the actual local date before a later timezone or preferred
+		// hour change makes adjacent-day edits ambiguous.
+		updates := map[string]any{"triggered_at": now}
+		if reminder.Type == "one_time" {
+			updates["start_date"] = scheduled.ScheduledAt.In(userLocation(channel.User)).Format(time.DateOnly)
+		}
+		if err := tx.Model(scheduled).Where("triggered_at IS NULL").Updates(updates).Error; err != nil {
 			return fmt.Errorf("mark schedule triggered: %w", err)
 		}
 		if channel.Fails > 0 {
@@ -218,17 +224,26 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 	}
 	location := userLocation(channel.User)
 	base := scheduled.ScheduledAt.In(location)
-	nextSchedule, ok := nextRecurringSchedule(reminder, channel.PreferredTime, base, location)
+	start := storedSeriesStart(reminder, scheduled.StartDate, base)
+	nextSchedule, ok := nextScheduleFromStart(reminder, channel.PreferredTime, base, location, start)
 	if !ok {
 		return nil
 	}
-	if err := db.Create(&models.ContactReminderScheduled{UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID, ScheduledAt: nextSchedule.UTC()}).Error; err != nil {
+	next := models.ContactReminderScheduled{UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID, ScheduledAt: nextSchedule.UTC()}
+	if ReminderSourceYear(reminder) == nil {
+		next.StartDate = new(start.Format(time.DateOnly))
+	}
+	if err := db.Create(&next).Error; err != nil {
 		return fmt.Errorf("create next schedule: %w", err)
 	}
 	return nil
 }
 
 func nextRecurringSchedule(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location) (time.Time, bool) {
+	return nextScheduleFromStart(reminder, preferredTime, base, location, reminderSeriesStart(reminder, base))
+}
+
+func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location, start time.Time) (time.Time, bool) {
 	// 频率小于 1 时“下一次”会等于（甚至早于）本次，调度器每一轮都会重发同一条提醒。
 	// 接口层已拒绝这种取值，这里兜底的是历史数据和导入数据（Monica 导出里可能是 0）。
 	frequency := reminderInterval(reminder)
@@ -237,7 +252,7 @@ func nextRecurringSchedule(reminder *models.ContactReminder, preferredTime *stri
 	case "recurring_week":
 		next = base.AddDate(0, 0, frequency*7)
 	case "recurring_month":
-		day := reminderMonthDay(reminder, reminderSeriesStart(reminder, base))
+		day := reminderMonthDay(reminder, start)
 		next = addMonthsOnAnchorDay(base, frequency, &day)
 	case "recurring_year":
 		if yearly, ok := calcNextYearlySchedule(reminder, base, location); ok {

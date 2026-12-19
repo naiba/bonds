@@ -630,6 +630,9 @@ func replacePathSegment(path, old, replacement string) string {
 }
 
 func calendarWriteError(err error) error {
+	if errors.Is(err, services.ErrCalendarProjectionEdit) {
+		return webdav.NewHTTPError(http.StatusConflict, err)
+	}
 	if errors.Is(err, services.ErrContactNotFound) || errors.Is(err, services.ErrImportantDateNotFound) || errors.Is(err, gorm.ErrRecordNotFound) {
 		return webdav.NewHTTPError(http.StatusNotFound, err)
 	}

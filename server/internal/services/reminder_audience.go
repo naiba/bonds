@@ -11,7 +11,7 @@ import (
 func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 	selectedUserIDs := reminderSelectedUserIDs(reminder)
 	sort.Strings(selectedUserIDs)
-	year := calendarSourceYear(reminder.Year, reminder.CalendarType, reminder.OriginalYear, reminder.OriginalMonth, reminder.OriginalDay)
+	year := ReminderSourceYear(reminder)
 	return dto.ReminderResponse{
 		ID:                   reminder.ID,
 		ContactID:            reminder.ContactID,

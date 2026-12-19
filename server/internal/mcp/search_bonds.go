@@ -9,6 +9,7 @@ import (
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/search"
 	"github.com/naiba/bonds/internal/services"
+	"github.com/naiba/bonds/internal/timezone"
 	"github.com/naiba/bonds/internal/utils"
 	"gorm.io/gorm"
 )
@@ -119,7 +120,7 @@ func (s *BondsSearcher) Search(userID string, args SearchBondsArgs) (*SearchBond
 		items = append(items, bleveItems...)
 	}
 
-	sqlItems, err := s.sqlSearch(args.VaultID, nameOrder, query, perPage)
+	sqlItems, err := s.sqlSearch(args.VaultID, userID, nameOrder, query, perPage)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +185,7 @@ func itemsFromBleve(resp *search.SearchResponse) []SearchItem {
 	return items
 }
 
-func (s *BondsSearcher) sqlSearch(vaultID, nameOrder, query string, limit int) ([]SearchItem, error) {
+func (s *BondsSearcher) sqlSearch(vaultID, userID, nameOrder, query string, limit int) ([]SearchItem, error) {
 	items := make([]SearchItem, 0)
 	likeTerm := "%" + strings.ToLower(query) + "%"
 
@@ -212,13 +213,13 @@ func (s *BondsSearcher) sqlSearch(vaultID, nameOrder, query string, limit int) (
 	}
 	items = append(items, tasks...)
 
-	reminders, err := s.searchReminders(vaultID, query, likeTerm, limit)
+	reminders, err := s.searchReminders(vaultID, userID, query, likeTerm, limit)
 	if err != nil {
 		return nil, err
 	}
 	items = append(items, reminders...)
 
-	dates, err := s.searchImportantDates(vaultID, query, likeTerm, limit)
+	dates, err := s.searchImportantDates(vaultID, userID, query, likeTerm, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -373,14 +374,35 @@ func visibleTaskCondition() string {
 	))`
 }
 
-func (s *BondsSearcher) searchReminders(vaultID, query, likeTerm string, limit int) ([]SearchItem, error) {
+func (s *BondsSearcher) localToday(userID string) (time.Time, error) {
+	var user models.User
+	if err := s.db.Select("timezone").First(&user, "id = ?", userID).Error; err != nil {
+		return time.Time{}, err
+	}
+	return time.Now().In(timezone.Location(user.Timezone)), nil
+}
+
+func (s *BondsSearcher) searchReminders(vaultID, userID, query, likeTerm string, limit int) ([]SearchItem, error) {
 	db := s.db.Table("contact_reminders").
 		Select("contact_reminders.id, contact_reminders.label, contact_reminders.contact_id").
 		Joins("JOIN contacts ON contacts.id = contact_reminders.contact_id").
 		Where("contacts.vault_id = ? AND contacts.listed = ?", vaultID, true)
 	if normalizedNaturalQuery(query) == "today_reminders" {
-		now := time.Now()
-		db = db.Where("contact_reminders.day = ? AND contact_reminders.month = ?", now.Day(), int(now.Month()))
+		// Stored month/day can be a lunar projection or the first of
+		// many occurrences. Apply visibility and limits to actual matches.
+		today, err := s.localToday(userID)
+		if err != nil {
+			return nil, err
+		}
+		window, err := services.NewCalendarService(s.db).GetCalendarDay(vaultID, userID, today.Year(), int(today.Month()), today.Day(), "")
+		if err != nil {
+			return nil, err
+		}
+		ids := make([]uint, 0, len(window.Reminders))
+		for _, item := range window.Reminders {
+			ids = append(ids, item.ID)
+		}
+		db = db.Where("contact_reminders.id IN ?", ids)
 	} else {
 		db = db.Where("LOWER(contact_reminders.label) LIKE ?", likeTerm)
 	}
@@ -406,14 +428,27 @@ func (s *BondsSearcher) searchReminders(vaultID, query, likeTerm string, limit i
 	return items, nil
 }
 
-func (s *BondsSearcher) searchImportantDates(vaultID, query, likeTerm string, limit int) ([]SearchItem, error) {
+func (s *BondsSearcher) searchImportantDates(vaultID, userID, query, likeTerm string, limit int) ([]SearchItem, error) {
 	db := s.db.Table("contact_important_dates").
 		Select("contact_important_dates.id, contact_important_dates.label, contact_important_dates.contact_id").
 		Joins("JOIN contacts ON contacts.id = contact_important_dates.contact_id").
 		Where("contacts.vault_id = ? AND contacts.listed = ?", vaultID, true)
 	if normalizedNaturalQuery(query) == "next_month_birthdays" {
-		next := time.Now().AddDate(0, 1, 0)
-		db = db.Where("contact_important_dates.month = ?", int(next.Month())).
+		today, err := s.localToday(userID)
+		if err != nil {
+			return nil, err
+		}
+		// Adding a month to the 31st can skip the requested month.
+		next := time.Date(today.Year(), today.Month()+1, 1, 0, 0, 0, 0, today.Location())
+		window, err := services.NewCalendarService(s.db).GetCalendarMonth(vaultID, userID, next.Year(), int(next.Month()), "")
+		if err != nil {
+			return nil, err
+		}
+		ids := make([]uint, 0, len(window.ImportantDates))
+		for _, item := range window.ImportantDates {
+			ids = append(ids, item.ID)
+		}
+		db = db.Where("contact_important_dates.id IN ?", ids).
 			Where("LOWER(contact_important_dates.label) LIKE ? OR contact_important_dates.contact_important_date_type_id IN (?)", "%birth%",
 				s.db.Table("contact_important_date_types").Select("id").Where("vault_id = ? AND (LOWER(label) LIKE ? OR internal_type = ?)", vaultID, "%birth%", "birthdate"))
 	} else {

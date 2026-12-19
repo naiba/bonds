@@ -109,7 +109,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			Label:         r.Label,
 			Day:           r.Day,
 			Month:         r.Month,
-			Year:          calendarSourceYear(r.Year, r.CalendarType, r.OriginalYear, r.OriginalMonth, r.OriginalDay),
+			Year:          ReminderSourceYear(r),
 			CalendarType:  r.CalendarType,
 			OriginalDay:   r.OriginalDay,
 			OriginalMonth: r.OriginalMonth,
@@ -118,12 +118,10 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			CreatedAt:     r.CreatedAt,
 		}
 		schedule := schedules[r.ID]
-		start := reminderCalendarStart(r, schedule.date)
+		start := schedule.start
 		switch r.Type {
 		case "one_time":
-			// Legacy Gregorian month/day records without a delivery have
-			// no known year. Keep their floating dates in the calendar.
-			if r.Year == nil && !isYearlessLunarReminder(r) && !schedule.hasDelivery {
+			if schedule.floating {
 				break
 			}
 			if year > 0 && start.Year() != year {

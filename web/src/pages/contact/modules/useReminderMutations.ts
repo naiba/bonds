@@ -22,6 +22,7 @@ export type ReminderSaveFormValues = {
   readonly label: string;
   readonly calendarDate: CalendarDatePickerValue;
   readonly frequency: string;
+  readonly frequencyNumber?: number;
 };
 
 type ReminderMutationContext = {
@@ -58,6 +59,9 @@ function buildReminderRequest(
   return {
     label,
     type: frequency,
+    ...(values.frequencyNumber != null && {
+      frequency_number: values.frequencyNumber,
+    }),
     ...buildCalendarDateFields(calendarDate),
   };
 }

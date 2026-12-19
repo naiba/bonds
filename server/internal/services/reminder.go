@@ -112,6 +112,11 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 	if err != nil {
 		return nil, err
 	}
+	// An editor that only exposes the recurrence unit must not reset
+	// an imported interval. An explicit zero still selects the default.
+	if req.FrequencyNumber == nil && req.Type == reminder.Type {
+		req.FrequencyNumber = reminder.FrequencyNumber
+	}
 	req.FrequencyNumber = normalizeReminderFrequency(req.FrequencyNumber)
 	reminder.Label = req.Label
 	reminder.Day = req.Day

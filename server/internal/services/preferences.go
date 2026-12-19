@@ -332,8 +332,8 @@ func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
 	if len(channelIDs) == 0 {
 		return nil
 	}
-	if err := db.Where("user_notification_channel_id IN ? AND triggered_at IS NULL", channelIDs).
-		Delete(&models.ContactReminderScheduled{}).Error; err != nil {
+	starts, err := takePendingStarts(db, "user_notification_channel_id IN ?", channelIDs)
+	if err != nil {
 		return err
 	}
 	var activeChannelIDs []uint
@@ -343,7 +343,7 @@ func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
 		return err
 	}
 	for _, channelID := range activeChannelIDs {
-		if err := scheduleAllContactReminders(db, channelID, userID); err != nil {
+		if err := scheduleAllContactReminders(db, channelID, userID, starts); err != nil {
 			return err
 		}
 	}

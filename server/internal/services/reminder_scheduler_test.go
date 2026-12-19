@@ -68,26 +68,8 @@ func setupReminderSchedulerTest(t *testing.T) *reminderSchedulerTestContext {
 		t.Fatalf("CreateContact failed: %v", err)
 	}
 
-	if db.Dialector.Name() == "sqlite" {
-		// GORM many2many creates this as a 2-column pivot under SQLite; recreate
-		// it with the full scheduled-delivery schema. PostgreSQL AutoMigrate
-		// already creates the model's explicit table correctly.
-		if err := db.Exec("DROP TABLE IF EXISTS contact_reminder_scheduled").Error; err != nil {
-			t.Fatalf("drop malformed scheduled-reminder table: %v", err)
-		}
-		if err := db.Exec(`CREATE TABLE contact_reminder_scheduled (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			user_notification_channel_id INTEGER NOT NULL,
-			contact_reminder_id INTEGER NOT NULL,
-			scheduled_at DATETIME NOT NULL,
-			triggered_at DATETIME,
-			created_at DATETIME,
-			updated_at DATETIME
-		)`).Error; err != nil {
-			t.Fatalf("create scheduled-reminder table: %v", err)
-		}
-	}
-
+	// SetupTestDB migrates the scheduled-delivery model on both databases.
+	// Recreating it here with hand-written SQL loses new columns like start_date.
 	mailer := &mockMailer{}
 	svc := NewReminderSchedulerService(db, mailer, &NoopSender{})
 

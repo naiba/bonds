@@ -1991,6 +1991,28 @@ func TestReminderCreate_Success(t *testing.T) {
 	}
 }
 
+func TestVaultReminderOptionalNextOccurrence(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "calendar-contract@example.com")
+	vault := ts.createTestVault(t, token, "Schedule")
+	contact := ts.createTestContact(t, token, vault.ID, "Reader")
+	base := "/api/vaults/" + vault.ID
+	for _, year := range []int{2000, 2099} {
+		rec := ts.doRequest(http.MethodPost, base+"/contacts/"+contact.ID+"/reminders", fmt.Sprintf(`{"label":"Visit","day":3,"month":2,"year":%d,"type":"one_time"}`, year), token)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec := ts.doRequest(http.MethodGet, base+"/reminders", "", token)
+	var rows []map[string]any
+	if rec.Code != http.StatusOK || json.Unmarshal(parseResponse(t, rec).Data, &rows) != nil || len(rows) != 2 || rows[0]["next_occurrence"] != "2099-02-03" {
+		t.Fatalf("unexpected reminder response %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := rows[1]["next_occurrence"]; ok {
+		t.Errorf("expected absent next_occurrence on historical reminder: %v", rows[1])
+	}
+}
+
 func TestReminderList_Success(t *testing.T) {
 	ts := setupTestServer(t)
 	token, _ := ts.registerTestUser(t, "reminder-list@example.com")

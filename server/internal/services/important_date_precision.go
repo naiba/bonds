@@ -94,6 +94,18 @@ func calendarSourceYear(year *int, kind string, originalYear, originalMonth, ori
 	return year
 }
 
+// NormalizeImportantDateResponse restores the source precision of a model
+// exposed directly to clients. Only call it on a response copy.
+func NormalizeImportantDateResponse(date *models.ContactImportantDate) {
+	date.DatePrecision = responseImportantDatePrecision(date)
+	date.Year = importantDateYear(date)
+	date.IsYearUnknown = date.DatePrecision == importantDatePrecisionMonthDay
+}
+
+func ReminderSourceYear(r *models.ContactReminder) *int {
+	return calendarSourceYear(r.Year, r.CalendarType, r.OriginalYear, r.OriginalMonth, r.OriginalDay)
+}
+
 func importantDateYear(date *models.ContactImportantDate) *int {
 	return calendarSourceYear(date.Year, date.CalendarType, date.OriginalYear, date.OriginalMonth, date.OriginalDay)
 }

@@ -8,7 +8,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) error {
+func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string, starts reminderStarts) error {
 	var channel models.UserNotificationChannel
 	if err := db.Preload("User").Where("id = ? AND user_id = ?", channelID, userID).First(&channel).Error; err != nil {
 		return fmt.Errorf("channel load: %w", err)
@@ -30,7 +30,7 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 		return fmt.Errorf("contact load: %w", err)
 	}
 	for index := range contacts {
-		if err := scheduleAudienceRemindersForChannel(db, &contacts[index], &channel, userID, time.Now()); err != nil {
+		if err := scheduleAudienceRemindersForChannel(db, &contacts[index], &channel, userID, time.Now(), starts); err != nil {
 			return err
 		}
 	}
@@ -61,7 +61,7 @@ func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID stri
 				continue
 			}
 			for channelIndex := range channels {
-				if err := ensureFuturePendingReminderSchedule(db, reminder, &channels[channelIndex], now); err != nil {
+				if err := ensureFuturePendingReminderSchedule(db, reminder, &channels[channelIndex], now, nil); err != nil {
 					return err
 				}
 			}
@@ -70,7 +70,7 @@ func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID stri
 	return nil
 }
 
-func scheduleAudienceRemindersForChannel(db *gorm.DB, contact *models.Contact, channel *models.UserNotificationChannel, userID string, now time.Time) error {
+func scheduleAudienceRemindersForChannel(db *gorm.DB, contact *models.Contact, channel *models.UserNotificationChannel, userID string, now time.Time, starts reminderStarts) error {
 	var reminders []models.ContactReminder
 	if err := db.Where("contact_id = ?", contact.ID).Find(&reminders).Error; err != nil {
 		return fmt.Errorf("reminder load: %w", err)
@@ -83,7 +83,7 @@ func scheduleAudienceRemindersForChannel(db *gorm.DB, contact *models.Contact, c
 		if !included {
 			continue
 		}
-		if err := ensureFuturePendingReminderSchedule(db, &reminders[reminderIndex], channel, now); err != nil {
+		if err := ensureFuturePendingReminderSchedule(db, &reminders[reminderIndex], channel, now, starts); err != nil {
 			return err
 		}
 	}
@@ -110,16 +110,16 @@ func reminderAudienceIncludesUser(db *gorm.DB, reminder *models.ContactReminder,
 	return false, nil
 }
 
-func ensureFuturePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, now time.Time) error {
+func ensureFuturePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, now time.Time, starts reminderStarts) error {
 	if reminder.Type == "one_time" {
 		delivered, err := oneTimeAlreadyDelivered(db, reminder, channel)
 		if err != nil || delivered {
 			return err
 		}
 	}
-	scheduledAt := calcInitialScheduleAt(reminder, channel.PreferredTime, userLocation(channel.User), now).UTC()
+	pending := newReminderSchedule(reminder, channel, now, starts)
 	// Joining after an occurrence became due must not retroactively authorize a catch-up delivery.
-	if !scheduledAt.After(now) {
+	if !pending.ScheduledAt.After(now) {
 		return nil
 	}
 	var existing models.ContactReminderScheduled
@@ -130,11 +130,7 @@ func ensureFuturePendingReminderSchedule(db *gorm.DB, reminder *models.ContactRe
 	if err != nil && err != gorm.ErrRecordNotFound {
 		return fmt.Errorf("pending schedule load: %w", err)
 	}
-	if err := db.Create(&models.ContactReminderScheduled{
-		UserNotificationChannelID: channel.ID,
-		ContactReminderID:         reminder.ID,
-		ScheduledAt:               scheduledAt,
-	}).Error; err != nil {
+	if err := db.Create(&pending).Error; err != nil {
 		return fmt.Errorf("pending schedule create: %w", err)
 	}
 	return nil

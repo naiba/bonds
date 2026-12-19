@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/services"
 	"gorm.io/gorm"
 )
 
@@ -44,6 +45,11 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		}
 		if err := f.vaultService.CheckUserVaultAccess(userID, contact.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
+		}
+		// Resources retain the model shape, but the projection year is
+		// internal. Normalize the response after access checks, as REST does.
+		for i := range contact.ImportantDates {
+			services.NormalizeImportantDateResponse(&contact.ImportantDates[i])
 		}
 		return contact, nil
 	case "note":
@@ -85,6 +91,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		if err := f.vaultService.CheckUserVaultAccess(userID, reminder.Contact.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
+		reminder.Year = services.ReminderSourceYear(&reminder)
 		return reminder, nil
 	case "important-date":
 		var date models.ContactImportantDate
@@ -97,6 +104,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		if err := f.vaultService.CheckUserVaultAccess(userID, date.Contact.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
+		services.NormalizeImportantDateResponse(&date)
 		return date, nil
 	}
 	return nil, fmt.Errorf("unsupported resource kind: %s", parsed.kind)

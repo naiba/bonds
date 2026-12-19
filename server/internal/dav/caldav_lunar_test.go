@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-ical"
+	"github.com/emersion/go-webdav"
 	"github.com/google/uuid"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
@@ -311,6 +312,15 @@ func TestCalDAVYearlessImportantDateRoundTrip(t *testing.T) {
 			if _, err := b.PutCalendarObject(ctx, objects[0].Path, objects[0].Data, nil); err != nil {
 				t.Fatal(err)
 			}
+			start := objects[0].Data.Children[0].Props.Get(ical.PropDateTimeStart)
+			day, err := start.DateTime(time.UTC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start.Value = day.AddDate(0, 0, 1).Format("20060102")
+			if _, err = b.PutCalendarObject(ctx, objects[0].Path, objects[0].Data, nil); err == nil || !strings.HasPrefix(err.Error(), webdav.NewHTTPError(409, nil).Error()) {
+				t.Errorf("expected conflict moving a projected date, got %v", err)
+			}
 			// A client may also sync an unchanged object cached before New Year.
 			last := time.Now().UTC().Year() - 1
 			previous := calendarPkg.GregorianDate{Year: last, Month: 8, Day: 15}
@@ -345,5 +355,34 @@ func TestCalDAVYearlessImportantDateRoundTrip(t *testing.T) {
 				t.Errorf("unchanged write replaced schedule %d: %v %v", pending.ID, rows, err)
 			}
 		})
+	}
+}
+
+func TestCalDAVFullGregorianDateCanMove(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	c := createTestContact(t, db, vault, user, "Calendar", "Writer")
+	d, err := services.NewImportantDateService(db).Create(c.ID, vault, dto.CreateImportantDateRequest{Label: "Anniversary", CalendarType: "gregorian", Year: new(2025), Month: new(9), Day: new(25), RemindMe: new(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects, err := b.ListCalendarObjects(ctx, "/dav/calendars/"+user+"/"+vault+"/", nil)
+	if err != nil || len(objects) != 1 {
+		t.Fatalf("list %v %v", objects, err)
+	}
+	event := objects[0]
+	event.Data.Children[0].Props.Get(ical.PropDateTimeStart).Value = "20260926"
+	saved, err := b.PutCalendarObject(ctx, event.Path, event.Data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := saved.Data.Children[0].Props.Get(ical.PropDateTimeStart); got == nil || got.Value != "20260926" {
+		t.Fatalf("returned %v", got)
+	}
+	var r models.ContactReminder
+	if err := db.First(&r, "important_date_id = ?", d.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if r.Year == nil || *r.Year != 2026 || r.Month == nil || *r.Month != 9 || r.Day == nil || *r.Day != 26 {
+		t.Fatalf("linked reminder did not move: %+v", r)
 	}
 }

@@ -9,9 +9,10 @@ import (
 )
 
 type reminderSchedule struct {
-	date        time.Time
-	hasDelivery bool
-	delivered   bool
+	date      time.Time
+	start     time.Time
+	floating  bool
+	delivered bool
 }
 
 // A yearless date's stored Gregorian month/day belongs to the projection
@@ -29,8 +30,11 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 	}
 	loc := userLocation(&user)
 	ids := make([]uint, 0, len(reminders))
+	byID := make(map[uint]*models.ContactReminder, len(reminders))
 	var oneTime []uint
-	for _, r := range reminders {
+	for i := range reminders {
+		r := &reminders[i]
+		byID[r.ID] = r
 		ids = append(ids, r.ID)
 		if r.Type == "one_time" {
 			oneTime = append(oneTime, r.ID)
@@ -38,7 +42,7 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 	}
 	var rows []models.ContactReminderScheduled
 	if err := db.Table("contact_reminder_scheduled AS s").
-		Select("s.contact_reminder_id, s.scheduled_at, s.triggered_at").
+		Select("s.contact_reminder_id, s.scheduled_at, s.triggered_at, s.start_date").
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("c.user_id = ? AND s.contact_reminder_id IN ?", userID, ids).
 		Where("(s.triggered_at IS NULL AND c.active = ?) OR (s.triggered_at IS NOT NULL AND s.contact_reminder_id IN ?)", true, oneTime).
@@ -47,9 +51,27 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		return nil, err
 	}
 	for _, row := range rows {
-		if _, ok := dates[row.ContactReminderID]; !ok {
-			dates[row.ContactReminderID] = reminderSchedule{date: row.ScheduledAt.In(loc), hasDelivery: true, delivered: row.TriggeredAt != nil}
+		if _, ok := dates[row.ContactReminderID]; ok {
+			continue
 		}
+		r := byID[row.ContactReminderID]
+		local := row.ScheduledAt.In(loc)
+		var start time.Time
+		if r.Type == "one_time" {
+			// A past delivery is history only for its own definition. In
+			// particular, turning off a channel must not hide a date edit.
+			start = civilDay(local)
+			if row.TriggeredAt != nil {
+				var matches bool
+				start, matches = deliveredReminderDay(r, &row, loc)
+				if !matches {
+					continue
+				}
+			}
+		} else {
+			start = storedSeriesStart(r, row.StartDate, local)
+		}
+		dates[row.ContactReminderID] = reminderSchedule{date: local, start: start, delivered: row.TriggeredAt != nil}
 	}
 	now := time.Now().In(loc)
 	for i := range reminders {
@@ -63,7 +85,16 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		if r.Type == "one_time" && !r.UpdatedAt.IsZero() {
 			from = r.UpdatedAt.In(loc)
 		}
-		dates[r.ID] = reminderSchedule{date: calcInitialScheduleAt(r, nil, loc, from)}
+		start := reminderSeriesStart(r, from)
+		date := scheduleFromStart(r, nil, from, start)
+		if r.Type == "one_time" {
+			start = civilDay(date)
+		}
+		// Untouched legacy Gregorian one-offs with no schedule have no
+		// known year. An edited occurrence must never repeat annually.
+		floating := r.Type == "one_time" && r.Year == nil && !isYearlessLunarReminder(r) &&
+			r.NumberTimesTriggered == 0 && r.UpdatedAt.Equal(r.CreatedAt)
+		dates[r.ID] = reminderSchedule{date: date, start: start, floating: floating}
 	}
 	return dates, nil
 }
@@ -83,9 +114,11 @@ func isYearlessLunarReminder(r *models.ContactReminder) bool {
 // to the source year, or to creation for month/day-only records. Imported
 // records can carry a source timestamp earlier than their local insertion.
 func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Time {
-	origin := r.CreatedAt.UTC()
+	// UTC midnight can already be tomorrow while this recipient
+	// still has time to receive today's reminder.
+	origin := r.CreatedAt.In(fallback.Location())
 	if !r.UpdatedAt.IsZero() && (origin.IsZero() || r.UpdatedAt.Before(origin)) {
-		origin = r.UpdatedAt.UTC()
+		origin = r.UpdatedAt.In(fallback.Location())
 	}
 	if origin.IsZero() {
 		origin = fallback
@@ -109,41 +142,41 @@ func reminderMonthDay(r *models.ContactReminder, start time.Time) int {
 	return *r.Day
 }
 
-// UTC carries a civil date here, not a delivery instant. Recover a one-off's
-// original date even if the member has changed timezones since delivery.
-func reminderCalendarStart(r *models.ContactReminder, scheduled time.Time) time.Time {
-	if r.Type != "one_time" {
-		return reminderSeriesStart(r, scheduled)
-	}
-	if date, ok := oneTimeOccurrence(r, scheduled); ok {
-		return date
-	}
-	if r.Year != nil && !isYearlessLunarReminder(r) {
-		return reminderSeriesStart(r, scheduled)
-	}
-	return gregorianDay(scheduled.Year(), scheduled.Month(), scheduled.Day())
+func civilDay(local time.Time) time.Time {
+	return gregorianDay(local.Year(), local.Month(), local.Day())
 }
 
-// A scheduled instant can be on either side of UTC midnight. Match the
-// source date within that range, including a lunar year boundary.
-func oneTimeOccurrence(r *models.ContactReminder, scheduled time.Time) (time.Time, bool) {
-	if r.Day == nil || r.Month == nil {
-		return time.Time{}, false
-	}
-	utc := scheduled.UTC()
-	first := gregorianDay(utc.Year(), utc.Month(), utc.Day()).AddDate(0, 0, -1)
-	last := first.AddDate(0, 0, 2)
-	for year := first.Year(); year <= last.Year(); year++ {
-		if r.Year != nil && !isYearlessLunarReminder(r) && *r.Year != year {
-			continue
-		}
-		for _, day := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, year) {
-			if !day.Before(first) && !day.After(last) {
-				return day, true
-			}
+// A label or notification preference change keeps the original series.
+// Only reuse a stored start if it still matches the source calendar date.
+func storedSeriesStart(r *models.ContactReminder, saved *string, fallback time.Time) time.Time {
+	if saved != nil && ReminderSourceYear(r) == nil {
+		if start, err := time.Parse(time.DateOnly, *saved); err == nil && matchesReminderDate(r, start) {
+			return start
 		}
 	}
-	return time.Time{}, false
+	return reminderSeriesStart(r, fallback)
+}
+
+func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
+	if year := ReminderSourceYear(r); year != nil && *year != day.Year() {
+		return false
+	}
+	for _, candidate := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, day.Year()) {
+		if candidate.Equal(day) {
+			return true
+		}
+	}
+	return false
+}
+
+func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminderScheduled, loc *time.Location) (time.Time, bool) {
+	day := civilDay(row.ScheduledAt.In(loc))
+	if row.StartDate != nil {
+		if stored, err := time.Parse(time.DateOnly, *row.StartDate); err == nil {
+			day = stored
+		}
+	}
+	return day, matchesReminderDate(r, day)
 }
 
 // Jump to the requested window rather than scanning from the start of a
@@ -186,7 +219,8 @@ func reminderOccurrencesInPeriod(r *models.ContactReminder, start time.Time, yea
 
 func matchesAnnualInterval(r *models.ContactReminder, start, occurrence time.Time) bool {
 	interval := reminderInterval(r)
-	if interval == 1 {
+	// Only an anniversary with no source year extends into the past.
+	if interval == 1 && ReminderSourceYear(r) == nil {
 		return true
 	}
 	first, current := start.Year(), occurrence.Year()

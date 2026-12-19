@@ -1,0 +1,92 @@
+package mcp
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/naiba/bonds/internal/calendar"
+	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/services"
+)
+
+func TestCalendarResourcesHideLegacyProjectionYear(t *testing.T) {
+	ctx := setupMCPNameOrderTest(t)
+	d := models.ContactImportantDate{ContactID: ctx.contact.ID, Label: "Birthday", CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(15), Year: new(2000), Month: new(9), Day: new(12), DatePrecision: "full"}
+	if err := ctx.db.Create(&d).Error; err != nil {
+		t.Fatal(err)
+	}
+	r := models.ContactReminder{ContactID: ctx.contact.ID, Label: d.Label, Type: "recurring_year", CalendarType: d.CalendarType, OriginalMonth: d.OriginalMonth, OriginalDay: d.OriginalDay, Year: d.Year, Month: d.Month, Day: d.Day}
+	if err := ctx.db.Create(&r).Error; err != nil {
+		t.Fatal(err)
+	}
+	fetcher := NewResourceFetcher(ctx.db, services.NewVaultService(ctx.db))
+	fetch := func(kind string, id any) any {
+		t.Helper()
+		result, err := fetcher.Fetch(ctx.userID, FetchResourceArgs{URI: fmt.Sprintf("bonds://%s/%v", kind, id)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	contact := fetch("contact", ctx.contact.ID).(models.Contact)
+	if len(contact.ImportantDates) != 1 {
+		t.Fatalf("got %d dates", len(contact.ImportantDates))
+	}
+	for _, got := range []models.ContactImportantDate{contact.ImportantDates[0], fetch("important-date", d.ID).(models.ContactImportantDate)} {
+		if got.Year != nil || got.DatePrecision != "month_day" || !got.IsYearUnknown || got.OriginalMonth == nil || *got.OriginalMonth != 8 {
+			t.Errorf("date %d exposed reference year or lost precision", got.ID)
+		}
+	}
+	if got := fetch("reminder", r.ID).(models.ContactReminder); got.Year != nil || got.OriginalDay == nil || *got.OriginalDay != 15 {
+		t.Error("reminder exposed reference year or lost original day")
+	}
+	var stored models.ContactImportantDate
+	if err := ctx.db.First(&stored, d.ID).Error; err != nil || stored.Year == nil || *stored.Year != 2000 {
+		t.Errorf("read mutated stored date: %v", err)
+	}
+}
+
+func TestCalendarStructuredSearchUsesLocalOccurrences(t *testing.T) {
+	ctx := setupMCPNameOrderTest(t)
+	now := time.Now().UTC()
+	zone := "Pacific/Kiritimati"
+	if now.Hour() < 10 {
+		zone = "Pacific/Pago_Pago"
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).Update("timezone", zone).Error; err != nil {
+		t.Fatal(err)
+	}
+	today := now.In(loc)
+	for label, day := range map[string]time.Time{"Weekly": today.AddDate(0, 0, -7), "Old": today.AddDate(-1, 0, 0), "Server day": now} {
+		kind := "one_time"
+		if label == "Weekly" {
+			kind = "recurring_week"
+		}
+		r := models.ContactReminder{ContactID: ctx.contact.ID, Label: label, Type: kind, Year: new(day.Year()), Month: new(int(day.Month())), Day: new(day.Day())}
+		if err = ctx.db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := time.Date(today.Year(), today.Month()+1, 1, 0, 0, 0, 0, loc)
+	conv, _ := calendar.Get(calendar.Lunar)
+	original, err := conv.FromGregorian(calendar.GregorianDate{Year: next.Year(), Month: int(next.Month()), Day: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	birthday := models.ContactImportantDate{ContactID: ctx.contact.ID, Label: "Birthday", CalendarType: "lunar", OriginalMonth: &original.Month, OriginalDay: &original.Day, Month: new(int(today.Month())), Day: new(1), DatePrecision: "month_day"}
+	if err = ctx.db.Create(&birthday).Error; err != nil {
+		t.Fatal(err)
+	}
+	searcher := NewBondsSearcher(ctx.db, nil, services.NewVaultService(ctx.db))
+	for query, want := range map[string]string{"今天的提醒": "Weekly", "下个月生日": "Birthday"} {
+		result, err := searcher.Search(ctx.userID, SearchBondsArgs{VaultID: ctx.vaultID, Query: query})
+		if err != nil || len(result.Results) != 1 || result.Results[0].Title != want {
+			t.Errorf("%s: want only %s, got %+v %v", query, want, result, err)
+		}
+	}
+}

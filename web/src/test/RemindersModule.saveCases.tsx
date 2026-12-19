@@ -31,6 +31,26 @@ async function submitReminder(label: string): Promise<void> {
 }
 
 describe("RemindersModule save mutations", () => {
+  it.each(["recurring_year", "recurring_month"])(
+    "keeps the interval when confirming an existing %s reminder",
+    async (type) => {
+      const user = userEvent.setup();
+      const reminder = { ...mockReminders[0], type, frequency_number: 2 };
+      setReminderQueryResult({ data: [reminder], isLoading: false });
+      renderRemindersModule();
+      await user.click(screen.getByRole("button", { name: "edit" }));
+      await user.click(screen.getByRole("button", { name: /ok|save/i }));
+      await waitFor(() =>
+        expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalledWith(
+          "v1",
+          "c1",
+          reminder.id,
+          expect.objectContaining({ type, frequency_number: 2 }),
+        ),
+      );
+    },
+  );
+
   it.each([8, -6])(
     "preserves yearless lunar month %i on an unchanged edit",
     async (month) => {

@@ -44,13 +44,17 @@ func (ContactReminderSelectedUser) TableName() string {
 }
 
 type ContactReminderScheduled struct {
-	ID                        uint       `json:"id" gorm:"primaryKey;autoIncrement"`
-	UserNotificationChannelID uint       `json:"user_notification_channel_id" gorm:"not null;index"`
-	ContactReminderID         uint       `json:"contact_reminder_id" gorm:"not null;index"`
-	ScheduledAt               time.Time  `json:"scheduled_at" gorm:"not null"`
-	TriggeredAt               *time.Time `json:"triggered_at"`
-	CreatedAt                 time.Time  `json:"created_at"`
-	UpdatedAt                 time.Time  `json:"updated_at"`
+	ID                        uint      `json:"id" gorm:"primaryKey;autoIncrement"`
+	UserNotificationChannelID uint      `json:"user_notification_channel_id" gorm:"not null;index"`
+	ContactReminderID         uint      `json:"contact_reminder_id" gorm:"not null;index"`
+	ScheduledAt               time.Time `json:"scheduled_at" gorm:"not null"`
+	// The recipient's civil series start for a yearless recurrence, or
+	// the local day of a consumed one-off. Neither survives a timezone
+	// change in scheduled_at alone. Older schedules can lack this value.
+	StartDate   *string    `json:"-" gorm:"size:10"`
+	TriggeredAt *time.Time `json:"triggered_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 
 	ContactReminder         ContactReminder         `json:"contact_reminder,omitempty" gorm:"foreignKey:ContactReminderID"`
 	UserNotificationChannel UserNotificationChannel `json:"user_notification_channel,omitempty" gorm:"foreignKey:UserNotificationChannelID"`

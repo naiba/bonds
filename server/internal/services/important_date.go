@@ -8,6 +8,7 @@ import (
 	"gorm.io/gorm"
 )
 
+var ErrCalendarProjectionEdit = errors.New("cannot change a projected date via CalDAV")
 var ErrImportantDateNotFound = errors.New("important date not found")
 var ErrImportantDateLabelRequired = errors.New("label is required when no type is selected")
 var ErrImportantDateTypeNotFound = errors.New("important date type not found")
@@ -416,14 +417,21 @@ func (s *ImportantDateService) UpdateCalendarFields(id uint, contactID, vaultID,
 		// CalDAV requires a full DTSTART even for a yearless anniversary.
 		// Compare the exported projection under the lock before interpreting
 		// a PUT as a date edit, or a sync will write its year into both rows.
+		unchanged := false
 		if year != nil && month != nil && day != nil {
 			start := importantDateStart(&date, *year)
 			if *year == start.Year() && *month == int(start.Month()) && *day == start.Day() {
 				if date.Label == label {
 					return nil
 				}
+				unchanged = true
 				day, month, year = date.Day, date.Month, date.Year
 			}
+		}
+		// DTSTART alone cannot express changes to source precision,
+		// leap months or original lunar fields. Reject before either write.
+		if !unchanged && (date.CalendarType != "" && date.CalendarType != "gregorian" || responseImportantDatePrecision(&date) != importantDatePrecisionFull) {
+			return ErrCalendarProjectionEdit
 		}
 		date.Label, date.Day, date.Month, date.Year = label, day, month, year
 		if err := updateContactRecord(tx, &date, contactID, vaultID, ErrImportantDateNotFound, "label", "day", "month", "year"); err != nil {
