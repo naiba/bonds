@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -445,12 +446,20 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVau
 	if err := lockReminderRecipients(tx, reminderIDs, sourceVaultID); err != nil {
 		return err
 	}
-	// Reuse the local start only for recipients still eligible in the target vault.
-	if err := deletePendingReminders(tx, "contact_reminder_id IN ?", reminderIDs); err != nil {
-		return err
-	}
+	// Rebuild future schedules and discard uncorrected legacy rows. Keep
+	// due deliveries (including retries) only for continuing members.
+	now := time.Now()
 	for i := range reminders {
-		if err := scheduleReminderForVaultUsers(tx, &reminders[i]); err != nil {
+		r := &reminders[i]
+		continuing := reminderRecipients(tx).Select("ch.id").
+			Joins("JOIN user_vault old ON old.user_id = v.user_id AND old.vault_id = ?", sourceVaultID).
+			Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
+			Where("r.id = ? AND ch.active = ?", r.ID, true)
+		stale := tx.Where("start_date IS NULL OR scheduled_at > ? OR user_notification_channel_id NOT IN (?)", now, continuing)
+		if err := deletePendingReminders(stale, "contact_reminder_id = ?", r.ID); err != nil {
+			return err
+		}
+		if err := scheduleReminderRecipients(tx, r, now, true); err != nil {
 			return err
 		}
 	}

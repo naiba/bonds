@@ -240,6 +240,17 @@ func TestReminderImportWithoutInitialDate(t *testing.T) {
 		if err := svc.DB.First(&missing, "label = ?", "Empty weekly").Error; err != nil {
 			t.Fatal(err)
 		}
+		reminders := NewReminderService(svc.DB)
+		edit := dto.UpdateReminderRequest{Label: "Renamed weekly", Type: missing.Type}
+		renamed, err := reminders.Update(missing.ID, missing.ContactID, vid, edit)
+		if err != nil || renamed.Label != edit.Label || renamed.Month != nil || renamed.Day != nil || renamed.Year != nil {
+			t.Fatalf("renaming an undated import: %+v err=%v", renamed, err)
+		}
+		assertCalendar()
+		edit.Month = new(2)
+		if _, err := reminders.Update(missing.ID, missing.ContactID, vid, edit); err != ErrReminderInvalidDate {
+			t.Fatalf("partial month/day accepted: %v", err)
+		}
 		var ch models.UserNotificationChannel
 		if err := svc.DB.First(&ch, "user_id = ?", uid).Error; err != nil {
 			t.Fatal(err)
@@ -259,6 +270,16 @@ func TestReminderImportWithoutInitialDate(t *testing.T) {
 		NewReminderSchedulerService(svc.DB, mail, nil).ProcessDueReminders()
 		if len(mail.calls) != 1 || !strings.Contains(mail.calls[0].Body, "Known visit") {
 			t.Fatalf("deliveries %+v", mail.calls)
+		}
+		edit.Day, edit.Year = new(2), new(2028)
+		if _, err := reminders.Update(missing.ID, missing.ContactID, vid, edit); err != nil {
+			t.Fatal(err)
+		}
+		if cal, err := NewCalendarService(svc.DB).GetCalendarDay(vid, uid, 2028, 2, 2, "en"); err != nil || len(cal.Reminders) != 1 || cal.Reminders[0].ID != missing.ID {
+			t.Errorf("missing explicit reminder date: %+v err=%v", cal, err)
+		}
+		if _, err := reminders.Update(missing.ID, missing.ContactID, vid, dto.UpdateReminderRequest{Label: edit.Label, Type: edit.Type}); err != ErrReminderInvalidDate {
+			t.Fatalf("cleared a required date: %v", err)
 		}
 	})
 }

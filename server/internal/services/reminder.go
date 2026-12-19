@@ -127,15 +127,19 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 		req.FrequencyNumber = normalizeReminderFrequency(req.FrequencyNumber)
 		previous := reminder
 		reminder.Label = req.Label
-		reminder.Day = req.Day
-		reminder.Month = req.Month
-		reminder.Year = req.Year
 		reminder.Type = req.Type
 		reminder.FrequencyNumber = req.FrequencyNumber
 		reminder.Audience = audience
-		if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
-			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {
-			return err
+		// Monica imports can lack an initial date. A label edit leaves
+		// that absence intact. New or previously set dates must be complete.
+		dateOmitted := req.Day == nil && req.Month == nil && req.Year == nil &&
+			req.OriginalDay == nil && req.OriginalMonth == nil && req.OriginalYear == nil && req.CalendarType == ""
+		if hasReminderDate(&previous) || !dateOmitted {
+			reminder.Day, reminder.Month, reminder.Year = req.Day, req.Month, req.Year
+			if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
+				req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {
+				return err
+			}
 		}
 		if err := validateReminderAudienceUsers(tx, vaultID, audience, selectedUserIDs); err != nil {
 			return err

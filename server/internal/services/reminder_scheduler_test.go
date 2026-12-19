@@ -447,6 +447,36 @@ func TestRescheduleRecurringMonth(t *testing.T) {
 	}
 }
 
+func TestRescheduleRecurringMonthFromLocalDelivery(t *testing.T) {
+	ctx := setupReminderSchedulerTest(t)
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := ctx.createEmailChannelWithPreferredTime(t, "00:30")
+	if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).Update("timezone", "Asia/Tokyo").Error; err != nil {
+		t.Fatal(err)
+	}
+	atReminderTime(t, "2027-12-30 15:30", func(t *testing.T) {
+		r := ctx.createReminder(t, "recurring_month", freqPtr(1))
+		ctx.createScheduled(t, r.ID, ch.ID, time.Now(), nil)
+		for i, want := range []string{"2028-01-31", "2028-02-29"} {
+			ctx.svc.ProcessDueReminders()
+			var pending []models.ContactReminderScheduled
+			if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Find(&pending).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(ctx.mailer.calls) != i+1 || len(pending) != 1 {
+				t.Fatalf("want local date %s, sends=%d pending=%d", want, len(ctx.mailer.calls), len(pending))
+			}
+			if ptrToStr(pending[0].StartDate) != want || pending[0].ScheduledAt.In(tokyo).Format("2006-01-02 15:04") != want+" 00:30" {
+				t.Fatalf("got %s on %s, want %s at 00:30 Tokyo time", pending[0].ScheduledAt, ptrToStr(pending[0].StartDate), want)
+			}
+			time.Sleep(pending[0].ScheduledAt.Sub(time.Now()))
+		}
+	})
+}
+
 // --- Test 9: Recurring year → new scheduled entry 1 year later ---
 
 func TestRescheduleRecurringYear(t *testing.T) {

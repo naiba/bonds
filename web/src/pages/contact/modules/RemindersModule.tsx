@@ -26,6 +26,33 @@ import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS = ["full", "month_day"] as const;
 
+// Imported reminders without an initial date must stay empty until
+// the user picks a date. January 1 would start an unintended series.
+function reminderPickerDate(r: Reminder): CalendarDatePickerValue | undefined {
+  const calendarType = (r.calendar_type || "gregorian") as CalendarType;
+  if (
+    calendarType !== "gregorian" &&
+    r.original_day != null &&
+    r.original_month != null
+  ) {
+    return {
+      calendarType,
+      day: r.original_day,
+      month: r.original_month,
+      year: r.original_year ?? null,
+      datePrecision: r.original_year == null ? "month_day" : "full",
+    };
+  }
+  if (r.day == null || r.month == null) return undefined;
+  return {
+    calendarType: "gregorian",
+    day: r.day,
+    month: r.month,
+    year: r.year ?? null,
+    datePrecision: r.year == null ? "month_day" : "full",
+  };
+}
+
 export default function RemindersModule({
   vaultId,
   contactId,
@@ -83,28 +110,13 @@ export default function RemindersModule({
 
   useSourceRecordReveal(target, targetAvailable);
 
+  const editing = reminders.find((item) => item.id === editingId);
+
   function openEdit(r: Reminder) {
     setEditingId(r.id ?? null);
-    const ct = (r.calendar_type || "gregorian") as CalendarType;
-    const pickerVal: CalendarDatePickerValue =
-      ct !== "gregorian" && r.original_day != null && r.original_month != null
-        ? {
-            calendarType: ct,
-            day: r.original_day,
-            month: r.original_month,
-            year: r.original_year ?? null,
-            datePrecision: r.original_year == null ? "month_day" : "full",
-          }
-        : {
-            calendarType: "gregorian",
-            day: r.day ?? 1,
-            month: r.month ?? 1,
-            year: r.year ?? null,
-            datePrecision: r.year == null ? "month_day" : "full",
-          };
     form.setFieldsValue({
       label: r.label,
-      calendarDate: pickerVal,
+      calendarDate: reminderPickerDate(r),
       frequency: r.type,
     });
     setOpen(true);
@@ -173,18 +185,10 @@ export default function RemindersModule({
           form={form}
           layout="vertical"
           onFinish={(values) => {
-            // The picker edits the unit only. Preserve intervals imported
-            // from Monica or set via the API when the unit stays the same.
-            const original = reminders.find((item) => item.id === editingId);
-            const frequencyNumber =
-              original?.type === values.frequency
-                ? original.frequency_number
-                : undefined;
+            // The interval is not editable here. Sending the original
+            // value would overwrite another client's newer interval.
             saveMutation.mutate({
-              ...createContactSaveMutationOperation(editingId, {
-                ...values,
-                ...(frequencyNumber != null && { frequencyNumber }),
-              }),
+              ...createContactSaveMutationOperation(editingId, values),
               source: scope,
               listQueryKey: qk,
               affectedScopes,
@@ -201,7 +205,7 @@ export default function RemindersModule({
           <Form.Item
             name="calendarDate"
             label={t("modules.reminders.date")}
-            rules={[{ required: true }]}
+            rules={[{ required: !editing || !!reminderPickerDate(editing) }]}
           >
             <CalendarDatePicker
               enableAlternativeCalendar={altCalendar}

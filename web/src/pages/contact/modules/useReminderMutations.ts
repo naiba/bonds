@@ -20,9 +20,8 @@ import type { ContactSaveMutationOperation } from "./contactSaveMutationOperatio
 
 export type ReminderSaveFormValues = {
   readonly label: string;
-  readonly calendarDate: CalendarDatePickerValue;
+  readonly calendarDate?: CalendarDatePickerValue | null;
   readonly frequency: string;
-  readonly frequencyNumber?: number;
 };
 
 type ReminderMutationContext = {
@@ -45,10 +44,13 @@ type ReminderMutationConfig = {
 };
 
 function buildReminderRequest(
-  values: ReminderSaveFormValues,
+  operation: ReminderSaveMutationOperation,
 ): CreateReminderRequest {
-  const { label, calendarDate, frequency } = values;
-  if (calendarDate.day == null || calendarDate.month == null) {
+  const { label, calendarDate, frequency } = operation.values;
+  if (calendarDate == null && operation.kind === "update") {
+    return { label, type: frequency };
+  }
+  if (calendarDate?.day == null || calendarDate.month == null) {
     throw new Error("reminder date requires month and day");
   }
 
@@ -59,9 +61,6 @@ function buildReminderRequest(
   return {
     label,
     type: frequency,
-    ...(values.frequencyNumber != null && {
-      frequency_number: values.frequencyNumber,
-    }),
     ...buildCalendarDateFields(calendarDate),
   };
 }
@@ -75,7 +74,7 @@ export function useReminderMutations({
 
   const saveMutation = useMutation({
     mutationFn: (operation: ReminderSaveMutationOperation) => {
-      const request = buildReminderRequest(operation.values);
+      const request = buildReminderRequest(operation);
       switch (operation.kind) {
         case "create":
           return api.reminders.contactsRemindersCreate(

@@ -418,3 +418,63 @@ func TestReminderBatchImportantDateEditDuringDelete(t *testing.T) {
 		}
 	}
 }
+
+// An uncommitted membership is invisible to deletion's recipient lookup.
+// Exercise both commit orders with the joining member's channels disabled.
+func TestReminderDeleteDuringVaultJoin(t *testing.T) {
+	for _, first := range []string{"join", "delete"} {
+		t.Run(first, func(t *testing.T) {
+			ctx := setupVaultUserReminderSchedulingTest(t)
+			db := ctx.service.db
+			if db.Dialector.Name() != "postgres" {
+				t.Skip("requires PostgreSQL row locks")
+			}
+			if err := db.Model(&models.UserNotificationChannel{}).Where("id = ?", ctx.channelID).Update("active", false).Error; err != nil {
+				t.Fatal(err)
+			}
+			r := ctx.createReminder(t, dto.CreateReminderRequest{Label: "Annual visit", Type: "recurring_year", Month: new(6), Day: new(2)})
+			join := func(tx *gorm.DB) error {
+				_, err := NewVaultUsersService(tx).Add(ctx.vaultID, dto.AddVaultUserRequest{Email: ctx.userEmail, Permission: models.PermissionEditor})
+				return err
+			}
+			remove := func(tx *gorm.DB) error {
+				return NewReminderService(tx).Delete(r.ID, ctx.contactID, ctx.vaultID)
+			}
+			before, after := join, remove
+			if first == "delete" {
+				before, after = remove, join
+			}
+			var done chan error
+			err := db.Transaction(func(tx *gorm.DB) error {
+				var pid int
+				if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+					return err
+				}
+				if err := before(tx); err != nil {
+					return err
+				}
+				done = make(chan error, 1)
+				go func() { done <- after(db) }()
+				return waitForReminderLockConflict(db, pid)
+			})
+			if done != nil {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, model := range []any{&models.ContactReminder{}, &models.ContactReminderStart{}, &models.ContactReminderScheduled{}} {
+				var count int64
+				if err := db.Model(model).Count(&count).Error; err != nil || count != 0 {
+					t.Errorf("%T after concurrent join and delete: count=%d err=%v", model, count, err)
+				}
+			}
+			var membership models.UserVault
+			if err := db.First(&membership, "user_id = ? AND vault_id = ?", ctx.userID, ctx.vaultID).Error; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

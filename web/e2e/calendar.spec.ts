@@ -282,3 +282,23 @@ test('upcoming reminders exclude expired items before taking five', async ({ pag
   await expect(page.getByRole('row').filter({ hasText: 'Future visit' })).toHaveCount(1);
   expect(errors).toEqual([]);
 });
+
+test('upcoming reminders use the projected day of a leap birthday', async ({ page }) => {
+  await setupContactPage(page);
+  const vault = new URL(page.url()).pathname.split('/contacts/')[0];
+  // Fix the projection year independently of the browser and server clocks.
+  await page.route('**/api' + vault + '/reminders', route => route.fulfill({
+    json: {
+      success: true,
+      data: [{
+        id: 1, label: 'Leap birthday', type: 'recurring_year',
+        year: 2000, month: 2, day: 29, next_occurrence: '2027-02-28',
+      }],
+    },
+  }));
+  await page.goto(vault);
+  const widget = page.getByText('Upcoming Reminders', { exact: true }).locator('xpath=ancestor::div[2]');
+  await expect(widget.getByText('Leap birthday')).toBeVisible();
+  await expect(widget.getByText('Feb 28', { exact: true })).toBeVisible();
+  await expect(widget.getByText('Feb 29', { exact: true })).toHaveCount(0);
+});

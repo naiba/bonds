@@ -1635,11 +1635,14 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
                   type="secondary"
                   style={{ fontSize: 12, flexShrink: 0, marginLeft: 8 }}
                 >
-                  {/* 使用用户日期格式偏好，而非硬编码 M/D 格式（fix #65） */}
-                  {r.next_occurrence &&
-                  (r.type === "recurring_week" || r.type === "recurring_month")
-                    ? formatShortDateOnly(r.next_occurrence, dateFormats)
-                    : formatImportantMonthDay(r, dateFormats)}
+                  {/* The projected day can differ from the saved birthday,
+                      e.g. February 28 in a non-leap year. */}
+                  {formatShortDateOnly(r.next_occurrence, dateFormats)}
+                  {r.calendar_type === "lunar" &&
+                    (r.type === "recurring_year" || r.type === "one_time") &&
+                    r.original_month != null &&
+                    r.original_day != null &&
+                    ` (${formatImportantMonthDay(r, dateFormats)})`}
                 </Text>
               </div>
             );

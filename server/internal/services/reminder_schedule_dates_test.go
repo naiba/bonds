@@ -153,7 +153,7 @@ func TestReminderExplicitAnnualStart(t *testing.T) {
 }
 
 func TestReminderUpdateKeepsInterval(t *testing.T) {
-	for _, kind := range []string{"recurring_year", "recurring_month"} {
+	for _, kind := range []string{"recurring_year", "recurring_month", "recurring_week"} {
 		ctx := setupImportantDateTest(t)
 		svc := NewReminderService(ctx.db)
 		r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: kind, Year: new(2024), Month: new(7), Day: new(4), FrequencyNumber: new(2)})
@@ -165,6 +165,21 @@ func TestReminderUpdateKeepsInterval(t *testing.T) {
 		after, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, req)
 		if err != nil || after.FrequencyNumber == nil || *after.FrequencyNumber != 2 || !onlyPendingReminder(t, ctx, r.ID).ScheduledAt.Equal(pending.ScheduledAt) {
 			t.Errorf("after %s edit: %+v %v", kind, after, err)
+		}
+		// Another client changes the interval while the label editor is open.
+		other := req
+		other.FrequencyNumber = new(3)
+		if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, other); err != nil {
+			t.Fatal(err)
+		}
+		latest := onlyPendingReminder(t, ctx, r.ID)
+		req.Label = "Updated visit"
+		after, err = svc.Update(r.ID, ctx.contactID, ctx.vaultID, req)
+		if err != nil || after.Label != req.Label || after.FrequencyNumber == nil || *after.FrequencyNumber != 3 {
+			t.Fatalf("stale %s edit: %+v %v", kind, after, err)
+		}
+		if got := onlyPendingReminder(t, ctx, r.ID); got.ID != latest.ID || !got.ScheduledAt.Equal(latest.ScheduledAt) {
+			t.Errorf("%s edit replaced schedule %d at %s with %d at %s", kind, latest.ID, latest.ScheduledAt, got.ID, got.ScheduledAt)
 		}
 		req.Type = "one_time"
 		after, err = svc.Update(r.ID, ctx.contactID, ctx.vaultID, req)

@@ -416,3 +416,142 @@ func TestReminderUpgradeMissingRecipientStarts(t *testing.T) {
 		}
 	})
 }
+
+func TestReminderSelectedRecipientAfterMove(t *testing.T) {
+	for _, join := range []string{"before_due", "after_due", "already_in_target", "continuing", "rejoin_source", "never"} {
+		t.Run(join, func(t *testing.T) {
+			move, contact, source, target, owner := setupContactMoveTest(t)
+			db := move.db
+			var user models.User
+			if err := db.First(&user, "id = ?", owner).Error; err != nil {
+				t.Fatal(err)
+			}
+			ctx := reminderAudienceTestContext{db: db, accountID: user.AccountID, vaultID: source}
+			email := "visits@example.com"
+			recipient := ctx.createVaultMember(t, email)
+			atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+				ch := models.UserNotificationChannel{UserID: &recipient, Type: "email", Content: email, Active: true, PreferredTime: new("09:00")}
+				if err := db.Create(&ch).Error; err != nil {
+					t.Fatal(err)
+				}
+				r, err := NewReminderService(db).Create(contact, source, dto.CreateReminderRequest{
+					Label: "Visit", Type: "one_time", Month: new(6), Day: new(2),
+					Audience: models.ReminderAudienceSelectedUsers, SelectedUserIDs: []string{recipient},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var member models.UserVault
+				if err := db.First(&member, "user_id = ? AND vault_id = ?", recipient, source).Error; err != nil {
+					t.Fatal(err)
+				}
+				if join == "already_in_target" || join == "rejoin_source" {
+					if err := NewVaultUsersService(db).Remove(member.ID, source, owner); err != nil {
+						t.Fatal(err)
+					}
+				}
+				add := func(vault string) {
+					t.Helper()
+					if _, err := NewVaultUsersService(db).Add(vault, dto.AddVaultUserRequest{Email: email, Permission: models.PermissionEditor}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if join == "already_in_target" || join == "continuing" {
+					add(target)
+				}
+				if join == "after_due" || join == "already_in_target" || join == "rejoin_source" || join == "continuing" {
+					time.Sleep(time.Hour + time.Minute)
+				}
+				if join == "rejoin_source" {
+					add(source)
+				} else if _, err := move.Move(contact, source, target, owner); err != nil {
+					t.Fatal(err)
+				}
+				var count, want int64
+				if join == "continuing" {
+					want = 1
+				}
+				if err := db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Count(&count).Error; err != nil || count != want {
+					t.Errorf("pending=%d want=%d err=%v", count, want, err)
+				}
+				if join == "before_due" || join == "after_due" {
+					add(target)
+				}
+				time.Sleep(time.Hour)
+				mail := &mockMailer{}
+				NewReminderSchedulerService(db, mail, nil).ProcessDueReminders()
+				if join == "before_due" || join == "continuing" {
+					if len(mail.calls) != 1 || mail.calls[0].To != email {
+						t.Fatalf("missing future reminder for selected member: %+v", mail.calls)
+					}
+				} else if len(mail.calls) != 0 {
+					t.Fatalf("sent to recipient ineligible when due: %+v", mail.calls)
+				}
+			})
+		})
+	}
+}
+
+func TestReminderUpgradeBeforeSecondRecipientDelivery(t *testing.T) {
+	for _, kind := range []string{"recurring_week", "one_time"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := setupReminderAudienceTest(t)
+			member := ctx.createVaultMember(t, "evening@example.com")
+			var morning models.UserNotificationChannel
+			if err := ctx.db.First(&morning, "user_id = ?", ctx.ownerID).Error; err != nil {
+				t.Fatal(err)
+			}
+			late := models.UserNotificationChannel{UserID: &member, Type: "email", Content: "evening@example.com", Active: true, PreferredTime: new("18:00")}
+			if err := ctx.db.Create(&late).Error; err != nil {
+				t.Fatal(err)
+			}
+			useLegacyReminderSchema(t, ctx.db)
+			atReminderTime(t, "2028-06-02 09:05", func(t *testing.T) {
+				sent := time.Date(2028, 6, 2, 9, 0, 0, 0, time.UTC)
+				edited := sent.Add(-49 * time.Hour)
+				r := models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: kind,
+					Month: new(6), Day: new(2), CreatedAt: sent.AddDate(-1, -1, 0), UpdatedAt: sent, LastTriggeredAt: &sent, NumberTimesTriggered: 1}
+				if err := ctx.db.Omit("DateChangedAt").Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				rows := []models.ContactReminderScheduled{
+					{ContactReminderID: r.ID, UserNotificationChannelID: morning.ID, ScheduledAt: sent, TriggeredAt: &sent, CreatedAt: edited},
+					{ContactReminderID: r.ID, UserNotificationChannelID: late.ID, ScheduledAt: sent.Add(9 * time.Hour), CreatedAt: edited},
+				}
+				if kind == "one_time" {
+					// The evening recipient also received last year's annual
+					// reminder, before the conversion to a one-off.
+					prior := sent.AddDate(-1, 0, 0).Add(9 * time.Hour)
+					rows = append(rows, models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: late.ID,
+						ScheduledAt: prior, TriggeredAt: &prior, CreatedAt: r.CreatedAt})
+				}
+				if err := ctx.db.Omit("StartDate").Create(&rows).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := database.AutoMigrate(ctx.db); err != nil {
+					t.Fatal(err)
+				}
+				for range 2 {
+					BackfillImportantDateReminderSchedules(ctx.db)
+				}
+				view := importantDateTestCtx{db: ctx.db, vaultID: ctx.vaultID, userID: member, contactID: ctx.contactID}
+				if start := exportedReminder(t, view, r.ID).Get(ical.PropDateTimeStart); start == nil || start.Value != "20280602" {
+					t.Errorf("second recipient DTSTART %v", start)
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				time.Sleep(8*time.Hour + 54*time.Minute)
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != 0 {
+					t.Fatal("delivered early")
+				}
+				time.Sleep(time.Minute)
+				scheduler.ProcessDueReminders()
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != 1 || mail.calls[0].To != late.Content {
+					t.Fatalf("evening delivery: %+v", mail.calls)
+				}
+			})
+		})
+	}
+}

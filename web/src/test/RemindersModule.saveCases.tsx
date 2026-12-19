@@ -31,8 +31,8 @@ async function submitReminder(label: string): Promise<void> {
 }
 
 describe("RemindersModule save mutations", () => {
-  it.each(["recurring_year", "recurring_month"])(
-    "keeps the interval when confirming an existing %s reminder",
+  it.each(["recurring_year", "recurring_month", "recurring_week"])(
+    "leaves the latest interval to the server when editing a %s reminder",
     async (type) => {
       const user = userEvent.setup();
       const reminder = { ...mockReminders[0], type, frequency_number: 2 };
@@ -45,7 +45,53 @@ describe("RemindersModule save mutations", () => {
           "v1",
           "c1",
           reminder.id,
-          expect.objectContaining({ type, frequency_number: 2 }),
+          {
+            type,
+            label: reminder.label,
+            calendar_type: "gregorian",
+            year: 2025,
+            month: 3,
+            day: 15,
+          },
+        ),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "adds a date to an undated import only when picked (picked=%s)",
+    async (picked) => {
+      const user = userEvent.setup();
+      const reminder = {
+        ...mockReminders[0],
+        day: null,
+        month: null,
+        year: null,
+        type: "recurring_week",
+      };
+      setReminderQueryResult({ data: [reminder], isLoading: false });
+      renderRemindersModule();
+      await user.click(screen.getByRole("button", { name: "edit" }));
+      const label = await screen.findByRole("textbox", { name: /label/i });
+      await user.clear(label);
+      await user.type(label, "Visit");
+      if (picked) await user.click(screen.getByTestId("reminder-full-date"));
+      await user.click(screen.getByRole("button", { name: /ok|save/i }));
+      await waitFor(() =>
+        expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalledWith(
+          "v1",
+          "c1",
+          reminder.id,
+          {
+            label: "Visit",
+            type: "recurring_week",
+            ...(picked && {
+              calendar_type: "gregorian",
+              year: 2026,
+              month: 3,
+              day: 15,
+            }),
+          },
         ),
       );
     },

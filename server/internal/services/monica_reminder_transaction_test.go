@@ -113,12 +113,16 @@ func TestMonicaReminderSchedulingHoldsOwnerUntilCommit(t *testing.T) {
 	boundary, resume := make(chan struct{}), make(chan struct{})
 	var paused atomic.Bool
 	hook := "monica:pause_initial_schedule"
-	if err := svc.db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
-		if _, ok := tx.Statement.Dest.(*models.Contact); !ok || paused.Load() {
+	// Scheduling now resolves recipients through a join. Pause at the
+	// actual schedule write, independent of how the owner was loaded.
+	if err := svc.db.Callback().Create().Before("gorm:create").Register(hook, func(tx *gorm.DB) {
+		row, ok := tx.Statement.Dest.(*models.ContactReminderScheduled)
+		if !ok || paused.Load() {
 			return
 		}
 		var count int64
-		if err := tx.Session(&gorm.Session{NewDB: true}).Model(&models.ContactReminder{}).Where("contact_id = ?", source.ID).Count(&count).Error; err != nil {
+		if err := tx.Session(&gorm.Session{NewDB: true}).Model(&models.ContactReminder{}).
+			Where("contact_id = ? AND id = ?", source.ID, row.ContactReminderID).Count(&count).Error; err != nil {
 			tx.AddError(err)
 			return
 		}
@@ -133,7 +137,7 @@ func TestMonicaReminderSchedulingHoldsOwnerUntilCommit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	defer svc.db.Callback().Query().Remove(hook)
+	defer svc.db.Callback().Create().Remove(hook)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	type result struct {

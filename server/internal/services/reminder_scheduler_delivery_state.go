@@ -355,6 +355,11 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 	case "recurring_week":
 		next = base.AddDate(0, 0, frequency*7)
 	case "recurring_month":
+		// A legacy delivery can predate the stored series date. Use
+		// its local day, never day 1 from Go's zero time.
+		if start.IsZero() {
+			start = base
+		}
 		day := reminderMonthDay(reminder, start)
 		next = addMonthsOnAnchorDay(base, frequency, &day)
 	case "recurring_year":

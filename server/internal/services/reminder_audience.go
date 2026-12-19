@@ -112,29 +112,6 @@ func replaceReminderSelectedUsers(db *gorm.DB, reminderID uint, selectedUserIDs 
 	return db.Create(&recipients).Error
 }
 
-func reminderAudienceUserIDs(db *gorm.DB, reminder *models.ContactReminder, vaultID string) ([]string, error) {
-	if reminderAudienceOrDefault(reminder.Audience) == models.ReminderAudienceAllVaultUsers {
-		var userVaults []models.UserVault
-		if err := db.Where("vault_id = ?", vaultID).Find(&userVaults).Error; err != nil {
-			return nil, err
-		}
-		userIDs := make([]string, len(userVaults))
-		for index := range userVaults {
-			userIDs[index] = userVaults[index].UserID
-		}
-		return userIDs, nil
-	}
-	var recipients []models.ContactReminderSelectedUser
-	if err := db.Where("contact_reminder_id = ?", reminder.ID).Order("user_id ASC").Find(&recipients).Error; err != nil {
-		return nil, err
-	}
-	userIDs := make([]string, len(recipients))
-	for index := range recipients {
-		userIDs[index] = recipients[index].UserID
-	}
-	return userIDs, nil
-}
-
 func reminderAudienceOrDefault(audience string) string {
 	if audience == "" {
 		return models.ReminderAudienceAllVaultUsers

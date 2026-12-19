@@ -17,20 +17,19 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 		return nil
 	}
 
-	var vaultIDs []string
-	if err := db.Model(&models.UserVault{}).Where("user_id = ?", userID).Pluck("vault_id", &vaultIDs).Error; err != nil {
-		return fmt.Errorf("vault pluck: %w", err)
+	ids := reminderRecipients(db).Select("r.id").Where("v.user_id = ?", userID)
+	var reminders []models.ContactReminder
+	if err := db.Where("id IN (?)", ids).Order("id").Find(&reminders).Error; err != nil {
+		return fmt.Errorf("reminder load: %w", err)
 	}
-	if len(vaultIDs) == 0 {
-		return nil
-	}
-
-	var contacts []models.Contact
-	if err := db.Where("vault_id IN ?", vaultIDs).Find(&contacts).Error; err != nil {
-		return fmt.Errorf("contact load: %w", err)
-	}
-	for index := range contacts {
-		if err := scheduleAudienceRemindersForChannel(db, &contacts[index], &channel, userID, time.Now()); err != nil {
+	local := time.Now().In(userLocation(channel.User))
+	for i := range reminders {
+		r := &reminders[i]
+		start, err := ensureReminderStart(db, r, channel.User, local)
+		if err != nil {
+			return err
+		}
+		if err := ensureFuturePendingReminderSchedule(db, r, &channel, local, start); err != nil {
 			return err
 		}
 	}
@@ -38,84 +37,44 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 }
 
 func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID string, now time.Time) error {
+	// Deletion cannot see an uncommitted membership. Lock parents in
+	// deletion order before the user, then recheck access after waiting.
+	contacts := db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
+	ids, err := lockReminderIDs(db.Where("contact_id IN (?)", contacts))
+	if err != nil || len(ids) == 0 {
+		return err
+	}
 	var user models.User
 	if err := reminderWrite(db).Select("id", "timezone").Preload("NotificationChannels", "active = ?", true).First(&user, "id = ?", userID).Error; err != nil {
 		return fmt.Errorf("load new member: %w", err)
 	}
-	local := now.In(userLocation(&user))
-
-	var contacts []models.Contact
-	if err := db.Where("vault_id = ?", vaultID).Find(&contacts).Error; err != nil {
-		return fmt.Errorf("contact load: %w", err)
-	}
-	for contactIndex := range contacts {
-		var reminders []models.ContactReminder
-		if err := db.Where("contact_id = ?", contacts[contactIndex].ID).Find(&reminders).Error; err != nil {
-			return fmt.Errorf("reminder load: %w", err)
-		}
-		for reminderIndex := range reminders {
-			reminder := &reminders[reminderIndex]
-			if reminderAudienceOrDefault(reminder.Audience) != models.ReminderAudienceAllVaultUsers {
-				continue
-			}
-			// Even members without active channels see the series in the calendar.
-			start, err := ensureReminderStart(db, reminder, &user, local)
-			if err != nil {
-				return err
-			}
-			for channelIndex := range user.NotificationChannels {
-				if err := ensureFuturePendingReminderSchedule(db, reminder, &user.NotificationChannels[channelIndex], local, start); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func scheduleAudienceRemindersForChannel(db *gorm.DB, contact *models.Contact, channel *models.UserNotificationChannel, userID string, now time.Time) error {
+	eligible := reminderRecipients(db).Select("r.id").Where("v.vault_id = ? AND v.user_id = ?", vaultID, userID)
 	var reminders []models.ContactReminder
-	if err := db.Where("contact_id = ?", contact.ID).Find(&reminders).Error; err != nil {
+	if err := db.Where("id IN ? AND id IN (?)", ids, eligible).Order("id").Find(&reminders).Error; err != nil {
 		return fmt.Errorf("reminder load: %w", err)
 	}
-	for reminderIndex := range reminders {
-		included, err := reminderAudienceIncludesUser(db, &reminders[reminderIndex], contact.VaultID, userID)
+	// Rejoining before the next scan must not revive a pending delivery
+	// left from a previous membership.
+	channels := db.Model(&models.UserNotificationChannel{}).Select("id").Where("user_id = ?", userID)
+	previous := db.Where("user_notification_channel_id IN (?) AND contact_reminder_id IN (?)", channels, eligible)
+	if err := deletePendingReminders(previous, "contact_reminder_id IN ?", ids); err != nil {
+		return err
+	}
+	local := now.In(userLocation(&user))
+	for i := range reminders {
+		r := &reminders[i]
+		// Even members without active channels see the series in the calendar.
+		start, err := ensureReminderStart(db, r, &user, local)
 		if err != nil {
 			return err
 		}
-		if !included {
-			continue
-		}
-		local := now.In(userLocation(channel.User))
-		start, err := ensureReminderStart(db, &reminders[reminderIndex], channel.User, local)
-		if err != nil {
-			return err
-		}
-		if err := ensureFuturePendingReminderSchedule(db, &reminders[reminderIndex], channel, local, start); err != nil {
-			return err
+		for j := range user.NotificationChannels {
+			if err := ensureFuturePendingReminderSchedule(db, r, &user.NotificationChannels[j], local, start); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
-}
-
-func reminderAudienceIncludesUser(db *gorm.DB, reminder *models.ContactReminder, vaultID, userID string) (bool, error) {
-	var membershipCount int64
-	if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id = ?", vaultID, userID).Count(&membershipCount).Error; err != nil {
-		return false, fmt.Errorf("vault membership check: %w", err)
-	}
-	if membershipCount == 0 {
-		return false, nil
-	}
-	recipientIDs, err := reminderAudienceUserIDs(db, reminder, vaultID)
-	if err != nil {
-		return false, fmt.Errorf("reminder audience load: %w", err)
-	}
-	for _, recipientID := range recipientIDs {
-		if recipientID == userID {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func ensureFuturePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, local, start time.Time) error {

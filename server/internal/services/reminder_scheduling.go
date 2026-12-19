@@ -59,8 +59,7 @@ func BackfillImportantDateReminderSchedules(db *gorm.DB) {
 	}
 }
 
-// Keep the same audience boundary for startup recovery and the final
-// delivery check. A stored schedule alone does not grant vault access.
+// Use the same audience boundary for scheduling, recovery and delivery. A stored schedule alone does not grant vault access.
 func reminderRecipients(db *gorm.DB) *gorm.DB {
 	return db.Table("contact_reminders AS r").
 		Joins("JOIN contacts c ON c.id = r.contact_id AND c.deleted_at IS NULL").
@@ -334,11 +333,11 @@ func legacyRecurringStart(db *gorm.DB, r *models.ContactReminder, userID string,
 	if err := rows.Err(); err != nil {
 		return time.Time{}, err
 	}
-	// With no matching history, require an actual edit and a pending
-	// delivery consistent with the edited date before changing years.
-	if !pending.IsZero() && !created.Before(r.UpdatedAt) && (r.LastTriggeredAt == nil || r.UpdatedAt.After(*r.LastTriggeredAt)) {
+	// Another member's first delivery overwrites both timestamps on
+	// the parent. The recipient's own pending row still dates the edit.
+	if !pending.IsZero() && created.After(r.CreatedAt) {
 		edited := *r
-		edited.DateChangedAt = &r.UpdatedAt
+		edited.DateChangedAt = &created
 		if start := reminderSeriesStart(&edited, local); onSeries(start, pending) {
 			return start, nil
 		}
@@ -391,22 +390,16 @@ func reschedulePendingReminder(db *gorm.DB, reminder *models.ContactReminder) er
 }
 
 func scheduleReminderForVaultUsers(db *gorm.DB, reminder *models.ContactReminder) error {
-	var contact models.Contact
-	if err := db.First(&contact, "id = ?", reminder.ContactID).Error; err != nil {
-		return err
-	}
-	userIDs, err := reminderAudienceUserIDs(db, reminder, contact.VaultID)
-	if err != nil {
-		return err
-	}
-	if len(userIDs) == 0 {
-		return nil
-	}
+	return scheduleReminderRecipients(db, reminder, time.Now(), false)
+}
+
+func scheduleReminderRecipients(db *gorm.DB, reminder *models.ContactReminder, now time.Time, futureOnly bool) error {
+	// A saved selection can outlive membership or a move to another vault.
+	userIDs := reminderRecipients(db).Select("v.user_id").Where("r.id = ?", reminder.ID)
 	var users []models.User
-	if err := reminderWrite(db).Select("id", "timezone").Preload("NotificationChannels", "active = ?", true).Where("id IN ?", userIDs).Order("id").Find(&users).Error; err != nil {
+	if err := reminderWrite(db).Select("id", "timezone").Preload("NotificationChannels", "active = ?", true).Where("id IN (?)", userIDs).Order("id").Find(&users).Error; err != nil {
 		return err
 	}
-	now := time.Now()
 	for i := range users {
 		user := &users[i]
 		local := now.In(userLocation(user))
@@ -416,6 +409,12 @@ func scheduleReminderForVaultUsers(db *gorm.DB, reminder *models.ContactReminder
 		}
 		for j := range user.NotificationChannels {
 			channel := &user.NotificationChannels[j]
+			if futureOnly {
+				if err := ensureFuturePendingReminderSchedule(db, reminder, channel, local, start); err != nil {
+					return err
+				}
+				continue
+			}
 			pending, err := pendingReminderSchedule(db, reminder, channel, local, start)
 			if err != nil {
 				return err
@@ -490,16 +489,20 @@ func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.U
 	}
 	loc := userLocation(user)
 	// An annual series converted to a one-off keeps all earlier years.
-	// Require both an edit after delivery and a pending row produced by
-	// that edit. A same-day rename that rolled just the morning channel
-	// into next year does not match the edit's local calendar date.
-	if r.LastTriggeredAt != nil && r.UpdatedAt.After(*r.LastTriggeredAt) {
-		edited := *r
-		edited.DateChangedAt = &r.UpdatedAt
-		target := reminderSeriesStart(&edited, r.UpdatedAt.In(loc))
+	// Compare a pending row with this recipient's latest delivery, even
+	// if another member has since received the new one-off. A same-day
+	// rename that rolled a channel into next year fails the date check.
+	if len(rows) > 0 && rows[0].TriggeredAt != nil && r.LastTriggeredAt != nil {
+		last := *rows[0].TriggeredAt
 		for i := range rows {
 			row := &rows[i]
-			if row.TriggeredAt == nil && !row.CreatedAt.Before(r.UpdatedAt) && civilDay(row.ScheduledAt.In(loc)).Equal(target) {
+			if row.TriggeredAt != nil || !row.CreatedAt.After(last) {
+				continue
+			}
+			edited := *r
+			edited.DateChangedAt = &row.CreatedAt
+			target := reminderSeriesStart(&edited, row.CreatedAt.In(loc))
+			if civilDay(row.ScheduledAt.In(loc)).Equal(target) {
 				return new(target.Format(time.DateOnly)), nil
 			}
 		}
