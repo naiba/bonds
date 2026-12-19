@@ -176,6 +176,16 @@ func TestVCardBirthdayUpdateReschedulesLinkedReminders(t *testing.T) {
 	if err != nil || exported.Value(vcard.FieldBirthday) != "--0405" {
 		t.Fatalf("yearless birthday roundtrip: %v, %v", exported, err)
 	}
+	// A second edit of a yearless source must replace the recipient start too.
+	card.SetValue(vcard.FieldBirthday, "--0607")
+	if err := db.Transaction(func(tx *gorm.DB) error { return ReplaceContactVCardFields(tx, card, contact.ID, vaultID, accountID) }); err != nil {
+		t.Fatal(err)
+	}
+	wantStart := time.Date(reminder.CreatedAt.UTC().Year(), time.June, 7, 0, 0, 0, 0, time.UTC).Format(time.DateOnly)
+	var starts []models.ContactReminderStart
+	if err := db.Where("contact_reminder_id = ? AND user_id = ?", reminder.ID, userID).Find(&starts).Error; err != nil || len(starts) != 1 || starts[0].StartDate != wantStart {
+		t.Fatalf("recipient start after second birthday edit: %v, %v", starts, err)
+	}
 }
 
 func TestVCardUpdatePreservesUnprojectedBirthday(t *testing.T) {

@@ -322,11 +322,14 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 		existing.OriginalDay = date.OriginalDay
 		existing.OriginalMonth = date.OriginalMonth
 		existing.OriginalYear = date.OriginalYear
-		recordReminderDateChange(&existing, &previous)
+		dateChanged := recordReminderDateChange(&existing, &previous)
 		if err := s.db.Model(&existing).Select("date_changed_at", "label", "day", "month", "year", "calendar_type", "original_day", "original_month", "original_year", "updated_at").Updates(&existing).Error; err != nil {
 			return err
 		}
-		return reschedulePendingReminder(s.db, &existing)
+		if !dateChanged {
+			return nil
+		}
+		return rescheduleEditedReminder(s.db, &existing, dateChanged)
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
@@ -351,13 +354,8 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 }
 
 func (s *ImportantDateService) removeReminder(contactID string, dateID uint) error {
-	// Delete scheduled entries first
-	if err := s.db.Where("contact_reminder_id IN (SELECT id FROM contact_reminders WHERE contact_id = ? AND important_date_id = ?)", contactID, dateID).
-		Delete(&models.ContactReminderScheduled{}).Error; err != nil {
-		return err
-	}
-	if err := s.db.Where("contact_reminder_id IN (SELECT id FROM contact_reminders WHERE contact_id = ? AND important_date_id = ?)", contactID, dateID).
-		Delete(&models.ContactReminderSelectedUser{}).Error; err != nil {
+	reminders := s.db.Where("contact_id = ? AND important_date_id = ?", contactID, dateID)
+	if err := deleteReminderDependents(s.db, reminders, false); err != nil {
 		return err
 	}
 	// Delete the reminder

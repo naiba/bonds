@@ -156,6 +156,9 @@ func (s *UserManagementService) Delete(id, accountID, currentUserID string) erro
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
+		if err := tx.Where("user_id = ?", id).Delete(&models.ContactReminderStart{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("user_id = ?", id).Delete(&models.UserNotificationChannel{}).Error; err != nil {
 			return err
 		}

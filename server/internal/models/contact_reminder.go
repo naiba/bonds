@@ -47,14 +47,21 @@ func (ContactReminderSelectedUser) TableName() string {
 	return "contact_reminder_selected_users"
 }
 
+// ContactReminderStart records the first civil day of a yearless reminder.
+// It belongs to the recipient, even when none of their channels can send.
+type ContactReminderStart struct {
+	ID                uint   `gorm:"primaryKey;autoIncrement"`
+	ContactReminderID uint   `gorm:"not null;uniqueIndex:idx_reminder_recipient_start"`
+	UserID            string `gorm:"type:text;not null;index;uniqueIndex:idx_reminder_recipient_start"`
+	StartDate         string `gorm:"size:10;not null"`
+}
+
 type ContactReminderScheduled struct {
 	ID                        uint      `json:"id" gorm:"primaryKey;autoIncrement"`
 	UserNotificationChannelID uint      `json:"user_notification_channel_id" gorm:"not null;index"`
 	ContactReminderID         uint      `json:"contact_reminder_id" gorm:"not null;index"`
 	ScheduledAt               time.Time `json:"scheduled_at" gorm:"not null"`
-	// Pending yearless reminders: recipient's original local start date.
-	// Delivered rows: local date of that occurrence. UTC scheduled_at
-	// alone cannot recover either after the recipient changes timezone.
+	// The delivered local day cannot be recovered from UTC after a timezone change.
 	StartDate   *string    `json:"-" gorm:"size:10"`
 	TriggeredAt *time.Time `json:"triggered_at"`
 	CreatedAt   time.Time  `json:"created_at"`

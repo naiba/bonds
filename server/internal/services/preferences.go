@@ -326,19 +326,17 @@ func userTimezonePreferenceChanged(db *gorm.DB, userID, timezone string) (bool, 
 
 func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
 	var channelIDs []uint
-	// Paused channels keep their series anchor until reactivation.
 	if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ? AND active = ?", userID, true).Pluck("id", &channelIDs).Error; err != nil {
 		return err
 	}
 	if len(channelIDs) == 0 {
 		return nil
 	}
-	starts, err := takePendingStarts(db, "user_notification_channel_id IN ?", channelIDs)
-	if err != nil {
+	if err := deletePendingReminders(db, "user_notification_channel_id IN ?", channelIDs); err != nil {
 		return err
 	}
 	for _, channelID := range channelIDs {
-		if err := scheduleAllContactReminders(db, channelID, userID, starts); err != nil {
+		if err := scheduleAllContactReminders(db, channelID, userID); err != nil {
 			return err
 		}
 	}

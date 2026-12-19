@@ -23,6 +23,7 @@ func AllModels() []interface{} {
 		&ContactImportantDate{},
 		&ContactReminder{},
 		&ContactReminderSelectedUser{},
+		&ContactReminderStart{},
 		&ContactReminderScheduled{},
 		&ContactTask{},
 		&TaskContact{},

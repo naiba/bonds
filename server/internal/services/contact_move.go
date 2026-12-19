@@ -443,12 +443,11 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string) error {
 		reminderIDs[i] = reminders[i].ID
 	}
 	// Reuse the local start only for recipients still eligible in the target vault.
-	starts, err := takePendingStarts(tx, "contact_reminder_id IN ?", reminderIDs)
-	if err != nil {
+	if err := deletePendingReminders(tx, "contact_reminder_id IN ?", reminderIDs); err != nil {
 		return err
 	}
 	for i := range reminders {
-		if err := scheduleReminderWithStarts(tx, &reminders[i], starts); err != nil {
+		if err := scheduleReminderForVaultUsers(tx, &reminders[i]); err != nil {
 			return err
 		}
 	}

@@ -36,6 +36,7 @@ func TestContactDeletionLifecycleCommitsDatabaseAndPostCommitSideEffects(t *test
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminderScheduled{}, "id = ?", ctx.pendingSchedule.ID, 0)
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminderScheduled{}, "id = ?", ctx.triggeredSchedule.ID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminder{}, "id = ?", ctx.reminder.ID, 1)
+	assertContactDeletionCount(t, ctx.db, &models.ContactReminderStart{}, "contact_reminder_id = ? AND user_id = ?", ctx.reminder.ID, ctx.userID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.Note{}, "id = ?", ctx.note.ID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactSubscriptionState{}, "id = ?", ctx.subscriptionState.ID, 0)
 	assertContactDeletionCount(t, ctx.db, &models.ContactFeedItem{}, "contact_id = ? AND action = ?", ctx.contact.ID, ActionNoteCreated, 1)
@@ -78,6 +79,10 @@ func TestContactDeletionLifecycleCommitsDatabaseAndPostCommitSideEffects(t *test
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for DAV side-effect state")
 	}
+	// The remote callback runs before the DAV log is written. Wait for
+	// that commit before inspecting the log or dropping the test schema.
+	waitForContactDAVLockRemoval(t, &ctx.contactService.davPushService.operationLocks, ctx.contact.ID)
+	assertContactDeletionCount(t, ctx.db, &models.DavSyncLog{}, "contact_id = ? AND action = ?", ctx.contact.ID, "push_deleted", 1)
 }
 
 func TestContactDeletionLifecycleRollsBackAndSuppressesSideEffectsWhenFeedWriteFails(t *testing.T) {
@@ -110,6 +115,7 @@ func TestContactDeletionLifecycleRollsBackAndSuppressesSideEffectsWhenFeedWriteF
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminderScheduled{}, "id = ?", ctx.pendingSchedule.ID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminderScheduled{}, "id = ?", ctx.triggeredSchedule.ID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminder{}, "id = ?", ctx.reminder.ID, 1)
+	assertContactDeletionCount(t, ctx.db, &models.ContactReminderStart{}, "contact_reminder_id = ? AND user_id = ?", ctx.reminder.ID, ctx.userID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.Note{}, "id = ?", ctx.note.ID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactSubscriptionState{}, "id = ?", ctx.subscriptionState.ID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactFeedItem{}, "contact_id = ? AND action = ?", ctx.contact.ID, ActionNoteCreated, 1)
@@ -185,9 +191,13 @@ func setupContactDeletionLifecycle(t *testing.T) contactDeletionLifecycleContext
 	if err := db.Create(&channel).Error; err != nil {
 		t.Fatalf("create notification channel: %v", err)
 	}
-	reminder := models.ContactReminder{ContactID: contact.ID, Label: "Lifecycle reminder", Type: "one_time"}
+	reminder := models.ContactReminder{ContactID: contact.ID, Label: "Lifecycle reminder", Type: "one_time", Month: new(int(now.Month())), Day: new(now.Day())}
 	if err := db.Create(&reminder).Error; err != nil {
 		t.Fatalf("create reminder: %v", err)
+	}
+	start := models.ContactReminderStart{ContactReminderID: reminder.ID, UserID: registration.User.ID, StartDate: now.Format(time.DateOnly)}
+	if err := db.Create(&start).Error; err != nil {
+		t.Fatalf("create recipient start: %v", err)
 	}
 	pendingSchedule := models.ContactReminderScheduled{UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID, ScheduledAt: now.Add(time.Hour)}
 	triggeredSchedule := models.ContactReminderScheduled{UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID, ScheduledAt: now.Add(-time.Hour), TriggeredAt: &now}

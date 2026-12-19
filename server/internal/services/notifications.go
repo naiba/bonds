@@ -10,6 +10,7 @@ import (
 	"github.com/naiba/bonds/internal/i18n"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -83,19 +84,30 @@ func (s *NotificationService) Create(userID string, req dto.CreateNotificationCh
 
 // Persist the channel together with its pending deliveries. Saving it
 // first would make retries see an unchanged preference after a failed rebuild.
-func (s *NotificationService) saveChannel(ch *models.UserNotificationChannel, rebuild bool) error {
+func (s *NotificationService) saveChannel(ch *models.UserNotificationChannel, rebuild bool, fields ...string) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(ch).Error; err != nil {
-			return err
+		if ch.ID == 0 {
+			if err := tx.Create(ch).Error; err != nil {
+				return err
+			}
+		} else {
+			// A successful retry may have reset Fails since the editor read
+			// the channel. Only write the fields this operation owns.
+			result := tx.Model(ch).Clauses(clause.Returning{}).Select(fields).Updates(ch)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return ErrNotificationChannelNotFound
+			}
 		}
 		if !ch.Active || !rebuild {
 			return nil
 		}
-		starts, err := takePendingStarts(tx, "user_notification_channel_id = ?", ch.ID)
-		if err != nil {
+		if err := deletePendingReminders(tx, "user_notification_channel_id = ?", ch.ID); err != nil {
 			return err
 		}
-		return scheduleAllContactReminders(tx, ch.ID, *ch.UserID, starts)
+		return scheduleAllContactReminders(tx, ch.ID, *ch.UserID)
 	})
 }
 
@@ -114,6 +126,7 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 	ch.Label = strPtrOrNil(req.Label)
 	ch.Content = req.Content
 	ch.PreferredTime = strPtrOrNil(req.PreferredTime)
+	fields := []string{"label", "content", "preferred_time"}
 
 	if contentChanged && ch.Type == "email" {
 		token := uuid.New().String()
@@ -121,9 +134,10 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 		ch.VerifiedAt = nil
 		ch.Active = false
 		ch.Fails = 0
+		fields = append(fields, "verification_token", "verified_at", "active", "fails")
 	}
 
-	if err := s.saveChannel(&ch, preferredTimeChanged); err != nil {
+	if err := s.saveChannel(&ch, preferredTimeChanged, fields...); err != nil {
 		return nil, err
 	}
 
@@ -165,7 +179,11 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 		ch.Fails = 0
 	}
 	ch.Active = !ch.Active
-	if err := s.saveChannel(&ch, true); err != nil {
+	fields := []string{"active"}
+	if ch.Active {
+		fields = append(fields, "verified_at", "fails")
+	}
+	if err := s.saveChannel(&ch, true, fields...); err != nil {
 		return nil, err
 	}
 	resp := toNotificationChannelResponse(&ch)
@@ -173,14 +191,19 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 }
 
 func (s *NotificationService) Delete(id uint, userID string) error {
-	var ch models.UserNotificationChannel
-	if err := s.db.Where("id = ? AND user_id = ?", id, userID).First(&ch).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotificationChannelNotFound
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		var ch models.UserNotificationChannel
+		if err := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).Where("id = ? AND user_id = ?", id, userID).First(&ch).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotificationChannelNotFound
+			}
+			return err
 		}
-		return err
-	}
-	return s.db.Delete(&ch).Error
+		if err := deletePendingReminders(tx, "user_notification_channel_id = ?", id); err != nil {
+			return err
+		}
+		return tx.Delete(&ch).Error
+	})
 }
 
 func (s *NotificationService) Verify(id uint, userID, token string) error {
@@ -197,7 +220,7 @@ func (s *NotificationService) Verify(id uint, userID, token string) error {
 	now := time.Now()
 	ch.VerifiedAt = &now
 	ch.Active = true
-	return s.saveChannel(&ch, true)
+	return s.saveChannel(&ch, true, "verified_at", "active")
 }
 
 func (s *NotificationService) SendTest(id uint, userID string) error {
@@ -269,7 +292,7 @@ func (s *NotificationService) ListLogs(id uint, userID string) ([]dto.Notificati
 }
 
 func (s *NotificationService) ScheduleAllContactReminders(channelID uint, userID string) error {
-	return scheduleAllContactReminders(s.db, channelID, userID, nil)
+	return scheduleAllContactReminders(s.db, channelID, userID)
 }
 
 // verifyOwnAccountAddress 把“地址就是该用户已验证的登录邮箱”视为已证明归属，

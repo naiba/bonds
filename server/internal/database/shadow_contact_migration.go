@@ -173,6 +173,9 @@ func deleteLegacyShadowContactData(tx *gorm.DB, contactIDs []string) error {
 	if err := deleteDependentRows(tx, "contact_reminder_selected_users", "contact_reminder_id", "contact_reminders", "id", "contact_id", contactIDs); err != nil {
 		return err
 	}
+	if err := deleteDependentRows(tx, "contact_reminder_starts", "contact_reminder_id", "contact_reminders", "id", "contact_id", contactIDs); err != nil {
+		return err
+	}
 	if err := deleteDependentRows(tx, "streaks", "goal_id", "goals", "id", "contact_id", contactIDs); err != nil {
 		return err
 	}

@@ -83,6 +83,9 @@ func (s *AccountCancelService) Cancel(userID, accountID, password string) error 
 			if externalVaults != 0 {
 				return ErrAccountHasExternalVaultMembers
 			}
+			if err := tx.Where("user_id = ?", owned.ID).Delete(&models.ContactReminderStart{}).Error; err != nil {
+				return err
+			}
 			if err := tx.Where("user_id = ?", owned.ID).Delete(&models.UserNotificationChannel{}).Error; err != nil {
 				return err
 			}
