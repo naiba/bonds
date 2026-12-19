@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/naiba/bonds/internal/database"
+	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 )
@@ -262,6 +263,8 @@ func TestReminderUpgradeEditedOneTime(t *testing.T) {
 	}{
 		{"adjacent_days", "2026-06-01 10:01", new(2026), juneFirst, tomorrow, false},
 		{"adjacent_yearless", "2026-06-01 10:01", nil, juneFirst, tomorrow, false},
+		{"language_and_preference", "2026-06-01 10:01", new(2026), juneFirst, tomorrow.Add(time.Hour), true},
+		{"before_backfill", "2026-06-01 10:01", new(2026), juneFirst, tomorrow.Add(time.Hour), true},
 		{"changed_preference", "2026-06-01 10:01", new(2026), juneFirst, tomorrow.Add(time.Hour), true},
 		{"annual_to_one_time", "2026-05-31 08:00", nil, juneFirst.AddDate(-1, 0, 0), juneFirst, false},
 	} {
@@ -271,6 +274,9 @@ func TestReminderUpgradeEditedOneTime(t *testing.T) {
 			changed := tt.sent.Add(-time.Hour)
 			if tt.channelEdited {
 				changed = tt.sent.Add(2 * time.Minute)
+				if tt.name == "language_and_preference" || tt.name == "before_backfill" {
+					changed = changed.Add(time.Minute)
+				}
 				// The channel changed after delivery, but the recipient stayed in UTC.
 				if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).UpdateColumn("updated_at", tt.sent.Add(-48*time.Hour)).Error; err != nil {
 					t.Fatal(err)
@@ -295,6 +301,12 @@ func TestReminderUpgradeEditedOneTime(t *testing.T) {
 					{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: tt.due, CreatedAt: r.UpdatedAt, UpdatedAt: r.UpdatedAt},
 				}
 				if tt.channelEdited {
+					if tt.name == "language_and_preference" || tt.name == "before_backfill" {
+						time.Sleep(time.Minute)
+						if err := NewPreferenceService(ctx.db).UpdateLocale(ctx.userID, dto.UpdateLocaleRequest{Locale: "zh"}); err != nil {
+							t.Fatal(err)
+						}
+					}
 					time.Sleep(4 * time.Minute)
 					rows[1].CreatedAt = changed
 					rows[1].UpdatedAt = changed
@@ -304,6 +316,20 @@ func TestReminderUpgradeEditedOneTime(t *testing.T) {
 				}
 				if err := database.AutoMigrate(ctx.db); err != nil {
 					t.Fatal(err)
+				}
+				// A channel can be rebuilt while the startup migration is
+				// still working through other reminders.
+				if tt.name == "before_backfill" {
+					if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Label: "Later", Content: ch.Content, PreferredTime: "12:00"}); err != nil {
+						t.Fatal(err)
+					}
+					if got := onlyPendingReminder(t, ctx, r.ID); !got.ScheduledAt.Equal(tt.due.Add(time.Hour)) {
+						t.Fatalf("channel rebuild moved tomorrow's reminder to %v", got.ScheduledAt)
+					}
+					if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Label: "Visit", Content: ch.Content, PreferredTime: "11:00"}); err != nil {
+						t.Fatal(err)
+					}
+					rows[1] = onlyPendingReminder(t, ctx, r.ID)
 				}
 				for range 2 {
 					BackfillImportantDateReminderSchedules(ctx.db)
@@ -357,51 +383,177 @@ func TestReminderDeliveryTimestampPrecision(t *testing.T) {
 }
 
 func TestReminderReconciliationDuringDueScan(t *testing.T) {
-	for _, kind := range []string{"one_time", "recurring_year"} {
-		t.Run(kind, func(t *testing.T) {
-			ctx := setupImportantDateTest(t)
-			ch := reminderChannelForTest(t, ctx)
-			atReminderTime(t, "2026-06-01 09:01", func(t *testing.T) {
-				at := time.Now().Add(-time.Minute)
-				due := at.AddDate(0, 0, 1)
-				if kind == "recurring_year" {
-					due = at.AddDate(1, 0, 0)
-				}
-				r := models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: kind, Year: new(due.Year()), Month: new(6), Day: new(due.Day())}
-				if err := ctx.db.Create(&r).Error; err != nil {
-					t.Fatal(err)
-				}
-				row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: at}
-				if err := ctx.db.Create(&row).Error; err != nil {
-					t.Fatal(err)
-				}
-				corrected := false
-				if err := ctx.db.Callback().Query().After("gorm:after_query").Register("test:reconcile_after_due_selection", func(tx *gorm.DB) {
-					selected, ok := tx.Statement.Dest.(*[]models.ContactReminderScheduled)
-					if !ok || corrected || len(*selected) != 1 || (*selected)[0].ID != row.ID {
-						return
+	for _, phase := range []string{"selected", "loaded", "sending"} {
+		for _, kind := range []string{"one_time", "recurring_year"} {
+			t.Run(kind+"/"+phase, func(t *testing.T) {
+				ctx := setupImportantDateTest(t)
+				ch := reminderChannelForTest(t, ctx)
+				atReminderTime(t, "2026-06-01 09:01", func(t *testing.T) {
+					at := time.Now().Add(-time.Minute)
+					due := at.AddDate(0, 0, 1)
+					if kind == "recurring_year" {
+						due = at.AddDate(1, 0, 0)
 					}
-					corrected = true
-					BackfillImportantDateReminderSchedules(ctx.db)
-				}); err != nil {
+					r := models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: kind, Year: new(due.Year()), Month: new(6), Day: new(due.Day())}
+					if err := ctx.db.Create(&r).Error; err != nil {
+						t.Fatal(err)
+					}
+					row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: at}
+					if err := ctx.db.Create(&row).Error; err != nil {
+						t.Fatal(err)
+					}
+					corrected := false
+					correct := func() {
+						corrected = true
+						BackfillImportantDateReminderSchedules(ctx.db)
+					}
+					m := &preferenceChangeMailer{change: func() {}}
+					if phase == "sending" {
+						m.change = correct
+					} else if err := ctx.db.Callback().Query().After("gorm:after_query").Register("test:reconcile_during_scan", func(tx *gorm.DB) {
+						if corrected {
+							return
+						}
+						switch selected := tx.Statement.Dest.(type) {
+						case *[]models.ContactReminderScheduled:
+							if phase == "selected" && len(*selected) == 1 && (*selected)[0].ID == row.ID {
+								correct()
+							}
+						case *models.ContactReminderScheduled:
+							if phase == "loaded" && selected.ID == row.ID {
+								correct()
+							}
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+					scheduler := NewReminderSchedulerService(ctx.db, m, nil)
+					scheduler.ProcessDueReminders()
+					alreadySent := 0
+					if phase == "sending" {
+						// The external call has started. Its result belongs to
+						// the original instant, never to the corrected schedule.
+						alreadySent = 1
+					}
+					if !corrected || len(m.calls) != alreadySent {
+						t.Fatalf("corrected=%v early deliveries=%d", corrected, len(m.calls))
+					}
+					var history []models.ContactReminderScheduled
+					if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NOT NULL", r.ID).Find(&history).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(history) != alreadySent || (alreadySent == 1 && (!history[0].ScheduledAt.Equal(at) || ptrToStr(history[0].StartDate) != at.Format(time.DateOnly))) {
+						t.Fatalf("wrong initial history %+v", history)
+					}
+					if p := onlyPendingReminder(t, ctx, r.ID); p.ID != row.ID || !p.ScheduledAt.Equal(due) {
+						t.Fatalf("expected corrected schedule %d at %v, got %d at %v", row.ID, due, p.ID, p.ScheduledAt)
+					}
+					time.Sleep(due.Sub(time.Now()))
+					scheduler.ProcessDueReminders()
+					scheduler.ProcessDueReminders()
+					if len(m.calls) != alreadySent+1 || m.calls[alreadySent].To != ch.Content {
+						t.Errorf("deliveries %+v", m.calls)
+					}
+					var logged int64
+					if err := ctx.db.Model(&models.UserNotificationSent{}).Where("user_notification_channel_id = ?", ch.ID).Count(&logged).Error; err != nil || logged != int64(alreadySent+1) {
+						t.Errorf("logged %d deliveries, error %v", logged, err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// In the old schema delivering the morning message also updated the
+// reminder timestamp, obscuring the conversion from annual to one-time.
+func TestReminderUpgradePartlyDeliveredOneTime(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	morning, evening := reminderChannelForTest(t, ctx), addEveningChannel(t, ctx)
+	useLegacyReminderSchema(t, ctx.db)
+	atReminderTime(t, "2028-06-01 10:05", func(t *testing.T) {
+		latest := time.Date(2028, 6, 1, 9, 0, 0, 0, time.UTC)
+		prior := latest.AddDate(-1, 0, 0)
+		r := models.ContactReminder{ContactID: ctx.contactID, Label: "Final", Type: "one_time", Month: new(6), Day: new(1), CreatedAt: prior.Add(-25 * time.Hour), UpdatedAt: latest, LastTriggeredAt: &latest, NumberTimesTriggered: 3}
+		if err := ctx.db.Omit("DateChangedAt").Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+		for _, at := range []time.Time{prior, latest} {
+			for _, ch := range []models.UserNotificationChannel{morning, evening} {
+				due := at
+				if ch.ID == evening.ID {
+					due = at.Add(9 * time.Hour)
+				}
+				row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: due, CreatedAt: at.Add(-25 * time.Hour)}
+				if due.Before(time.Now()) {
+					row.TriggeredAt = &due
+				}
+				if err := ctx.db.Omit("StartDate").Create(&row).Error; err != nil {
 					t.Fatal(err)
 				}
-				m := &mockMailer{}
-				scheduler := NewReminderSchedulerService(ctx.db, m, nil)
-				scheduler.ProcessDueReminders()
-				if !corrected || len(m.calls) != 0 {
-					t.Fatalf("corrected=%v early deliveries=%d", corrected, len(m.calls))
-				}
-				if p := onlyPendingReminder(t, ctx, r.ID); p.ID != row.ID || !p.ScheduledAt.Equal(due) {
-					t.Fatalf("expected corrected schedule %d at %v, got %d at %v", row.ID, due, p.ID, p.ScheduledAt)
-				}
-				time.Sleep(due.Sub(time.Now()))
-				scheduler.ProcessDueReminders()
-				scheduler.ProcessDueReminders()
-				if len(m.calls) != 1 || m.calls[0].To != ch.Content {
-					t.Errorf("deliveries %+v", m.calls)
-				}
-			})
-		})
-	}
+			}
+		}
+		if err := database.AutoMigrate(ctx.db); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			BackfillImportantDateReminderSchedules(ctx.db)
+		}
+		checkOnlyReminderDay(t, ctx, r.ID, "2028-06-01")
+		pending := onlyPendingReminder(t, ctx, r.ID)
+		if pending.UserNotificationChannelID != evening.ID || !pending.ScheduledAt.Equal(latest.Add(9*time.Hour)) {
+			t.Fatalf("expected evening, got channel %d at %v", pending.UserNotificationChannelID, pending.ScheduledAt)
+		}
+		mail := &mockMailer{}
+		svc := NewReminderSchedulerService(ctx.db, mail, nil)
+		svc.ProcessDueReminders()
+		if len(mail.calls) != 0 {
+			t.Fatal("sent morning again")
+		}
+		time.Sleep(pending.ScheduledAt.Sub(time.Now()))
+		svc.ProcessDueReminders()
+		BackfillImportantDateReminderSchedules(ctx.db)
+		svc.ProcessDueReminders()
+		if len(mail.calls) != 1 || mail.calls[0].To != evening.Content {
+			t.Fatalf("deliveries %+v", mail.calls)
+		}
+	})
+}
+
+func TestReminderReconciliationSkipsCurrentSchedules(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2028-06-01 08:00", func(t *testing.T) {
+		r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "recurring_week", Month: new(6), Day: new(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		initial := onlyPendingReminder(t, ctx, r.ID)
+		if ptrToStr(initial.StartDate) != "2028-06-01" {
+			t.Errorf("initial day %q", ptrToStr(initial.StartDate))
+		}
+		if err := ctx.db.Model(&initial).UpdateColumn("start_date", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		BackfillImportantDateReminderSchedules(ctx.db)
+		if row := onlyPendingReminder(t, ctx, r.ID); row.ID != initial.ID || ptrToStr(row.StartDate) != "2028-06-01" {
+			t.Errorf("migrated day %q", ptrToStr(row.StartDate))
+		}
+		time.Sleep(time.Hour)
+		mail := &mockMailer{}
+		NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+		if row := onlyPendingReminder(t, ctx, r.ID); len(mail.calls) != 1 || ptrToStr(row.StartDate) != "2028-06-08" {
+			t.Errorf("successor %q sends %d", ptrToStr(row.StartDate), len(mail.calls))
+		}
+		individual := 0
+		if err := ctx.db.Callback().Query().After("gorm:after_query").Register("test:count_reminder_reload", func(tx *gorm.DB) {
+			if _, ok := tx.Statement.Dest.(*models.ContactReminder); ok {
+				individual++
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		BackfillImportantDateReminderSchedules(ctx.db)
+		if individual != 0 {
+			t.Errorf("already migrated reminders reloaded %d times", individual)
+		}
+	})
 }

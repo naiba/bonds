@@ -22,7 +22,7 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		return dates, nil
 	}
 	var user models.User
-	if err := db.Select("timezone").Where("id = ?", userID).Take(&user).Error; err != nil {
+	if err := db.Select("timezone", "updated_at").Where("id = ?", userID).Take(&user).Error; err != nil {
 		return nil, err
 	}
 	loc := userLocation(&user)
@@ -45,9 +45,13 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 	for i := range saved {
 		starts[saved[i].ContactReminderID] = &saved[i].StartDate
 	}
+	// Project the two channel fields needed to interpret legacy history
+	// from the existing recipient join, without loading each channel.
 	var rows []models.ContactReminderScheduled
 	if err := db.Table("contact_reminder_scheduled AS s").
-		Select("s.contact_reminder_id, s.scheduled_at, s.triggered_at, s.start_date").
+		Select(`s.contact_reminder_id, s.scheduled_at, s.triggered_at, s.start_date, s.created_at,
+			c.preferred_time AS "UserNotificationChannel__preferred_time",
+			c.updated_at AS "UserNotificationChannel__updated_at"`).
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("c.user_id = ? AND s.contact_reminder_id IN ?", userID, ids).
 		Where("(s.triggered_at IS NULL AND c.active = ?) OR (s.triggered_at IS NOT NULL AND s.contact_reminder_id IN ?)", true, oneTime).
@@ -73,6 +77,7 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 			start = civilDay(local)
 			if row.TriggeredAt != nil {
 				var matches bool
+				row.UserNotificationChannel.User = &user
 				start, matches = deliveredReminderDay(r, &row, loc)
 				// History from an earlier series can have the same month
 				// and day as this recipient's new one-off.
@@ -126,7 +131,9 @@ func recordReminderDateChange(r, previous *models.ContactReminder) bool {
 	if r.CalendarType != string(calendarPkg.Lunar) || r.OriginalMonth == nil || r.OriginalDay == nil {
 		changed = changed || !same(r.Month, previous.Month) || !same(r.Day, previous.Day)
 	}
-	if r.Type != "one_time" || ReminderSourceYear(r) != nil {
+	// An edited week must start on the weekday of the newly chosen
+	// date, which can differ from that date in the creation year.
+	if ReminderSourceYear(r) != nil {
 		r.DateChangedAt = nil
 	} else if changed {
 		r.DateChangedAt = new(time.Now().UTC())
@@ -144,7 +151,7 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	if !r.UpdatedAt.IsZero() && (origin.IsZero() || r.UpdatedAt.Before(origin)) {
 		origin = r.UpdatedAt.In(fallback.Location())
 	}
-	if r.DateChangedAt != nil && r.Type == "one_time" {
+	if r.DateChangedAt != nil {
 		origin = r.DateChangedAt.In(fallback.Location())
 	}
 	if origin.IsZero() {
@@ -193,7 +200,7 @@ func storedSeriesStart(r *models.ContactReminder, saved *string, fallback time.T
 func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
 	// A new one-off can reuse an older series' month and day. Reject
 	// anchors predating the edit even in the westernmost time zone.
-	if r.DateChangedAt != nil && day.Before(civilDay(r.DateChangedAt.UTC().Add(-12*time.Hour))) {
+	if r.Type == "one_time" && r.DateChangedAt != nil && day.Before(civilDay(r.DateChangedAt.UTC().Add(-12*time.Hour))) {
 		return false
 	}
 	// A dated one-off matches its exact projection, even when a different
@@ -233,10 +240,11 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 	// civil day if the saved date actually falls within the UTC-12..UTC+14
 	// range of this instant. A recorded local day always wins over inference.
 	if !matches(day) {
-		// No timezone edit since scheduling means the current local
-		// date is reliable, even if the channel's hour later changed.
+		// Profile writes (including locale) cannot establish a timezone
+		// change. Do not move history onto a newly edited date based
+		// solely on the range of possible UTC offsets.
 		ch := &row.UserNotificationChannel
-		if ch.User != nil && !ch.User.UpdatedAt.IsZero() && ch.User.UpdatedAt.Before(row.CreatedAt) {
+		if row.TriggeredAt == nil || (ch.User != nil && !ch.User.UpdatedAt.IsZero() && ch.User.UpdatedAt.Before(row.CreatedAt)) {
 			return day, false
 		}
 		// At 10:00–11:59 UTC the two extremes are on different sides
@@ -246,15 +254,17 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 			if !matches(possible) {
 				continue
 			}
-			// An edit to tomorrow can also be in the range above. If
-			// the preferred hour is known, require a real UTC offset
-			// for that hour too. A +14 to -10 move remains possible.
-			if row.TriggeredAt != nil && ch.ID != 0 && !ch.UpdatedAt.After(*row.TriggeredAt) {
-				h, m := parsePreferredNotificationTime(ch.PreferredTime)
-				wall := atLocalReminderTime(possible, h, m, time.UTC)
-				if delta := wall.Sub(row.ScheduledAt); delta < -12*time.Hour || delta > 14*time.Hour {
-					continue
-				}
+			// A later channel edit makes its hour uncertain. When the
+			// reminder was edited too, keep the known local delivery.
+			if ch.UpdatedAt.After(*row.TriggeredAt) && r.UpdatedAt.After(*row.TriggeredAt) && r.Type == "one_time" {
+				return day, false
+			}
+			// Tomorrow can be in range too. Require a feasible offset
+			// at the preferred hour, including a +14 to -10 move.
+			h, m := parsePreferredNotificationTime(ch.PreferredTime)
+			wall := atLocalReminderTime(possible, h, m, time.UTC)
+			if delta := wall.Sub(row.ScheduledAt); delta < -12*time.Hour || delta > 14*time.Hour {
+				continue
 			}
 			return possible, true
 		}

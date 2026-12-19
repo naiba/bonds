@@ -50,6 +50,18 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	localDelivery := current.ScheduledAt.In(userLocation(channel.User))
 	subject, htmlBody := reminderDeliveryContent(reminder, localDelivery, locale, enableAltCalendar, contactName)
 
+	// Loading recipients and formatting can overlap an in-place correction.
+	// Commit the attempt against this exact instant as the last step before
+	// dispatch. A conditional write serializes with both SQLite and Postgres
+	// editors without holding their locks across external I/O.
+	attempt := pendingDelivery(s.db, current).UpdateColumn("updated_at", time.Now().UTC())
+	if attempt.Error != nil {
+		log.Printf("[reminder-scheduler] Start delivery for scheduled reminder %d: %v", current.ID, attempt.Error)
+		return
+	}
+	if attempt.RowsAffected == 0 {
+		return
+	}
 	sendErr := s.sendReminder(channel, subject, htmlBody)
 	if sendErr != nil {
 		if err := s.handleFailure(current, channel, subject, htmlBody, sendErr, time.Now()); err != nil {
@@ -106,8 +118,13 @@ func (s *ReminderSchedulerService) loadEligibleSchedule(scanned *models.ContactR
 	return &scheduled, recipientCount > 0, nil
 }
 
+func pendingDelivery(db *gorm.DB, row *models.ContactReminderScheduled) *gorm.DB {
+	return db.Model(&models.ContactReminderScheduled{}).
+		Where("id = ? AND scheduled_at = ? AND triggered_at IS NULL", row.ID, row.ScheduledAt)
+}
+
 func (s *ReminderSchedulerService) discardIneligibleSchedule(row *models.ContactReminderScheduled) error {
-	return s.db.Where("id = ? AND scheduled_at = ? AND triggered_at IS NULL", row.ID, row.ScheduledAt).Delete(&models.ContactReminderScheduled{}).Error
+	return pendingDelivery(s.db, row).Delete(&models.ContactReminderScheduled{}).Error
 }
 
 func reminderDeliveryLocale(user *models.User) (string, bool) {
@@ -186,7 +203,7 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 			}
 			return err
 		}
-		result := tx.Model(&models.ContactReminderScheduled{}).Where("id = ? AND triggered_at IS NULL", scheduled.ID).
+		result := pendingDelivery(tx, scheduled).
 			Updates(map[string]any{"triggered_at": now, "start_date": day.Format(time.DateOnly)})
 		if result.Error != nil {
 			return fmt.Errorf("mark schedule triggered: %w", result.Error)
@@ -232,6 +249,20 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder, day, now time.Time) (bool, error) {
 	history := models.ContactReminderScheduled{ID: sent.ID, UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID,
 		ScheduledAt: sent.ScheduledAt, StartDate: new(day.Format(time.DateOnly)), TriggeredAt: &now, CreatedAt: sent.CreatedAt}
+	// A correction can reuse the ID for a different instant while the
+	// transport is sending. Keep its future row and log the original
+	// delivery separately. A previously consumed row needs no second log.
+	var current models.ContactReminderScheduled
+	found := tx.Where("id = ?", sent.ID).Limit(1).Find(&current)
+	if found.Error != nil {
+		return false, found.Error
+	}
+	if found.RowsAffected != 0 {
+		if current.TriggeredAt != nil {
+			return false, nil
+		}
+		history.ID = 0
+	}
 	insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&history)
 	if insert.Error != nil || insert.RowsAffected == 0 {
 		return false, insert.Error

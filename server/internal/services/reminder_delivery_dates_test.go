@@ -514,3 +514,86 @@ func TestReminderDeliveredLunarYearEditWhilePaused(t *testing.T) {
 		checkOnlyReminderDay(t, ctx, r.ID, "2026-12-23")
 	})
 }
+
+func TestPreferenceEquivalentTimezonePreservesDueReminder(t *testing.T) {
+	for _, tc := range []struct {
+		from, to   string
+		all, retry bool
+	}{
+		{"Etc/UTC", "UTC", false, false},
+		{"UTC", "Etc/UTC", true, true},
+		{"", "UTC", true, false},
+		{"US/Eastern", "America/New_York", false, true},
+	} {
+		t.Run(tc.from+"_to_"+tc.to, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2028-06-01 08:00", func(t *testing.T) {
+				var zone *string
+				if tc.from != "" {
+					zone = &tc.from
+				}
+				if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).UpdateColumn("timezone", zone).Error; err != nil {
+					t.Fatal(err)
+				}
+				r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "one_time", Year: new(2028), Month: new(6), Day: new(1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				due := onlyPendingReminder(t, ctx, r.ID)
+				time.Sleep(due.ScheduledAt.Add(time.Minute).Sub(time.Now()))
+				m := &mockMailer{}
+				scan := NewReminderSchedulerService(ctx.db, m, nil)
+				if tc.retry {
+					m.sendErr = errors.New("offline")
+					scan.ProcessDueReminders()
+					if len(m.calls) != 1 {
+						t.Fatal("missing failed attempt")
+					}
+					m.sendErr = nil
+					m.calls = nil
+				}
+				prefs := NewPreferenceService(ctx.db)
+				if tc.all {
+					_, err = prefs.UpdateAll(ctx.userID, dto.UpdatePreferencesRequest{Timezone: tc.to, Locale: "zh"})
+				} else {
+					err = prefs.UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: tc.to})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := onlyPendingReminder(t, ctx, r.ID); got.ID != due.ID || !got.ScheduledAt.Equal(due.ScheduledAt) {
+					t.Fatal("replaced unchanged delivery")
+				}
+				scan.ProcessDueReminders()
+				scan.ProcessDueReminders()
+				if len(m.calls) != 1 || !strings.Contains(m.calls[0].Body, "2028-06-01") {
+					t.Fatalf("deliveries %+v", m.calls)
+				}
+			})
+		})
+	}
+}
+
+func TestPreferenceTimezoneChangeAcrossSeasons(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2028-01-01 08:00", func(t *testing.T) {
+		create := func(month int) models.ContactReminderScheduled {
+			r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "one_time", Year: new(2028), Month: &month, Day: new(1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return onlyPendingReminder(t, ctx, r.ID)
+		}
+		winter, summer := create(1), create(6)
+		time.Sleep(61 * time.Minute)
+		if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "Europe/London"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := onlyPendingReminder(t, ctx, winter.ContactReminderID); got.ID != winter.ID || !got.ScheduledAt.Equal(winter.ScheduledAt) {
+			t.Fatalf("lost winter delivery at %v", winter.ScheduledAt)
+		}
+		if got := onlyPendingReminder(t, ctx, summer.ContactReminderID); !got.ScheduledAt.Equal(summer.ScheduledAt.Add(-time.Hour)) {
+			t.Fatalf("summer delivery did not follow British Summer Time: %v", got.ScheduledAt)
+		}
+	})
+}

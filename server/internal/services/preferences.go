@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/i18n"
@@ -97,19 +98,7 @@ func (s *PreferenceService) UpdateTimezone(userID string, req dto.UpdateTimezone
 	if err != nil {
 		return ErrInvalidTimezone
 	}
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		timezoneChanged, err := userTimezonePreferenceChanged(tx, userID, timezone)
-		if err != nil {
-			return err
-		}
-		if err := tx.Model(&models.User{}).Where("id = ?", userID).Update("timezone", timezone).Error; err != nil {
-			return err
-		}
-		if timezoneChanged {
-			return rebuildPendingReminderSchedulesForUser(tx, userID)
-		}
-		return nil
-	})
+	return s.updatePreferences(userID, map[string]any{"timezone": timezone})
 }
 
 func (s *PreferenceService) UpdateLocale(userID string, req dto.UpdateLocaleRequest) error {
@@ -287,44 +276,34 @@ func (s *PreferenceService) UpdateAll(userID string, req dto.UpdatePreferencesRe
 	if len(updates) == 0 {
 		return s.Get(userID)
 	}
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		timezoneChanged := false
-		if timezone, ok := updates["timezone"].(string); ok {
-			changed, err := userTimezonePreferenceChanged(tx, userID, timezone)
-			if err != nil {
-				return err
-			}
-			timezoneChanged = changed
-		}
-		if err := tx.Model(&models.User{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
-			return err
-		}
-		if timezoneChanged {
-			return rebuildPendingReminderSchedulesForUser(tx, userID)
-		}
-		return nil
-	}); err != nil {
+	if err := s.updatePreferences(userID, updates); err != nil {
 		return nil, err
 	}
 	return s.Get(userID)
 }
 
-func userTimezonePreferenceChanged(db *gorm.DB, userID, timezone string) (bool, error) {
-	var user models.User
-	if err := reminderWrite(db).Select("timezone").First(&user, "id = ?", userID).Error; err != nil {
-		return false, err
-	}
-	if user.Timezone == nil {
-		return true, nil
-	}
-	current, err := userTimezone.Normalize(*user.Timezone)
-	if err != nil {
-		return true, nil
-	}
-	return current != timezone, nil
+func (s *PreferenceService) updatePreferences(userID string, updates map[string]any) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		zone, changeZone := updates["timezone"].(string)
+		var previous *time.Location
+		if changeZone {
+			var user models.User
+			if err := reminderWrite(tx).Select("timezone").First(&user, "id = ?", userID).Error; err != nil {
+				return err
+			}
+			previous = userLocation(&user)
+		}
+		if err := tx.Model(&models.User{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if changeZone && previous.String() != zone {
+			return rebuildPendingReminderSchedulesForUser(tx, userID, previous, userTimezone.Location(&zone))
+		}
+		return nil
+	})
 }
 
-func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
+func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string, previous, next *time.Location) error {
 	var channelIDs []uint
 	if err := reminderWrite(db).Model(&models.UserNotificationChannel{}).Where("user_id = ? AND active = ?", userID, true).Order("id").Pluck("id", &channelIDs).Error; err != nil {
 		return err
@@ -332,7 +311,25 @@ func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
 	if len(channelIDs) == 0 {
 		return nil
 	}
-	if err := deletePendingReminders(db, "user_notification_channel_id IN ?", channelIDs); err != nil {
+	// Aliases may differ in spelling, and two zones sharing today's offset
+	// may differ at a future DST transition. Keep each unchanged wall time,
+	// including overdue retries that future-only scheduling cannot restore.
+	var rows []models.ContactReminderScheduled
+	if err := db.Select("id", "scheduled_at").Where("user_notification_channel_id IN ? AND triggered_at IS NULL", channelIDs).
+		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
+			var changed []uint
+			for _, row := range rows {
+				_, before := row.ScheduledAt.In(previous).Zone()
+				_, after := row.ScheduledAt.In(next).Zone()
+				if before != after {
+					changed = append(changed, row.ID)
+				}
+			}
+			if len(changed) > 0 {
+				return deletePendingReminders(tx, "id IN ?", changed)
+			}
+			return nil
+		}).Error; err != nil {
 		return err
 	}
 	for _, channelID := range channelIDs {

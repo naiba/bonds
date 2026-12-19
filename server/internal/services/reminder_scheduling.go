@@ -203,10 +203,10 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 					if err := update.Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 						return err
 					}
-				} else if !pending.ScheduledAt.Equal(row.ScheduledAt) {
-					if err := update.UpdateColumn("scheduled_at", pending.ScheduledAt).Error; err != nil {
-						return err
-					}
+				} else if err := update.UpdateColumns(map[string]any{
+					"scheduled_at": pending.ScheduledAt, "start_date": pending.StartDate,
+				}).Error; err != nil {
+					return err
 				}
 			}
 			return nil
@@ -380,7 +380,7 @@ func pendingReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.
 
 func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant, start time.Time) (*models.ContactReminderScheduled, error) {
 	for {
-		delivered, err := occurrenceAlreadyDelivered(db, r, ch.ID, civilDay(instant), instant.Location())
+		delivered, err := occurrenceAlreadyDelivered(db, r, ch, civilDay(instant), instant.Location())
 		if err != nil {
 			return nil, err
 		}
@@ -393,21 +393,27 @@ func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *mod
 		}
 		instant = next
 	}
-	row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: instant.UTC()}
+	// Persist the civil day before converting to UTC. Otherwise every
+	// normal pending row looks like an unprocessed legacy schedule.
+	row := models.ContactReminderScheduled{
+		ContactReminderID: r.ID, UserNotificationChannelID: ch.ID,
+		ScheduledAt: instant.UTC(), StartDate: new(instant.Format(time.DateOnly)),
+	}
 	return &row, nil
 }
 
 // A new channel shares this recipient's one-off date. Before start_date,
 // an edit could be years after creation and preferred hours could split
-// the same event across two years. Prefer the earliest matching occurrence
-// unless the old editor created a delivery for a new definition.
+// the same event across two years. The latest matching delivery can
+// belong to a partially sent one-off following years of annual history.
 func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.User) (*string, error) {
 	var rows []models.ContactReminderScheduled
 	if err := db.Table("contact_reminder_scheduled AS s").
-		Select("s.scheduled_at, s.start_date, s.triggered_at, s.created_at").
+		Select("s.user_notification_channel_id, s.scheduled_at, s.start_date, s.triggered_at, s.created_at").
+		Preload("UserNotificationChannel.User").
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("s.contact_reminder_id = ? AND c.user_id = ?", r.ID, user.ID).
-		Order("s.scheduled_at ASC").Find(&rows).Error; err != nil {
+		Order("s.triggered_at IS NULL, s.triggered_at DESC, s.scheduled_at ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	loc := userLocation(user)
@@ -436,15 +442,18 @@ func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.U
 
 // The original timezone of pre-migration history is unknown. Read
 // only instants that could have been on this day in UTC-12..UTC+14.
-func occurrenceAlreadyDelivered(db *gorm.DB, r *models.ContactReminder, channelID uint, day time.Time, loc *time.Location) (bool, error) {
+func occurrenceAlreadyDelivered(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, day time.Time, loc *time.Location) (bool, error) {
 	var history []models.ContactReminderScheduled
-	if err := db.Select("scheduled_at,start_date,triggered_at").
-		Where("user_notification_channel_id = ? AND contact_reminder_id = ? AND triggered_at IS NOT NULL", channelID, r.ID).
+	if err := db.Select("scheduled_at,start_date,triggered_at,created_at").
+		Where("user_notification_channel_id = ? AND contact_reminder_id = ? AND triggered_at IS NOT NULL", ch.ID, r.ID).
 		Where("start_date = ? OR (start_date IS NULL AND scheduled_at >= ? AND scheduled_at < ?)", day.Format(time.DateOnly), day.Add(-14*time.Hour), day.Add(36*time.Hour)).
 		Find(&history).Error; err != nil {
 		return false, err
 	}
 	for i := range history {
+		// A channel rebuild may precede migration. Apply the same wall
+		// clock checks as backfill before treating a nearby day as sent.
+		history[i].UserNotificationChannel = *ch
 		if delivered, _ := deliveredReminderDay(r, &history[i], loc); delivered.Equal(day) {
 			return true, nil
 		}

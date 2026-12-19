@@ -27,8 +27,8 @@ type ContactReminder struct {
 	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt            time.Time  `json:"updated_at"`
 
-	// A yearless one-off may be moved long after creation, even when
-	// there are no delivery rows. A label edit must not change its year.
+	// The current yearless date may have been chosen long after creation.
+	// Label edits and deliveries must not move the start of a series.
 	DateChangedAt *time.Time `json:"-"`
 
 	Contact       Contact                       `json:"contact,omitempty" gorm:"foreignKey:ContactID"`
@@ -61,7 +61,8 @@ type ContactReminderScheduled struct {
 	UserNotificationChannelID uint      `json:"user_notification_channel_id" gorm:"not null;index"`
 	ContactReminderID         uint      `json:"contact_reminder_id" gorm:"not null;index"`
 	ScheduledAt               time.Time `json:"scheduled_at" gorm:"not null"`
-	// The delivered local day cannot be recovered from UTC after a timezone change.
+	// Local day of this occurrence, retained on delivery. Legacy schedules
+	// have no local day until their UTC instant has been reconciled.
 	StartDate   *string    `json:"-" gorm:"size:10"`
 	TriggeredAt *time.Time `json:"triggered_at"`
 	CreatedAt   time.Time  `json:"created_at"`

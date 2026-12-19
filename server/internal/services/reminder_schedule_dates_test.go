@@ -97,7 +97,8 @@ func TestReminderBackfillRestoresInterval(t *testing.T) {
 	}
 	pending := onlyPendingReminder(t, ctx, r.ID)
 	old := time.Date(year+1, 1, 1, 9, 0, 0, 0, time.UTC)
-	if err = ctx.db.Model(&pending).Update("scheduled_at", old).Error; err != nil {
+	// The old scheduler had no local day column.
+	if err = ctx.db.Model(&pending).UpdateColumns(map[string]any{"scheduled_at": old, "start_date": nil}).Error; err != nil {
 		t.Fatal(err)
 	}
 	history := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: pending.UserNotificationChannelID, ScheduledAt: old.AddDate(-2, 0, 0), TriggeredAt: new(old.AddDate(-2, 0, 0))}
@@ -219,11 +220,59 @@ func TestReminderBackfillPreservesOverdueDelivery(t *testing.T) {
 	}
 	pending := onlyPendingReminder(t, ctx, r.ID)
 	overdue := pending.ScheduledAt.UTC().AddDate(0, 0, -7)
-	if err := ctx.db.Model(&pending).Update("scheduled_at", overdue).Error; err != nil {
+	if err := ctx.db.Model(&pending).UpdateColumns(map[string]any{"scheduled_at": overdue, "start_date": nil}).Error; err != nil {
 		t.Fatal(err)
 	}
 	BackfillImportantDateReminderSchedules(ctx.db)
 	if got := onlyPendingReminder(t, ctx, r.ID); got.ID != pending.ID || !got.ScheduledAt.Equal(overdue) {
 		t.Errorf("overdue delivery %v replaced by %v", overdue, got.ScheduledAt)
 	}
+}
+
+func TestReminderYearlessSeriesAfterDateEdit(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2027-05-01 08:00", func(t *testing.T) {
+		svc := NewReminderService(ctx.db)
+		old, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Old", Type: "one_time", Year: new(2030), Month: new(12), Day: new(31)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		due := time.Date(2028, 6, 2, 9, 0, 0, 0, time.UTC)
+		time.Sleep(due.Add(-49 * time.Hour).Sub(time.Now()))
+		edit := dto.UpdateReminderRequest{Label: "Visit", Type: "recurring_week", Month: new(6), Day: new(2)}
+		if _, err = svc.Update(old.ID, ctx.contactID, ctx.vaultID, edit); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "New", Type: edit.Type, Month: edit.Month, Day: edit.Day})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []uint{old.ID, fresh.ID} {
+			if p := onlyPendingReminder(t, ctx, id); !p.ScheduledAt.Equal(due) {
+				t.Errorf("first delivery %v want %v", p.ScheduledAt, due)
+			}
+			if dt := exportedReminder(t, ctx, id).Get(ical.PropDateTimeStart); dt == nil || dt.Value != "20280602" {
+				t.Errorf("weekly start %v", dt)
+			}
+		}
+		mail := &mockMailer{}
+		scan := NewReminderSchedulerService(ctx.db, mail, nil)
+		time.Sleep(time.Hour)
+		scan.ProcessDueReminders()
+		if len(mail.calls) != 0 {
+			t.Error("sent before start")
+		}
+		time.Sleep(48 * time.Hour)
+		scan.ProcessDueReminders()
+		if len(mail.calls) != 2 {
+			t.Fatalf("first deliveries %+v", mail.calls)
+		}
+		edit.Label = "Renamed"
+		if _, err = svc.Update(old.ID, ctx.contactID, ctx.vaultID, edit); err != nil {
+			t.Fatal(err)
+		}
+		if next := onlyPendingReminder(t, ctx, old.ID); !next.ScheduledAt.Equal(due.AddDate(0, 0, 7)) {
+			t.Errorf("next week %v", next.ScheduledAt)
+		}
+	})
 }
