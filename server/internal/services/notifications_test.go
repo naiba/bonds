@@ -689,3 +689,60 @@ func TestNotificationRepeatVerificationPreservesDueReminder(t *testing.T) {
 		})
 	}
 }
+
+func TestNotificationEquivalentTimePreservesDueReminder(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		retry    bool
+	}{
+		{"", "09:00", false}, {"09:00", "", false},
+		{"", "09:00", true}, {"09:00", "", true},
+	} {
+		name := "due_"
+		if tc.retry {
+			name = "retry_"
+		}
+		t.Run(name+tc.from+"_to_"+tc.to, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-06-01 08:00", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				svc := NewNotificationService(ctx.db)
+				req := dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: tc.from}
+				if _, err := svc.Update(ch.ID, ctx.userID, req); err != nil {
+					t.Fatal(err)
+				}
+				r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Visit", Type: "one_time", Year: new(2026), Month: new(6), Day: new(1),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				due := onlyPendingReminder(t, ctx, r.ID)
+				time.Sleep(61 * time.Minute)
+				if tc.retry {
+					failed := &mockMailer{sendErr: errors.New("offline")}
+					NewReminderSchedulerService(ctx.db, failed, nil).ProcessDueReminders()
+					if len(failed.calls) != 1 || reminderChannelForTest(t, ctx).Fails != 1 {
+						t.Fatal("missing failed attempt")
+					}
+				}
+				req.Label, req.PreferredTime = "Primary", tc.to
+				updated, err := svc.Update(ch.ID, ctx.userID, req)
+				if err != nil || updated.Label != req.Label || updated.PreferredTime != tc.to {
+					t.Fatalf("channel update %+v %v", updated, err)
+				}
+				after := onlyPendingReminder(t, ctx, r.ID)
+				if after.ID != due.ID || !after.ScheduledAt.Equal(due.ScheduledAt) {
+					t.Errorf("replaced pending %d with %d", due.ID, after.ID)
+				}
+				m := &mockMailer{}
+				scan := NewReminderSchedulerService(ctx.db, m, nil)
+				scan.ProcessDueReminders()
+				scan.ProcessDueReminders()
+				if len(m.calls) != 1 || m.calls[0].To != ch.Content || reminderChannelForTest(t, ctx).Fails != 0 {
+					t.Errorf("unexpected delivery after edit: %+v", m.calls)
+				}
+			})
+		})
+	}
+}

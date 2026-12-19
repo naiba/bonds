@@ -855,6 +855,18 @@ func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, ch
 	if changes == nil {
 		return nil
 	}
+	// Lock the entire batch before the first change locks recipients.
+	// Otherwise a delete can hold a later reminder and wait for those users.
+	dateIDs := make([]uint, 0, len(changes.Delete)+len(changes.Update))
+	dateIDs = append(dateIDs, changes.Delete...)
+	for _, update := range changes.Update {
+		dateIDs = append(dateIDs, update.ID)
+	}
+	if len(dateIDs) > 1 {
+		if _, err := lockReminderIDs(db.Where("contact_id = ? AND important_date_id IN ?", contactID, dateIDs)); err != nil {
+			return err
+		}
+	}
 	importantDateService := NewImportantDateService(db)
 	for _, id := range changes.Delete {
 		if err := importantDateService.delete(id, contactID, vaultID); err != nil {

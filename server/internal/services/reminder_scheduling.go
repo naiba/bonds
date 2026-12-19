@@ -134,9 +134,29 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 }
 
 func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
+	// Establish local history first, even when imported IDs put a pending
+	// row before the delivery it might replace. Both passes share the lock.
 	var rows []models.ContactReminderScheduled
+	if err := db.Preload("UserNotificationChannel.User").
+		Where("contact_reminder_id = ? AND start_date IS NULL AND triggered_at IS NOT NULL", r.ID).
+		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
+			for i := range rows {
+				row := &rows[i]
+				user := row.UserNotificationChannel.User
+				if user == nil {
+					continue
+				}
+				day, _ := deliveredReminderDay(r, row, userLocation(user))
+				if err := tx.Model(row).Where("start_date IS NULL").UpdateColumn("start_date", day.Format(time.DateOnly)).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}).Error; err != nil {
+		return err
+	}
 	return db.Preload("UserNotificationChannel.User").
-		Where("contact_reminder_id = ? AND start_date IS NULL", r.ID).
+		Where("contact_reminder_id = ? AND start_date IS NULL AND triggered_at IS NULL", r.ID).
 		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
 			for i := range rows {
 				row := &rows[i]
@@ -150,13 +170,6 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 				start, err := ensureReminderStart(tx, r, ch.User, local)
 				if err != nil {
 					return err
-				}
-				if row.TriggeredAt != nil {
-					day, _ := deliveredReminderDay(r, row, loc)
-					if err := update.UpdateColumn("start_date", day.Format(time.DateOnly)).Error; err != nil {
-						return err
-					}
-					continue
 				}
 				if r.Day == nil || r.Month == nil {
 					continue
@@ -386,17 +399,33 @@ func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *mod
 
 // A new channel shares this recipient's one-off date. Before start_date,
 // an edit could be years after creation and preferred hours could split
-// the same event across two years. Use the earliest matching occurrence.
+// the same event across two years. Prefer the earliest matching occurrence
+// unless the old editor created a delivery for a new definition.
 func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.User) (*string, error) {
 	var rows []models.ContactReminderScheduled
 	if err := db.Table("contact_reminder_scheduled AS s").
-		Select("s.scheduled_at, s.start_date, s.triggered_at").
+		Select("s.scheduled_at, s.start_date, s.triggered_at, s.created_at").
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("s.contact_reminder_id = ? AND c.user_id = ?", r.ID, user.ID).
 		Order("s.scheduled_at ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	loc := userLocation(user)
+	// An annual series converted to a one-off keeps all earlier years.
+	// Require both an edit after delivery and a pending row produced by
+	// that edit. A same-day rename that rolled just the morning channel
+	// into next year does not match the edit's local calendar date.
+	if r.LastTriggeredAt != nil && r.UpdatedAt.After(*r.LastTriggeredAt) {
+		edited := *r
+		edited.DateChangedAt = &r.UpdatedAt
+		target := reminderSeriesStart(&edited, r.UpdatedAt.In(loc))
+		for i := range rows {
+			row := &rows[i]
+			if row.TriggeredAt == nil && !row.CreatedAt.Before(r.UpdatedAt) && civilDay(row.ScheduledAt.In(loc)).Equal(target) {
+				return new(target.Format(time.DateOnly)), nil
+			}
+		}
+	}
 	for i := range rows {
 		if day, ok := deliveredReminderDay(r, &rows[i], loc); ok {
 			return new(day.Format(time.DateOnly)), nil

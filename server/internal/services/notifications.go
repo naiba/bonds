@@ -139,7 +139,11 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 	var verifyEmail bool
 	ch, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
 		verifyEmail = ch.Type == "email" && ch.Content != req.Content
-		preferredTimeChanged := ptrToStr(ch.PreferredTime) != req.PreferredTime
+		// An implicit 09:00 and an explicit 09:00 must keep the same
+		// pending delivery, including overdue retries.
+		oldHour, oldMinute := parsePreferredNotificationTime(ch.PreferredTime)
+		hour, minute := parsePreferredNotificationTime(&req.PreferredTime)
+		preferredTimeChanged := oldHour != hour || oldMinute != minute
 		ch.Label = strPtrOrNil(req.Label)
 		ch.Content = req.Content
 		ch.PreferredTime = strPtrOrNil(req.PreferredTime)

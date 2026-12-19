@@ -203,15 +203,18 @@ func normalizeReminderFrequency(frequency *int) *int {
 	return frequency
 }
 
+func lockReminderIDs(reminders *gorm.DB) ([]uint, error) {
+	var ids []uint
+	err := reminderWrite(reminders).Model(&models.ContactReminder{}).Order("id").Pluck("id", &ids).Error
+	return ids, err
+}
+
 // Lock the same parents as successful delivery before deleting their rows.
 // Direct reminder removal retains delivery history, as before.
 func deleteReminderDependents(tx, reminders *gorm.DB, keepHistory bool) error {
-	var ids []uint
-	if err := reminderWrite(reminders).Model(&models.ContactReminder{}).Order("id").Pluck("id", &ids).Error; err != nil {
+	ids, err := lockReminderIDs(reminders)
+	if err != nil || len(ids) == 0 {
 		return err
-	}
-	if len(ids) == 0 {
-		return nil
 	}
 	if err := lockReminderRecipients(tx, ids); err != nil {
 		return err

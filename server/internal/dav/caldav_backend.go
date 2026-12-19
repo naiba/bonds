@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/emersion/go-ical"
@@ -311,11 +312,9 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		if err != nil {
 			return nil, err
 		}
-		// SUMMARY includes a display-only contact prefix on read.
-		name := utils.FormatContactName(nameOrder, &existing.Contact, "")
-		if name != "" && summary == name+" - "+existing.Label {
-			summary = existing.Label
-		}
+		// Clients can edit just the label in the displayed SUMMARY.
+		// Remove exactly one contact prefix, even when the suffix changed.
+		summary = strings.TrimPrefix(summary, importantDateSummaryPrefix(&existing.Contact, nameOrder))
 		updated, err := services.NewImportantDateService(b.db).UpdateCalendarFields(existing.ID, existing.ContactID, vaultID, summary, day, month, year)
 		if err != nil {
 			return nil, calendarWriteError(err)
@@ -517,17 +516,20 @@ func calendarObjectForWrite(d *models.ContactImportantDate, path, userID, nameOr
 	return obj, nil
 }
 
+func importantDateSummaryPrefix(contact *models.Contact, nameOrder string) string {
+	if name := utils.FormatContactName(nameOrder, contact, ""); name != "" {
+		return name + " - "
+	}
+	return ""
+}
+
 func importantDateToCalendarObject(d *models.ContactImportantDate, userID, nameOrder string) (*caldav.CalendarObject, error) {
 	uid := ""
 	if d.UUID != nil {
 		uid = *d.UUID
 	}
 
-	contactName := utils.FormatContactName(nameOrder, &d.Contact, "")
-	summary := d.Label
-	if contactName != "" {
-		summary = fmt.Sprintf("%s - %s", contactName, d.Label)
-	}
+	summary := importantDateSummaryPrefix(&d.Contact, nameOrder) + d.Label
 
 	cal := buildCalendarFromImportantDate(d, summary)
 	// Both the rolling lunar RDATE window and a yearless DTSTART can

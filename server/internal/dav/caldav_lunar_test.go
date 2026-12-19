@@ -386,3 +386,54 @@ func TestCalDAVFullGregorianDateCanMove(t *testing.T) {
 		t.Fatalf("linked reminder did not move: %+v", r)
 	}
 }
+
+func TestCalDAVImportantDateSummaryEdit(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	c := createTestContact(t, db, vault, user, "Alice", "Calendar")
+	d, err := services.NewImportantDateService(db).Create(c.ID, vault, dto.CreateImportantDateRequest{
+		Label: "Birthday", Month: new(8), Day: new(15), DatePrecision: "month_day", RemindMe: new(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects, err := b.ListCalendarObjects(ctx, "/dav/calendars/"+user+"/"+vault+"/", nil)
+	if err != nil || len(objects) != 1 {
+		t.Fatalf("events=%d err=%v", len(objects), err)
+	}
+	event := &objects[0]
+	const prefix = "Alice Calendar - "
+	if got, err := event.Data.Children[0].Props.Text(ical.PropSummary); err != nil || got != prefix+"Birthday" {
+		t.Fatalf("initial summary %q: %v", got, err)
+	}
+	for _, edit := range []struct{ summary, label string }{
+		{prefix + "Anniversary", "Anniversary"},
+		{"Office - Meeting", "Office - Meeting"},
+		{prefix + prefix + "Reunion", prefix + "Reunion"},
+	} {
+		event.Data.Children[0].Props.SetText(ical.PropSummary, edit.summary)
+		saved, err := b.PutCalendarObject(ctx, event.Path, event.Data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, err = b.GetCalendarObject(ctx, event.Path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, data := range []*ical.Calendar{saved.Data, event.Data} {
+			if got, err := data.Children[0].Props.Text(ical.PropSummary); err != nil || got != prefix+edit.label {
+				t.Errorf("summary after %q: %q, %v", edit.summary, got, err)
+			}
+		}
+		var date models.ContactImportantDate
+		var linked models.ContactReminder
+		if err := db.First(&date, d.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.First(&linked, "important_date_id = ?", d.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if date.Label != edit.label || linked.Label != edit.label || date.Year != nil || linked.Year != nil {
+			t.Errorf("stored labels %q, %q or yearless precision changed", date.Label, linked.Label)
+		}
+	}
+}

@@ -21,7 +21,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		}
 	}()
 
-	current, eligible, err := s.loadEligibleSchedule(scheduled.ID)
+	current, eligible, err := s.loadEligibleSchedule(scheduled)
 	if err != nil {
 		log.Printf("[reminder-scheduler] Load delivery eligibility for scheduled reminder %d: %v", scheduled.ID, err)
 		return
@@ -31,7 +31,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	}
 	if !eligible {
 		// Materialized schedules are not authorization: membership and audience may change after scheduling.
-		if err := s.discardIneligibleSchedule(current.ID); err != nil {
+		if err := s.discardIneligibleSchedule(current); err != nil {
 			log.Printf("[reminder-scheduler] Discard ineligible scheduled reminder %d: %v", current.ID, err)
 		}
 		return
@@ -62,9 +62,13 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	}
 }
 
-func (s *ReminderSchedulerService) loadEligibleSchedule(scheduleID uint) (*models.ContactReminderScheduled, bool, error) {
+func (s *ReminderSchedulerService) loadEligibleSchedule(scanned *models.ContactReminderScheduled) (*models.ContactReminderScheduled, bool, error) {
 	var scheduled models.ContactReminderScheduled
-	err := s.db.Preload("ContactReminder.Contact").Preload("UserNotificationChannel.User").First(&scheduled, scheduleID).Error
+	// Reconciliation can move this ID into the future after the due scan.
+	// Match the scanned instant at database precision (microseconds on
+	// PostgreSQL) and leave changed rows pending for the next scan.
+	err := s.db.Preload("ContactReminder.Contact").Preload("UserNotificationChannel.User").
+		Where("id = ? AND scheduled_at = ?", scanned.ID, scanned.ScheduledAt).First(&scheduled).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, false, nil
 	}
@@ -102,8 +106,8 @@ func (s *ReminderSchedulerService) loadEligibleSchedule(scheduleID uint) (*model
 	return &scheduled, recipientCount > 0, nil
 }
 
-func (s *ReminderSchedulerService) discardIneligibleSchedule(scheduleID uint) error {
-	return s.db.Where("id = ? AND triggered_at IS NULL", scheduleID).Delete(&models.ContactReminderScheduled{}).Error
+func (s *ReminderSchedulerService) discardIneligibleSchedule(row *models.ContactReminderScheduled) error {
+	return s.db.Where("id = ? AND scheduled_at = ? AND triggered_at IS NULL", row.ID, row.ScheduledAt).Delete(&models.ContactReminderScheduled{}).Error
 }
 
 func reminderDeliveryLocale(user *models.User) (string, bool) {

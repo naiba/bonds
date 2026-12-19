@@ -74,7 +74,9 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 			if row.TriggeredAt != nil {
 				var matches bool
 				start, matches = deliveredReminderDay(r, &row, loc)
-				if !matches {
+				// History from an earlier series can have the same month
+				// and day as this recipient's new one-off.
+				if !matches || (starts[r.ID] != nil && !start.Equal(storedSeriesStart(r, starts[r.ID], now))) {
 					continue
 				}
 			}
@@ -231,13 +233,30 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 	// civil day if the saved date actually falls within the UTC-12..UTC+14
 	// range of this instant. A recorded local day always wins over inference.
 	if !matches(day) {
+		// No timezone edit since scheduling means the current local
+		// date is reliable, even if the channel's hour later changed.
+		ch := &row.UserNotificationChannel
+		if ch.User != nil && !ch.User.UpdatedAt.IsZero() && ch.User.UpdatedAt.Before(row.CreatedAt) {
+			return day, false
+		}
 		// At 10:00–11:59 UTC the two extremes are on different sides
 		// of the UTC date, so all three days are possible.
 		for _, offset := range []int{-12, 0, 14} {
 			possible := civilDay(row.ScheduledAt.UTC().Add(time.Duration(offset) * time.Hour))
-			if matches(possible) {
-				return possible, true
+			if !matches(possible) {
+				continue
 			}
+			// An edit to tomorrow can also be in the range above. If
+			// the preferred hour is known, require a real UTC offset
+			// for that hour too. A +14 to -10 move remains possible.
+			if row.TriggeredAt != nil && ch.ID != 0 && !ch.UpdatedAt.After(*row.TriggeredAt) {
+				h, m := parsePreferredNotificationTime(ch.PreferredTime)
+				wall := atLocalReminderTime(possible, h, m, time.UTC)
+				if delta := wall.Sub(row.ScheduledAt); delta < -12*time.Hour || delta > 14*time.Hour {
+					continue
+				}
+			}
+			return possible, true
 		}
 		return day, false
 	}
