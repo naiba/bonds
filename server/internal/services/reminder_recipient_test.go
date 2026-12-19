@@ -418,7 +418,7 @@ func TestReminderUpgradeMissingRecipientStarts(t *testing.T) {
 }
 
 func TestReminderSelectedRecipientAfterMove(t *testing.T) {
-	for _, join := range []string{"before_due", "after_due", "already_in_target", "continuing", "rejoin_source", "never"} {
+	for _, join := range []string{"before_due", "after_due", "late_audience_change", "already_in_target", "continuing", "rejoin_source", "never"} {
 		t.Run(join, func(t *testing.T) {
 			move, contact, source, target, owner := setupContactMoveTest(t)
 			db := move.db
@@ -476,6 +476,15 @@ func TestReminderSelectedRecipientAfterMove(t *testing.T) {
 				}
 				if join == "before_due" || join == "after_due" {
 					add(target)
+				}
+				if join == "late_audience_change" {
+					time.Sleep(time.Hour + time.Minute)
+					add(target)
+					if _, err := NewReminderService(db).Update(r.ID, contact, target, dto.UpdateReminderRequest{
+						Label: r.Label, Month: r.Month, Day: r.Day, Type: r.Type, Audience: new(models.ReminderAudienceAllVaultUsers),
+					}); err != nil {
+						t.Fatal(err)
+					}
 				}
 				time.Sleep(time.Hour)
 				mail := &mockMailer{}

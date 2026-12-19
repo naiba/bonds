@@ -855,6 +855,10 @@ func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, ch
 	if changes == nil {
 		return nil
 	}
+	// A later update or creation in this batch may add a linked reminder.
+	if err := lockReminderMemberships(db, vaultID); err != nil {
+		return err
+	}
 	// Lock the entire batch before the first change locks recipients.
 	// Otherwise a delete can hold a later reminder and wait for those users.
 	dateIDs := make([]uint, 0, len(changes.Delete)+len(changes.Update))

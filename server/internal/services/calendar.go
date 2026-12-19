@@ -19,6 +19,12 @@ func NewCalendarService(db *gorm.DB) *CalendarService {
 	return &CalendarService{db: db}
 }
 
+// Keep the vault filter in SQL. Expanding every contact ID can exceed
+// the bind limit even before the calendar loads individual schedules.
+func calendarContactIDs(db *gorm.DB, vaultID string) *gorm.DB {
+	return db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
+}
+
 func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, locale string) (*dto.CalendarResponse, error) {
 	nameOrder, err := GetUserNameOrder(s.db, userID)
 	if err != nil {
@@ -31,10 +37,9 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 		Find(&contacts).Error; err != nil {
 		return nil, err
 	}
-	contactIDs := make([]string, len(contacts))
+	contactIDs := calendarContactIDs(s.db, vaultID)
 	contactNames := make(map[string]string, len(contacts))
 	for i, c := range contacts {
-		contactIDs[i] = c.ID
 		contactNames[c.ID] = utils.FormatContactName(nameOrder, &contacts[i], i18n.T(locale, "reminder.unknown_contact"))
 	}
 
@@ -43,12 +48,12 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 		Reminders:      []dto.CalendarReminderItem{},
 	}
 
-	if len(contactIDs) == 0 {
+	if len(contacts) == 0 {
 		return resp, nil
 	}
 
 	var dates []models.ContactImportantDate
-	query := s.db.Where("contact_id IN ?", contactIDs)
+	query := s.db.Where("contact_id IN (?)", contactIDs)
 	if month > 0 {
 		query = query.Where(
 			"month = ? OR (calendar_type <> ? AND original_day IS NOT NULL AND original_month IS NOT NULL)",
@@ -92,7 +97,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	var reminders []models.ContactReminder
 	// Filtering the stored month in SQL loses lunar occurrences that move
 	// between Gregorian months, as well as weekly and monthly repetitions.
-	if err := s.db.Where("contact_id IN ?", contactIDs).Find(&reminders).Error; err != nil {
+	if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&reminders).Error; err != nil {
 		return nil, err
 	}
 	schedules, err := reminderScheduleDates(s.db, userID, reminders)

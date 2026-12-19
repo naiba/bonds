@@ -39,11 +39,11 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	now := time.Now().UTC().Truncate(time.Minute)
 
 	var scheduled []models.ContactReminderScheduled
-	err := s.db.
+	// loadEligibleSchedule rechecks each row and its recipients. Preloading
+	// them here would bind every due reminder ID in one query.
+	err := s.db.Select("id", "scheduled_at").
 		Where("scheduled_at <= ? AND triggered_at IS NULL", now).
 		Where("user_notification_channel_id IN (?)", s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("active = ?", true)).
-		Preload("ContactReminder.Contact").
-		Preload("UserNotificationChannel.User").
 		Find(&scheduled).Error
 	if err != nil {
 		log.Printf("[reminder-scheduler] Failed to query due reminders: %v", err)

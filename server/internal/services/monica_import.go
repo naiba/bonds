@@ -732,10 +732,7 @@ func (s *MonicaImportService) importReminders(
 			if err := lockContactsBelongToVault(itx, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := itx.Create(&reminder).Error; err != nil {
-				return err
-			}
-			if err := scheduleReminderForVaultUsers(itx, &reminder); err != nil {
+			if err := createScheduledReminder(itx, vaultID, &reminder, nil); err != nil {
 				return err
 			}
 			if mr.Properties.Description != "" {

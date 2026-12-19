@@ -478,3 +478,112 @@ func TestReminderDeleteDuringVaultJoin(t *testing.T) {
 		})
 	}
 }
+
+// Neither insert is visible to the other transaction. Both orders must
+// schedule the joining member exactly once, even for a new vault's first reminder.
+func TestReminderCreationDuringVaultJoin(t *testing.T) {
+	for _, kind := range []string{"birthday", "weekly"} {
+		for _, first := range []string{"join", "create"} {
+			t.Run(kind+"/"+first, func(t *testing.T) {
+				ctx := setupVaultUserReminderSchedulingTest(t)
+				db := ctx.service.db
+				if db.Dialector.Name() != "postgres" {
+					t.Skip("requires PostgreSQL row locks")
+				}
+				for _, fk := range []struct {
+					model any
+					field string
+				}{
+					{&models.Contact{}, "Reminders"},
+					{&models.ContactReminderScheduled{}, "ContactReminder"},
+					{&models.ContactReminderScheduled{}, "UserNotificationChannel"},
+				} {
+					if err := db.Migrator().CreateConstraint(fk.model, fk.field); err != nil {
+						t.Fatal(err)
+					}
+					if !db.Migrator().HasConstraint(fk.model, fk.field) {
+						t.Fatal(fk.field)
+					}
+				}
+				// A pending owner delivery prevents the empty-reminder startup
+				// fallback from masking a missed schedule for the new member.
+				if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ?", ctx.ownerID).Update("active", true).Error; err != nil {
+					t.Fatal(err)
+				}
+				join := func(tx *gorm.DB) error {
+					_, err := NewVaultUsersService(tx).Add(ctx.vaultID, dto.AddVaultUserRequest{Email: ctx.userEmail, Permission: models.PermissionEditor})
+					return err
+				}
+				create := func(tx *gorm.DB) error {
+					if kind == "birthday" {
+						_, err := NewImportantDateService(tx).Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{Label: "Birthday", Month: new(6), Day: new(2), RemindMe: new(true)})
+						return err
+					}
+					_, err := NewReminderService(tx).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Weekly visit", Type: "recurring_week", Month: new(6), Day: new(2)})
+					return err
+				}
+				before, after := join, create
+				if first == "create" {
+					before, after = create, join
+				}
+				var done chan error
+				err := db.Transaction(func(tx *gorm.DB) error {
+					var pid int
+					if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+						return err
+					}
+					if err := before(tx); err != nil {
+						return err
+					}
+					done = make(chan error, 1)
+					go func() { done <- after(db) }()
+					return waitForReminderLockConflict(db, pid)
+				})
+				if done != nil {
+					if e := <-done; e != nil {
+						t.Fatal(e)
+					}
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var r models.ContactReminder
+				if err := db.First(&r, "contact_id = ?", ctx.contactID).Error; err != nil {
+					t.Fatal(err)
+				}
+				for _, restart := range []bool{false, true} {
+					if restart {
+						BackfillImportantDateReminderSchedules(db)
+					}
+					var members, starts int64
+					var pending []models.ContactReminderScheduled
+					if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id = ?", ctx.vaultID, ctx.userID).Count(&members).Error; err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Model(&models.ContactReminderStart{}).Where("contact_reminder_id = ? AND user_id = ?", r.ID, ctx.userID).Count(&starts).Error; err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Order("user_notification_channel_id").Find(&pending).Error; err != nil {
+						t.Fatal(err)
+					}
+					if members != 1 || starts != 1 || len(pending) != 2 {
+						t.Fatalf("restart=%v member=%d starts=%d total pending=%d", restart, members, starts, len(pending))
+					}
+					var deliveries int
+					for _, row := range pending {
+						if row.UserNotificationChannelID == ctx.channelID {
+							deliveries++
+							local := row.ScheduledAt.In(ctx.location)
+							if local.Format("15:04") != "07:30" || ptrToStr(row.StartDate) != local.Format(time.DateOnly) {
+								t.Errorf("restart=%v incorrect member schedule at %s on %s", restart, local, ptrToStr(row.StartDate))
+							}
+						}
+					}
+					if deliveries != 1 {
+						t.Errorf("restart=%v new member has %d pending deliveries", restart, deliveries)
+					}
+				}
+			})
+		}
+	}
+}

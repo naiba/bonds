@@ -582,3 +582,56 @@ func TestListReminders_DoesNotExposeLegacyLunarProjectionYear(t *testing.T) {
 		assertOptionalInt(t, "original year", item.OriginalYear, expectedYears[item.ID])
 	}
 }
+
+func TestDeleteReminderAfterDeliveryWithForeignKeys(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	db := ctx.db
+	schedule := &models.ContactReminderScheduled{}
+	if err := db.Migrator().CreateConstraint(schedule, "ContactReminder"); err != nil {
+		t.Fatal(err)
+	}
+	if !db.Migrator().HasConstraint(schedule, "ContactReminder") {
+		t.Fatal("missing reminder foreign key")
+	}
+	if db.Dialector.Name() == "sqlite" {
+		if err := db.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := NewReminderService(db)
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Visit", Type: "recurring_week", Month: new(6), Day: new(2),
+			Audience: models.ReminderAudienceSelectedUsers, SelectedUserIDs: []string{ctx.userID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(61 * time.Minute)
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(db, mail, nil)
+		scheduler.ProcessDueReminders()
+		var rows []models.ContactReminderScheduled
+		if err := db.Where("contact_reminder_id = ?", r.ID).Order("id").Find(&rows).Error; err != nil || len(rows) != 2 || rows[0].TriggeredAt == nil || rows[1].TriggeredAt != nil || len(mail.calls) != 1 {
+			t.Fatalf("before delete: schedules=%v emails=%d err=%v", rows, len(mail.calls), err)
+		}
+		if err := svc.Delete(r.ID, ctx.contactID, ctx.vaultID); err != nil {
+			t.Fatal(err)
+		}
+		for _, model := range []any{schedule, &models.ContactReminderStart{}, &models.ContactReminderSelectedUser{}} {
+			var n int64
+			if err := db.Model(model).Where("contact_reminder_id = ?", r.ID).Count(&n).Error; err != nil || n != 0 {
+				t.Errorf("remaining %T: %d %v", model, n, err)
+			}
+		}
+		if got, err := svc.List(ctx.contactID, ctx.vaultID); err != nil || len(got) != 0 {
+			t.Fatalf("after delete: %v %v", got, err)
+		}
+		time.Sleep(7 * 24 * time.Hour)
+		scheduler.ProcessDueReminders()
+		var sent int64
+		if err := db.Model(&models.UserNotificationSent{}).Where("user_notification_channel_id = ?", rows[0].UserNotificationChannelID).Count(&sent).Error; err != nil || sent != 1 || len(mail.calls) != 1 {
+			t.Errorf("notification history=%d sends=%d err=%v", sent, len(mail.calls), err)
+		}
+	})
+}

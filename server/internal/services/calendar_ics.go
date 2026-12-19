@@ -42,16 +42,15 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 		Find(&contacts).Error; err != nil {
 		return nil, err
 	}
-	contactIDs := make([]string, len(contacts))
+	contactIDs := calendarContactIDs(s.db, vaultID)
 	contactNames := make(map[string]string, len(contacts))
 	for i, c := range contacts {
-		contactIDs[i] = c.ID
 		contactNames[c.ID] = utils.FormatContactName(nameOrder, &contacts[i], "")
 	}
 
-	if len(contactIDs) > 0 {
+	if len(contacts) > 0 {
 		var dates []models.ContactImportantDate
-		if err := s.db.Where("contact_id IN ?", contactIDs).Find(&dates).Error; err != nil {
+		if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&dates).Error; err != nil {
 			return nil, err
 		}
 		for i := range dates {
@@ -59,7 +58,7 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 		}
 
 		var reminders []models.ContactReminder
-		if err := s.db.Where("contact_id IN ?", contactIDs).Find(&reminders).Error; err != nil {
+		if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&reminders).Error; err != nil {
 			return nil, err
 		}
 		schedules, err := reminderScheduleDates(s.db, userID, reminders)
@@ -103,7 +102,7 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 	return buf.Bytes(), nil
 }
 
-func (s *CalendarICSService) listVaultTasks(vaultID string, contactIDs []string) ([]models.ContactTask, error) {
+func (s *CalendarICSService) listVaultTasks(vaultID string, contactIDs *gorm.DB) ([]models.ContactTask, error) {
 	var tasks []models.ContactTask
 	q := s.db.Model(&models.ContactTask{}).
 		Distinct().
@@ -112,15 +111,11 @@ func (s *CalendarICSService) listVaultTasks(vaultID string, contactIDs []string)
 	standalone := `NOT EXISTS (
 		SELECT 1 FROM task_contacts tc WHERE tc.contact_task_id = contact_tasks.id
 	)`
-	if len(contactIDs) == 0 {
-		q = q.Where(standalone)
-	} else {
-		assigned := `EXISTS (
-			SELECT 1 FROM task_contacts tc
-			WHERE tc.contact_task_id = contact_tasks.id AND tc.contact_id IN ?
-		)`
-		q = q.Where("("+assigned+") OR ("+standalone+")", contactIDs)
-	}
+	assigned := `EXISTS (
+		SELECT 1 FROM task_contacts tc
+		WHERE tc.contact_task_id = contact_tasks.id AND tc.contact_id IN (?)
+	)`
+	q = q.Where("("+assigned+") OR ("+standalone+")", contactIDs)
 	if err := q.Find(&tasks).Error; err != nil {
 		return nil, err
 	}

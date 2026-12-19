@@ -31,14 +31,13 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 	}
 
 	contactMap := make(map[string]models.Contact, len(contacts))
-	contactIDs := make([]string, len(contacts))
-	for i, c := range contacts {
-		contactIDs[i] = c.ID
+	contactIDs := calendarContactIDs(s.db, vaultID)
+	for _, c := range contacts {
 		contactMap[c.ID] = c
 	}
 
 	var reminders []models.ContactReminder
-	if err := s.db.Where("contact_id IN ?", contactIDs).Find(&reminders).Error; err != nil {
+	if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&reminders).Error; err != nil {
 		return nil, err
 	}
 

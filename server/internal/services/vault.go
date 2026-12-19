@@ -203,7 +203,7 @@ func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
 	if len(contactIDs) > 0 {
 		// --- Grandchildren (depend on contact children) ---
 
-		if err := deleteReminderDependents(tx, tx.Where("contact_id IN ?", contactIDs), false); err != nil {
+		if err := deleteReminderDependents(tx, tx.Where("contact_id IN ?", contactIDs)); err != nil {
 			return fmt.Errorf("delete reminder data: %w", err)
 		}
 		// Streak → depends on Goal

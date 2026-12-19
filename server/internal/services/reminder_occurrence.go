@@ -1,6 +1,7 @@
 package services
 
 import (
+	"slices"
 	"time"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
@@ -22,10 +23,22 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		return dates, nil
 	}
 	var user models.User
-	if err := db.Select("timezone", "updated_at").Where("id = ?", userID).Take(&user).Error; err != nil {
+	if err := db.Select("id", "timezone", "updated_at").Where("id = ?", userID).Take(&user).Error; err != nil {
 		return nil, err
 	}
-	loc := userLocation(&user)
+	// A one-off binds its ID in both the pending and history filters.
+	// Bound both lists, and use one clock reading across all batches.
+	now := time.Now().In(userLocation(&user))
+	for batch := range slices.Chunk(reminders, reminderQueryBatchSize) {
+		if err := loadReminderScheduleDates(db, &user, batch, now, dates); err != nil {
+			return nil, err
+		}
+	}
+	return dates, nil
+}
+
+func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []models.ContactReminder, now time.Time, dates map[uint]reminderSchedule) error {
+	loc := now.Location()
 	ids := make([]uint, 0, len(reminders))
 	byID := make(map[uint]*models.ContactReminder, len(reminders))
 	var oneTime []uint
@@ -41,11 +54,11 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		}
 	}
 	if len(ids) == 0 {
-		return dates, nil
+		return nil
 	}
 	var saved []models.ContactReminderStart
-	if err := db.Where("user_id = ? AND contact_reminder_id IN ?", userID, ids).Find(&saved).Error; err != nil {
-		return nil, err
+	if err := db.Where("user_id = ? AND contact_reminder_id IN ?", user.ID, ids).Find(&saved).Error; err != nil {
+		return err
 	}
 	starts := make(map[uint]*string, len(saved))
 	for i := range saved {
@@ -59,13 +72,12 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 			c.preferred_time AS "UserNotificationChannel__preferred_time",
 			c.updated_at AS "UserNotificationChannel__updated_at"`).
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
-		Where("c.user_id = ? AND s.contact_reminder_id IN ?", userID, ids).
+		Where("c.user_id = ? AND s.contact_reminder_id IN ?", user.ID, ids).
 		Where("(s.triggered_at IS NULL AND c.active = ?) OR (s.triggered_at IS NOT NULL AND s.contact_reminder_id IN ?)", true, oneTime).
 		Order("s.triggered_at IS NOT NULL, s.triggered_at DESC, s.scheduled_at ASC").
 		Find(&rows).Error; err != nil {
-		return nil, err
+		return err
 	}
-	now := time.Now().In(loc)
 	for _, row := range rows {
 		// Pending rows are ordered by send time. A failed
 		// morning attempt stays pending but cannot hide a later delivery.
@@ -83,7 +95,7 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 			start = civilDay(local)
 			if row.TriggeredAt != nil {
 				var matches bool
-				row.UserNotificationChannel.User = &user
+				row.UserNotificationChannel.User = user
 				start, matches = deliveredReminderDay(r, &row, loc)
 				// History from an earlier series can have the same month
 				// and day as this recipient's new one-off.
@@ -108,7 +120,7 @@ func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.Contac
 		// A missing channel does not turn a one-time date into an anniversary.
 		dates[r.ID] = reminderSchedule{date: date, start: start}
 	}
-	return dates, nil
+	return nil
 }
 
 // An import can retain a reminder without an initial date. Calendar

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/testutil"
@@ -641,5 +642,48 @@ func TestBuildContactName(t *testing.T) {
 				t.Errorf("buildContactName() = %q, want %q", result, tt.expected)
 			}
 		})
+	}
+}
+
+// SQLite limits the number of bound parameters per statement. Exercise
+// the same boundary on a private connection with a small batch of mail.
+func TestProcessDueReminders_BoundedScan(t *testing.T) {
+	ctx := setupReminderSchedulerTest(t)
+	ch := ctx.createEmailChannel(t)
+	const limit = 64
+	due := time.Now().Add(-time.Hour)
+	for i := 0; i <= limit; i++ {
+		r := ctx.createReminder(t, "one_time", nil)
+		ctx.createScheduled(t, r.ID, ch.ID, due, nil)
+	}
+	if ctx.db.Dialector.Name() == "sqlite" {
+		// The in-memory fixture has one connection for its entire lifetime.
+		pool, err := ctx.db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := pool.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = conn.Raw(func(driver any) error {
+			driver.(*sqlite3.SQLiteConn).SetLimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+			return nil
+		})
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx.svc.ProcessDueReminders()
+	ctx.svc.ProcessDueReminders()
+	if len(ctx.mailer.calls) != limit+1 {
+		t.Errorf("sent %d messages for %d reminders", len(ctx.mailer.calls), limit+1)
+	}
+	var delivered int64
+	if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("triggered_at IS NOT NULL").Count(&delivered).Error; err != nil || delivered != limit+1 {
+		t.Errorf("delivered %d reminders: %v", delivered, err)
 	}
 }

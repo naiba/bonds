@@ -74,6 +74,9 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 			return err
 		}
 		if currentVaultID != targetVaultID {
+			if err := lockReminderMemberships(tx, targetVaultID); err != nil {
+				return err
+			}
 			sourceTargets, err := captureMovedContactSourceDAVDeleteTargets(tx, uniqueContactIDs, currentVaultID)
 			if err != nil {
 				return err
@@ -439,11 +442,7 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVau
 	if len(reminders) == 0 {
 		return nil
 	}
-	reminderIDs := make([]uint, len(reminders))
-	for i := range reminders {
-		reminderIDs[i] = reminders[i].ID
-	}
-	if err := lockReminderRecipients(tx, reminderIDs, sourceVaultID); err != nil {
+	if err := lockRecipientsForReminders(tx, tx.Where("contact_id IN ?", contactIDs), sourceVaultID); err != nil {
 		return err
 	}
 	// Rebuild future schedules and discard uncorrected legacy rows. Keep
@@ -451,15 +450,13 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVau
 	now := time.Now()
 	for i := range reminders {
 		r := &reminders[i]
-		continuing := reminderRecipients(tx).Select("ch.id").
-			Joins("JOIN user_vault old ON old.user_id = v.user_id AND old.vault_id = ?", sourceVaultID).
-			Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
-			Where("r.id = ? AND ch.active = ?", r.ID, true)
-		stale := tx.Where("start_date IS NULL OR scheduled_at > ? OR user_notification_channel_id NOT IN (?)", now, continuing)
+		stale := tx.Where("start_date IS NULL OR scheduled_at > ?", now)
 		if err := deletePendingReminders(stale, "contact_reminder_id = ?", r.ID); err != nil {
 			return err
 		}
-		if err := scheduleReminderRecipients(tx, r, now, true); err != nil {
+		continuing := reminderRecipients(tx).
+			Joins("JOIN user_vault old ON old.user_id = v.user_id AND old.vault_id = ?", sourceVaultID)
+		if err := reconcileReminderAudience(tx, r, continuing, now); err != nil {
 			return err
 		}
 	}

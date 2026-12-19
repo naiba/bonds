@@ -3,11 +3,14 @@ package services
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 )
+
+const reminderQueryBatchSize = 400
 
 var (
 	ErrReminderNotFound               = errors.New("reminder not found")
@@ -33,11 +36,22 @@ func (s *ReminderService) List(contactID, vaultID string) ([]dto.ReminderRespons
 		return nil, err
 	}
 	var reminders []models.ContactReminder
-	if err := s.db.Preload("SelectedUsers").Where("contact_id = ?", contactID).Order("created_at DESC").Find(&reminders).Error; err != nil {
+	if err := s.db.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&reminders).Error; err != nil {
 		return nil, err
+	}
+	// Preload would bind every reminder ID to a single IN expression.
+	var selected []models.ContactReminderSelectedUser
+	ids := s.db.Model(&models.ContactReminder{}).Select("id").Where("contact_id = ?", contactID)
+	if err := s.db.Where("contact_reminder_id IN (?)", ids).Find(&selected).Error; err != nil {
+		return nil, err
+	}
+	byReminder := make(map[uint][]models.ContactReminderSelectedUser)
+	for _, row := range selected {
+		byReminder[row.ContactReminderID] = append(byReminder[row.ContactReminderID], row)
 	}
 	result := make([]dto.ReminderResponse, len(reminders))
 	for i, r := range reminders {
+		r.SelectedUsers = byReminder[r.ID]
 		result[i] = toReminderResponse(&r)
 	}
 	return result, nil
@@ -70,16 +84,7 @@ func (s *ReminderService) Create(contactID, vaultID string, req dto.CreateRemind
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
-		if err := validateReminderAudienceUsers(tx, vaultID, audience, selectedUserIDs); err != nil {
-			return err
-		}
-		if err := tx.Create(&reminder).Error; err != nil {
-			return err
-		}
-		if err := replaceReminderSelectedUsers(tx, reminder.ID, selectedUserIDs); err != nil {
-			return err
-		}
-		if err := scheduleReminderForVaultUsers(tx, &reminder); err != nil {
+		if err := createScheduledReminder(tx, vaultID, &reminder, selectedUserIDs); err != nil {
 			return err
 		}
 		if s.feedRecorder != nil {
@@ -161,11 +166,20 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 				return err
 			}
 		}
-		// A label edit must not grant the catch-up grace period again.
-		if !dateChanged && !audienceChanged && reminderInterval(&previous) == reminderInterval(&reminder) {
-			return nil
+		if dateChanged || reminderInterval(&previous) != reminderInterval(&reminder) {
+			return rescheduleEditedReminder(tx, &reminder, dateChanged)
 		}
-		return rescheduleEditedReminder(tx, &reminder, dateChanged)
+		if audienceChanged {
+			if err := lockReminderRecipients(tx, reminder.ID); err != nil {
+				return err
+			}
+			continuing := reminderRecipients(tx)
+			if reminderAudienceOrDefault(previous.Audience) == models.ReminderAudienceSelectedUsers {
+				continuing = continuing.Where("v.user_id IN ?", oldIDs)
+			}
+			return reconcileReminderAudience(tx, &reminder, continuing, time.Now())
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -187,7 +201,7 @@ func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
 	}
 
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := deleteReminderDependents(tx, tx.Where("id = ?", reminder.ID), true); err != nil {
+		if err := deleteReminderDependents(tx, tx.Where("id = ?", reminder.ID)); err != nil {
 			return err
 		}
 		return tx.Delete(&reminder).Error
@@ -214,24 +228,22 @@ func lockReminderIDs(reminders *gorm.DB) ([]uint, error) {
 }
 
 // Lock the same parents as successful delivery before deleting their rows.
-// Direct reminder removal retains delivery history, as before.
-func deleteReminderDependents(tx, reminders *gorm.DB, keepHistory bool) error {
-	ids, err := lockReminderIDs(reminders)
+// Triggered schedules also reference the parent with NO ACTION. The
+// independent notification log preserves sent messages after deletion.
+func deleteReminderDependents(tx, reminders *gorm.DB) error {
+	ids, err := lockReminderIDs(reminders.Session(&gorm.Session{}))
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	if err := lockReminderRecipients(tx, ids); err != nil {
+	if err := lockRecipientsForReminders(tx, reminders); err != nil {
 		return err
 	}
-	schedules := tx.Where("contact_reminder_id IN ?", ids)
-	if keepHistory {
-		schedules = schedules.Where("triggered_at IS NULL")
+	for batch := range slices.Chunk(ids, reminderQueryBatchSize) {
+		for _, child := range []any{&models.ContactReminderScheduled{}, &models.ContactReminderStart{}, &models.ContactReminderSelectedUser{}} {
+			if err := tx.Where("contact_reminder_id IN ?", batch).Delete(child).Error; err != nil {
+				return err
+			}
+		}
 	}
-	if err := schedules.Delete(&models.ContactReminderScheduled{}).Error; err != nil {
-		return err
-	}
-	if err := tx.Where("contact_reminder_id IN ?", ids).Delete(&models.ContactReminderStart{}).Error; err != nil {
-		return err
-	}
-	return tx.Where("contact_reminder_id IN ?", ids).Delete(&models.ContactReminderSelectedUser{}).Error
+	return nil
 }

@@ -473,7 +473,7 @@ func (s *AdminService) deleteContactData(tx *gorm.DB, contactID string) error {
 			return fmt.Errorf("delete note file references: %w", err)
 		}
 	}
-	if err := deleteReminderDependents(tx, tx.Where("contact_id = ?", contactID), false); err != nil {
+	if err := deleteReminderDependents(tx, tx.Where("contact_id = ?", contactID)); err != nil {
 		return fmt.Errorf("delete reminder data: %w", err)
 	}
 	goalSubquery := tx.Model(&models.Goal{}).Select("id").Where("contact_id = ?", contactID)

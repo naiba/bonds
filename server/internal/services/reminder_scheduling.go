@@ -39,7 +39,7 @@ func BackfillImportantDateReminderSchedules(db *gorm.DB) {
 			if result.Error != nil || result.RowsAffected == 0 {
 				return result.Error
 			}
-			if err := lockReminderRecipients(tx, []uint{id}); err != nil {
+			if err := lockReminderRecipients(tx, id); err != nil {
 				return err
 			}
 			// Another instance or a channel editor may have scheduled it
@@ -125,7 +125,7 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 				if result.Error != nil || result.RowsAffected == 0 {
 					return result.Error
 				}
-				if err := lockReminderRecipients(tx, []uint{current.ID}); err != nil {
+				if err := lockReminderRecipients(tx, current.ID); err != nil {
 					return err
 				}
 				return reconcileReminderDeliveries(tx, &current)
@@ -354,9 +354,13 @@ func reminderWrite(tx *gorm.DB) *gorm.DB {
 // A pending row can disappear or be replaced while an editor waits. Use
 // stable user rows instead, in ID order, before either side rebuilds.
 // Include previous recipients on audience changes and vault moves.
-func lockReminderRecipients(tx *gorm.DB, reminderIDs []uint, previousVaultIDs ...string) error {
-	vaults := tx.Model(&models.ContactReminder{}).Select("c.vault_id").
-		Joins("JOIN contacts c ON c.id = contact_reminders.contact_id").Where("contact_reminders.id IN ?", reminderIDs)
+func lockReminderRecipients(tx *gorm.DB, reminderID uint) error {
+	return lockRecipientsForReminders(tx, tx.Where("id = ?", reminderID))
+}
+
+func lockRecipientsForReminders(tx, reminders *gorm.DB, previousVaultIDs ...string) error {
+	contacts := reminders.Model(&models.ContactReminder{}).Select("contact_id")
+	vaults := tx.Unscoped().Model(&models.Contact{}).Select("vault_id").Where("id IN (?)", contacts)
 	members := tx.Model(&models.UserVault{}).Select("user_id").Where("vault_id IN (?)", vaults)
 	if len(previousVaultIDs) > 0 {
 		members = members.Or("vault_id IN ?", previousVaultIDs)
@@ -370,7 +374,7 @@ func deletePendingReminders(db *gorm.DB, condition string, value any) error {
 }
 
 func rescheduleEditedReminder(db *gorm.DB, r *models.ContactReminder, dateChanged bool) error {
-	if err := lockReminderRecipients(db, []uint{r.ID}); err != nil {
+	if err := lockReminderRecipients(db, r.ID); err != nil {
 		return err
 	}
 	// Only a new date definition invalidates a recipient's original start.
@@ -387,6 +391,44 @@ func reschedulePendingReminder(db *gorm.DB, reminder *models.ContactReminder) er
 		return err
 	}
 	return scheduleReminderForVaultUsers(db, reminder)
+}
+
+// The first reminder and a new member can both be invisible until commit.
+// Share the vault row with other creators, but wait for a membership write
+// before discovering recipients. Always take this lock before reminder locks.
+func lockReminderMemberships(tx *gorm.DB, vaultID string) error {
+	return tx.Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).Select("id").First(&models.Vault{}, "id = ?", vaultID).Error
+}
+
+func createScheduledReminder(tx *gorm.DB, vaultID string, r *models.ContactReminder, selected []string) error {
+	if err := lockReminderMemberships(tx, vaultID); err != nil {
+		return err
+	}
+	if err := validateReminderAudienceUsers(tx, vaultID, r.Audience, selected); err != nil {
+		return err
+	}
+	if err := tx.Create(r).Error; err != nil {
+		return err
+	}
+	if len(selected) != 0 {
+		if err := replaceReminderSelectedUsers(tx, r.ID, selected); err != nil {
+			return err
+		}
+	}
+	return scheduleReminderForVaultUsers(tx, r)
+}
+
+// A change of audience must neither discard a continuing recipient's
+// overdue retry nor extend the creation grace period to a new recipient.
+func reconcileReminderAudience(tx *gorm.DB, r *models.ContactReminder, continuing *gorm.DB, now time.Time) error {
+	channels := continuing.Select("ch.id").
+		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
+		Where("r.id = ? AND ch.active = ?", r.ID, true)
+	stale := tx.Where("user_notification_channel_id NOT IN (?)", channels)
+	if err := deletePendingReminders(stale, "contact_reminder_id = ?", r.ID); err != nil {
+		return err
+	}
+	return scheduleReminderRecipients(tx, r, now, true)
 }
 
 func scheduleReminderForVaultUsers(db *gorm.DB, reminder *models.ContactReminder) error {

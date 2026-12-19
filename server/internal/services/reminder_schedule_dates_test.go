@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -290,4 +291,66 @@ func TestReminderYearlessSeriesAfterDateEdit(t *testing.T) {
 			t.Errorf("next week %v", next.ScheduledAt)
 		}
 	})
+}
+
+// These are the first sizes at which two ID lists plus the viewer and
+// active flag exceed the database's bind parameter limit.
+func TestReminderCalendarParameterBoundary(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	size := 16383
+	if ctx.db.Dialector.Name() == "postgres" {
+		size = 32767
+	}
+	reminders := make([]models.ContactReminder, size)
+	for i := range reminders {
+		reminders[i] = models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: "one_time", Day: new(2), Month: new(1), Year: new(2099)}
+	}
+	reminders[size-1].Audience = models.ReminderAudienceSelectedUsers
+	if err := ctx.db.CreateInBatches(&reminders, 250).Error; err != nil {
+		t.Fatal(err)
+	}
+	last := reminders[size-1].ID
+	ch := reminderChannelForTest(t, ctx)
+	when := time.Date(2099, 1, 2, 9, 0, 0, 0, time.UTC)
+	if err := ctx.db.Create(&models.ContactReminderScheduled{
+		ContactReminderID: last, UserNotificationChannelID: ch.ID, ScheduledAt: when, TriggeredAt: &when, StartDate: new("2099-01-02"),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.db.Create(&models.ContactReminderSelectedUser{ContactReminderID: last, UserID: ctx.userID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	items, err := NewReminderService(ctx.db).List(ctx.contactID, ctx.vaultID)
+	if err != nil || len(items) != size {
+		t.Errorf("contact reminders: %d/%d err=%v", len(items), size, err)
+	}
+	found := false
+	for _, item := range items {
+		if item.ID == last && len(item.SelectedUserIDs) == 1 && item.SelectedUserIDs[0] == ctx.userID {
+			found = true
+		} else if len(item.SelectedUserIDs) != 0 {
+			t.Fatalf("unexpected recipients for %d: %v", item.ID, item.SelectedUserIDs)
+		}
+	}
+	if !found {
+		t.Error("missing selection on last reminder")
+	}
+	list, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+	if err != nil || len(list) != size {
+		t.Errorf("vault reminders: %d/%d err=%v", len(list), size, err)
+	} else if list[0].NextOccurrence == nil || *list[0].NextOccurrence != "2099-01-02" || list[size-1].ID != last || list[size-1].NextOccurrence != nil {
+		t.Error("lost delivery state at the end of the list")
+	}
+	cal, err := NewCalendarService(ctx.db).GetCalendarDay(ctx.vaultID, ctx.userID, 2099, 1, 2, "en")
+	if err != nil {
+		t.Error(err)
+	} else if len(cal.Reminders) != size {
+		t.Errorf("calendar: %d/%d", len(cal.Reminders), size)
+	}
+	feed, err := NewCalendarICSService(ctx.db).ExportVault(ctx.vaultID, ctx.userID)
+	if err != nil {
+		t.Error(err)
+	} else if n := bytes.Count(feed, []byte("UID:bonds-reminder-")); n != size {
+		t.Errorf("ICS: %d/%d", n, size)
+	}
 }

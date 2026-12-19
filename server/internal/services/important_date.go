@@ -116,7 +116,7 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 		if err := s.db.Model(&date).Update("remind_me", true).Error; err != nil {
 			return nil, err
 		}
-		if err := s.ensureReminder(contactID, &date); err != nil {
+		if err := s.ensureReminder(contactID, vaultID, &date); err != nil {
 			return nil, err
 		}
 	}
@@ -222,7 +222,7 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 			date.RemindMe = newRemindMe
 		}
 		if newRemindMe {
-			if err := s.ensureReminder(contactID, &date); err != nil {
+			if err := s.ensureReminder(contactID, vaultID, &date); err != nil {
 				return nil, err
 			}
 		} else {
@@ -231,7 +231,7 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 			}
 		}
 	} else if date.RemindMe {
-		if err := s.ensureReminder(contactID, &date); err != nil {
+		if err := s.ensureReminder(contactID, vaultID, &date); err != nil {
 			return nil, err
 		}
 	}
@@ -306,7 +306,7 @@ func (s *ImportantDateService) ensureSingletonAvailable(contactID string, dateTy
 	return nil
 }
 
-func (s *ImportantDateService) ensureReminder(contactID string, date *models.ContactImportantDate) error {
+func (s *ImportantDateService) ensureReminder(contactID, vaultID string, date *models.ContactImportantDate) error {
 	if !importantDateCanScheduleReminder(date) {
 		return nil
 	}
@@ -347,15 +347,12 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 		OriginalYear:    date.OriginalYear,
 		Type:            "recurring_year",
 	}
-	if err := s.db.Create(&reminder).Error; err != nil {
-		return err
-	}
-	return scheduleReminderForVaultUsers(s.db, &reminder)
+	return createScheduledReminder(s.db, vaultID, &reminder, nil)
 }
 
 func (s *ImportantDateService) removeReminder(contactID string, dateID uint) error {
 	reminders := s.db.Where("contact_id = ? AND important_date_id = ?", contactID, dateID)
-	if err := deleteReminderDependents(s.db, reminders, false); err != nil {
+	if err := deleteReminderDependents(s.db, reminders); err != nil {
 		return err
 	}
 	// Delete the reminder
@@ -439,7 +436,7 @@ func (s *ImportantDateService) UpdateCalendarFields(id uint, contactID, vaultID,
 		}
 		if date.RemindMe {
 			if importantDateCanScheduleReminder(&date) {
-				return NewImportantDateService(tx).ensureReminder(contactID, &date)
+				return NewImportantDateService(tx).ensureReminder(contactID, vaultID, &date)
 			}
 			if err := tx.Model(&date).Update("remind_me", false).Error; err != nil {
 				return err

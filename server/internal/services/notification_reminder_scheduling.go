@@ -37,6 +37,10 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 }
 
 func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID string, now time.Time) error {
+	// Also serialize with creators when there is no existing parent to lock.
+	if err := lockVaultMemberships(db, vaultID); err != nil {
+		return err
+	}
 	// Deletion cannot see an uncommitted membership. Lock parents in
 	// deletion order before the user, then recheck access after waiting.
 	contacts := db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
@@ -50,14 +54,14 @@ func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID stri
 	}
 	eligible := reminderRecipients(db).Select("r.id").Where("v.vault_id = ? AND v.user_id = ?", vaultID, userID)
 	var reminders []models.ContactReminder
-	if err := db.Where("id IN ? AND id IN (?)", ids, eligible).Order("id").Find(&reminders).Error; err != nil {
+	if err := db.Where("id IN (?)", eligible).Order("id").Find(&reminders).Error; err != nil {
 		return fmt.Errorf("reminder load: %w", err)
 	}
 	// Rejoining before the next scan must not revive a pending delivery
 	// left from a previous membership.
 	channels := db.Model(&models.UserNotificationChannel{}).Select("id").Where("user_id = ?", userID)
-	previous := db.Where("user_notification_channel_id IN (?) AND contact_reminder_id IN (?)", channels, eligible)
-	if err := deletePendingReminders(previous, "contact_reminder_id IN ?", ids); err != nil {
+	previous := db.Where("user_notification_channel_id IN (?)", channels)
+	if err := deletePendingReminders(previous, "contact_reminder_id IN (?)", eligible); err != nil {
 		return err
 	}
 	local := now.In(userLocation(&user))
