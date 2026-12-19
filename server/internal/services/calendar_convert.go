@@ -1,7 +1,6 @@
 package services
 
 import (
-	"fmt"
 	"log"
 	"time"
 
@@ -10,16 +9,44 @@ import (
 
 const calendarProjectionReferenceYear = 2000
 
-func calendarOccurrenceInYear(converter calendarPkg.Converter, original calendarPkg.DateInfo, year int) (calendarPkg.GregorianDate, error) {
-	after := time.Date(year-1, time.December, 31, 23, 59, 59, 0, time.UTC)
-	gd, err := converter.NextOccurrence(original, after)
-	if err != nil {
-		return calendarPkg.GregorianDate{}, err
+// A lunar anniversary may fall twice in a Gregorian year or skip it.
+// For storage and DTSTART we want the first occurrence on or after Jan 1,
+// even if that is in the following Gregorian year.
+func firstCalendarOccurrence(converter calendarPkg.Converter, original calendarPkg.DateInfo, year int) (calendarPkg.GregorianDate, error) {
+	return converter.NextOccurrence(original, time.Date(year-1, time.December, 31, 0, 0, 0, 0, time.UTC))
+}
+
+func gregorianDay(year int, month time.Month, day int) time.Time {
+	// Preserve the requested day separately so Feb 29 returns in leap years.
+	lastDay := time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	return time.Date(year, month, min(day, lastDay), 0, 0, 0, 0, time.UTC)
+}
+
+func calendarDay(gd calendarPkg.GregorianDate) time.Time {
+	return time.Date(gd.Year, time.Month(gd.Month), gd.Day, 0, 0, 0, 0, time.UTC)
+}
+
+// Enumerate in the source calendar, retaining only real dates in the
+// requested window. An empty year must not fall back to a stored projection.
+func anniversariesInYear(kind string, day, month, originalDay, originalMonth *int, year int) []time.Time {
+	if kind != "" && kind != string(calendarPkg.Gregorian) && originalDay != nil && originalMonth != nil {
+		if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(kind)); ok {
+			var dates []time.Time
+			first := calendarYearForGregorianDate(converter, gregorianDay(year, time.January, 1))
+			last := calendarYearForGregorianDate(converter, gregorianDay(year, time.December, 31))
+			for y := first; y <= last; y++ {
+				gd, err := converter.ToGregorian(calendarPkg.DateInfo{Year: y, Month: *originalMonth, Day: *originalDay})
+				if err == nil && gd.Year == year {
+					dates = append(dates, calendarDay(gd))
+				}
+			}
+			return dates
+		}
 	}
-	if gd.Year != year {
-		return calendarPkg.GregorianDate{}, fmt.Errorf("calendar occurrence fell outside requested year %d: %+v", year, gd)
+	if month == nil || day == nil {
+		return nil
 	}
-	return gd, nil
+	return []time.Time{gregorianDay(year, time.Month(*month), *day)}
 }
 
 func applyCalendarFields(
@@ -64,7 +91,7 @@ func applyCalendarFields(
 		// can be absent and a day 30 can fall in a 29-day month. NextOccurrence
 		// applies the converter's recurrence/clamping rules and gives us a
 		// deterministic projection for storage.
-		gd, err = calendarOccurrenceInYear(converter, original, calendarProjectionReferenceYear)
+		gd, err = firstCalendarOccurrence(converter, original, calendarProjectionReferenceYear)
 	} else {
 		original.Year = *reqOrigYear
 		conversionYear = *reqOrigYear

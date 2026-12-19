@@ -23,6 +23,21 @@ describe("RemindersModule display", () => {
     expect(screen.getByText("闰六月十五")).toBeInTheDocument();
   });
 
+  it("shows the lunar day without a Gregorian projection", () => {
+    const date = {
+      ...mockReminders[1],
+      year: null,
+      month: null,
+      day: null,
+      original_year: null,
+      original_month: -6,
+      original_day: 15,
+    };
+    setReminderQueryResult({ data: [date], isLoading: false });
+    renderRemindersModule();
+    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+  });
+
   it("renders title and add button", () => {
     renderRemindersModule();
     expect(screen.getByText("Reminders")).toBeInTheDocument();

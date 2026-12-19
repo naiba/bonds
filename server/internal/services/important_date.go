@@ -315,7 +315,7 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 		existing.Label = date.Label
 		existing.Day = date.Day
 		existing.Month = date.Month
-		existing.Year = date.Year
+		existing.Year = importantDateYear(date)
 		existing.CalendarType = date.CalendarType
 		existing.OriginalDay = date.OriginalDay
 		existing.OriginalMonth = date.OriginalMonth
@@ -334,7 +334,7 @@ func (s *ImportantDateService) ensureReminder(contactID string, date *models.Con
 		Label:           date.Label,
 		Day:             date.Day,
 		Month:           date.Month,
-		Year:            date.Year,
+		Year:            importantDateYear(date),
 		CalendarType:    date.CalendarType,
 		OriginalDay:     date.OriginalDay,
 		OriginalMonth:   date.OriginalMonth,
@@ -370,7 +370,7 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 		DatePrecision:              responseImportantDatePrecision(d),
 		Day:                        d.Day,
 		Month:                      d.Month,
-		Year:                       d.Year,
+		Year:                       importantDateYear(d),
 		CalendarType:               d.CalendarType,
 		OriginalDay:                d.OriginalDay,
 		OriginalMonth:              d.OriginalMonth,
@@ -412,6 +412,18 @@ func (s *ImportantDateService) UpdateCalendarFields(id uint, contactID, vaultID,
 		}
 		if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(&date).Error; err != nil {
 			return err
+		}
+		// CalDAV requires a full DTSTART even for a yearless anniversary.
+		// Compare the exported projection under the lock before interpreting
+		// a PUT as a date edit, or a sync will write its year into both rows.
+		if year != nil && month != nil && day != nil {
+			start := importantDateStart(&date, *year)
+			if *year == start.Year() && *month == int(start.Month()) && *day == start.Day() {
+				if date.Label == label {
+					return nil
+				}
+				day, month, year = date.Day, date.Month, date.Year
+			}
 		}
 		date.Label, date.Day, date.Month, date.Year = label, day, month, year
 		if err := updateContactRecord(tx, &date, contactID, vaultID, ErrImportantDateNotFound, "label", "day", "month", "year"); err != nil {

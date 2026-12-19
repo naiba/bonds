@@ -204,7 +204,14 @@ func TestVaultReminderFifthUpcomingItemUsesScheduledDate(t *testing.T) {
 		}
 		// Put five other reminders immediately before the lunar occurrence. Use
 		// known years so the comparison also holds when the dates cross New Year.
-		occurrence := onlyPendingReminder(t, ctx, lunar.ID).ScheduledAt.UTC()
+		row := onlyPendingReminder(t, ctx, lunar.ID)
+		// Near the anniversary, use the next cycle so all five controls
+		// remain upcoming even when this test runs on the anniversary.
+		if row.ScheduledAt.Before(time.Now().AddDate(0, 0, 6)) {
+			NewReminderSchedulerService(ctx.db, &mockMailer{}, nil).processOne(&row)
+			row = onlyPendingReminder(t, ctx, lunar.ID)
+		}
+		occurrence := row.ScheduledAt.UTC()
 		var expected []uint
 		for offset := 5; offset >= 1; offset-- {
 			date := occurrence.AddDate(0, 0, -offset)

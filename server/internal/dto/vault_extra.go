@@ -32,6 +32,7 @@ type MostConsultedContactItem struct {
 }
 
 type VaultReminderItem struct {
+	NextOccurrence *string `json:"next_occurrence" example:"2027-09-15"`
 	ReminderResponse
 	ContactFirstName string `json:"contact_first_name" example:"John"`
 	ContactLastName  string `json:"contact_last_name" example:"Doe"`

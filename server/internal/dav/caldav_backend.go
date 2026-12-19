@@ -12,7 +12,6 @@ import (
 	"github.com/emersion/go-webdav/caldav"
 	"github.com/google/uuid"
 
-	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/services"
 	"github.com/naiba/bonds/internal/utils"
@@ -302,6 +301,15 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		if existing.Contact.VaultID != vaultID {
 			return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
 		}
+		nameOrder, err := services.GetUserNameOrder(b.db, userID)
+		if err != nil {
+			return nil, err
+		}
+		// SUMMARY includes a display-only contact prefix on read.
+		name := utils.FormatContactName(nameOrder, &existing.Contact, "")
+		if name != "" && summary == name+" - "+existing.Label {
+			summary = existing.Label
+		}
 		updated, err := services.NewImportantDateService(b.db).UpdateCalendarFields(existing.ID, existing.ContactID, vaultID, summary, day, month, year)
 		if err != nil {
 			return nil, calendarWriteError(err)
@@ -556,54 +564,7 @@ func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary stri
 	event.Props.SetText(ical.PropSummary, summary)
 	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt)
 
-	// Build DTSTART from day/month/year
-	year := time.Now().Year()
-	month := time.January
-	day := 1
-
-	if d.Year != nil {
-		year = *d.Year
-	}
-	if d.Month != nil {
-		month = time.Month(*d.Month)
-	}
-	if d.Day != nil {
-		day = *d.Day
-	}
-
-	dtStart := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
-	prop := ical.NewProp(ical.PropDateTimeStart)
-	prop.SetValueType(ical.ValueDate)
-	prop.Value = dtStart.Format("20060102")
-	event.Props.Set(prop)
-
-	// Recurrence: for Gregorian we emit a simple RRULE=YEARLY since the
-	// same Gregorian day every year is correct. For lunar (and any future
-	// non-Gregorian calendars), RRULE=YEARLY would silently drift — lunar
-	// dates land on a different Gregorian day each year — so we instead
-	// compute the next several Gregorian occurrences via the calendar
-	// converter and emit them as RDATE entries. This way Apple Calendar /
-	// Thunderbird / Google Calendar render the lunar birthday on the right
-	// day without needing lunar-calendar support of their own.
-	isAlternative := d.CalendarType != "" && d.CalendarType != "gregorian" && d.OriginalMonth != nil && d.OriginalDay != nil
-	if isAlternative {
-		ct := calendarPkg.CalendarType(d.CalendarType)
-		if converter, ok := calendarPkg.Get(ct); ok {
-			services.SetCalDAVLunarDates(event, converter, d, dtStart)
-		}
-	} else if d.Year != nil {
-		rruleProp := ical.NewProp(ical.PropRecurrenceRule)
-		rruleProp.Value = "FREQ=YEARLY"
-		event.Props.Set(rruleProp)
-	}
-
-	if isAlternative {
-		desc := fmt.Sprintf("Calendar: %s, Original date: %d/%d", d.CalendarType, *d.OriginalMonth, *d.OriginalDay)
-		if d.OriginalYear != nil {
-			desc = fmt.Sprintf("Calendar: %s, Original date: %d-%d-%d", d.CalendarType, *d.OriginalYear, *d.OriginalMonth, *d.OriginalDay)
-		}
-		event.Props.SetText(ical.PropDescription, desc)
-	}
+	services.SetImportantDateRecurrence(event, d, 10)
 
 	cal.Children = append(cal.Children, event)
 	return cal

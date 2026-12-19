@@ -206,3 +206,86 @@ func assertOptionalInt(t *testing.T, name string, got, want *int) {
 		t.Fatalf("Expected %s %d, got %d", name, *want, *got)
 	}
 }
+
+func TestImportantDateLegacyLunarEditPreservesPrecision(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	for _, originalYear := range []*int{nil, new(2000)} {
+		d := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Mid-Autumn", CalendarType: "lunar", DatePrecision: "full", Year: new(2000), Month: new(9), Day: new(12), OriginalYear: originalYear, OriginalMonth: new(8), OriginalDay: new(15)}
+		if err := ctx.db.Create(&d).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	dates, err := ctx.svc.List(ctx.contactID, ctx.vaultID)
+	if err != nil || len(dates) != 2 {
+		t.Fatalf("dates: %+v %v", dates, err)
+	}
+	report, err := NewReportService(ctx.db).ImportantDatesReport(ctx.vaultID, ctx.userID)
+	if err != nil || len(report) != 2 {
+		t.Fatalf("report: %+v %v", report, err)
+	}
+	for _, d := range report {
+		assertOptionalInt(t, "reported year", d.Year, d.OriginalYear)
+	}
+	for _, d := range dates {
+		want := "full"
+		if d.OriginalYear == nil {
+			want = "month_day"
+		}
+		if d.DatePrecision != want {
+			t.Errorf("precision %s, want %s", d.DatePrecision, want)
+		}
+		assertOptionalInt(t, "year", d.Year, d.OriginalYear)
+		saved, err := ctx.svc.Update(d.ID, ctx.contactID, ctx.vaultID, dto.UpdateImportantDateRequest{
+			Label: d.Label, DatePrecision: d.DatePrecision, CalendarType: d.CalendarType, Year: d.Year, Month: d.Month, Day: d.Day, OriginalYear: d.OriginalYear, OriginalMonth: d.OriginalMonth, OriginalDay: d.OriginalDay, RemindMe: new(true),
+		})
+		if err != nil || saved.DatePrecision != want || saved.CalendarType != "lunar" {
+			t.Fatalf("save: %+v %v", saved, err)
+		}
+		var linked models.ContactReminder
+		if err := ctx.db.Where("important_date_id = ?", d.ID).First(&linked).Error; err != nil {
+			t.Fatal(err)
+		}
+		assertOptionalInt(t, "linked year", linked.Year, d.OriginalYear)
+		assertOptionalInt(t, "linked original year", linked.OriginalYear, d.OriginalYear)
+		assertOptionalInt(t, "linked original month", linked.OriginalMonth, new(8))
+		assertOptionalInt(t, "linked original day", linked.OriginalDay, new(15))
+	}
+}
+
+func TestImportantDateLegacyLunarBirthdayHasNoAge(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	var birthday models.ContactImportantDateType
+	if err := ctx.db.Where("vault_id = ? AND internal_type = ?", ctx.vaultID, "birthdate").First(&birthday).Error; err != nil {
+		t.Fatal(err)
+	}
+	d := models.ContactImportantDate{
+		ContactID: ctx.contactID, Label: "Birthday", ContactImportantDateTypeID: &birthday.ID,
+		CalendarType: "lunar", DatePrecision: "full", OriginalMonth: new(8), OriginalDay: new(15),
+		Year: new(2000), Month: new(9), Day: new(12),
+	}
+	if err := ctx.db.Create(&d).Error; err != nil {
+		t.Fatal(err)
+	}
+	contacts := NewContactService(ctx.db)
+	detail, err := contacts.GetContact(ctx.contactID, ctx.userID, ctx.vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, _, err := contacts.ListContacts(ctx.vaultID, ctx.userID, 1, 20, "", "first_name", "")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("contacts: %+v %v", list, err)
+	}
+	for _, c := range []*dto.ContactResponse{detail, &list[0]} {
+		if c.Birthdate == nil || c.Birthdate.Year != nil || c.Birthdate.DatePrecision != "month_day" || c.Age != nil {
+			t.Errorf("contact inferred an age or year from a reference date: birthday=%+v age=%v", c.Birthdate, c.Age)
+		}
+	}
+	dimension, err := NewReportService(ctx.db).ageDimension([]string{ctx.contactID}, 1)
+	if err != nil || dimension.Known != 0 || dimension.Unset != 1 {
+		t.Errorf("age distribution: %+v %v", dimension, err)
+	}
+	card, err := NewVCardService(ctx.db).ExportContactToVCard(ctx.contactID, ctx.vaultID)
+	if err != nil || card.Value("BDAY") != "--0912" {
+		t.Errorf("yearless BDAY: %v %v", card.Value("BDAY"), err)
+	}
+}

@@ -947,11 +947,13 @@ func enrichContactsWithBirthdayAndGroups(result []dto.ContactResponse, contacts 
 }
 
 func calculateAgeFromDate(d *models.ContactImportantDate) *int {
-	if d.Year == nil || d.Month == nil || d.Day == nil {
+	// A legacy lunar projection can have a stored year but no birth year.
+	year := importantDateYear(d)
+	if year == nil || d.Month == nil || d.Day == nil {
 		return nil
 	}
 	now := time.Now()
-	age := now.Year() - *d.Year
+	age := now.Year() - *year
 	if int(now.Month()) < *d.Month || (int(now.Month()) == *d.Month && now.Day() < *d.Day) {
 		age--
 	}

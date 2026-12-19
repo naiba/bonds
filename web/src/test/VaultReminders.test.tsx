@@ -60,6 +60,13 @@ describe("VaultReminders", () => {
         },
         { id: 2, label: "Leap day", month: 2, day: 29 },
         {
+          id: 4,
+          label: "Lunar leap month",
+          calendar_type: "lunar",
+          original_month: -6,
+          original_day: 15,
+        },
+        {
           id: 3,
           label: "Lantern Festival",
           calendar_type: "lunar",
@@ -75,6 +82,7 @@ describe("VaultReminders", () => {
     });
     renderVaultReminders();
     expect(screen.getByText("八月十五")).toBeVisible();
+    expect(screen.getByText("闰六月十五")).toBeVisible();
     expect(screen.getByText("Feb 29")).toBeVisible();
     expect(screen.getByText("正月十五 (Feb 12, 2025)")).toBeVisible();
     expect(screen.queryByText("Oct 6")).not.toBeInTheDocument();

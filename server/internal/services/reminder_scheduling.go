@@ -73,15 +73,11 @@ func scheduleReminderForVaultUsers(db *gorm.DB, reminder *models.ContactReminder
 			if scheduledAt.Before(time.Now().Add(-expiredOneTimeReminderGrace)) {
 				continue
 			}
-			// 一次性提醒在这个渠道上已经按这个时间发过，就不能再排一次：
-			// 编辑提醒（哪怕只改标签）会走到这里，日期没变时再排就是重发。
-			var delivered int64
-			if err := db.Model(&models.ContactReminderScheduled{}).
-				Where("contact_reminder_id = ? AND user_notification_channel_id = ? AND scheduled_at = ? AND triggered_at IS NOT NULL", reminder.ID, channel.ID, scheduledAt).
-				Count(&delivered).Error; err != nil {
+			delivered, err := oneTimeAlreadyDelivered(db, reminder, channel)
+			if err != nil {
 				return err
 			}
-			if delivered > 0 {
+			if delivered {
 				continue
 			}
 		}
@@ -96,61 +92,93 @@ func calcInitialSchedule(reminder *models.ContactReminder, preferredTime *string
 	return calcInitialScheduleAt(reminder, preferredTime, location, time.Now().In(location))
 }
 
-func calcInitialScheduleAt(reminder *models.ContactReminder, preferredTime *string, location *time.Location, now time.Time) time.Time {
+// Rebuilding after a timezone or channel change must not turn a consumed
+// one-off into next year's anniversary. Compare civil dates rather than the
+// exact UTC delivery time so changing the preferred hour is safe as well.
+func oneTimeAlreadyDelivered(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel) (bool, error) {
+	var rows []models.ContactReminderScheduled
+	if err := db.Select("scheduled_at, triggered_at").Where("contact_reminder_id = ? AND user_notification_channel_id = ? AND triggered_at IS NOT NULL", reminder.ID, channel.ID).Find(&rows).Error; err != nil {
+		return false, err
+	}
+	hour, minute := parsePreferredNotificationTime(channel.PreferredTime)
+	for _, row := range rows {
+		// Two timezones can have the same wall clock a full day apart.
+		// A delivery since the last edit is conclusive even in that case.
+		if !row.TriggeredAt.Before(reminder.UpdatedAt) {
+			return true, nil
+		}
+		delivered := row.ScheduledAt.In(userLocation(channel.User))
+		day, ok := oneTimeOccurrence(reminder, delivered)
+		if !ok {
+			continue
+		}
+		// If the preferred wall clock still matches, distinguish a real
+		// edit to the adjacent day from a timezone-induced date shift.
+		if delivered.Hour() == hour && delivered.Minute() == minute && day.Format(time.DateOnly) != delivered.Format(time.DateOnly) {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func calcInitialScheduleAt(r *models.ContactReminder, preferredTime *string, location *time.Location, now time.Time) time.Time {
+	now = now.In(location)
 	hour, minute := parsePreferredNotificationTime(preferredTime)
-	calendarType := calendarPkg.CalendarType(reminder.CalendarType)
-	// Full non-annual dates already have an exact Gregorian start. Asking
-	// for the next lunar anniversary would silently discard the selected year.
-	projectOccurrence := reminder.OriginalYear == nil || reminder.Type == "recurring_year"
-	if projectOccurrence && calendarType != "" && calendarType != calendarPkg.Gregorian && reminder.OriginalMonth != nil && reminder.OriginalDay != nil {
-		converter, ok := calendarPkg.Get(calendarType)
-		if ok {
-			originalDate := calendarPkg.DateInfo{}
-			reminderOriginalDateForScheduling(&originalDate, *reminder.OriginalMonth, *reminder.OriginalDay, reminder.OriginalYear)
-			if reminder.OriginalYear == nil {
-				if converted, err := converter.FromGregorian(calendarPkg.GregorianDate{Day: now.Day(), Month: int(now.Month()), Year: now.Year()}); err == nil {
-					originalDate.Year = converted.Year
+	atPreferredTime := func(day time.Time) time.Time {
+		return time.Date(day.Year(), day.Month(), day.Day(), hour, minute, 0, 0, location)
+	}
+	start := reminderSeriesStart(r, now)
+	if r.Type == "one_time" {
+		if isYearlessLunarReminder(r) {
+			if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
+				if gd, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, now.AddDate(0, 0, -1)); err == nil {
+					return atPreferredTime(calendarDay(gd))
 				}
 			}
-			if gregorianDate, err := converter.NextOccurrence(originalDate, now.AddDate(0, 0, -1)); err == nil {
-				return time.Date(gregorianDate.Year, time.Month(gregorianDate.Month), gregorianDate.Day, hour, minute, 0, 0, location)
+		} else if r.Year == nil {
+			day := reminderMonthDay(r, start)
+			scheduled := atPreferredTime(gregorianDay(now.Year(), start.Month(), day))
+			if scheduled.Before(now) {
+				return atPreferredTime(gregorianDay(now.Year()+1, start.Month(), day))
+			}
+			return scheduled
+		}
+		return atPreferredTime(start)
+	}
+
+	// Jump by whole intervals from the same start used by the calendar
+	// and ICS. Using the current year here silently resets the phase.
+	interval := reminderInterval(r)
+	today := gregorianDay(now.Year(), now.Month(), now.Day())
+	candidate := start
+	if today.After(start) {
+		switch r.Type {
+		case "recurring_week":
+			weeks := int((today.Unix() - start.Unix()) / (7 * 86400))
+			candidate = start.AddDate(0, 0, weeks/interval*interval*7)
+		case "recurring_month":
+			months := (today.Year()-start.Year())*12 + int(today.Month()-start.Month())
+			day := reminderMonthDay(r, start)
+			candidate = addMonthsOnAnchorDay(start, months/interval*interval, &day)
+		case "recurring_year":
+			if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(r.CalendarType)); ok && r.CalendarType != string(calendarPkg.Gregorian) && r.OriginalDay != nil && r.OriginalMonth != nil {
+				year := calendarYearForGregorianDate(converter, start)
+				years := calendarYearForGregorianDate(converter, today) - year
+				projected, err := converter.ToGregorian(calendarPkg.DateInfo{Year: year + years/interval*interval, Month: *r.OriginalMonth, Day: *r.OriginalDay})
+				if err == nil {
+					candidate = calendarDay(projected)
+				}
+			} else {
+				years := today.Year() - start.Year()
+				candidate = addMonthsOnAnchorDay(start, 12*(years/interval*interval), r.Day)
 			}
 		}
 	}
-	year, month, day := now.Year(), time.January, 1
-	recurring := reminder.Type != "one_time"
-	// 每周 / 每月的提醒如果记录了起始年份，就要从真实的起始日期往后推：
-	// 只取“今年的同月同日”当锚点的话，去年 12 月开始的每月提醒在今年 1 月被编辑后
-	// 会一直沉默到今年 12 月，每周提醒则每年换一个星期几。
-	continuesFromStartDate := reminder.Type == "recurring_week" || reminder.Type == "recurring_month"
-	if reminder.Year != nil && (!recurring || continuesFromStartDate) {
-		year = *reminder.Year
-	}
-	if reminder.Month != nil {
-		month = time.Month(*reminder.Month)
-	}
-	if reminder.Day != nil {
-		day = *reminder.Day
-	}
-	scheduled := time.Date(year, month, day, hour, minute, 0, 0, location)
-	if !scheduled.Before(now) {
-		return scheduled
-	}
-	switch reminder.Type {
-	case "recurring_week", "recurring_month":
-		// 每周 / 每月的提醒要顺着自己的周期推进到下一次。这个函数在每次编辑提醒时
-		// 都会被调用：以前这里统一 +1 年，于是锚点日期已过的每周提醒一经编辑，
-		// 就要沉默到明年才再触发。
-		for scheduled.Before(now) {
-			next, ok := nextRecurringSchedule(reminder, preferredTime, scheduled, location)
-			if !ok || !next.After(scheduled) {
-				break
-			}
-			scheduled = next
-		}
-	default:
-		if recurring || reminder.Year == nil {
-			scheduled = scheduled.AddDate(1, 0, 0)
+	scheduled := atPreferredTime(candidate)
+	if scheduled.Before(now) {
+		if next, ok := nextRecurringSchedule(r, preferredTime, scheduled, location); ok {
+			return next
 		}
 	}
 	return scheduled

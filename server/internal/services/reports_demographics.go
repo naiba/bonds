@@ -255,7 +255,7 @@ func (s *ReportService) ageDimension(contactIDs []string, total int) (*dto.Demog
 // this person, exactly", which needs the full date, while this answers
 // "which decade of life are they in".
 func ageFromPartialBirthdate(date *models.ContactImportantDate, now time.Time) *int {
-	if date.Year == nil {
+	if importantDateYear(date) == nil {
 		return nil
 	}
 	age := now.Year() - *date.Year

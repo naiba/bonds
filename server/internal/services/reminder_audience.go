@@ -11,12 +11,7 @@ import (
 func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 	selectedUserIDs := reminderSelectedUserIDs(reminder)
 	sort.Strings(selectedUserIDs)
-	year := reminder.Year
-	// Older yearless lunar reminders can still carry the projection year.
-	// A genuine lunar date in that year also has an OriginalYear.
-	if year != nil && *year == calendarProjectionReferenceYear && isYearlessLunarReminder(reminder) {
-		year = nil
-	}
+	year := calendarSourceYear(reminder.Year, reminder.CalendarType, reminder.OriginalYear, reminder.OriginalMonth, reminder.OriginalDay)
 	return dto.ReminderResponse{
 		ID:                   reminder.ID,
 		ContactID:            reminder.ContactID,

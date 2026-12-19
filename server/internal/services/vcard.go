@@ -582,8 +582,8 @@ func contactAnniversaryVCardValue(dates []models.ContactImportantDate) string {
 }
 
 func formatImportantDateVCardValue(date *models.ContactImportantDate) string {
-	if date.Year != nil {
-		return fmt.Sprintf("%04d-%02d-%02d", *date.Year, *date.Month, *date.Day)
+	if year := importantDateYear(date); year != nil {
+		return fmt.Sprintf("%04d-%02d-%02d", *year, *date.Month, *date.Day)
 	}
 	// RFC 6350 reduced dates omit the separator between month and day.
 	return fmt.Sprintf("--%02d%02d", *date.Month, *date.Day)

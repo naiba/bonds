@@ -3,8 +3,6 @@ package services
 import (
 	"errors"
 	"time"
-
-	calendarPkg "github.com/naiba/bonds/internal/calendar"
 )
 
 var ErrReminderInvalidDate = errors.New("invalid reminder date")
@@ -48,12 +46,4 @@ func isValidReminderDay(year, month, day int) bool {
 
 func isValidReminderMonthDay(month, day int) bool {
 	return isValidReminderDay(2000, month, day)
-}
-
-func reminderOriginalDateForScheduling(reminder *calendarPkg.DateInfo, month, day int, year *int) {
-	reminder.Month = month
-	reminder.Day = day
-	if year != nil {
-		reminder.Year = *year
-	}
 }

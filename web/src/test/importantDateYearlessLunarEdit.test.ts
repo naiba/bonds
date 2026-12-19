@@ -60,3 +60,37 @@ describe("editing a yearless lunar important date", () => {
     });
   });
 });
+
+it("edits the legacy lunar reference year as an unknown year only when original_year is missing", () => {
+  const legacy: ImportantDate = {
+    calendar_type: "lunar",
+    date_precision: "full",
+    year: 2000,
+    month: 9,
+    day: 12,
+    original_month: 8,
+    original_day: 15,
+  };
+  const calendarDate = buildImportantDatePickerValue(legacy);
+  expect(calendarDate).toEqual({
+    calendarType: "lunar",
+    datePrecision: "month_day",
+    year: null,
+    month: 8,
+    day: 15,
+  });
+  const saved = buildImportantDateRequest({ label: "Birthday", calendarDate }, "");
+  expect(saved).toMatchObject({
+    calendar_type: "lunar",
+    date_precision: "month_day",
+    original_month: 8,
+    original_day: 15,
+  });
+  expect(saved.year).toBeUndefined();
+  expect(saved.original_year).toBeUndefined();
+  expect(buildImportantDatePickerValue({ ...legacy, original_year: 2000 })).toMatchObject({
+    calendarType: "lunar",
+    datePrecision: "full",
+    year: 2000,
+  });
+});

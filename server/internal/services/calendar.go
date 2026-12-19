@@ -2,7 +2,6 @@ package services
 
 import (
 	"strconv"
-	"time"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/dto"
@@ -64,29 +63,29 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 
 	importantDates := make([]dto.CalendarDateItem, 0, len(dates))
 	for _, d := range dates {
-		day, itemMonth := d.Day, d.Month
-		if projectedDay, projectedMonth, ok := projectAlternativeCalendarDate(
-			d.CalendarType, d.OriginalDay, d.OriginalMonth, year,
-		); ok {
-			day = projectedDay
-			itemMonth = projectedMonth
-		}
-		if month > 0 && (itemMonth == nil || *itemMonth != month) {
-			continue
-		}
-		importantDates = append(importantDates, dto.CalendarDateItem{
+		item := dto.CalendarDateItem{
 			ID:            d.ID,
 			ContactID:     d.ContactID,
 			ContactName:   contactNames[d.ContactID],
 			Label:         d.Label,
-			Day:           day,
-			Month:         itemMonth,
-			Year:          d.Year,
+			Day:           d.Day,
+			Month:         d.Month,
+			Year:          importantDateYear(&d),
 			CalendarType:  d.CalendarType,
 			OriginalDay:   d.OriginalDay,
 			OriginalMonth: d.OriginalMonth,
 			OriginalYear:  d.OriginalYear,
-		})
+		}
+		if year > 0 && (d.Day != nil && d.Month != nil || d.OriginalDay != nil && d.OriginalMonth != nil) {
+			for _, date := range anniversariesInYear(d.CalendarType, d.Day, d.Month, d.OriginalDay, d.OriginalMonth, year) {
+				if month == 0 || int(date.Month()) == month {
+					item.Day, item.Month = new(date.Day()), new(int(date.Month()))
+					importantDates = append(importantDates, item)
+				}
+			}
+		} else if month == 0 || d.Month != nil && *d.Month == month {
+			importantDates = append(importantDates, item)
+		}
 	}
 	resp.ImportantDates = importantDates
 
@@ -110,7 +109,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			Label:         r.Label,
 			Day:           r.Day,
 			Month:         r.Month,
-			Year:          r.Year,
+			Year:          calendarSourceYear(r.Year, r.CalendarType, r.OriginalYear, r.OriginalMonth, r.OriginalDay),
 			CalendarType:  r.CalendarType,
 			OriginalDay:   r.OriginalDay,
 			OriginalMonth: r.OriginalMonth,
@@ -141,13 +140,14 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			}
 			item.Day, item.Month, item.Year = new(start.Day()), new(int(start.Month())), new(start.Year())
 		case "recurring_year":
-			if year > 0 {
-				if day, m, ok := projectAlternativeCalendarDate(r.CalendarType, r.OriginalDay, r.OriginalMonth, year); ok {
-					item.Day, item.Month = day, m
+			if year > 0 && (r.Day != nil && r.Month != nil || r.OriginalDay != nil && r.OriginalMonth != nil) {
+				for _, date := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, year) {
+					if (month == 0 || int(date.Month()) == month) && matchesAnnualInterval(r, start, date) {
+						item.Day, item.Month = new(date.Day()), new(int(date.Month()))
+						reminderItems = append(reminderItems, item)
+					}
 				}
-				if item.Day != nil && item.Month != nil && !matchesAnnualInterval(r, start, time.Date(year, time.Month(*item.Month), *item.Day, 0, 0, 0, 0, time.UTC)) {
-					continue
-				}
+				continue
 			} else if isYearlessLunarReminder(r) {
 				item.Day, item.Month = new(start.Day()), new(int(start.Month()))
 			}
@@ -160,24 +160,6 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	resp.Reminders = reminderItems
 
 	return resp, nil
-}
-
-func projectAlternativeCalendarDate(calendarType string, originalDay, originalMonth *int, year int) (*int, *int, bool) {
-	if year <= 0 || calendarType == "" || calendarType == "gregorian" || originalDay == nil || originalMonth == nil {
-		return nil, nil, false
-	}
-	converter, ok := calendarPkg.Get(calendarPkg.CalendarType(calendarType))
-	if !ok {
-		return nil, nil, false
-	}
-	gd, err := calendarOccurrenceInYear(converter, calendarPkg.DateInfo{
-		Day:   *originalDay,
-		Month: *originalMonth,
-	}, year)
-	if err != nil {
-		return nil, nil, false
-	}
-	return &gd.Day, &gd.Month, true
 }
 
 func ParseIntParam(s string, def int) int {

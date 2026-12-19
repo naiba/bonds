@@ -176,9 +176,9 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 			}
 		}
 		tracking := tx.Model(reminder)
-		// A delivery is not a date edit. Keep the yearless series anchored
-		// to the last edit even when the current month ends on the 28th.
-		if isYearlessLunarReminder(reminder) {
+		// A delivery must not look like an edit when checking one-time
+		// consumption or recovering an imported lunar series start.
+		if reminder.Type == "one_time" || isYearlessLunarReminder(reminder) {
 			tracking = tracking.Omit("UpdatedAt")
 		}
 		if err := tracking.Updates(map[string]any{
@@ -237,14 +237,8 @@ func nextRecurringSchedule(reminder *models.ContactReminder, preferredTime *stri
 	case "recurring_week":
 		next = base.AddDate(0, 0, frequency*7)
 	case "recurring_month":
-		// A yearless lunar date selects the first occurrence. Subsequent
-		// monthly deliveries follow its Gregorian day, not the year 2000 projection.
-		anchor := reminder.Day
-		if isYearlessLunarReminder(reminder) {
-			day := lunarSeriesStart(reminder, base).Day()
-			anchor = &day
-		}
-		next = addMonthsOnAnchorDay(base, frequency, anchor)
+		day := reminderMonthDay(reminder, reminderSeriesStart(reminder, base))
+		next = addMonthsOnAnchorDay(base, frequency, &day)
 	case "recurring_year":
 		if yearly, ok := calcNextYearlySchedule(reminder, base, location); ok {
 			next = yearly

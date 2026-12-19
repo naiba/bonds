@@ -1,6 +1,6 @@
 import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
-import type { ImportantDate } from "@/api";
+import type { ImportantDate, Reminder } from "@/api";
 import { formatLunarMonthDay } from "@/utils/calendar";
 import {
   calendarDateFromParts,
@@ -15,7 +15,6 @@ export function formatImportantMonthDay(
   date: ImportantDate,
   formats: DateFormatVariants,
 ): string {
-  if (date.month == null || date.day == null) return "";
   if (
     date.calendar_type === "lunar" &&
     date.original_month != null &&
@@ -23,6 +22,8 @@ export function formatImportantMonthDay(
   ) {
     return formatLunarMonthDay(date.original_month, date.original_day);
   }
+  // Old lunar records can carry only original fields without a projection.
+  if (date.month == null || date.day == null) return "";
   return formatCalendarDay(null, date.month, date.day, formats);
 }
 
@@ -30,6 +31,7 @@ export function computeImportantDateAge(
   date: ImportantDate,
   reference: Dayjs = dayjs(),
 ): number | null {
+  if (inferImportantDatePrecision(date) !== "full") return null;
   if (date.year == null || date.month == null || date.day == null) return null;
 
   const birth = calendarDateFromParts(date.year, date.month, date.day);
@@ -89,6 +91,17 @@ export function formatImportantDateDisplay(
   return "";
 }
 
+export function formatReminderDate(
+  reminder: Reminder,
+  formats: DateFormatVariants,
+): string {
+  // Reminders require a day. An original lunar month/day is sufficient.
+  if (reminder.month == null || reminder.day == null) {
+    return formatImportantMonthDay(reminder, formats);
+  }
+  return formatImportantDateDisplay(reminder, formats);
+}
+
 export function computeAgeAtImportantDate(
   subjectDate: ImportantDate | undefined,
   referenceDate: ImportantDate | undefined,
@@ -96,6 +109,7 @@ export function computeAgeAtImportantDate(
   if (
     !subjectDate ||
     referenceDate?.year == null ||
+    inferImportantDatePrecision(referenceDate) !== "full" ||
     referenceDate.month == null ||
     referenceDate.day == null
   )

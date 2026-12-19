@@ -282,3 +282,68 @@ func TestCalDAVYearlessLunarStartMatchesVaultCalendar(t *testing.T) {
 		})
 	}
 }
+
+func TestCalDAVYearlessImportantDateRoundTrip(t *testing.T) {
+	for _, kind := range []string{"lunar", "gregorian"} {
+		t.Run(kind, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Calendar", "Reader")
+			req := dto.CreateImportantDateRequest{Label: "Birthday", CalendarType: kind, DatePrecision: "month_day", Month: new(8), Day: new(15), RemindMe: new(true)}
+			if kind == "lunar" {
+				req.OriginalMonth, req.OriginalDay = req.Month, req.Day
+			}
+			d, err := services.NewImportantDateService(db).Create(c.ID, vault, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var linked models.ContactReminder
+			if err := db.First(&linked, "important_date_id = ?", d.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			var pending models.ContactReminderScheduled
+			if err := db.First(&pending, "contact_reminder_id = ?", linked.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			objects, err := b.ListCalendarObjects(ctx, "/dav/calendars/"+user+"/"+vault+"/", nil)
+			if err != nil || len(objects) != 1 {
+				t.Fatalf("objects %v, %v", objects, err)
+			}
+			if _, err := b.PutCalendarObject(ctx, objects[0].Path, objects[0].Data, nil); err != nil {
+				t.Fatal(err)
+			}
+			// A client may also sync an unchanged object cached before New Year.
+			last := time.Now().UTC().Year() - 1
+			previous := calendarPkg.GregorianDate{Year: last, Month: 8, Day: 15}
+			if kind == "lunar" {
+				converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+				previous, err = converter.ToGregorian(calendarPkg.DateInfo{Year: last, Month: 8, Day: 15})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			objects[0].Data.Children[0].Props.Get(ical.PropDateTimeStart).Value = formatYYYYMMDDDay(previous)
+			if _, err := b.PutCalendarObject(ctx, objects[0].Path, objects[0].Data, nil); err != nil {
+				t.Fatal(err)
+			}
+			var stored models.ContactImportantDate
+			var after models.ContactReminder
+			if err := db.First(&stored, d.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.First(&after, linked.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if stored.Year != nil || after.Year != nil || stored.OriginalYear != nil || after.OriginalYear != nil || stored.DatePrecision != "month_day" || !stored.IsYearUnknown ||
+				stored.Label != req.Label || after.Label != req.Label || stored.CalendarType != kind || after.CalendarType != kind || *stored.Month != *d.Month || *stored.Day != *d.Day || *after.Month != *d.Month || *after.Day != *d.Day {
+				t.Errorf("round trip changed date or linked reminder: %+v %+v", stored, after)
+			}
+			if kind == "lunar" && (*stored.OriginalMonth != 8 || *stored.OriginalDay != 15 || *after.OriginalMonth != 8 || *after.OriginalDay != 15) {
+				t.Error("original lunar values lost")
+			}
+			var rows []models.ContactReminderScheduled
+			if err := db.Where("contact_reminder_id = ? AND triggered_at IS NULL", linked.ID).Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].ID != pending.ID {
+				t.Errorf("unchanged write replaced schedule %d: %v %v", pending.ID, rows, err)
+			}
+		})
+	}
+}

@@ -64,7 +64,8 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 		}
 		return ImportContactVCardFields(db, vcard.Card{vcard.FieldBirthday: card[vcard.FieldBirthday]}, current.ID, current.VaultID, "")
 	}
-	if incoming != "" && birthday.Month != nil && birthday.Day != nil && *birthday.Month == month && *birthday.Day == day && ((birthday.Year == nil && year == 0) || (birthday.Year != nil && *birthday.Year == year)) {
+	currentYear := importantDateYear(birthday)
+	if incoming != "" && birthday.Month != nil && birthday.Day != nil && *birthday.Month == month && *birthday.Day == day && ((currentYear == nil && year == 0) || (currentYear != nil && *currentYear == year)) {
 		return nil
 	}
 	// The Gregorian projection cannot edit a lunar source or a separately synced

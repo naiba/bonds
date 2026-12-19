@@ -7,6 +7,23 @@ import {
 } from "@/utils/importantDateDisplay";
 
 describe("birthday boundaries", () => {
+  it("does not use the legacy lunar reference year to calculate age", () => {
+    expect(
+      computeAgeAtImportantDate(
+        { year: 1990, month: 1, day: 1 },
+        {
+          calendar_type: "lunar",
+          date_precision: "full",
+          year: 2000,
+          month: 9,
+          day: 12,
+          original_month: 8,
+          original_day: 15,
+        },
+      ),
+    ).toBeNull();
+  });
+
   it("keeps the original lunar month and day in compact reminders", () => {
     expect(
       formatImportantMonthDay(

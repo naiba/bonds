@@ -4,7 +4,7 @@ import type {
   UpdateContactRequest,
 } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import { buildImportantDateRequest } from "@/utils/importantDatePrecision";
+import { buildImportantDateRequest, inferImportantDatePrecision } from "@/utils/importantDatePrecision";
 import { buildImportantDatePickerValue } from "./modules/importantDatesModuleHelpers";
 
 export type ContactImportantDateDraft = {
@@ -110,11 +110,11 @@ function importantDateMatchesRequest(
     request.original_day != null;
   return (
     (date.label ?? "") === (request.label ?? "") &&
-    (date.date_precision ?? "") === (request.date_precision ?? "") &&
+    inferImportantDatePrecision(date) === request.date_precision &&
     (hasLunarMonthDay ||
       (sameOptionalNumber(date.day, request.day) &&
         sameOptionalNumber(date.month, request.month))) &&
-    sameOptionalNumber(date.year, request.year) &&
+    (hasLunarMonthDay || sameOptionalNumber(date.year, request.year)) &&
     (date.calendar_type || "gregorian") ===
       (request.calendar_type || "gregorian") &&
     sameOptionalNumber(date.original_day, request.original_day) &&

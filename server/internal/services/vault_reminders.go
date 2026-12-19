@@ -2,6 +2,7 @@ package services
 
 import (
 	"sort"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -47,6 +48,7 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	result := make([]dto.VaultReminderItem, len(reminders))
 	for i, r := range reminders {
 		contact := contactMap[r.ContactID]
@@ -60,12 +62,17 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 			ContactLastName:  ptrToStr(contact.LastName),
 			ContactName:      contactName,
 		}
+		// Keep history in the full list, but never let past or consumed
+		// occurrences displace an upcoming reminder on the dashboard.
+		if next := dates[r.ID]; !next.delivered && !next.date.Before(now) {
+			result[i].NextOccurrence = new(next.date.Format(time.DateOnly))
+		}
 	}
 
 	sort.SliceStable(result, func(i, j int) bool {
 		left, right := dates[result[i].ID], dates[result[j].ID]
-		if left.delivered != right.delivered {
-			return !left.delivered
+		if (result[i].NextOccurrence == nil) != (result[j].NextOccurrence == nil) {
+			return result[i].NextOccurrence != nil
 		}
 		return left.date.Before(right.date)
 	})

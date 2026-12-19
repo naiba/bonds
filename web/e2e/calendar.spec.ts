@@ -250,3 +250,36 @@ test.describe('Yearless lunar birthdays', () => {
     });
   }
 });
+
+test('upcoming reminders exclude expired items before taking five', async ({ page }) => {
+  const errors: Error[] = [];
+  page.on('pageerror', error => errors.push(error));
+  await setupContactPage(page);
+  const contact = new URL(page.url()).pathname;
+  const vault = contact.split('/contacts/')[0];
+  const statuses = await page.evaluate(async path => {
+    const year = new Date().getUTCFullYear();
+    const results = [];
+    for (let day = 1; day <= 6; day++) {
+      const response = await fetch('/api' + path + '/reminders', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: day === 6 ? 'Future visit' : 'Expired visit ' + day,
+          type: 'one_time', year: day === 6 ? year + 1 : year - 1, month: 6, day,
+        }),
+      });
+      results.push(response.status);
+    }
+    return results;
+  }, contact);
+  expect(statuses).toEqual([201, 201, 201, 201, 201, 201]);
+  await page.goto(vault);
+  const widget = page.getByText('Upcoming Reminders', { exact: true }).locator('xpath=ancestor::div[2]');
+  await expect(widget.getByText(/Future visit/)).toBeVisible();
+  await expect(widget.getByText(/Expired visit/)).toHaveCount(0);
+  await page.goto(vault + '/reminders');
+  await expect(page.getByRole('row').filter({ hasText: 'Expired visit' })).toHaveCount(5);
+  await expect(page.getByRole('row').filter({ hasText: 'Future visit' })).toHaveCount(1);
+  expect(errors).toEqual([]);
+});

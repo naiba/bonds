@@ -20,6 +20,15 @@ export function canScheduleImportantDateReminder(
 }
 
 export function inferImportantDatePrecision(date: ImportantDate): ImportantDatePrecision {
+  // Older servers stored a reference year and full precision even when
+  // the lunar date only supplied a month and day.
+  if (
+    date.calendar_type === "lunar" &&
+    date.original_year == null &&
+    date.original_month != null &&
+    date.original_day != null &&
+    (date.year == null || date.year === 2000)
+  ) return "month_day";
   switch (date.date_precision) {
     case "full":
     case "month":

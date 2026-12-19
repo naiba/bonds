@@ -202,6 +202,14 @@ func TestLunarReminderFrequencyInCalendarAndICS(t *testing.T) {
 				}
 			}
 			NewReminderSchedulerService(ctx.db, &mockMailer{}, nil).processOne(&row)
+			after := exportedReminder(t, ctx, r.ID)
+			if dt := after.Get(ical.PropDateTimeStart); dt == nil || dt.Value != start.Format("20060102") {
+				t.Errorf("delivery changed series start: %v", dt)
+			}
+			historical, err := calendar.GetCalendarDay(ctx.vaultID, ctx.userID, start.Year(), int(start.Month()), start.Day(), "en")
+			if err != nil || len(historical.Reminders) != 1 {
+				t.Errorf("delivery removed original occurrence: %+v %v", historical, err)
+			}
 			if actual := onlyPendingReminder(t, ctx, r.ID).ScheduledAt; !actual.Equal(next) {
 				t.Errorf("next delivery %s, want %s", actual, next)
 			}

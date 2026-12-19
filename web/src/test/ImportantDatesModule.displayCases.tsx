@@ -24,6 +24,22 @@ describe("ImportantDatesModule display", () => {
     expect(screen.getByText("闰六月十五")).toBeInTheDocument();
   });
 
+  it("shows the lunar day without a Gregorian projection", () => {
+    const date = {
+      ...mockDates[1],
+      year: null,
+      month: null,
+      day: null,
+      original_year: null,
+      original_month: -6,
+      original_day: 15,
+    };
+    renderImportantDatesModule({
+      datesReturn: { data: [date], isLoading: false },
+    });
+    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+  });
+
   it("renders title and add button", () => {
     renderImportantDatesModule();
     expect(screen.getByText("Important Dates")).toBeInTheDocument();

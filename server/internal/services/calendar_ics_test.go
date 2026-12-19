@@ -445,7 +445,7 @@ func TestExportVaultICSLunarReminderIgnoresStored2000Projection(t *testing.T) {
 		t.Fatal("expected lunar converter")
 	}
 	origDay, origMonth := 1, 1
-	stored, err := calendarOccurrenceInYear(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, calendarProjectionReferenceYear)
+	stored, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, calendarProjectionReferenceYear)
 	if err != nil {
 		t.Fatalf("project storage reference date: %v", err)
 	}
@@ -471,7 +471,7 @@ func TestExportVaultICSLunarReminderIgnoresStored2000Projection(t *testing.T) {
 	}
 	block := icsEventBlockForSummary(t, string(data), "Lunar Reminder")
 	currentYear := time.Now().UTC().Year()
-	expectedStart, err := calendarOccurrenceInYear(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, currentYear)
+	expectedStart, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, currentYear)
 	if err != nil {
 		t.Fatalf("project current occurrence: %v", err)
 	}

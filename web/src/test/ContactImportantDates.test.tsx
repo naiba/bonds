@@ -43,6 +43,14 @@ describe("contact important-date aggregate helpers", () => {
       original_month: -6,
       original_day: 15,
     };
+    const legacy = { ...date, year: 2000, date_precision: "full" };
+    const legacyDrafts = importantDatesToDrafts([legacy]);
+    expect(legacyDrafts[0]?.calendarDate).toMatchObject({
+      year: null,
+      calendarType: "lunar",
+      month: -6,
+    });
+    expect(buildImportantDateChanges([legacy], legacyDrafts).update).toEqual([]);
     const drafts = importantDatesToDrafts([date]);
     expect(buildImportantDateChanges([date], drafts).update).toEqual([]);
 

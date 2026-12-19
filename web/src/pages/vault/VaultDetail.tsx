@@ -53,7 +53,7 @@ import type {
   LifeMetricMonthData,
   MoodTrackingParameterResponse,
   CatchUpPrompt,
-  Reminder,
+  VaultReminderItem,
   UserPreferences,
 } from "@/api";
 import { useTranslation } from "react-i18next";
@@ -68,12 +68,6 @@ dayjs.extend(relativeTime);
 const { Title, Text } = Typography;
 
 type DashboardTab = "feed" | "activities" | "life_metrics";
-
-type VaultReminderItem = Reminder & {
-  contact_first_name?: string | null;
-  contact_last_name?: string | null;
-  contact_name?: string | null;
-};
 
 function getVaultReminderContactName(reminder: VaultReminderItem): string {
   const formattedName = reminder.contact_name?.trim();
@@ -1585,7 +1579,7 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
     enabled: !!vaultId,
   });
 
-  const upcoming = reminders.slice(0, 5);
+  const upcoming = reminders.filter((r) => r.next_occurrence).slice(0, 5);
 
   return (
     <div
@@ -1642,7 +1636,10 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
                   style={{ fontSize: 12, flexShrink: 0, marginLeft: 8 }}
                 >
                   {/* 使用用户日期格式偏好，而非硬编码 M/D 格式（fix #65） */}
-                  {formatImportantMonthDay(r, dateFormats)}
+                  {r.next_occurrence &&
+                  (r.type === "recurring_week" || r.type === "recurring_month")
+                    ? formatShortDateOnly(r.next_occurrence, dateFormats)
+                    : formatImportantMonthDay(r, dateFormats)}
                 </Text>
               </div>
             );

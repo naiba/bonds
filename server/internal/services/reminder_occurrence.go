@@ -79,40 +79,71 @@ func isYearlessLunarReminder(r *models.ContactReminder) bool {
 	return r.CalendarType == string(calendarPkg.Lunar) && r.OriginalYear == nil && r.OriginalMonth != nil && r.OriginalDay != nil
 }
 
-// A lunar date establishes the start of a weekly/monthly series once.
-// Recover that day from the last edit so advancing the pending delivery
-// past a short month cannot move the series to the 28th permanently.
-func lunarSeriesStart(r *models.ContactReminder, base time.Time) time.Time {
-	if r.UpdatedAt.IsZero() {
-		return base
+// A pending delivery moves whenever the scheduler runs. Anchor the series
+// to the source year, or to creation for month/day-only records. Imported
+// records can carry a source timestamp earlier than their local insertion.
+func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Time {
+	origin := r.CreatedAt.UTC()
+	if !r.UpdatedAt.IsZero() && (origin.IsZero() || r.UpdatedAt.Before(origin)) {
+		origin = r.UpdatedAt.UTC()
 	}
-	converter, ok := calendarPkg.Get(calendarPkg.Lunar)
-	if !ok {
-		return base
+	if origin.IsZero() {
+		origin = fallback
 	}
-	edited := r.UpdatedAt.In(base.Location())
-	first, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, edited.AddDate(0, 0, -1))
-	if err != nil {
-		return base
+	if isYearlessLunarReminder(r) {
+		if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
+			first, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, origin.AddDate(0, 0, -1))
+			if err == nil {
+				return calendarDay(first)
+			}
+		}
 	}
-	start := time.Date(first.Year, time.Month(first.Month), first.Day, 0, 0, 0, 0, base.Location())
-	if start.After(base) {
-		return base
-	}
-	return start
+	year, month, day := dateParts(r.Year, r.Month, r.Day, origin.Year())
+	return gregorianDay(year, month, day)
 }
 
-// Return an all-day value, stripping the clock only after applying the
-// recipient's timezone. UTC here is just the carrier for the civil date.
+func reminderMonthDay(r *models.ContactReminder, start time.Time) int {
+	if isYearlessLunarReminder(r) || r.Day == nil {
+		return start.Day()
+	}
+	return *r.Day
+}
+
+// UTC carries a civil date here, not a delivery instant. Recover a one-off's
+// original date even if the member has changed timezones since delivery.
 func reminderCalendarStart(r *models.ContactReminder, scheduled time.Time) time.Time {
-	if isYearlessLunarReminder(r) && (r.Type == "recurring_month" || r.Type == "recurring_week") {
-		scheduled = lunarSeriesStart(r, scheduled)
+	if r.Type != "one_time" {
+		return reminderSeriesStart(r, scheduled)
 	}
-	if isYearlessLunarReminder(r) || r.Year == nil && r.Type == "one_time" {
-		return time.Date(scheduled.Year(), scheduled.Month(), scheduled.Day(), 0, 0, 0, 0, time.UTC)
+	if date, ok := oneTimeOccurrence(r, scheduled); ok {
+		return date
 	}
-	year, month, day := dateParts(r.Year, r.Month, r.Day)
-	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+	if r.Year != nil && !isYearlessLunarReminder(r) {
+		return reminderSeriesStart(r, scheduled)
+	}
+	return gregorianDay(scheduled.Year(), scheduled.Month(), scheduled.Day())
+}
+
+// A scheduled instant can be on either side of UTC midnight. Match the
+// source date within that range, including a lunar year boundary.
+func oneTimeOccurrence(r *models.ContactReminder, scheduled time.Time) (time.Time, bool) {
+	if r.Day == nil || r.Month == nil {
+		return time.Time{}, false
+	}
+	utc := scheduled.UTC()
+	first := gregorianDay(utc.Year(), utc.Month(), utc.Day()).AddDate(0, 0, -1)
+	last := first.AddDate(0, 0, 2)
+	for year := first.Year(); year <= last.Year(); year++ {
+		if r.Year != nil && !isYearlessLunarReminder(r) && *r.Year != year {
+			continue
+		}
+		for _, day := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, year) {
+			if !day.Before(first) && !day.After(last) {
+				return day, true
+			}
+		}
+	}
+	return time.Time{}, false
 }
 
 // Jump to the requested window rather than scanning from the start of a
@@ -142,7 +173,7 @@ func reminderOccurrencesInPeriod(r *models.ContactReminder, start time.Time, yea
 			date = next
 		}
 	} else {
-		day := start.Day()
+		day := reminderMonthDay(r, start)
 		for date := first; date.Before(end); date = date.AddDate(0, 1, 0) {
 			months := (date.Year()-start.Year())*12 + int(date.Month()-start.Month())
 			if months >= 0 && months%interval == 0 {

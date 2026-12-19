@@ -111,7 +111,13 @@ func reminderAudienceIncludesUser(db *gorm.DB, reminder *models.ContactReminder,
 }
 
 func ensureFuturePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, now time.Time) error {
-	scheduledAt := calcInitialSchedule(reminder, channel.PreferredTime, userLocation(channel.User)).UTC()
+	if reminder.Type == "one_time" {
+		delivered, err := oneTimeAlreadyDelivered(db, reminder, channel)
+		if err != nil || delivered {
+			return err
+		}
+	}
+	scheduledAt := calcInitialScheduleAt(reminder, channel.PreferredTime, userLocation(channel.User), now).UTC()
 	// Joining after an occurrence became due must not retroactively authorize a catch-up delivery.
 	if !scheduledAt.After(now) {
 		return nil

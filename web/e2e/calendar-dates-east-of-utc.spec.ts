@@ -206,11 +206,16 @@ test("a saved important date matches its editor and linked reminder across New Y
   await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
   const fields = modal.locator(".ant-space-compact .ant-select");
   await expect(fields).toHaveText(["2025", "January", "2"]);
+  // The virtual list can still be scrolling the selected day into view.
+  // Move from the selected day by keyboard and verify the target before saving.
   await fields.nth(2).click();
-  await page
-    .locator(".ant-select-dropdown:visible .ant-select-item-option")
-    .getByText("1", { exact: true })
-    .click();
+  const activeDay = page.locator(
+    ".ant-select-dropdown:visible .ant-select-item-option-active",
+  );
+  await expect(activeDay).toHaveText("2");
+  await page.keyboard.press("ArrowUp");
+  await expect(activeDay).toHaveText("1");
+  await page.keyboard.press("Enter");
   await expect(fields).toHaveText(["2025", "January", "1"]);
   await expect(modal.getByRole("switch")).toBeChecked();
   const saved = page.waitForResponse(

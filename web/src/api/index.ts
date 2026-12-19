@@ -453,6 +453,7 @@ export type { GithubComNaibaBondsInternalDtoCreateVaultRequest as CreateVaultReq
 
 // Modules — Notes, Reminders, Tasks, etc.
 export type { GithubComNaibaBondsInternalDtoNoteResponse as Note } from "./generated/data-contracts";
+export type { GithubComNaibaBondsInternalDtoVaultReminderItem as VaultReminderItem } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoReminderResponse as Reminder } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoCreateReminderRequest as CreateReminderRequest } from "./generated/data-contracts";
 export type { GithubComNaibaBondsInternalDtoImportantDateResponse as ImportantDate } from "./generated/data-contracts";

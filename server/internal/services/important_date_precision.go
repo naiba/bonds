@@ -85,7 +85,23 @@ func clearFieldsOutsideImportantDatePrecision(date *models.ContactImportantDate)
 	}
 }
 
+// Older rows may claim full precision because the reference year was
+// persisted. A real lunar birthday in 2000 also has an original year.
+func calendarSourceYear(year *int, kind string, originalYear, originalMonth, originalDay *int) *int {
+	if kind == "lunar" && originalYear == nil && originalMonth != nil && originalDay != nil && year != nil && *year == calendarProjectionReferenceYear {
+		return nil
+	}
+	return year
+}
+
+func importantDateYear(date *models.ContactImportantDate) *int {
+	return calendarSourceYear(date.Year, date.CalendarType, date.OriginalYear, date.OriginalMonth, date.OriginalDay)
+}
+
 func responseImportantDatePrecision(date *models.ContactImportantDate) string {
+	if importantDateYear(date) == nil && date.Day != nil && date.Month != nil {
+		return importantDatePrecisionMonthDay
+	}
 	if date.DatePrecision != "" {
 		return date.DatePrecision
 	}

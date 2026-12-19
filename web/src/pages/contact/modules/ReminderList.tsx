@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { Reminder } from "@/api";
 import type { DateFormatVariants } from "@/utils/dateFormat";
 import { sourceRecordKey } from "../contactSourceRecord";
-import { formatReminderDate } from "./reminderDateDisplay";
+import { formatReminderDate } from "@/utils/importantDateDisplay";
 
 const frequencyColors: Readonly<Record<string, string>> = {
   one_time: "blue",

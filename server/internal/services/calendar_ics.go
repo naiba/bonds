@@ -141,32 +141,40 @@ func icsImportantDateEvent(d *models.ContactImportantDate, contactName string) *
 	event.Props.SetText(ical.PropSummary, icsImportantDateSummary(d, contactName))
 	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt)
 
-	year, month, day := dateParts(d.Year, d.Month, d.Day)
-	dtStart := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
-
-	isAlternative := d.CalendarType != "" && d.CalendarType != "gregorian" && d.OriginalMonth != nil && d.OriginalDay != nil
-	if isAlternative {
-		if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(d.CalendarType)); ok {
-			dtStart = projectLunarDtStart(converter, d.OriginalDay, d.OriginalMonth, d.OriginalYear, dtStart)
-			setDateValue(event, ical.PropDateTimeStart, dtStart)
-			emitFeedLunarRecurrence(event, converter, d.OriginalDay, d.OriginalMonth, dtStart, 1)
-		} else {
-			setDateValue(event, ical.PropDateTimeStart, dtStart)
-		}
-		desc := fmt.Sprintf("Calendar: %s, Original date: %d/%d", d.CalendarType, *d.OriginalMonth, *d.OriginalDay)
-		if d.OriginalYear != nil {
-			desc = fmt.Sprintf("Calendar: %s, Original date: %d-%d-%d", d.CalendarType, *d.OriginalYear, *d.OriginalMonth, *d.OriginalDay)
-		}
-		event.Props.SetText(ical.PropDescription, desc)
-	} else {
-		setDateValue(event, ical.PropDateTimeStart, dtStart)
-		// Important dates (especially birthdays) repeat every year regardless
-		// of the stored year — the year field is only used for display, not
-		// filtering (see CalendarService.GetCalendar). Matches CalDAV export.
-		setYearlyRecurrence(event)
-	}
+	SetImportantDateRecurrence(event, d, 50)
 
 	return event
+}
+
+// Both subscriptions and CalDAV expose the same all-day projection.
+func importantDateStart(d *models.ContactImportantDate, projectionYear int) time.Time {
+	year, month, day := dateParts(importantDateYear(d), d.Month, d.Day, projectionYear)
+	start := gregorianDay(year, month, day)
+	if d.CalendarType != "" && d.CalendarType != "gregorian" && d.OriginalDay != nil && d.OriginalMonth != nil {
+		if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(d.CalendarType)); ok {
+			return projectLunarDtStart(converter, d.OriginalDay, d.OriginalMonth, d.OriginalYear, start, projectionYear)
+		}
+	}
+	return start
+}
+
+// SetImportantDateRecurrence uses explicit source-calendar anniversaries
+// because a Gregorian yearly rule would drift for lunar dates.
+func SetImportantDateRecurrence(event *ical.Component, d *models.ContactImportantDate, horizon int) {
+	start := importantDateStart(d, time.Now().UTC().Year())
+	setDateValue(event, ical.PropDateTimeStart, start)
+	if d.CalendarType == "" || d.CalendarType == "gregorian" || d.OriginalDay == nil || d.OriginalMonth == nil {
+		setRecurrence(event, yearlyRule(d.Month, d.Day), nil)
+		return
+	}
+	if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(d.CalendarType)); ok {
+		emitLunarRecurrence(event, converter, d.OriginalDay, d.OriginalMonth, start, 1, horizon)
+	}
+	desc := fmt.Sprintf("Calendar: %s, Original date: %d/%d", d.CalendarType, *d.OriginalMonth, *d.OriginalDay)
+	if d.OriginalYear != nil {
+		desc = fmt.Sprintf("Calendar: %s, Original date: %d-%d-%d", d.CalendarType, *d.OriginalYear, *d.OriginalMonth, *d.OriginalDay)
+	}
+	event.Props.SetText(ical.PropDescription, desc)
 }
 
 func icsImportantDateSummary(d *models.ContactImportantDate, contactName string) string {
@@ -190,10 +198,10 @@ func icsReminderEvent(r *models.ContactReminder, dtStart time.Time) *ical.Compon
 		if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(r.CalendarType)); ok {
 			interval := reminderInterval(r)
 			if interval == 1 || r.OriginalYear != nil {
-				dtStart = projectLunarDtStart(converter, r.OriginalDay, r.OriginalMonth, r.OriginalYear, dtStart)
+				dtStart = projectLunarDtStart(converter, r.OriginalDay, r.OriginalMonth, r.OriginalYear, dtStart, time.Now().UTC().Year())
 			}
 			setDateValue(event, ical.PropDateTimeStart, dtStart)
-			emitFeedLunarRecurrence(event, converter, r.OriginalDay, r.OriginalMonth, dtStart, interval)
+			emitLunarRecurrence(event, converter, r.OriginalDay, r.OriginalMonth, dtStart, interval, 50)
 			return event
 		}
 	}
@@ -207,12 +215,12 @@ func icsReminderEvent(r *models.ContactReminder, dtStart time.Time) *ical.Compon
 		rule := "FREQ=MONTHLY"
 		// RFC 5545 skips invalid month days. Match the scheduler by
 		// choosing the earlier of the anchor and the month's last day.
-		if dtStart.Day() > 28 {
-			rule += fmt.Sprintf(";BYMONTHDAY=%d,-1;BYSETPOS=1", dtStart.Day())
+		if day := reminderMonthDay(r, dtStart); day > 28 {
+			rule += fmt.Sprintf(";BYMONTHDAY=%d,-1;BYSETPOS=1", day)
 		}
 		setRecurrence(event, rule, r.FrequencyNumber)
 	case "recurring_year":
-		setRecurrence(event, "FREQ=YEARLY", r.FrequencyNumber)
+		setRecurrence(event, yearlyRule(r.Month, r.Day), r.FrequencyNumber)
 	}
 
 	return event
@@ -268,8 +276,7 @@ func icsActivityEvent(e *models.Activity) *ical.Component {
 	return event
 }
 
-func dateParts(y, m, d *int) (int, time.Month, int) {
-	year := time.Now().Year()
+func dateParts(y, m, d *int, year int) (int, time.Month, int) {
 	month := time.January
 	day := 1
 	if y != nil {
@@ -291,10 +298,11 @@ func setDateValue(c *ical.Component, name string, t time.Time) {
 	c.Props.Set(prop)
 }
 
-func setYearlyRecurrence(c *ical.Component) {
-	prop := ical.NewProp(ical.PropRecurrenceRule)
-	prop.Value = "FREQ=YEARLY"
-	c.Props.Set(prop)
+func yearlyRule(month, day *int) string {
+	if month != nil && *month == 2 && day != nil && *day == 29 {
+		return "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1"
+	}
+	return "FREQ=YEARLY"
 }
 
 func setRecurrence(c *ical.Component, freq string, frequency *int) {
@@ -307,57 +315,39 @@ func setRecurrence(c *ical.Component, freq string, frequency *int) {
 	c.Props.Set(prop)
 }
 
-// projectLunarDtStart returns the Gregorian date of the first projected
-// occurrence. For month+day-only lunar dates (Year is nil) the Gregorian
-// projection is only valid for the current year, so the DTSTART must coincide
-// with the first RDATE instead of the stored (nil) fields.
-func projectLunarDtStart(converter calendarPkg.Converter, origDay, origMonth, origYear *int, fallback time.Time) time.Time {
-	if origDay == nil || origMonth == nil {
-		return fallback
-	}
+// A month/day-only projection must start at the first real occurrence
+// for the requested year, including a cached CalDAV object's export year.
+func projectLunarDtStart(converter calendarPkg.Converter, origDay, origMonth, origYear *int, fallback time.Time, projectionYear int) time.Time {
 	original := calendarPkg.DateInfo{Day: *origDay, Month: *origMonth}
 	if origYear == nil {
-		// Reminder rows created through applyCalendarFields can retain the fixed
-		// 2000 storage projection even though OriginalYear is nil. Never derive
-		// DTSTART's recurrence year from that projection; resolve the occurrence
-		// that actually lands in the current Gregorian year instead.
-		if gd, err := calendarOccurrenceInYear(converter, original, time.Now().UTC().Year()); err == nil {
-			return time.Date(gd.Year, time.Month(gd.Month), gd.Day, 0, 0, 0, 0, time.UTC)
+		if gd, err := firstCalendarOccurrence(converter, original, projectionYear); err == nil {
+			return calendarDay(gd)
 		}
 		return fallback
 	}
 	original.Year = *origYear
 	if gd, err := converter.ToGregorian(original); err == nil {
-		return time.Date(gd.Year, time.Month(gd.Month), gd.Day, 0, 0, 0, 0, time.UTC)
+		return calendarDay(gd)
 	}
 	return fallback
 }
 
-// SetCalDAVLunarDates keeps the first occurrence in sync with the feed.
-// A yearless Gregorian projection must never create an extra VEVENT date.
-func SetCalDAVLunarDates(event *ical.Component, converter calendarPkg.Converter, d *models.ContactImportantDate, fallback time.Time) {
-	start := projectLunarDtStart(converter, d.OriginalDay, d.OriginalMonth, d.OriginalYear, fallback)
-	setDateValue(event, ical.PropDateTimeStart, start)
-	emitLunarRecurrence(event, converter, d.OriginalDay, d.OriginalMonth, calendarYearForGregorianDate(converter, start), 1, 10)
-}
-
-// A Gregorian yearly RRULE would drift. Expand in the original calendar
-// from the same lunar year as DTSTART, including dates spanning New Year.
-func emitFeedLunarRecurrence(c *ical.Component, converter calendarPkg.Converter, origDay, origMonth *int, dtStart time.Time, interval int) {
+func emitLunarRecurrence(c *ical.Component, converter calendarPkg.Converter, origDay, origMonth *int, dtStart time.Time, interval, horizonYears int) {
 	startYear := calendarYearForGregorianDate(converter, dtStart)
-	if dtStart.Year() < time.Now().UTC().Year() {
-		if current, err := calendarOccurrenceInYear(converter, calendarPkg.DateInfo{Day: *origDay, Month: *origMonth}, time.Now().UTC().Year()); err == nil {
-			currentDate := time.Date(current.Year, time.Month(current.Month), current.Day, 0, 0, 0, 0, time.UTC)
-			years := calendarYearForGregorianDate(converter, currentDate) - startYear
-			startYear += years / interval * interval
+	// Count the export horizon forward from today, even for a birthday
+	// decades ago. Retain recent history and skip older intervals in phase.
+	endYear := startYear + horizonYears
+	if current := time.Now().UTC().Year(); current > dtStart.Year() {
+		if gd, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Day: *origDay, Month: *origMonth}, current); err == nil {
+			first := calendarYearForGregorianDate(converter, calendarDay(gd))
+			endYear = first + horizonYears
+			if first-startYear >= horizonYears {
+				startYear += (first - startYear) / interval * interval
+			}
 		}
 	}
-	emitLunarRecurrence(c, converter, origDay, origMonth, startYear, interval, 50)
-}
-
-func emitLunarRecurrence(c *ical.Component, converter calendarPkg.Converter, origDay, origMonth *int, startYear, interval, horizonYears int) {
 	values := []string{}
-	for offset := 0; offset < horizonYears; offset += interval {
+	for offset := 0; offset < endYear-startYear; offset += interval {
 		gd, err := converter.ToGregorian(calendarPkg.DateInfo{
 			Day:   *origDay,
 			Month: *origMonth,

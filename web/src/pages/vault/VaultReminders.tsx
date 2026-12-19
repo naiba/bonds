@@ -1,5 +1,5 @@
 import { useParams, useNavigate } from "react-router-dom";
-import { formatImportantDateDisplay } from "@/utils/importantDateDisplay";
+import { formatReminderDate } from "@/utils/importantDateDisplay";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
@@ -135,10 +135,7 @@ export default function VaultReminders() {
           {
             title: t("vault.reminders.date"),
             key: "date",
-            render: (_, record) => {
-              if (record.month == null || record.day == null) return "-";
-              return formatImportantDateDisplay(record, dateFormats);
-            },
+            render: (_, record) => formatReminderDate(record, dateFormats) || "-",
             sorter: (a, b) => {
               if (!a.year) return b.year ? -1 : 0;
               if (!b.year) return 1;
