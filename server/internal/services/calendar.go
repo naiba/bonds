@@ -2,6 +2,7 @@ package services
 
 import (
 	"strconv"
+	"time"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/dto"
@@ -90,41 +91,25 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	resp.ImportantDates = importantDates
 
 	var reminders []models.ContactReminder
-	rQuery := s.db.Where("contact_id IN ?", contactIDs)
-	if month > 0 {
-		rQuery = rQuery.Where(
-			"month = ? OR (type = ? AND calendar_type <> ? AND original_day IS NOT NULL AND original_month IS NOT NULL)",
-			month, "recurring_year", string(calendarPkg.Gregorian),
-		)
-	}
-	if err := rQuery.Find(&reminders).Error; err != nil {
+	// Filtering the stored month in SQL loses lunar occurrences that move
+	// between Gregorian months, as well as weekly and monthly repetitions.
+	if err := s.db.Where("contact_id IN ?", contactIDs).Find(&reminders).Error; err != nil {
 		return nil, err
 	}
-
+	schedules, err := reminderScheduleDates(s.db, userID, reminders)
+	if err != nil {
+		return nil, err
+	}
 	reminderItems := make([]dto.CalendarReminderItem, 0, len(reminders))
-	for _, r := range reminders {
-		if r.Type == "one_time" && r.Year != nil && year > 0 && *r.Year != year {
-			continue
-		}
-		day, itemMonth := r.Day, r.Month
-		if r.Type == "recurring_year" {
-			if projectedDay, projectedMonth, ok := projectAlternativeCalendarDate(
-				r.CalendarType, r.OriginalDay, r.OriginalMonth, year,
-			); ok {
-				day = projectedDay
-				itemMonth = projectedMonth
-			}
-		}
-		if month > 0 && (itemMonth == nil || *itemMonth != month) {
-			continue
-		}
-		reminderItems = append(reminderItems, dto.CalendarReminderItem{
+	for i := range reminders {
+		r := &reminders[i]
+		item := dto.CalendarReminderItem{
 			ID:            r.ID,
 			ContactID:     r.ContactID,
 			ContactName:   contactNames[r.ContactID],
 			Label:         r.Label,
-			Day:           day,
-			Month:         itemMonth,
+			Day:           r.Day,
+			Month:         r.Month,
 			Year:          r.Year,
 			CalendarType:  r.CalendarType,
 			OriginalDay:   r.OriginalDay,
@@ -132,7 +117,45 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			OriginalYear:  r.OriginalYear,
 			Type:          r.Type,
 			CreatedAt:     r.CreatedAt,
-		})
+		}
+		schedule := schedules[r.ID]
+		start := reminderCalendarStart(r, schedule.date)
+		switch r.Type {
+		case "one_time":
+			// Legacy Gregorian month/day records without a delivery have
+			// no known year. Keep their floating dates in the calendar.
+			if r.Year == nil && !isYearlessLunarReminder(r) && !schedule.hasDelivery {
+				break
+			}
+			if year > 0 && start.Year() != year {
+				continue
+			}
+			item.Day, item.Month, item.Year = new(start.Day()), new(int(start.Month())), new(start.Year())
+		case "recurring_week", "recurring_month":
+			if year > 0 {
+				for _, date := range reminderOccurrencesInPeriod(r, start, year, month) {
+					item.Day, item.Month, item.Year = new(date.Day()), new(int(date.Month())), new(date.Year())
+					reminderItems = append(reminderItems, item)
+				}
+				continue
+			}
+			item.Day, item.Month, item.Year = new(start.Day()), new(int(start.Month())), new(start.Year())
+		case "recurring_year":
+			if year > 0 {
+				if day, m, ok := projectAlternativeCalendarDate(r.CalendarType, r.OriginalDay, r.OriginalMonth, year); ok {
+					item.Day, item.Month = day, m
+				}
+				if item.Day != nil && item.Month != nil && !matchesAnnualInterval(r, start, time.Date(year, time.Month(*item.Month), *item.Day, 0, 0, 0, 0, time.UTC)) {
+					continue
+				}
+			} else if isYearlessLunarReminder(r) {
+				item.Day, item.Month = new(start.Day()), new(int(start.Month()))
+			}
+		}
+		if month > 0 && (item.Month == nil || *item.Month != month) {
+			continue
+		}
+		reminderItems = append(reminderItems, item)
 	}
 	resp.Reminders = reminderItems
 

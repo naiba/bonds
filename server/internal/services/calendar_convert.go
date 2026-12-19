@@ -158,3 +158,15 @@ func applyTimeCalendarFields(
 		modelTime.Location(),
 	)
 }
+
+func calendarYearForGregorianDate(converter calendarPkg.Converter, date time.Time) int {
+	converted, err := converter.FromGregorian(calendarPkg.GregorianDate{
+		Day:   date.Day(),
+		Month: int(date.Month()),
+		Year:  date.Year(),
+	})
+	if err == nil && converted.Year != 0 {
+		return converted.Year
+	}
+	return date.Year()
+}

@@ -2,7 +2,6 @@ package services
 
 import (
 	"sort"
-	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -42,8 +41,13 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 		return nil, err
 	}
 
+	// The dashboard takes the first five rows. Sort by the next delivery,
+	// never the lunar date's stored reference-year projection.
+	dates, err := reminderScheduleDates(s.db, userID, reminders)
+	if err != nil {
+		return nil, err
+	}
 	result := make([]dto.VaultReminderItem, len(reminders))
-	now := time.Now()
 	for i, r := range reminders {
 		contact := contactMap[r.ContactID]
 		contactName, err := formatter.format(&contact, "")
@@ -59,38 +63,13 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 	}
 
 	sort.SliceStable(result, func(i, j int) bool {
-		return nextReminderOccurrence(result[i], now).Before(nextReminderOccurrence(result[j], now))
+		left, right := dates[result[i].ID], dates[result[j].ID]
+		if left.delivered != right.delivered {
+			return !left.delivered
+		}
+		return left.date.Before(right.date)
 	})
 	return result, nil
-}
-
-// nextReminderOccurrence projects a reminder onto the next concrete date so
-// vault reminders can be sorted chronologically (fix #87). For one-time
-// reminders we return the stored date; for recurring ones we roll the day/
-// month forward to the next future occurrence relative to now.
-func nextReminderOccurrence(item dto.VaultReminderItem, now time.Time) time.Time {
-	month := time.January
-	day := 1
-	if item.Month != nil {
-		month = time.Month(*item.Month)
-	}
-	if item.Day != nil {
-		day = *item.Day
-	}
-
-	if item.Type == "one_time" {
-		year := now.Year()
-		if item.Year != nil {
-			year = *item.Year
-		}
-		return time.Date(year, month, day, 0, 0, 0, 0, now.Location())
-	}
-
-	candidate := time.Date(now.Year(), month, day, 0, 0, 0, 0, now.Location())
-	if candidate.Before(now.Truncate(24 * time.Hour)) {
-		candidate = candidate.AddDate(1, 0, 0)
-	}
-	return candidate
 }
 
 // GetCalendarMonth returns calendar data for a specific year/month

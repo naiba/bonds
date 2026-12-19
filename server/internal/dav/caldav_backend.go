@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/emersion/go-ical"
@@ -590,7 +589,7 @@ func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary stri
 	if isAlternative {
 		ct := calendarPkg.CalendarType(d.CalendarType)
 		if converter, ok := calendarPkg.Get(ct); ok {
-			emitLunarRDates(event, converter, d, dtStart)
+			services.SetCalDAVLunarDates(event, converter, d, dtStart)
 		}
 	} else if d.Year != nil {
 		rruleProp := ical.NewProp(ical.PropRecurrenceRule)
@@ -608,46 +607,6 @@ func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary stri
 
 	cal.Children = append(cal.Children, event)
 	return cal
-}
-
-// emitLunarRDates appends RDATE properties to a lunar VEVENT for the next
-// several years of Gregorian projections, derived from the original lunar
-// date. Without this, downstream CalDAV clients would either not recur at
-// all (no RRULE because we removed it) or — under the old code — recur on
-// the wrong Gregorian day every year.
-//
-// The 10-year horizon is a pragmatic balance: long enough for typical
-// calendar views (3-5 years) without bloating every VEVENT with decades of
-// projections. The DTSTART itself remains the canonical first occurrence;
-// RDATE entries supplement it.
-func emitLunarRDates(event *ical.Component, converter calendarPkg.Converter, d *models.ContactImportantDate, dtStart time.Time) {
-	const horizonYears = 10
-	startYear := dtStart.Year()
-	if d.OriginalYear != nil {
-		startYear = *d.OriginalYear
-	}
-
-	values := []string{}
-	for offset := 0; offset < horizonYears; offset++ {
-		orig := calendarPkg.DateInfo{
-			Day:   *d.OriginalDay,
-			Month: *d.OriginalMonth,
-			Year:  startYear + offset,
-		}
-		gd, err := converter.ToGregorian(orig)
-		if err != nil {
-			continue
-		}
-		values = append(values, fmt.Sprintf("%04d%02d%02d", gd.Year, gd.Month, gd.Day))
-	}
-	if len(values) == 0 {
-		return
-	}
-
-	rdateProp := ical.NewProp(ical.PropRecurrenceDates)
-	rdateProp.SetValueType(ical.ValueDate)
-	rdateProp.Value = strings.Join(values, ",")
-	event.Props.Set(rdateProp)
 }
 
 // buildCalendarFromTask creates an iCal VTODO from a ContactTask.

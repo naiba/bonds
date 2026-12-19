@@ -209,3 +209,51 @@ func TestReminderBodyGregorianShowsPlainDate(t *testing.T) {
 		t.Errorf("Gregorian reminder body has no recognizable date format: %q", got.body)
 	}
 }
+
+func TestLinkedReminderDeliveryUsesRecipientDate(t *testing.T) {
+	for _, zone := range []string{"UTC", "Pacific/Auckland"} {
+		t.Run(zone, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			loc, err := time.LoadLocation(zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).Updates(map[string]any{"timezone": zone, "enable_alternative_calendar": true}).Error; err != nil {
+				t.Fatal(err)
+			}
+			enabled := true
+			for _, cal := range []string{"gregorian", "lunar"} {
+				request := dto.CreateImportantDateRequest{Label: "Birthday", CalendarType: cal, Month: intPtr(1), Day: intPtr(1), DatePrecision: "month_day", RemindMe: &enabled}
+				if cal == "lunar" {
+					request.OriginalMonth, request.OriginalDay = intPtr(8), intPtr(15)
+				}
+				date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var linked models.ContactReminder
+				if err := ctx.db.First(&linked, "important_date_id = ?", date.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				row := onlyPendingReminder(t, ctx, linked.ID)
+				local := row.ScheduledAt.In(loc)
+				if local.Hour() != 9 || cal == "gregorian" && local.Format("01-02") != "01-01" {
+					t.Fatalf("unexpected local schedule %s", local)
+				}
+				mail := &mockMailer{}
+				NewReminderSchedulerService(ctx.db, mail, nil).processOne(&row)
+				if len(mail.calls) != 1 {
+					t.Fatalf("deliveries = %d", len(mail.calls))
+				}
+				body := stripHTML(mail.calls[0].Body)
+				if !strings.Contains(body, local.Format("2006-01-02")) || cal == "lunar" && !strings.Contains(body, "八月十五") {
+					t.Errorf("local occurrence %s, got %s", local, body)
+				}
+				var sent models.ContactReminderScheduled
+				if err := ctx.db.First(&sent, row.ID).Error; err != nil || sent.TriggeredAt == nil || !sent.ScheduledAt.Equal(row.ScheduledAt) {
+					t.Fatalf("schedule changed or undelivered: %+v, %v", sent, err)
+				}
+			}
+		})
+	}
+}

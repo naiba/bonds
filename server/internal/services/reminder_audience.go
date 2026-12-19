@@ -14,8 +14,7 @@ func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 	year := reminder.Year
 	// Older yearless lunar reminders can still carry the projection year.
 	// A genuine lunar date in that year also has an OriginalYear.
-	if year != nil && *year == calendarProjectionReferenceYear && reminder.CalendarType == "lunar" &&
-		reminder.OriginalYear == nil && reminder.OriginalMonth != nil && reminder.OriginalDay != nil {
+	if year != nil && *year == calendarProjectionReferenceYear && isYearlessLunarReminder(reminder) {
 		year = nil
 	}
 	return dto.ReminderResponse{

@@ -44,7 +44,10 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		log.Printf("[reminder-scheduler] Format contact name for reminder %d: %v", reminder.ID, err)
 		return
 	}
-	subject, htmlBody := reminderDeliveryContent(reminder, current.ScheduledAt, locale, enableAltCalendar, contactName)
+	// ScheduledAt is stored in UTC. Both calendar labels must describe
+	// the recipient's local day, including deliveries across New Year.
+	localDelivery := current.ScheduledAt.In(userLocation(channel.User))
+	subject, htmlBody := reminderDeliveryContent(reminder, localDelivery, locale, enableAltCalendar, contactName)
 
 	sendErr := s.sendReminder(channel, subject, htmlBody)
 	if sendErr != nil {
@@ -172,7 +175,16 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 				return fmt.Errorf("reset channel failures: %w", err)
 			}
 		}
-		if err := tx.Model(reminder).Updates(map[string]interface{}{"last_triggered_at": now, "number_times_triggered": gorm.Expr("number_times_triggered + 1")}).Error; err != nil {
+		tracking := tx.Model(reminder)
+		// A delivery is not a date edit. Keep the yearless series anchored
+		// to the last edit even when the current month ends on the 28th.
+		if isYearlessLunarReminder(reminder) {
+			tracking = tracking.Omit("UpdatedAt")
+		}
+		if err := tracking.Updates(map[string]any{
+			"last_triggered_at":      now,
+			"number_times_triggered": gorm.Expr("number_times_triggered + 1"),
+		}).Error; err != nil {
 			return fmt.Errorf("update reminder tracking: %w", err)
 		}
 		return rescheduleRecurringReminder(tx, scheduled, channel, reminder)
@@ -219,16 +231,20 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 func nextRecurringSchedule(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location) (time.Time, bool) {
 	// 频率小于 1 时“下一次”会等于（甚至早于）本次，调度器每一轮都会重发同一条提醒。
 	// 接口层已拒绝这种取值，这里兜底的是历史数据和导入数据（Monica 导出里可能是 0）。
-	frequency := 1
-	if reminder.FrequencyNumber != nil && *reminder.FrequencyNumber > 1 {
-		frequency = *reminder.FrequencyNumber
-	}
+	frequency := reminderInterval(reminder)
 	var next time.Time
 	switch reminder.Type {
 	case "recurring_week":
 		next = base.AddDate(0, 0, frequency*7)
 	case "recurring_month":
-		next = addMonthsOnAnchorDay(base, frequency, reminder.Day)
+		// A yearless lunar date selects the first occurrence. Subsequent
+		// monthly deliveries follow its Gregorian day, not the year 2000 projection.
+		anchor := reminder.Day
+		if isYearlessLunarReminder(reminder) {
+			day := lunarSeriesStart(reminder, base).Day()
+			anchor = &day
+		}
+		next = addMonthsOnAnchorDay(base, frequency, anchor)
 	case "recurring_year":
 		if yearly, ok := calcNextYearlySchedule(reminder, base, location); ok {
 			next = yearly
@@ -255,6 +271,15 @@ func calcNextYearlySchedule(reminder *models.ContactReminder, now time.Time, loc
 	if err != nil {
 		log.Printf("[reminder-scheduler] calendar NextOccurrence failed: %v", err)
 		return time.Time{}, false
+	}
+	// Count intervals in the source calendar, even when the occurrence
+	// falls in January of a different Gregorian year.
+	if interval := reminderInterval(reminder); interval > 1 {
+		first := time.Date(next.Year, time.Month(next.Month), next.Day, 0, 0, 0, 0, time.UTC)
+		next, err = converter.ToGregorian(calendarPkg.DateInfo{Year: calendarYearForGregorianDate(converter, first) + interval - 1, Month: *reminder.OriginalMonth, Day: *reminder.OriginalDay})
+		if err != nil {
+			return time.Time{}, false
+		}
 	}
 	return time.Date(next.Year, time.Month(next.Month), next.Day, now.Hour(), now.Minute(), 0, 0, location), true
 }

@@ -3,12 +3,15 @@ package dav
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-ical"
 	"github.com/google/uuid"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
+	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/services"
 )
 
 // TestLunarImportantDateEmitsRDateNotRRule guards the export of a lunar
@@ -243,4 +246,39 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func TestCalDAVYearlessLunarStartMatchesVaultCalendar(t *testing.T) {
+	for _, precision := range []string{"month_day", ""} {
+		t.Run("precision="+precision, func(t *testing.T) {
+			backend, db, ctx, vault, user := setupCalDAVTest(t)
+			contact := createTestContact(t, db, vault, user, "Mid", "Autumn")
+			month, day := 8, 15
+			date, err := services.NewImportantDateService(db).Create(contact.ID, vault, dto.CreateImportantDateRequest{
+				Label: "Birthday", DatePrecision: precision, CalendarType: "lunar", OriginalMonth: &month, OriginalDay: &day,
+			})
+			if err != nil || date.Year != nil || date.DatePrecision != "month_day" {
+				t.Fatalf("create: %+v %v", date, err)
+			}
+			year := time.Now().UTC().Year()
+			listing, err := services.NewCalendarService(db).GetCalendar(vault, user, 0, year, "en")
+			if err != nil || len(listing.ImportantDates) != 1 {
+				t.Fatalf("calendar: %+v %v", listing, err)
+			}
+			item := listing.ImportantDates[0]
+			want := formatYYYYMMDDDay(calendarPkg.GregorianDate{Year: year, Month: *item.Month, Day: *item.Day})
+			objects, err := backend.ListCalendarObjects(ctx, "/dav/calendars/"+user+"/"+vault+"/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(objects) != 1 || len(objects[0].Data.Children) != 1 {
+				t.Fatalf("expected a single birthday event, got %+v", objects)
+			}
+			props := objects[0].Data.Children[0].Props
+			start, dates := props.Get(ical.PropDateTimeStart), props.Get(ical.PropRecurrenceDates)
+			if start == nil || dates == nil || start.Value != want || !strings.HasPrefix(dates.Value, want+",") || props.Get(ical.PropRecurrenceRule) != nil {
+				t.Errorf("expected DTSTART and first RDATE %s, got %v and %v", want, start, dates)
+			}
+		})
+	}
 }

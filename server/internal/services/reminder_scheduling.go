@@ -99,7 +99,10 @@ func calcInitialSchedule(reminder *models.ContactReminder, preferredTime *string
 func calcInitialScheduleAt(reminder *models.ContactReminder, preferredTime *string, location *time.Location, now time.Time) time.Time {
 	hour, minute := parsePreferredNotificationTime(preferredTime)
 	calendarType := calendarPkg.CalendarType(reminder.CalendarType)
-	if calendarType != "" && calendarType != calendarPkg.Gregorian && reminder.OriginalMonth != nil && reminder.OriginalDay != nil {
+	// Full non-annual dates already have an exact Gregorian start. Asking
+	// for the next lunar anniversary would silently discard the selected year.
+	projectOccurrence := reminder.OriginalYear == nil || reminder.Type == "recurring_year"
+	if projectOccurrence && calendarType != "" && calendarType != calendarPkg.Gregorian && reminder.OriginalMonth != nil && reminder.OriginalDay != nil {
 		converter, ok := calendarPkg.Get(calendarType)
 		if ok {
 			originalDate := calendarPkg.DateInfo{}
