@@ -176,6 +176,8 @@ test("a month and day reminder keeps its day on the vault dashboard", async ({ p
 test("a saved important date matches its editor and linked reminder across New Year", async ({
   page,
 }) => {
+  const pageErrors: Error[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error));
   const vaultURL = await setupVault(page, "birthday-calendar-day");
   await createContact(page, vaultURL, "Birthday");
   const sections = page.getByRole("navigation", { name: "Contact sections" });
@@ -189,6 +191,7 @@ test("a saved important date matches its editor and linked reminder across New Y
   await page.clock.setFixedTime(new Date("2025-01-02T04:00:00Z"));
   await dates.getByRole("button", { name: /add/i }).click();
   const modal = page.locator(".ant-modal:visible");
+  await expect(modal).toHaveCSS("transform", "none");
   await modal
     .locator(".ant-form-item")
     .filter({ hasText: "Date Type" })
@@ -198,9 +201,16 @@ test("a saved important date matches its editor and linked reminder across New Y
     .locator(".ant-select-dropdown:visible .ant-select-item-option")
     .filter({ hasText: "Birthdate" })
     .click();
+  await expect(modal.getByRole("switch")).toBeChecked();
+  // Let the date type dropdown close before interacting with the day list.
+  await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
   const fields = modal.locator(".ant-space-compact .ant-select");
-  await pickVirtualisedOption(page, fields.nth(2), /^1$/);
-  await modal.locator(".ant-modal-header").click();
+  await expect(fields).toHaveText(["2025", "January", "2"]);
+  await fields.nth(2).click();
+  await page
+    .locator(".ant-select-dropdown:visible .ant-select-item-option")
+    .getByText("1", { exact: true })
+    .click();
   await expect(fields).toHaveText(["2025", "January", "1"]);
   await expect(modal.getByRole("switch")).toBeChecked();
   const saved = page.waitForResponse(
@@ -230,4 +240,5 @@ test("a saved important date matches its editor and linked reminder across New Y
   await expect(
     reminders.getByText("Jan 1, 2025", { exact: true }),
   ).toBeVisible();
+  expect(pageErrors).toEqual([]);
 });

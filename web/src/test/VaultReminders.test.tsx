@@ -46,7 +46,7 @@ function renderVaultReminders() {
 }
 
 describe("VaultReminders", () => {
-  it("shows the original lunar month and day for yearless reminders", () => {
+  it("shows original lunar dates alongside Gregorian dates only when the year is known", () => {
     mockUseQuery.mockReturnValue({
       data: [
         {
@@ -59,12 +59,24 @@ describe("VaultReminders", () => {
           original_day: 15,
         },
         { id: 2, label: "Leap day", month: 2, day: 29 },
+        {
+          id: 3,
+          label: "Lantern Festival",
+          calendar_type: "lunar",
+          year: 2025,
+          month: 2,
+          day: 12,
+          original_year: 2025,
+          original_month: 1,
+          original_day: 15,
+        },
       ],
       isLoading: false,
     });
     renderVaultReminders();
     expect(screen.getByText("八月十五")).toBeVisible();
     expect(screen.getByText("Feb 29")).toBeVisible();
+    expect(screen.getByText("正月十五 (Feb 12, 2025)")).toBeVisible();
     expect(screen.queryByText("Oct 6")).not.toBeInTheDocument();
   });
 

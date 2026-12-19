@@ -138,6 +138,42 @@ beforeEach(() => {
 });
 
 describe("VaultReports", () => {
+  it("shows the original lunar dates and the preferred Gregorian format in the overview", async () => {
+    mocks.preferences.mockResolvedValue({
+      data: { date_format: "DD/MM/YYYY", timezone: "America/New_York" },
+    });
+    const lunar = { calendar_type: "lunar", original_day: 15 };
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { ...lunar, label: "Festival", original_month: 8, month: 9, day: 12 },
+        { ...lunar, label: "Leap", original_month: -6, month: 7, day: 16 },
+        {
+          ...lunar,
+          label: "Birth",
+          original_month: 1,
+          original_year: 2025,
+          month: 2,
+          day: 12,
+          year: 2025,
+        },
+        { label: "Moved", year: 2025, month: 3 },
+        { label: "Undated" },
+      ],
+    });
+    renderPage(<VaultReports />);
+
+    for (const [label, date] of [
+      ["Festival", "八月十五"],
+      ["Leap", "闰六月十五"],
+      ["Birth", "正月十五 (12/02/2025)"],
+      ["Moved", "03/2025"],
+      ["Undated", "—"],
+    ]) {
+      const row = await screen.findByRole("row", { name: new RegExp(label) });
+      expect(within(row).getByText(date)).toBeVisible();
+    }
+  });
+
   it("keeps the sections the reports page has always had", async () => {
     renderPage(<VaultReports />);
     // These titles are also what the end-to-end test locates the page by.

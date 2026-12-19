@@ -34,6 +34,34 @@ const anniversary: ImportantDate = {
 };
 
 describe("contact important-date aggregate helpers", () => {
+  it("compares a yearless lunar anniversary by its original month and day", () => {
+    const date = {
+      ...anniversary,
+      calendar_type: "lunar",
+      month: 7,
+      day: 16,
+      original_month: -6,
+      original_day: 15,
+    };
+    const drafts = importantDatesToDrafts([date]);
+    expect(buildImportantDateChanges([date], drafts).update).toEqual([]);
+
+    const edited = {
+      ...drafts[0]!,
+      calendarDate: { ...drafts[0]!.calendarDate!, day: 16 },
+    };
+    expect(buildImportantDateChanges([date], [edited]).update).toEqual([
+      {
+        id: date.id,
+        important_date: expect.objectContaining({
+          original_month: -6,
+          original_day: 16,
+          date_precision: "month_day",
+        }),
+      },
+    ]);
+  });
+
   it("does not emit updates for unchanged dates", () => {
     const drafts = importantDatesToDrafts([birthdate, anniversary]);
 

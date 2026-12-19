@@ -8,7 +8,7 @@ import { useTranslation } from "react-i18next";
 import { api } from "@/api";
 import type { APIError, CreateReminderRequest } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import { getCalendarSystem } from "@/utils/calendar";
+import { buildCalendarDateFields } from "@/utils/importantDatePrecision";
 import {
   invalidateCalendarQueries,
   invalidateFeedQueries,
@@ -51,36 +51,15 @@ function buildReminderRequest(
     throw new Error("reminder date requires month and day");
   }
 
-  const request: CreateReminderRequest = {
-    label,
-    type: frequency,
-    calendar_type: calendarDate.calendarType,
-  };
-  if (calendarDate.datePrecision === "month_day") {
-    request.day = calendarDate.day;
-    request.month = calendarDate.month;
-    return request;
-  }
-  if (calendarDate.year == null) {
+  if (calendarDate.datePrecision !== "month_day" && calendarDate.year == null) {
     throw new Error("full reminder date requires year");
   }
 
-  const gregorianDate = getCalendarSystem(
-    calendarDate.calendarType,
-  ).toGregorian({
-    day: calendarDate.day,
-    month: calendarDate.month,
-    year: calendarDate.year,
-  });
-  request.day = gregorianDate.day;
-  request.month = gregorianDate.month;
-  request.year = gregorianDate.year;
-  if (calendarDate.calendarType !== "gregorian") {
-    request.original_day = calendarDate.day;
-    request.original_month = calendarDate.month;
-    request.original_year = calendarDate.year;
-  }
-  return request;
+  return {
+    label,
+    type: frequency,
+    ...buildCalendarDateFields(calendarDate),
+  };
 }
 
 export function useReminderMutations({

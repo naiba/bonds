@@ -9,15 +9,14 @@ import {
 import type { DateFormatVariants } from "@/utils/dateFormat";
 import { inferImportantDatePrecision } from "@/utils/importantDatePrecision";
 
-// Yearless lunar dates only have a storage projection in month/day. The
-// original fields are the month and day the user sees in the editor.
+// Compact lunar reminders use the month and day shown in the editor.
+// The Gregorian projection can change every year.
 export function formatImportantMonthDay(
   date: ImportantDate,
   formats: DateFormatVariants,
 ): string {
   if (date.month == null || date.day == null) return "";
   if (
-    date.year == null &&
     date.calendar_type === "lunar" &&
     date.original_month != null &&
     date.original_day != null

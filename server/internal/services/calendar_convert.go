@@ -77,7 +77,13 @@ func applyCalendarFields(
 
 	*modelDay = &gd.Day
 	*modelMonth = &gd.Month
-	*modelYear = &gd.Year
+	// The reference year only projects a month/day for storage. Persisting it
+	// turns yearless important dates and their reminders into full dates.
+	if reqOrigYear == nil {
+		*modelYear = nil
+	} else {
+		*modelYear = &gd.Year
+	}
 }
 
 // applyTimeCalendarFields is the time.Time-shaped sibling of

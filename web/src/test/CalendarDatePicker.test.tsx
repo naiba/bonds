@@ -25,6 +25,75 @@ function renderPicker(props: Parameters<typeof CalendarDatePicker>[0] = {}) {
 }
 
 describe("CalendarDatePicker", () => {
+  it("uses the same regular month when changing to a year without the leap month", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    renderPicker({
+      enableAlternativeCalendar: true,
+      enableDatePrecision: true,
+      value: { calendarType: "lunar", year: 2025, month: -6, day: 15 },
+      onChange,
+    });
+    await user.click(document.querySelectorAll(".ant-select")[0]);
+    fireEvent.change(screen.getAllByRole("combobox")[0], {
+      target: { value: "2026" },
+    });
+    await user.click(await screen.findByTitle("2026"));
+    expect(onChange).toHaveBeenCalledWith({
+      calendarType: "lunar",
+      year: 2026,
+      month: 6,
+      day: 15,
+      datePrecision: "full",
+    });
+  });
+
+  it("keeps a leap month when the year is removed through the precision selector", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    renderPicker({
+      enableAlternativeCalendar: true,
+      enableDatePrecision: true,
+      value: { calendarType: "lunar", year: 2025, month: -6, day: 15 },
+      onChange,
+    });
+    await user.click(screen.getByText("Month & day"));
+    expect(onChange).toHaveBeenCalledWith({
+      calendarType: "lunar",
+      year: null,
+      month: -6,
+      day: 15,
+      datePrecision: "month_day",
+    });
+  });
+
+  it("can edit a yearless leap month even in a year without that month", async ({
+    onTestFinished,
+  }) => {
+    vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    renderPicker({
+      enableAlternativeCalendar: true,
+      enableDatePrecision: true,
+      value: { calendarType: "lunar", year: null, month: -6, day: 30 },
+      onChange,
+    });
+    expect(screen.getByText("闰六月")).toBeVisible();
+    expect(screen.getByText("30")).toBeVisible();
+    await user.click(screen.getByText("Full date"));
+    expect(onChange).toHaveBeenCalledWith({
+      calendarType: "lunar",
+      year: 2026,
+      month: 6,
+      day: 30,
+      datePrecision: "full",
+    });
+  });
+
   it("emits backend precision values when precision selector changes", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();

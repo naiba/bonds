@@ -489,3 +489,96 @@ func TestUpdateReminderToLunar(t *testing.T) {
 		t.Fatal("Expected gregorian day/month to be set after lunar conversion")
 	}
 }
+
+func TestYearlessLunarReminderKeepsOriginalDateAndSchedule(t *testing.T) {
+	for _, tc := range []struct {
+		label                               string
+		month, projectedMonth, projectedDay int
+	}{
+		{"Mid-Autumn", 8, 9, 12},
+		{"Leap June", -6, 7, 16},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			day, remind := 15, true
+			date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{
+				Label: tc.label, DatePrecision: "month_day", CalendarType: "lunar",
+				Month: &tc.month, Day: &day, OriginalMonth: &tc.month, OriginalDay: &day, RemindMe: &remind,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var linked models.ContactReminder
+			if err := ctx.db.First(&linked, "important_date_id = ?", date.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			pendingAt := func(id uint) time.Time {
+				t.Helper()
+				var pending []models.ContactReminderScheduled
+				if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", id).Find(&pending).Error; err != nil {
+					t.Fatal(err)
+				}
+				if len(pending) != 1 {
+					t.Fatalf("expected one pending notification, got %d", len(pending))
+				}
+				return pending[0].ScheduledAt
+			}
+			before := pendingAt(linked.ID)
+			service := NewReminderService(ctx.db)
+			updated, err := service.Update(linked.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+				Label: tc.label, Type: "recurring_year", CalendarType: "lunar",
+				Day: &day, Month: &tc.month, OriginalDay: &day, OriginalMonth: &tc.month,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := service.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+				Label: tc.label, Type: "recurring_year", CalendarType: "lunar",
+				Day: &day, Month: &tc.month, OriginalDay: &day, OriginalMonth: &tc.month,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, response := range []*dto.ReminderResponse{updated, created} {
+				var stored models.ContactReminder
+				if err := ctx.db.First(&stored, response.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if after := pendingAt(stored.ID); !after.Equal(before) {
+					t.Errorf("lunar notification moved from %v to %v", before, after)
+				}
+				if stored.CalendarType != "lunar" || stored.Year != nil || stored.OriginalYear != nil || response.Year != nil || response.OriginalYear != nil {
+					t.Errorf("expected a yearless lunar reminder, got %+v", response)
+				}
+				assertOptionalInt(t, "original month", stored.OriginalMonth, &tc.month)
+				assertOptionalInt(t, "original day", stored.OriginalDay, &day)
+				assertOptionalInt(t, "projected month", stored.Month, &tc.projectedMonth)
+				assertOptionalInt(t, "projected day", stored.Day, &tc.projectedDay)
+			}
+		})
+	}
+}
+
+func TestListReminders_DoesNotExposeLegacyLunarProjectionYear(t *testing.T) {
+	svc, contactID, vaultID := setupReminderTest(t)
+	expectedYears := make(map[uint]*int)
+	for _, originalYear := range []*int{nil, intPtr(2000)} {
+		reminder := models.ContactReminder{
+			ContactID: contactID, Label: "Mid-Autumn", Type: "recurring_year", CalendarType: "lunar",
+			Month: intPtr(9), Day: intPtr(12), Year: intPtr(2000),
+			OriginalMonth: intPtr(8), OriginalDay: intPtr(15), OriginalYear: originalYear,
+		}
+		if err := svc.db.Create(&reminder).Error; err != nil {
+			t.Fatal(err)
+		}
+		expectedYears[reminder.ID] = originalYear
+	}
+	items, err := svc.List(contactID, vaultID)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected both lunar dates, got %+v, err %v", items, err)
+	}
+	for _, item := range items {
+		assertOptionalInt(t, "year", item.Year, expectedYears[item.ID])
+		assertOptionalInt(t, "original year", item.OriginalYear, expectedYears[item.ID])
+	}
+}

@@ -57,47 +57,36 @@ export function buildImportantDateRequest(values: ImportantDateFormValues, fallb
     data.month = calendarDate.month ?? undefined;
     return data;
   }
-  if (precision === "month_day") {
-    if (
-      calendarDate.calendarType !== "gregorian" &&
-      calendarDate.month != null &&
-      calendarDate.day != null
-    ) {
-      data.calendar_type = calendarDate.calendarType;
-      data.original_day = calendarDate.day;
-      data.original_month = calendarDate.month;
-      // A yearless alternative-calendar date has no single Gregorian
-      // projection: lunar dates move every Gregorian year, and a leap month
-      // may not even exist in an arbitrary reference year. Send the original
-      // month/day and let the server choose a safe storage projection while
-      // projecting the occurrence for each requested calendar year.
-      data.month = calendarDate.month;
-      data.day = calendarDate.day;
-    } else {
-      data.month = calendarDate.month ?? undefined;
-      data.day = calendarDate.day ?? undefined;
-    }
-    return data;
+  return { ...data, ...buildCalendarDateFields(calendarDate) };
+}
+
+// Reminders and important dates use the same date fields. A yearless lunar
+// month (including a leap month) needs its original values for scheduling.
+// Only the server can choose a safe Gregorian storage projection for it.
+export function buildCalendarDateFields({
+  calendarType,
+  datePrecision,
+  day,
+  month,
+  year,
+}: CalendarDatePickerValue) {
+  if (month == null || day == null) return {};
+  const original =
+    calendarType === "gregorian"
+      ? {}
+      : {
+          original_month: month,
+          original_day: day,
+        };
+  if (datePrecision === "month_day") {
+    return { calendar_type: calendarType, month, day, ...original };
   }
-  if (precision !== "full") {
-    const exhaustive: never = precision;
-    return exhaustive;
-  }
+  if (year == null) return {};
 
-  if (calendarDate.year == null || calendarDate.month == null || calendarDate.day == null) return data;
-
-  const sys = getCalendarSystem(calendarDate.calendarType);
-  const gd = sys.toGregorian({ day: calendarDate.day, month: calendarDate.month, year: calendarDate.year });
-  data.calendar_type = calendarDate.calendarType;
-  data.year = gd.year;
-  data.month = gd.month;
-  data.day = gd.day;
-
-  if (calendarDate.calendarType !== "gregorian") {
-    data.original_day = calendarDate.day;
-    data.original_month = calendarDate.month;
-    data.original_year = calendarDate.year;
-  }
-
-  return data;
+  return {
+    calendar_type: calendarType,
+    ...getCalendarSystem(calendarType).toGregorian({ day, month, year }),
+    ...original,
+    ...(calendarType === "gregorian" ? {} : { original_year: year }),
+  };
 }

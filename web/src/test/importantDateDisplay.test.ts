@@ -3,9 +3,33 @@ import { describe, expect, it, vi } from "vitest";
 import {
   computeAgeAtImportantDate,
   computeImportantDateAge,
+  formatImportantMonthDay,
 } from "@/utils/importantDateDisplay";
 
 describe("birthday boundaries", () => {
+  it("keeps the original lunar month and day in compact reminders", () => {
+    expect(
+      formatImportantMonthDay(
+        {
+          calendar_type: "lunar",
+          year: 2025,
+          month: 2,
+          day: 12,
+          original_year: 2025,
+          original_month: 1,
+          original_day: 15,
+        },
+        {
+          full: "YYYY-MM-DD",
+          monthYear: "YYYY-MM",
+          short: "MM-DD",
+          dateTime: "YYYY-MM-DD HH:mm",
+          dateTimeFull: "YYYY-MM-DD HH:mm:ss",
+        },
+      ),
+    ).toBe("正月十五");
+  });
+
   it("compares calendar fields even before UTC midnight", ({
     onTestFinished,
   }) => {

@@ -31,6 +31,41 @@ async function submitReminder(label: string): Promise<void> {
 }
 
 describe("RemindersModule save mutations", () => {
+  it.each([8, -6])(
+    "preserves yearless lunar month %i on an unchanged edit",
+    async (month) => {
+      const user = userEvent.setup();
+      const reminder = {
+        ...mockReminders[1],
+        year: null,
+        month: month === 8 ? 9 : 7,
+        day: month === 8 ? 12 : 16,
+        original_year: null,
+        original_month: month,
+      };
+      setReminderQueryResult({ data: [reminder], isLoading: false });
+      renderRemindersModule();
+      await user.click(screen.getByRole("button", { name: "edit" }));
+      await user.click(screen.getByRole("button", { name: /ok|save/i }));
+      await waitFor(() =>
+        expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalledWith(
+          "v1",
+          "c1",
+          reminder.id,
+          {
+            calendar_type: "lunar",
+            original_month: month,
+            original_day: 15,
+            month,
+            day: 15,
+            label: reminder.label,
+            type: "recurring_year",
+          },
+        ),
+      );
+    },
+  );
+
   it("invalidates Reminder, Calendar, and Feed prefixes when create succeeds", async () => {
     const expectedKey = [
       "vaults",

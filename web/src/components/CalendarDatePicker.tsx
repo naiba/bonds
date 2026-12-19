@@ -160,16 +160,20 @@ export default function CalendarDatePicker({
         day: maxDate.date(),
       })
     : null;
-  const allSelectableMonths = calendarSystem.getMonths(selectedYear);
+  // Unknown years must not inherit this year's leap months or day limits.
+  const allSelectableMonths =
+    calendarType === "gregorian"
+      ? buildGregorianMonthOptions()
+      : calendarSystem.getMonths(displayYear);
   const selectableMonths =
-    maximumCalendarDate?.year === selectedYear
+    maximumCalendarDate?.year === displayYear
       ? optionsThroughValue(allSelectableMonths, maximumCalendarDate.month)
       : allSelectableMonths;
   const allSelectableDays = buildDayOptions(
-    calendarSystem.getDaysInMonth(selectedYear, selectedMonth),
+    calendarSystem.getDaysInMonth(displayYear, selectedMonth),
   );
   const selectableDays =
-    maximumCalendarDate?.year === selectedYear &&
+    maximumCalendarDate?.year === displayYear &&
     maximumCalendarDate.month === selectedMonth
       ? optionsThroughValue(allSelectableDays, maximumCalendarDate.day)
       : allSelectableDays;
@@ -185,24 +189,6 @@ export default function CalendarDatePicker({
       options.push({ value: year, label: String(year) });
     }
     return options;
-  })();
-
-  const allGregorianMonthOptions = buildGregorianMonthOptions();
-  const gregorianMonthOptions =
-    maximumCalendarDate?.year === selectedYear
-      ? optionsThroughValue(allGregorianMonthOptions, maximumCalendarDate.month)
-      : allGregorianMonthOptions;
-  const gregorianDayOptions = (() => {
-    const referenceYear = datePrecision === "month_day" ? 2000 : selectedYear;
-    const options = buildDayOptions(
-      dayjs(
-        `${referenceYear}-${String(selectedMonth).padStart(2, "0")}-01`,
-      ).daysInMonth(),
-    );
-    return maximumCalendarDate?.year === selectedYear &&
-      maximumCalendarDate.month === selectedMonth
-      ? optionsThroughValue(options, maximumCalendarDate.day)
-      : options;
   })();
 
   const constrainedOnChange = (nextValue: CalendarDatePickerValue | null) =>
@@ -253,12 +239,8 @@ export default function CalendarDatePicker({
       selectedMonth={controlMonth}
       selectedDay={controlDay}
       yearOptions={yearOptions}
-      monthOptions={
-        calendarType === "gregorian" ? gregorianMonthOptions : selectableMonths
-      }
-      dayOptions={
-        calendarType === "gregorian" ? gregorianDayOptions : selectableDays
-      }
+      monthOptions={selectableMonths}
+      dayOptions={selectableDays}
       noYearValue={NO_YEAR_VALUE}
       yearPlaceholder={t("calendar.year")}
       monthPlaceholder={t("calendar.month")}

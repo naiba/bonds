@@ -180,3 +180,73 @@ test.describe('Calendar System', () => {
     await expect(remindersCard.locator('.ant-tag').filter({ hasText: 'lunar' })).toBeVisible({ timeout: 5000 });
   });
 });
+
+test.describe('Yearless lunar birthdays', () => {
+  test.use({ timezoneId: 'America/Los_Angeles' });
+
+  for (const birthday of [
+    { today: '2025-10-06', month: 8, name: '八月' },
+    { today: '2025-08-08', month: -6, name: '闰六月' },
+  ]) {
+    test(`${birthday.name}十五 survives editing its linked reminder next year`, async ({ page }) => {
+      const pageErrors: Error[] = [];
+      page.on('pageerror', error => pageErrors.push(error));
+      await setupContactPage(page);
+      await navigateToContactTab(page, 'Profile and contact');
+      await page.clock.setFixedTime(new Date(birthday.today + 'T12:00:00Z'));
+      const dates = page.locator('.ant-card').filter({ hasText: 'Important Dates' });
+      await dates.getByRole('button', { name: /add/i }).click();
+      const modal = page.locator('.ant-modal:visible');
+      await expect(modal).toHaveCSS('transform', 'none');
+      await modal.locator('.ant-form-item').filter({ hasText: 'Date Type' }).locator('.ant-select').click();
+      await page.locator('.ant-select-dropdown:visible .ant-select-item-option').filter({ hasText: 'Birthdate' }).click();
+      await expect(modal.getByRole('switch')).toBeChecked();
+      await modal.getByText('Chinese Lunar', { exact: true }).click();
+      const fields = modal.locator('.ant-space-compact .ant-select');
+      await expect(fields).toHaveText(['2025', birthday.name, '15']);
+      await expect(page.locator('.ant-select-dropdown:visible')).toHaveCount(0);
+      await modal.getByText('Month & day', { exact: true }).click();
+      await expect(fields).toHaveText([birthday.name, '15']);
+      await expect(modal.getByRole('switch')).toBeChecked();
+      const creating = page.waitForResponse(r => r.url().endsWith('/dates') && r.request().method() === 'POST');
+      await modal.getByRole('button', { name: /ok/i }).click();
+      const created = await creating;
+      expect(created.status()).toBe(201);
+      const lunar = { calendar_type: 'lunar', original_month: birthday.month, original_day: 15 };
+      const date = (await created.json()).data;
+      expect(date).toMatchObject({ ...lunar, year: null, original_year: null, date_precision: 'month_day' });
+      const label = birthday.name + '十五';
+      await expect(dates.getByText(label, { exact: true })).toBeVisible();
+
+      // 2026 has no leap June. Both editors must still offer the saved month.
+      await page.clock.setFixedTime(new Date('2026-06-01T12:00:00Z'));
+      await page.reload();
+      await navigateToContactTab(page, 'Profile and contact');
+      await dates.getByRole('button', { name: /edit/i }).click();
+      await expect(fields).toHaveText([birthday.name, '15']);
+      await modal.getByRole('button', { name: /cancel/i }).click();
+      await navigateToContactTab(page, 'Notes and records', true);
+      const reminders = page.locator('.ant-card').filter({ hasText: 'Reminders' });
+      await expect(reminders.getByText(label, { exact: true })).toBeVisible();
+      await reminders.getByRole('button', { name: /edit/i }).click();
+      await expect(fields).toHaveText([birthday.name, '15']);
+      const saving = page.waitForResponse(r => r.url().includes('/reminders/') && r.request().method() === 'PUT');
+      await modal.getByRole('button', { name: /ok/i }).click();
+      const saved = await saving;
+      expect(saved.status()).toBe(200);
+      expect(saved.request().postDataJSON()).toMatchObject(lunar);
+      expect((await saved.json()).data).toMatchObject({
+        ...lunar, year: null, original_year: null, month: date.month, day: date.day,
+      });
+      await page.reload();
+      await navigateToContactTab(page, 'Notes and records', true);
+      await expect(reminders.getByText(label, { exact: true })).toBeVisible();
+
+      await page.goto(page.url().split('/contacts/')[0] + '/reports');
+      const overview = page.locator('.ant-card').filter({ hasText: 'Important Dates Overview' });
+      const row = overview.getByRole('row').filter({ hasText: 'Birthdate' });
+      await expect(row.getByText(label, { exact: true })).toBeVisible();
+      expect(pageErrors).toEqual([]);
+    });
+  }
+});

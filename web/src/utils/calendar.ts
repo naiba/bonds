@@ -19,8 +19,8 @@ export interface CalendarSystem {
   toGregorian: (date: CalendarDate) => CalendarDate;
   fromGregorian: (date: CalendarDate) => CalendarDate;
   formatDate: (date: CalendarDate) => string;
-  getMonths: (year: number) => MonthOption[];
-  getDaysInMonth: (year: number, month: number) => number;
+  getMonths: (year: number | null) => MonthOption[];
+  getDaysInMonth: (year: number | null, month: number) => number;
   getYearRange: () => [number, number];
 }
 
@@ -31,12 +31,14 @@ const LUNAR_MONTH_NAMES = [
 
 // A lunar leap month may not exist in an arbitrary year. Its name and
 // the day label need no year or Gregorian conversion.
-export function formatLunarMonthDay(month: number, day: number): string {
+function formatLunarMonth(month: number): string {
   const monthName =
     LUNAR_MONTH_NAMES[Math.abs(month) - 1] ?? String(Math.abs(month));
-  return (
-    (month < 0 ? "闰" : "") + monthName + "月" + (LunarUtil.DAY[day] ?? day)
-  );
+  return (month < 0 ? "闰" : "") + monthName + "月";
+}
+
+export function formatLunarMonthDay(month: number, day: number): string {
+  return formatLunarMonth(month) + (LunarUtil.DAY[day] ?? day);
 }
 
 const gregorianSystem: CalendarSystem = {
@@ -50,7 +52,8 @@ const gregorianSystem: CalendarSystem = {
       value: i + 1,
       label: String(i + 1),
     })),
-  getDaysInMonth: (year, month) => new Date(year, month, 0).getDate(),
+  getDaysInMonth: (year, month) =>
+    new Date(Date.UTC(year ?? 2000, month, 0)).getUTCDate(),
   getYearRange: () => [1900, 2100],
 };
 
@@ -73,24 +76,22 @@ const lunarSystem: CalendarSystem = {
   formatDate: (date) => formatLunarMonthDay(date.month, date.day),
 
   getMonths: (year) => {
+    // A yearless anniversary can include a leap month absent from this year.
+    // Always supply its label so Select never renders the signed month number.
+    const leapMonth =
+      year == null ? null : LunarYear.fromYear(year).getLeapMonth();
     const months: MonthOption[] = [];
     for (let m = 1; m <= 12; m++) {
-      months.push({ value: m, label: `${LUNAR_MONTH_NAMES[m - 1]}\u6708` });
-    }
-    const leapMonth = LunarYear.fromYear(year).getLeapMonth();
-    if (leapMonth > 0) {
-      const idx = months.findIndex((mo) => mo.value === leapMonth);
-      if (idx >= 0) {
-        months.splice(idx + 1, 0, {
-          value: -leapMonth,
-          label: `\u95f0${LUNAR_MONTH_NAMES[leapMonth - 1]}\u6708`,
-        });
+      months.push({ value: m, label: formatLunarMonth(m) });
+      if (leapMonth == null || m === leapMonth) {
+        months.push({ value: -m, label: formatLunarMonth(-m) });
       }
     }
     return months;
   },
 
   getDaysInMonth: (year, month) => {
+    if (year == null) return 30;
     const lm = LunarMonth.fromYm(year, month);
     return lm ? lm.getDayCount() : 30;
   },

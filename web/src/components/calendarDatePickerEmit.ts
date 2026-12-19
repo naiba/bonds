@@ -5,8 +5,6 @@ import type {
   ImportantDatePrecision,
 } from "./calendarDatePickerValue";
 
-const MONTH_DAY_REFERENCE_YEAR = 2000;
-
 type EmitCalendarDatePickerValueArgs = {
   readonly nextCalendarType: CalendarType;
   readonly nextYear: number | null;
@@ -54,11 +52,8 @@ export function emitCalendarDatePickerValue({
 
   if (precision === "month_day") {
     const safeMonth = nextMonth ?? selectedMonth;
-    const referenceYear = nextCalendarType === "gregorian"
-      ? MONTH_DAY_REFERENCE_YEAR
-      : selectedYear;
     const maxDay = getCalendarSystem(nextCalendarType).getDaysInMonth(
-      referenceYear,
+      null,
       safeMonth,
     );
     onChange?.({
