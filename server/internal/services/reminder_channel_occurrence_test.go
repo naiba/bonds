@@ -588,3 +588,117 @@ func TestReminderRetryAfterMidnight(t *testing.T) {
 		})
 	}
 }
+
+func TestReminderDeliveryDuringTargetEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, destination string
+		success, labelOnly      bool
+		wantFails               int
+	}{
+		{name: "verified_email", kind: "email", destination: "replacement@example.test"},
+		{name: "webhook_retry", kind: "webhook", destination: "https://new.example.test/hook"},
+		{name: "old_success", kind: "webhook", destination: "https://new.example.test/hook", success: true, wantFails: 1},
+		{name: "success_during_verification", kind: "email", destination: "replacement@example.test", success: true, wantFails: 1},
+		{name: "same_target", kind: "webhook", labelOnly: true, wantFails: maxChannelFails},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			if tc.kind == "webhook" {
+				ch.Content = "https://original.example.test/hook"
+			}
+			if err := ctx.db.Model(&ch).Updates(map[string]any{
+				"type": tc.kind, "content": ch.Content, "fails": maxChannelFails - 1,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			destination := tc.destination
+			if tc.labelOnly {
+				destination = ch.Content
+			}
+			atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+				if _, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Visit", Type: "recurring_week", Month: new(6), Day: new(2),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// Commit the edit after dispatch but before the provider returns.
+				transport := &preferenceChangeMailer{change: func() {
+					svc := NewNotificationService(ctx.db)
+					if _, err := svc.Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{
+						Label: "Work", Content: destination, PreferredTime: "09:00",
+					}); err != nil {
+						t.Fatal(err)
+					}
+					edited := reminderChannelForTest(t, ctx)
+					if !tc.labelOnly && edited.Fails != 0 {
+						t.Errorf("new address inherited %d failures", edited.Fails)
+					}
+					if tc.kind == "email" {
+						if edited.Active || edited.VerificationToken == nil {
+							t.Fatal("expected replacement address to require verification")
+						}
+						if err := svc.Verify(ch.ID, ctx.userID, *edited.VerificationToken); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if tc.success {
+						// Another delivery has already failed at the new address.
+						if err := ctx.db.Model(&edited).Update("fails", 1).Error; err != nil {
+							t.Fatal(err)
+						}
+					}
+				}}
+				if !tc.success {
+					transport.sendErr = errors.New("original target unavailable")
+				}
+				scheduler := NewReminderSchedulerService(ctx.db, transport, transport)
+				time.Sleep(time.Hour)
+				scheduler.ProcessDueReminders()
+				if len(transport.calls) != 1 || transport.calls[0].To != ch.Content {
+					t.Fatalf("original delivery: %+v", transport.calls)
+				}
+				var sent []models.UserNotificationSent
+				if err := ctx.db.Where("user_notification_channel_id = ?", ch.ID).Find(&sent).Error; err != nil {
+					t.Fatal(err)
+				}
+				if len(sent) != 1 || sent[0].SubjectLine != transport.calls[0].Subject || ptrToStr(sent[0].Payload) != transport.calls[0].Body ||
+					(tc.success && sent[0].Error != nil) || (!tc.success && ptrToStr(sent[0].Error) != transport.sendErr.Error()) {
+					t.Fatalf("original delivery log: %+v", sent)
+				}
+				current := reminderChannelForTest(t, ctx)
+				wantActive := tc.wantFails < maxChannelFails
+				if current.Content != destination || current.Active != wantActive || current.Fails != tc.wantFails {
+					t.Errorf("destination=%q active=%t failures=%d, want %q/%t/%d", current.Content, current.Active, current.Fails, destination, wantActive, tc.wantFails)
+				}
+				transport.sendErr = nil
+				time.Sleep(time.Minute)
+				scheduler.ProcessDueReminders()
+				if !wantActive {
+					if len(transport.calls) != 1 {
+						t.Fatal("disabled target retried")
+					}
+					return
+				}
+				if tc.success || tc.kind == "email" {
+					if len(transport.calls) != 1 {
+						t.Fatal("consumed or reverified schedule retried")
+					}
+					time.Sleep(7*24*time.Hour - time.Minute)
+					scheduler.ProcessDueReminders()
+				}
+				scheduler.ProcessDueReminders()
+				if len(transport.calls) != 2 || transport.calls[1].To != destination || reminderChannelForTest(t, ctx).Fails != 0 {
+					t.Fatalf("expected exactly one successful delivery to replacement: %+v", transport.calls)
+				}
+				var history []models.UserNotificationSent
+				if err := ctx.db.Where("user_notification_channel_id = ?", ch.ID).Order("id").Find(&history).Error; err != nil {
+					t.Fatal(err)
+				}
+				if len(history) != 2 || history[0].ID != sent[0].ID || history[1].Error != nil {
+					t.Fatalf("expected original log followed by a success: %+v", history)
+				}
+			})
+		})
+	}
+}

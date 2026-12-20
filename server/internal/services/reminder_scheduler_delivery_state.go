@@ -72,7 +72,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	}
 	sendErr := s.sendReminder(channel, subject, htmlBody)
 	if sendErr != nil {
-		if err := s.handleFailure(current, channel, subject, htmlBody, sendErr, time.Now()); err != nil {
+		if err := s.handleFailure(channel, subject, htmlBody, sendErr, time.Now()); err != nil {
 			log.Printf("[reminder-scheduler] Record failed delivery for scheduled reminder %d: %v", current.ID, err)
 		}
 		return
@@ -192,6 +192,14 @@ func (s *ReminderSchedulerService) sendReminder(channel *models.UserNotification
 	}
 }
 
+// A provider may return after the channel has been redirected. The attempt
+// still belongs in the log, but only its destination owns the failure streak.
+// Label and preferred-time edits do not change that destination.
+func sameDeliveryTarget(sent, current *models.UserNotificationChannel) bool {
+	return sent.ID == current.ID && sent.Type == current.Type && sent.Content == current.Content &&
+		sent.UserID != nil && current.UserID != nil && *sent.UserID == *current.UserID
+}
+
 func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactReminderScheduled, day time.Time, subject, body string, now time.Time) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		// Editors lock the parent before replacing pending rows. Lock the
@@ -227,7 +235,7 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body}).Error; err != nil {
 			return fmt.Errorf("create success log: %w", err)
 		}
-		if channel.Fails > 0 {
+		if channel.Fails > 0 && sameDeliveryTarget(&scheduled.UserNotificationChannel, &channel) {
 			if err := tx.Model(&channel).Update("fails", 0).Error; err != nil {
 				return fmt.Errorf("reset channel failures: %w", err)
 			}
@@ -289,7 +297,7 @@ func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, c
 	return true, rescheduleRecurringReminder(tx, pending, channel, reminder)
 }
 
-func (s *ReminderSchedulerService) handleFailure(scheduled *models.ContactReminderScheduled, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
+func (s *ReminderSchedulerService) handleFailure(channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		// Deletion may have completed while the provider was responding.
 		var current models.UserNotificationChannel
@@ -301,12 +309,15 @@ func (s *ReminderSchedulerService) handleFailure(scheduled *models.ContactRemind
 		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body, Error: &errMsg}).Error; err != nil {
 			return fmt.Errorf("create failure log: %w", err)
 		}
+		if !sameDeliveryTarget(channel, &current) {
+			return nil
+		}
 		newFails := current.Fails + 1
 		updates := map[string]interface{}{"fails": newFails}
 		if newFails >= maxChannelFails {
 			updates["active"] = false
 		}
-		if err := tx.Model(channel).Updates(updates).Error; err != nil {
+		if err := tx.Model(&current).Updates(updates).Error; err != nil {
 			return fmt.Errorf("increment channel failures: %w", err)
 		}
 		if newFails >= maxChannelFails {

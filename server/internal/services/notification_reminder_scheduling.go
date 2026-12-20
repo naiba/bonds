@@ -154,7 +154,10 @@ func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder
 		instant := atLocalReminderTime(local, hour, minute, local.Location())
 		pending, err = undeliveredReminderSchedule(db, reminder, channel, instant, start)
 	} else {
-		pending, err = pendingReminderSchedule(db, reminder, channel, local, start)
+		// The occurrence search includes its lower bound. A newly eligible
+		// recipient needs the first instant strictly after it. Filtering an
+		// exact match below would also lose the next recurrence.
+		pending, err = pendingReminderSchedule(db, reminder, channel, local.Add(time.Nanosecond), start)
 	}
 	if err != nil || pending == nil {
 		return err

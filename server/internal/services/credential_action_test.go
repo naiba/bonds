@@ -41,6 +41,9 @@ func TestEmailChangeNeedsBothAddressesAndPreservesVaultMembership(t *testing.T) 
 	credentials := NewCredentialActionService(db, mailer, "http://example.test", nil)
 	admin := NewAdminService(db, t.TempDir())
 	admin.SetCredentialActions(credentials)
+	if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ? AND type = ?", registered.User.ID, "email").Update("fails", 9).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := admin.RequestEmailChange(registered.User.ID, "new@example.test"); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +71,9 @@ func TestEmailChangeNeedsBothAddressesAndPreservesVaultMembership(t *testing.T) 
 	var channel models.UserNotificationChannel
 	if err := db.Where("user_id = ? AND type = ?", login.User.ID, "email").First(&channel).Error; err != nil {
 		t.Fatal(err)
+	}
+	if channel.Fails != 0 {
+		t.Errorf("new account email inherited %d failures", channel.Fails)
 	}
 	if channel.Content != "new@example.test" {
 		t.Fatalf("old email notification channel still active: %s", channel.Content)

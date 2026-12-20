@@ -139,7 +139,8 @@ func saveChannel(tx *gorm.DB, ch *models.UserNotificationChannel, rebuild bool, 
 func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotificationChannelRequest) (*dto.NotificationChannelResponse, error) {
 	var verifyEmail bool
 	ch, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
-		verifyEmail = ch.Type == "email" && ch.Content != req.Content
+		targetChanged := ch.Content != req.Content
+		verifyEmail = ch.Type == "email" && targetChanged
 		// An implicit 09:00 and an explicit 09:00 must keep the same
 		// pending delivery, including overdue retries.
 		oldHour, oldMinute := parsePreferredNotificationTime(ch.PreferredTime)
@@ -149,12 +150,17 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 		ch.Content = req.Content
 		ch.PreferredTime = strPtrOrNil(req.PreferredTime)
 		fields := []string{"label", "content", "preferred_time"}
+		// A replacement endpoint starts with its own failure count, even
+		// for channels that do not require address verification.
+		if targetChanged {
+			ch.Fails = 0
+			fields = append(fields, "fails")
+		}
 		if verifyEmail {
 			ch.VerificationToken = new(uuid.New().String())
 			ch.VerifiedAt = nil
 			ch.Active = false
-			ch.Fails = 0
-			fields = append(fields, "verification_token", "verified_at", "active", "fails")
+			fields = append(fields, "verification_token", "verified_at", "active")
 		}
 		if err := saveChannel(tx, ch, false, fields...); err != nil {
 			return err
