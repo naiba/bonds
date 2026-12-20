@@ -369,8 +369,15 @@ func lockRecipientsForReminders(tx, reminders *gorm.DB, previousVaultIDs ...stri
 	if len(previousVaultIDs) > 0 {
 		members = members.Or("vault_id IN ?", previousVaultIDs)
 	}
+	return lockReminderUsers(tx.Where("id IN (?)", members))
+}
+
+// Deleting a user must take the same lock as a channel edit before either
+// touches starts, channels or schedules. Waiting until DELETE users inverts
+// the lock order, even if no reminders are currently scheduled.
+func lockReminderUsers(users *gorm.DB) error {
 	var ids []string
-	return reminderWrite(tx).Model(&models.User{}).Where("id IN (?)", members).Order("id").Pluck("id", &ids).Error
+	return reminderWrite(users).Model(&models.User{}).Order("id").Pluck("id", &ids).Error
 }
 
 func deletePendingReminders(db *gorm.DB, condition string, value any) error {

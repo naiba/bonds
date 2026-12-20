@@ -110,6 +110,14 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 	var reminder models.ContactReminder
 	var selectedUserIDs []string
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		// As on creation, serialize selection with membership changes. An
+		// uncommitted removal can otherwise pass validation and leave a
+		// deleted user in the audience after the recipient lock is released.
+		if req.Audience != nil || req.SelectedUserIDs != nil {
+			if err := lockReminderMemberships(tx, vaultID); err != nil {
+				return err
+			}
+		}
 		// Read the previous date under the write lock. Another editor can
 		// commit a different date while a stale form waits to save its label.
 		if err := reminderWrite(tx).Preload("SelectedUsers").Where("id = ? AND contact_id = ?", id, contactID).First(&reminder).Error; err != nil {
@@ -260,6 +268,10 @@ func deleteReminderDependents(tx, reminders *gorm.DB) error {
 	if err := lockRecipientsForReminders(tx, reminders); err != nil {
 		return err
 	}
+	return deleteLockedReminderDependents(tx, ids)
+}
+
+func deleteLockedReminderDependents(tx *gorm.DB, ids []uint) error {
 	for batch := range slices.Chunk(ids, reminderQueryBatchSize) {
 		for _, child := range []any{&models.ContactReminderScheduled{}, &models.ContactReminderStart{}, &models.ContactReminderSelectedUser{}} {
 			if err := tx.Where("contact_reminder_id IN ?", batch).Delete(child).Error; err != nil {

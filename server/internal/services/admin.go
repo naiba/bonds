@@ -254,7 +254,7 @@ func (s *AdminService) ToggleUser(actorID, targetID string, disabled bool) error
 		return s.db.Model(&user).Update("disabled", false).Error
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := ensureUserIsNotSoleVaultManager(tx, user.ID); err != nil {
+		if err := ensureUserIsNotSoleVaultManager(tx, tx.Where("user_id = ?", user.ID)); err != nil {
 			return err
 		}
 		return tx.Model(&user).Update("disabled", true).Error
@@ -331,15 +331,8 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 			return fmt.Errorf("collect user files: %w", err)
 		}
 
-		var vaults []models.Vault
-		if err := tx.Where("account_id = ?", user.AccountID).Order("id ASC").Find(&vaults).Error; err != nil {
+		if err := deleteAccountVaults(tx, user.AccountID); err != nil {
 			return err
-		}
-
-		for _, v := range vaults {
-			if err := s.deleteVaultData(tx, v.ID); err != nil {
-				return fmt.Errorf("delete vault %s data: %w", v.ID, err)
-			}
 		}
 
 		groupTypeSubquery := tx.Model(&models.GroupType{}).Select("id").Where("account_id = ?", user.AccountID)
@@ -420,7 +413,10 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 // WebAuthn credentials, etc.) without touching the shared account, vaults, or contacts.
 func (s *AdminService) deleteUserOnly(user models.User) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := ensureUserIsNotSoleVaultManager(tx, user.ID); err != nil {
+		if err := ensureUserIsNotSoleVaultManager(tx, tx.Where("user_id = ?", user.ID)); err != nil {
+			return err
+		}
+		if err := lockReminderUsers(tx.Where("id = ?", user.ID)); err != nil {
 			return err
 		}
 		if err := s.deleteUserDirectData(tx, user.ID); err != nil {
@@ -431,8 +427,8 @@ func (s *AdminService) deleteUserOnly(user models.User) error {
 }
 
 func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
-	if err := deleteNotificationChannels(tx, tx.Where("user_id = ?", userID)); err != nil {
-		return fmt.Errorf("delete user notification channels: %w", err)
+	if err := deleteReminderRecipientData(tx, userID); err != nil {
+		return fmt.Errorf("delete reminder recipient data: %w", err)
 	}
 
 	userTables := []interface{}{
@@ -440,7 +436,6 @@ func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
 		&models.AuthActionToken{},
 		&models.PersonalAccessToken{},
 		&models.MoodTrackingEvent{},
-		&models.ContactReminderStart{},
 		&models.UserToken{},
 		&models.WebAuthnCredential{},
 		&models.UserVault{},
@@ -451,12 +446,6 @@ func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
 		}
 	}
 	return nil
-}
-
-// Use the same company/contact lock order and complete cascade as vault deletion
-// and account cancellation; a separate child list previously missed jobs.
-func (s *AdminService) deleteVaultData(tx *gorm.DB, vaultID string) error {
-	return deleteVaultCascade(tx, vaultID)
 }
 
 func (s *AdminService) deleteContactData(tx *gorm.DB, contactID string) error {

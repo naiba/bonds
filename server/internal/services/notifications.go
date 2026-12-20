@@ -211,6 +211,22 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 	return &resp, nil
 }
 
+// Callers hold the user lock. Only a permanent identity deletion removes
+// selections and personal starts, even those left in a previous vault.
+func deleteReminderRecipientData(tx *gorm.DB, userID string) error {
+	// A delivery holding the channel can still insert a missing start for
+	// a legacy series. Wait for its commit before clearing personal rows.
+	if err := deleteNotificationChannels(tx, tx.Where("user_id = ?", userID)); err != nil {
+		return err
+	}
+	for _, model := range []any{&models.ContactReminderStart{}, &models.ContactReminderSelectedUser{}} {
+		if err := tx.Where("user_id = ?", userID).Delete(model).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Both delivery history and logs reference the channel with NO ACTION.
 // Delete them under the same channel locks as the parent, including when
 // the whole user is being removed.

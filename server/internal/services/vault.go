@@ -154,7 +154,7 @@ func (s *VaultService) DeleteVault(vaultID string) error {
 	}
 
 	if err := companyEmploymentTransaction(s.db, func(tx *gorm.DB) error {
-		return deleteVaultCascade(tx, vaultID)
+		return deleteVaultCascade(tx, []string{vaultID}, nil)
 	}); err != nil {
 		return err
 	}
@@ -172,21 +172,66 @@ func (s *VaultService) DeleteVault(vaultID string) error {
 	return nil
 }
 
-// deleteVaultCascade deletes ALL data associated with a vault in the correct order
+func deleteAccountVaults(tx *gorm.DB, accountID string) error {
+	var vaultIDs []string
+	if err := tx.Model(&models.Vault{}).Where("account_id = ?", accountID).Order("id").Pluck("id", &vaultIDs).Error; err != nil {
+		return err
+	}
+	// Home identities can be removed or transferred even with no vaults.
+	return deleteVaultCascade(tx, vaultIDs, tx.Where("account_id = ?", accountID))
+}
+
+func deleteVaultCascade(tx *gorm.DB, vaultIDs []string, accountUsers *gorm.DB) error {
+	for _, id := range vaultIDs {
+		if err := lockVaultCompanyOwnersForDeletion(tx, id); err != nil {
+			return fmt.Errorf("lock vault company owners: %w", err)
+		}
+	}
+
+	// Lock all reminder parents first, then their recipients and the
+	// identities being removed in one ID order. Locking per vault could
+	// acquire a later user before a member who has no reminders.
+	contacts := tx.Unscoped().Model(&models.Contact{}).Select("id").Where("vault_id IN ?", vaultIDs)
+	ids, err := lockReminderIDs(tx.Where("contact_id IN (?)", contacts))
+	if err != nil {
+		return err
+	}
+	users := accountUsers
+	if len(ids) > 0 {
+		members := tx.Model(&models.UserVault{}).Select("user_id").Where("vault_id IN ?", vaultIDs)
+		users = tx.Where("id IN (?)", members)
+		if accountUsers != nil {
+			users = users.Or(accountUsers)
+		}
+	}
+	if users != nil {
+		if err := lockReminderUsers(users); err != nil {
+			return err
+		}
+	}
+	if err := deleteLockedReminderDependents(tx, ids); err != nil {
+		return fmt.Errorf("delete reminder data: %w", err)
+	}
+	for _, id := range vaultIDs {
+		if err := deleteLockedVault(tx, id); err != nil {
+			return fmt.Errorf("delete vault %s data: %w", id, err)
+		}
+	}
+	return nil
+}
+
+// deleteLockedVault deletes the remaining data associated with a vault in the correct order
 // to respect foreign key constraints. Discussion #68.
 //
 // Deletion order rationale:
 //  1. Collect all contact IDs in the vault (including soft-deleted contacts)
-//  2. Delete deepest children first: ContactReminderScheduled, Streaks, Activities,
+//  2. Delete deepest children first: Streaks, Activities,
 //     PostMetrics, PostSections, PostTags, etc.
 //  3. Delete contact-level children: reminders, goals, notes, tasks, pivots, etc.
 //  4. Delete vault-level children: journals, activities, labels, etc.
 //  5. Delete contacts themselves
 //  6. Delete the vault
-func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
-	if err := lockVaultCompanyOwnersForDeletion(tx, vaultID); err != nil {
-		return fmt.Errorf("lock vault company owners: %w", err)
-	}
+func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 	// Step 1: Collect ALL contact IDs in this vault (including soft-deleted ones,
 	// since child tables still reference them).
 	var contactIDs []string
@@ -203,9 +248,6 @@ func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
 	if len(contactIDs) > 0 {
 		// --- Grandchildren (depend on contact children) ---
 
-		if err := deleteReminderDependents(tx, tx.Where("contact_id IN ?", contactIDs)); err != nil {
-			return fmt.Errorf("delete reminder data: %w", err)
-		}
 		// Streak → depends on Goal
 		if err := tx.Where("goal_id IN (?)",
 			tx.Model(&models.Goal{}).Select("id").Where("contact_id IN ?", contactIDs),
