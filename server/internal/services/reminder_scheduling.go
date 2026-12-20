@@ -53,7 +53,7 @@ func BackfillImportantDateReminderSchedules(db *gorm.DB) {
 			}
 			// No pending row can also mean the recipient joined after the
 			// occurrence. Recovery must not grant the creation grace period.
-			return scheduleReminderRecipients(tx, &reminder, time.Now(), true)
+			return scheduleReminderRecipients(tx, &reminder, time.Now(), nil)
 		})
 		if err != nil {
 			log.Printf("[reminder-backfill] schedule reminder %d: %v", id, err)
@@ -375,20 +375,20 @@ func deletePendingReminders(db *gorm.DB, condition string, value any) error {
 	return db.Where(condition, value).Where("triggered_at IS NULL").Delete(&models.ContactReminderScheduled{}).Error
 }
 
-func rescheduleEditedReminder(db *gorm.DB, r *models.ContactReminder, audienceChanged bool) error {
+func rescheduleEditedReminder(db *gorm.DB, r *models.ContactReminder, previouslyEligible func(string) bool) error {
 	if err := lockReminderRecipients(db, r.ID); err != nil {
 		return err
 	}
 	if err := db.Where("contact_reminder_id = ?", r.ID).Delete(&models.ContactReminderStart{}).Error; err != nil {
 		return err
 	}
-	if !audienceChanged {
+	if previouslyEligible == nil {
 		return reschedulePendingReminder(db, r)
 	}
 	if err := deletePendingReminders(db, "contact_reminder_id = ?", r.ID); err != nil {
 		return err
 	}
-	return scheduleReminderRecipients(db, r, time.Now(), audienceChanged)
+	return scheduleReminderRecipients(db, r, time.Now(), previouslyEligible)
 }
 
 func reschedulePendingReminder(db *gorm.DB, reminder *models.ContactReminder) error {
@@ -438,14 +438,16 @@ func reconcileReminderAudience(tx *gorm.DB, r *models.ContactReminder, continuin
 	if err := discardIneligiblePendingReminders(tx, r.ID, continuing); err != nil {
 		return err
 	}
-	return scheduleReminderRecipients(tx, r, now, true)
+	return scheduleReminderRecipients(tx, r, now, nil)
 }
 
 func scheduleReminderForVaultUsers(db *gorm.DB, reminder *models.ContactReminder) error {
-	return scheduleReminderRecipients(db, reminder, time.Now(), false)
+	return scheduleReminderRecipients(db, reminder, time.Now(), func(string) bool { return true })
 }
 
-func scheduleReminderRecipients(db *gorm.DB, reminder *models.ContactReminder, now time.Time, futureOnly bool) error {
+// Only creation and date edits grant a grace period. Membership changes
+// and startup reconciliation pass nil to schedule future occurrences only.
+func scheduleReminderRecipients(db *gorm.DB, reminder *models.ContactReminder, now time.Time, allowGrace func(string) bool) error {
 	// A saved selection can outlive membership or a move to another vault.
 	userIDs := reminderRecipients(db).Select("v.user_id").Where("r.id = ?", reminder.ID)
 	var users []models.User
@@ -455,6 +457,7 @@ func scheduleReminderRecipients(db *gorm.DB, reminder *models.ContactReminder, n
 		Preload("NotificationChannels", "active = ?", true).Where("id IN (?)", userIDs).
 		FindInBatches(&users, reminderQueryBatchSize, func(tx *gorm.DB, _ int) error {
 			for i := range users {
+				futureOnly := allowGrace == nil || !allowGrace(users[i].ID)
 				if err := scheduleRecipientReminders(tx, reminder, &users[i], now, futureOnly); err != nil {
 					return err
 				}

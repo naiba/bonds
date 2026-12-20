@@ -3,6 +3,8 @@ package services
 import (
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -344,4 +346,90 @@ func TestReminderIntervalEditBetweenOccurrences(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReminderDateAndAudienceEdit(t *testing.T) {
+	const owner, member = "owner@example.com", "member@example.com"
+	for _, tc := range []struct {
+		name, before, after string
+		day                 int
+		want                []string
+	}{
+		{"date only", "owner", "owner", 2, []string{owner}},
+		{"add", "owner", "both", 2, []string{owner}},
+		{"expand to vault", "owner", "all", 2, []string{owner}},
+		{"narrow from vault", "all", "member", 2, []string{member}},
+		{"replace", "owner", "member", 2, nil},
+		{"previously empty", "none", "all", 2, nil},
+		{"future", "owner", "both", 4, []string{member, owner}},
+		{"outside grace", "owner", "all", 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupReminderAudienceTest(t)
+			added := ctx.createVaultMember(t, member)
+			for id, email := range map[string]string{ctx.ownerID: owner, added: member} {
+				if err := ctx.db.Create(&models.UserNotificationChannel{
+					UserID: &id, Type: "email", Content: email, PreferredTime: new("09:00"), Active: true,
+				}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			audience := func(selection string) (string, []string) {
+				if selection == "all" {
+					return models.ReminderAudienceAllVaultUsers, nil
+				}
+				return models.ReminderAudienceSelectedUsers, map[string][]string{
+					"owner": {ctx.ownerID}, "member": {added}, "both": {added, ctx.ownerID}, "none": {},
+				}[selection]
+			}
+			atReminderTime(t, "2028-06-02 10:00", func(t *testing.T) {
+				before, ids := audience(tc.before)
+				r, err := ctx.service.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Visit", Type: "one_time", Year: new(2028), Month: new(6), Day: new(3), Audience: before, SelectedUserIDs: ids,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "outside grace" {
+					time.Sleep(24 * time.Hour)
+				}
+				after, ids := audience(tc.after)
+				_, err = ctx.service.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+					Label: r.Label, Type: r.Type, Year: r.Year, Month: r.Month, Day: &tc.day, Audience: &after, SelectedUserIDs: &ids,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				scheduler.ProcessDueReminders()
+				if tc.day == 4 {
+					if len(mail.calls) != 0 {
+						t.Fatalf("early delivery: %v", mail.calls)
+					}
+					time.Sleep(47 * time.Hour)
+					scheduler.ProcessDueReminders()
+				}
+				check := func() {
+					t.Helper()
+					var got []string
+					for _, call := range mail.calls {
+						got = append(got, call.To)
+						wantDate := time.Date(2028, 6, tc.day, 0, 0, 0, 0, time.UTC).Format(time.DateOnly)
+						if !strings.Contains(call.Body, wantDate) {
+							t.Fatalf("missing %s in %s", wantDate, call.Body)
+						}
+					}
+					slices.Sort(got)
+					if !slices.Equal(got, tc.want) {
+						t.Fatalf("deliveries %q, want %q", got, tc.want)
+					}
+				}
+				check()
+				time.Sleep(366 * 24 * time.Hour)
+				scheduler.ProcessDueReminders()
+				check()
+			})
+		})
+	}
 }

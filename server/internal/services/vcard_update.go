@@ -76,6 +76,8 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 	if incoming == "" {
 		return NewImportantDateService(db).delete(birthday.ID, current.ID, current.VaultID)
 	}
+	birthday.CalendarType = "gregorian"
+	birthday.OriginalYear, birthday.OriginalMonth, birthday.OriginalDay = nil, nil, nil
 	birthday.Year = nil
 	birthday.Month, birthday.Day = &month, &day
 	birthday.DatePrecision = importantDatePrecisionMonthDay
@@ -86,7 +88,7 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 	}
 	if err := updateContactRecord(db, birthday, current.ID, current.VaultID, ErrImportantDateNotFound,
 		"year", "month", "day", "date_precision",
-		"is_year_unknown",
+		"is_year_unknown", "calendar_type", "original_year", "original_month", "original_day",
 	); err != nil {
 		return err
 	}
@@ -97,17 +99,7 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 		return err
 	}
 	for i := range reminders {
-		reminder := &reminders[i]
-		previous := *reminder
-		reminder.Year, reminder.Month, reminder.Day = birthday.Year, birthday.Month, birthday.Day
-		dateChanged := recordReminderDateChange(reminder, &previous)
-		if err := updateContactRecord(db, reminder, current.ID, current.VaultID, ErrReminderNotFound, "date_changed_at", "year", "month", "day"); err != nil {
-			return err
-		}
-		if !dateChanged {
-			continue
-		}
-		if err := rescheduleEditedReminder(db, reminder, false); err != nil {
+		if err := syncLinkedReminderDate(db, current.VaultID, &reminders[i], birthday); err != nil {
 			return err
 		}
 	}

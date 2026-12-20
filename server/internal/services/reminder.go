@@ -179,7 +179,15 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			}
 		}
 		if dateChanged {
-			return rescheduleEditedReminder(tx, &reminder, audienceChanged)
+			// The query for the new audience excludes removed recipients.
+			// Of those remaining, only new recipients must wait for a future date.
+			if audienceChanged && previous.Audience == models.ReminderAudienceSelectedUsers {
+				return rescheduleEditedReminder(tx, &reminder, func(userID string) bool {
+					_, selected := slices.BinarySearch(oldIDs, userID)
+					return selected
+				})
+			}
+			return rescheduleEditedReminder(tx, &reminder, nil)
 		}
 		if audienceChanged || intervalChanged {
 			// SQLite compares timestamp text. Use the same UTC offset as

@@ -508,3 +508,36 @@ func icsEventBlockForSummary(t *testing.T, output, summary string) string {
 	}
 	return output[start : markerIndex+endOffset+len("END:VEVENT")]
 }
+
+func TestExportVaultICSRequiresCalendarDay(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	export := func() string {
+		t.Helper()
+		data, err := NewCalendarICSService(ctx.db).ExportVault(ctx.vaultID, ctx.userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	for _, req := range []dto.CreateImportantDateRequest{
+		{Label: "Year only", Year: new(2001)},
+		{Label: "Month only", Year: new(2001), Month: new(4)},
+		{Label: "Known day", Year: new(2001), Month: new(4), Day: new(5)},
+		{Label: "Annual day", Month: new(9), Day: new(8)},
+	} {
+		if _, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, req); err != nil {
+			t.Fatal(err)
+		}
+		if req.Day == nil {
+			if feed := export(); !strings.Contains(feed, "END:VCALENDAR") || strings.Contains(feed, "VEVENT") {
+				t.Errorf("partial dates created events: %s", feed)
+			}
+		}
+	}
+	feed := export()
+	if strings.Count(feed, "BEGIN:VEVENT") != 2 || strings.Count(feed, "RRULE:FREQ=YEARLY") != 2 ||
+		!strings.Contains(feed, "DTSTART;VALUE=DATE:20010405") || !strings.Contains(feed, "Annual day") ||
+		strings.Contains(feed, "Year only") || strings.Contains(feed, "Month only") {
+		t.Fatalf("expected only full and yearless anniversaries: %s", feed)
+	}
+}

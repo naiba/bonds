@@ -606,3 +606,91 @@ func TestCreateCalendarNotSupported(t *testing.T) {
 		t.Error("Expected error for CreateCalendar")
 	}
 }
+
+func TestCalDAVImportantDateRequiresCalendarDay(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	c := createTestContact(t, db, vault, user, "Sam", "Bell")
+	collection := "/dav/calendars/" + user + "/" + vault + "/"
+	for _, req := range []dto.CreateImportantDateRequest{
+		{Label: "Year", Year: new(2001)},
+		{Label: "Month", Year: new(2001), Month: new(4)},
+		{Label: "Day", Year: new(2001), Month: new(4), Day: new(5), RemindMe: new(true)},
+	} {
+		d, err := services.NewImportantDateService(db).Create(c.ID, vault, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Even a previously exported partial date can have a known UID.
+		uid := uuid.NewString()
+		if err := db.Model(&models.ContactImportantDate{}).Where("id = ?", d.ID).Update("uuid", uid).Error; err != nil {
+			t.Fatal(err)
+		}
+		path := collection + uid + ".ics"
+		if req.Day == nil {
+			if list, err := b.ListCalendarObjects(ctx, collection, nil); err != nil || len(list) != 0 {
+				t.Errorf("list after %s: %d objects, %v", req.Label, len(list), err)
+			}
+			if obj, err := b.GetCalendarObject(ctx, path, nil); obj != nil || err == nil || !strings.HasPrefix(err.Error(), "404 ") {
+				t.Errorf("GET %s = %v, %v", req.Label, obj, err)
+			}
+			if _, err := b.PutCalendarObject(ctx, path, calendarOwnershipPayload(uid, ical.CompEvent), nil); err == nil || !strings.HasPrefix(err.Error(), "404 ") {
+				t.Errorf("PUT %s = %v", req.Label, err)
+			}
+			if err := b.DeleteCalendarObject(ctx, path); err == nil || !strings.HasPrefix(err.Error(), "404 ") {
+				t.Errorf("DELETE %s = %v", req.Label, err)
+			}
+		} else {
+			payload := calendarOwnershipPayload(uid, ical.CompEvent)
+			delete(payload.Children[0].Props, ical.PropDateTimeStart)
+			if _, err := b.PutCalendarObject(ctx, path, payload, nil); err == nil {
+				t.Error("accepted missing DTSTART")
+			}
+		}
+		var saved models.ContactImportantDate
+		if err := db.First(&saved, d.ID).Error; err != nil || saved.Label != req.Label || saved.DatePrecision != d.DatePrecision {
+			t.Errorf("DAV changed %s: %+v, %v", req.Label, saved, err)
+		}
+	}
+	objects, err := b.QueryCalendarObjects(ctx, collection, nil)
+	if err != nil || len(objects) != 1 {
+		t.Fatalf("query returned %d events, %v", len(objects), err)
+	}
+	read, err := b.GetCalendarObject(ctx, objects[0].Path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := read.Data.Children[0].Props.Get(ical.PropDateTimeStart)
+	if start == nil || start.Value != "20010405" {
+		t.Fatalf("wrong anniversary: %v", start)
+	}
+
+	if err := b.DeleteCalendarObject(ctx, read.Path); err != nil {
+		t.Fatal(err)
+	}
+	var dates []models.ContactImportantDate
+	if err := db.Where("contact_id = ?", c.ID).Find(&dates).Error; err != nil || len(dates) != 2 || dates[0].Day != nil || dates[1].Day != nil {
+		t.Fatalf("expected only the two partial dates after deletion: %v, %v", dates, err)
+	}
+	var count int64
+	if err := db.Model(&models.ContactReminder{}).Where("contact_id = ?", c.ID).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("remaining linked reminders: %d, %v", count, err)
+	}
+}
+
+func TestCalDAVRejectsEventWithoutValidStart(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	c := createTestContact(t, db, vault, user, "Sam", "Bell")
+	for _, value := range []string{"", "200104"} {
+		uid := uuid.NewString()
+		payload := calendarOwnershipPayload(uid, ical.CompEvent)
+		payload.Children[0].Props.Get(ical.PropDateTimeStart).Value = value
+		path := "/dav/calendars/" + user + "/" + vault + "/" + uid + ".ics"
+		if _, err := b.PutCalendarObject(ctx, path, payload, nil); err == nil || !strings.HasPrefix(err.Error(), "400 ") {
+			t.Errorf("PUT with DTSTART %q: %v", value, err)
+		}
+	}
+	var count int64
+	if err := db.Model(&models.ContactImportantDate{}).Where("contact_id = ?", c.ID).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("invalid events saved: %d, %v", count, err)
+	}
+}

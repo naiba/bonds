@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/emersion/go-vcard"
@@ -730,6 +731,108 @@ func TestCardDAVPhoneMetadataSurvivesCreationAndEmailEdit(t *testing.T) {
 			if err := db.Model(&models.ContactInformation{}).Where("contact_id = ? AND data = ?", phone.ContactID, "synthetic@example.test").Count(&count).Error; err != nil || count != 1 {
 				t.Fatalf("email not saved: %d, %v", count, err)
 			}
+		})
+	}
+}
+
+func TestVCardBirthdaySyncReplacesLinkedLunarSchedule(t *testing.T) {
+	for _, entry := range []string{"CardDAV", "subscription"} {
+		t.Run(entry, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCardDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Alex", "Bell")
+			var birthdate models.ContactImportantDateType
+			if err := db.First(&birthdate, "vault_id = ? AND internal_type = ?", vault, "birthdate").Error; err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				advance := func(month time.Month, day int) {
+					time.Sleep(time.Date(2026, month, day, 10, 0, 0, 0, time.UTC).Sub(time.Now()))
+				}
+				advance(time.January, 1)
+				d, err := services.NewImportantDateService(db).Create(c.ID, vault, dto.CreateImportantDateRequest{
+					ContactImportantDateTypeID: &birthdate.ID, Month: new(3), Day: new(2), RemindMe: new(true),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var r models.ContactReminder
+				if err := db.First(&r, "important_date_id = ?", d.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				const label = "Send a card"
+				var originalYear *int
+				if entry == "subscription" {
+					originalYear = new(1990)
+				}
+				_, err = services.NewReminderService(db).Update(r.ID, c.ID, vault, dto.UpdateReminderRequest{
+					Label: label, Type: r.Type, CalendarType: "lunar", OriginalDay: new(15), OriginalMonth: new(8), OriginalYear: originalYear,
+					Audience: new(models.ReminderAudienceSelectedUsers), SelectedUserIDs: &[]string{user},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkPending := func(want string) {
+					t.Helper()
+					var rows []models.ContactReminderScheduled
+					if err := db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Find(&rows).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) != 1 || rows[0].ScheduledAt.UTC().Format(time.DateOnly) != want {
+						t.Errorf("want a single pending %s, got %v", want, rows)
+					}
+				}
+				checkPending("2026-09-25")
+				path := "/dav/addressbooks/" + user + "/" + vault + "/" + c.ID + ".vcf"
+				card, err := b.GetAddressObject(ctx, path, &carddav.AddressDataRequest{AllProp: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bday := card.Card.Get(vcard.FieldBirthday)
+				if bday == nil || bday.Value != "1604-03-02" || bday.Params.Get("X-APPLE-OMIT-YEAR") != "1604" {
+					t.Fatalf("birthday: %v", bday)
+				}
+				bday.Value = "1604-04-05"
+				if entry == "CardDAV" {
+					_, err = b.PutAddressObject(ctx, path, card.Card, nil)
+				} else {
+					err = db.Transaction(func(tx *gorm.DB) error {
+						_, _, err := services.NewVCardService(tx).UpsertContactFromVCard(tx, card.Card, vault, user, AccountIDFromContext(ctx), c.ID, "/contacts/alex.vcf", "birthday-edit", nil)
+						return err
+					})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var saved models.ContactReminder
+				if err := db.Preload("SelectedUsers").First(&saved, r.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if saved.ImportantDateID == nil || *saved.ImportantDateID != d.ID || saved.Label != label || saved.Type != r.Type ||
+					saved.Audience != models.ReminderAudienceSelectedUsers || len(saved.SelectedUsers) != 1 || saved.SelectedUsers[0].UserID != user {
+					t.Fatalf("sync replaced linked reminder settings: %+v", saved)
+				}
+				if saved.CalendarType != "gregorian" || saved.OriginalYear != nil || saved.OriginalMonth != nil || saved.OriginalDay != nil ||
+					saved.Year != nil || saved.Month == nil || *saved.Month != 4 || saved.Day == nil || *saved.Day != 5 {
+					t.Errorf("wrong source calendar: %+v", saved)
+				}
+				checkPending("2026-04-05")
+				scheduler := services.NewReminderSchedulerService(db, &services.NoopMailer{}, nil)
+				for _, scan := range []struct {
+					month time.Month
+					day   int
+				}{{time.April, 5}, {time.September, 25}} {
+					advance(scan.month, scan.day)
+					scheduler.ProcessDueReminders()
+					var sent []models.UserNotificationSent
+					if err := db.Find(&sent).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(sent) != 1 || sent[0].Error != nil || sent[0].SentAt.UTC().Format(time.DateOnly) != "2026-04-05" {
+						t.Errorf("deliveries through %s: %v", scan.month, sent)
+					}
+					checkPending("2027-04-05")
+				}
+			})
 		})
 	}
 }

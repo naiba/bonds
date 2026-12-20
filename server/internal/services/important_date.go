@@ -313,23 +313,8 @@ func (s *ImportantDateService) ensureReminder(contactID, vaultID string, date *m
 	var existing models.ContactReminder
 	err := reminderWrite(s.db).Where("contact_id = ? AND important_date_id = ?", contactID, date.ID).First(&existing).Error
 	if err == nil {
-		previous := existing
 		existing.Label = date.Label
-		existing.Day = date.Day
-		existing.Month = date.Month
-		existing.Year = importantDateYear(date)
-		existing.CalendarType = date.CalendarType
-		existing.OriginalDay = date.OriginalDay
-		existing.OriginalMonth = date.OriginalMonth
-		existing.OriginalYear = date.OriginalYear
-		dateChanged := recordReminderDateChange(&existing, &previous)
-		if err := s.db.Model(&existing).Select("date_changed_at", "label", "day", "month", "year", "calendar_type", "original_day", "original_month", "original_year", "updated_at").Updates(&existing).Error; err != nil {
-			return err
-		}
-		if !dateChanged {
-			return nil
-		}
-		return rescheduleEditedReminder(s.db, &existing, false)
+		return syncLinkedReminderDate(s.db, vaultID, &existing, date)
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
@@ -338,16 +323,33 @@ func (s *ImportantDateService) ensureReminder(contactID, vaultID string, date *m
 		ContactID:       contactID,
 		ImportantDateID: &date.ID,
 		Label:           date.Label,
-		Day:             date.Day,
-		Month:           date.Month,
-		Year:            importantDateYear(date),
-		CalendarType:    date.CalendarType,
-		OriginalDay:     date.OriginalDay,
-		OriginalMonth:   date.OriginalMonth,
-		OriginalYear:    date.OriginalYear,
 		Type:            "recurring_year",
 	}
+	setLinkedReminderDate(&reminder, date)
 	return createScheduledReminder(s.db, vaultID, &reminder, nil)
+}
+
+func setLinkedReminderDate(r *models.ContactReminder, date *models.ContactImportantDate) {
+	r.Year, r.Month, r.Day = importantDateYear(date), date.Month, date.Day
+	r.CalendarType = date.CalendarType
+	r.OriginalYear, r.OriginalMonth, r.OriginalDay = date.OriginalYear, date.OriginalMonth, date.OriginalDay
+}
+
+func syncLinkedReminderDate(db *gorm.DB, vaultID string, r *models.ContactReminder, date *models.ContactImportantDate) error {
+	// An independently edited reminder can still use a lunar source. Replace
+	// the whole date before comparing it, including clearing obsolete fields.
+	previous := *r
+	setLinkedReminderDate(r, date)
+	changed := recordReminderDateChange(r, &previous)
+	if err := updateContactRecord(db, r, date.ContactID, vaultID, ErrReminderNotFound,
+		"label", "date_changed_at", "year", "month", "day", "calendar_type",
+		"original_year", "original_month", "original_day"); err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	return rescheduleEditedReminder(db, r, nil)
 }
 
 func (s *ImportantDateService) removeReminder(contactID string, dateID uint) error {
@@ -399,16 +401,38 @@ func validateImportantDateCalendarDay(date *models.ContactImportantDate) error {
 	return nil
 }
 
+// A client may still have the UID of an event whose day has since been
+// removed in Bonds. Recheck the projection under the same lock as the edit.
+func loadCalendarDateForWrite(tx *gorm.DB, id uint, contactID, vaultID string, date *models.ContactImportantDate) error {
+	if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
+		return err
+	}
+	if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(date).Error; err != nil {
+		return err
+	}
+	if !ImportantDateHasCalendarDay(date) {
+		return ErrImportantDateNotFound
+	}
+	return nil
+}
+
+func (s *ImportantDateService) DeleteCalendarEvent(id uint, contactID, vaultID string) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		var date models.ContactImportantDate
+		if err := loadCalendarDateForWrite(tx, id, contactID, vaultID, &date); err != nil {
+			return err
+		}
+		return NewImportantDateService(tx).delete(id, contactID, vaultID)
+	})
+}
+
 // UpdateCalendarFields applies the fields writable through a calendar projection.
 // Re-read under the parent lock: saving a preloaded date after a merge would
 // restore its old ContactID and detach it from its migrated reminders.
 func (s *ImportantDateService) UpdateCalendarFields(id uint, contactID, vaultID, label string, day, month, year *int) (*models.ContactImportantDate, error) {
 	var date models.ContactImportantDate
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
-			return err
-		}
-		if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(&date).Error; err != nil {
+		if err := loadCalendarDateForWrite(tx, id, contactID, vaultID, &date); err != nil {
 			return err
 		}
 		// CalDAV requires a full DTSTART even for a yearless anniversary.

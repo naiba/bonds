@@ -54,6 +54,9 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 			return nil, err
 		}
 		for i := range dates {
+			if !ImportantDateHasCalendarDay(&dates[i]) {
+				continue
+			}
 			cal.Children = append(cal.Children, icsImportantDateEvent(&dates[i], contactNames[dates[i].ContactID]))
 		}
 

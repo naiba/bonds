@@ -126,3 +126,17 @@ func responseImportantDatePrecision(date *models.ContactImportantDate) string {
 func importantDateCanScheduleReminder(date *models.ContactImportantDate) bool {
 	return date.Day != nil && date.Month != nil
 }
+
+// ImportantDateHasCalendarDay reports whether an anniversary can be
+// published as a VEVENT. An unknown year is fine, an unknown day is not.
+func ImportantDateHasCalendarDay(date *models.ContactImportantDate) bool {
+	switch responseImportantDatePrecision(date) {
+	case importantDatePrecisionMonth, importantDatePrecisionYear:
+		return false
+	}
+	// Older lunar rows can have just the original month and day.
+	if date.CalendarType == "lunar" && date.OriginalMonth != nil && date.OriginalDay != nil {
+		return true
+	}
+	return importantDateCanScheduleReminder(date) && validateImportantDateCalendarDay(date) == nil
+}

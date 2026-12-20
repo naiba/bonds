@@ -123,6 +123,9 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 		if err := b.verifyVaultAccess(userID, importantDate.Contact.VaultID); err != nil {
 			return nil, err
 		}
+		if !services.ImportantDateHasCalendarDay(&importantDate) {
+			return nil, calendarObjectError(services.ErrImportantDateNotFound)
+		}
 		nameOrder, err := services.GetUserNameOrder(b.db, userID)
 		if err != nil {
 			return nil, err
@@ -183,6 +186,9 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 		}
 
 		for i := range dates {
+			if !services.ImportantDateHasCalendarDay(&dates[i]) {
+				continue
+			}
 			if dates[i].UUID == nil || *dates[i].UUID == "" {
 				uid := uuid.New().String()
 				dates[i].UUID = &uid
@@ -286,23 +292,21 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 
 	now := time.Now()
 
-	// Parse date
-	var day, month, year *int
-	if dtStart := comp.Props.Get(ical.PropDateTimeStart); dtStart != nil {
-		dt, err := dtStart.DateTime(time.UTC)
-		if err == nil {
-			d := dt.Day()
-			m := int(dt.Month())
-			y := dt.Year()
-			day = &d
-			month = &m
-			year = &y
-		}
+	// Without a usable DTSTART we cannot create an event or replace
+	// an existing date. Reject the PUT before changing either record.
+	start := comp.Props.Get(ical.PropDateTimeStart)
+	if start == nil {
+		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("missing DTSTART"))
 	}
+	dt, err := start.DateTime(time.UTC)
+	if err != nil {
+		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("invalid DTSTART"))
+	}
+	day, month, year := new(dt.Day()), new(int(dt.Month())), new(dt.Year())
 
 	// Try to find existing
 	var existing models.ContactImportantDate
-	err := b.db.Preload("Contact").Where("uuid = ?", uid).First(&existing).Error
+	err = b.db.Preload("Contact").Where("uuid = ?", uid).First(&existing).Error
 	if err == nil {
 		// A globally unique event UID still has to belong to the requested DAV collection vault.
 		if existing.Contact.VaultID != vaultID {
@@ -317,7 +321,7 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		summary = strings.TrimPrefix(summary, importantDateSummaryPrefix(&existing.Contact, nameOrder))
 		updated, err := services.NewImportantDateService(b.db).UpdateCalendarFields(existing.ID, existing.ContactID, vaultID, summary, day, month, year)
 		if err != nil {
-			return nil, calendarWriteError(err)
+			return nil, calendarObjectError(err)
 		}
 		updated.Contact = existing.Contact
 		return calendarObjectForWrite(updated, path, userID, nameOrder)
@@ -355,7 +359,7 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		}
 		return tx.Create(&importantDate).Error
 	}); err != nil {
-		return nil, calendarWriteError(err)
+		return nil, calendarObjectError(err)
 	}
 
 	importantDate.Contact = contact
@@ -442,7 +446,7 @@ func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Compo
 		}
 		return nil
 	}); err != nil {
-		return nil, calendarWriteError(err)
+		return nil, calendarObjectError(err)
 	}
 
 	return &caldav.CalendarObject{
@@ -470,7 +474,8 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 		if err := b.verifyVaultWriteAccess(userID, importantDate.Contact.VaultID); err != nil {
 			return err
 		}
-		return b.db.Delete(&importantDate).Error
+		err := services.NewImportantDateService(b.db).DeleteCalendarEvent(importantDate.ID, importantDate.ContactID, importantDate.Contact.VaultID)
+		return calendarObjectError(err)
 	}
 
 	var task models.ContactTask
@@ -648,7 +653,7 @@ func replacePathSegment(path, old, replacement string) string {
 	return "/dav/" + replacement + "/" + path[len("/dav/"+old+"/"):]
 }
 
-func calendarWriteError(err error) error {
+func calendarObjectError(err error) error {
 	if errors.Is(err, services.ErrCalendarProjectionEdit) {
 		return webdav.NewHTTPError(http.StatusConflict, err)
 	}
