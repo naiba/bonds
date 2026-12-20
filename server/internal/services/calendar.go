@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"strconv"
+	"time"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/dto"
@@ -13,6 +14,26 @@ import (
 )
 
 var ErrInvalidCalendarMonth = errors.New("invalid calendar month")
+
+// CalendarViewer captures a single local clock reading for a whole
+// calendar, including the reminder batches and the rolling export windows.
+type CalendarViewer struct {
+	User models.User
+	Now  time.Time
+}
+
+func GetCalendarViewer(db *gorm.DB, userID string) (*CalendarViewer, error) {
+	var viewer CalendarViewer
+	err := db.Select("id", "name_order", "timezone", "updated_at").Where("id = ?", userID).Take(&viewer.User).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrUserNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	viewer.Now = time.Now().In(userLocation(&viewer.User))
+	return &viewer, nil
+}
 
 type CalendarService struct {
 	db *gorm.DB
@@ -34,7 +55,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	if month != 0 && !isValidCalendarMonth(month) {
 		return nil, ErrInvalidCalendarMonth
 	}
-	nameOrder, err := GetUserNameOrder(s.db, userID)
+	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +69,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	contactIDs := calendarContactIDs(s.db, vaultID)
 	contactNames := make(map[string]string, len(contacts))
 	for i, c := range contacts {
-		contactNames[c.ID] = utils.FormatContactName(nameOrder, &contacts[i], i18n.T(locale, "reminder.unknown_contact"))
+		contactNames[c.ID] = utils.FormatContactName(viewer.User.NameOrder, &contacts[i], i18n.T(locale, "reminder.unknown_contact"))
 	}
 
 	resp := &dto.CalendarResponse{
@@ -108,7 +129,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&reminders).Error; err != nil {
 		return nil, err
 	}
-	schedules, err := reminderScheduleDates(s.db, userID, reminders)
+	schedules, err := viewer.reminderScheduleDates(s.db, reminders)
 	if err != nil {
 		return nil, err
 	}

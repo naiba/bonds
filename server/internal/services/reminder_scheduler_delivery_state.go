@@ -243,7 +243,7 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 		tracking := tx.Model(&reminder)
 		// A delivery must not look like an edit when checking one-time
 		// consumption or recovering an imported lunar series start.
-		if reminder.Type == "one_time" || isYearlessLunarReminder(&reminder) {
+		if reminder.Type == "one_time" || lacksLunarSourceYear(&reminder) {
 			tracking = tracking.Omit("UpdatedAt")
 		}
 		if err := tracking.Updates(map[string]any{

@@ -597,3 +597,151 @@ func TestPreferenceTimezoneChangeAcrossSeasons(t *testing.T) {
 		}
 	})
 }
+
+func TestLunarOneTimeChannelRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		year, original *int
+		month, day     int
+		saved, want    string
+	}{
+		{"legacy_full", new(2028), nil, 10, 3, "", "2028-10-03"},
+		{"explicit", new(2028), new(2028), 10, 3, "", "2028-10-03"},
+		{"yearless", nil, nil, 9, 25, "", "2026-09-25"},
+		{"established_start", new(2028), nil, 10, 3, "2026-09-25", "2026-09-25"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-01-01 08:00", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				if err := ctx.db.Model(&ch).Updates(map[string]any{"active": false, "verified_at": time.Now().UTC()}).Error; err != nil {
+					t.Fatal(err)
+				}
+				r := models.ContactReminder{ContactID: ctx.contactID, Label: "Festival", Type: "one_time",
+					Year: tc.year, Month: &tc.month, Day: &tc.day, CalendarType: "lunar",
+					OriginalMonth: new(8), OriginalDay: new(15), OriginalYear: tc.original, Audience: models.ReminderAudienceAllVaultUsers}
+				if err := ctx.db.Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				if tc.saved != "" {
+					start := models.ContactReminderStart{ContactReminderID: r.ID, UserID: ctx.userID, StartDate: tc.saved}
+					if err := ctx.db.Create(&start).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				checkOnlyReminderDay(t, ctx, r.ID, tc.want)
+				BackfillImportantDateReminderSchedules(ctx.db)
+				checkOnlyReminderDay(t, ctx, r.ID, tc.want)
+				if _, err := NewNotificationService(ctx.db).Toggle(ch.ID, ctx.userID); err != nil {
+					t.Fatal(err)
+				}
+				BackfillImportantDateReminderSchedules(ctx.db)
+				checkOnlyReminderDay(t, ctx, r.ID, tc.want)
+				if got := onlyPendingReminder(t, ctx, r.ID).ScheduledAt.UTC().Format("2006-01-02 15:04"); got != tc.want+" 09:00" {
+					t.Errorf("recovered schedule %s, want %s at 09:00 UTC", got, tc.want)
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				for _, day := range []string{"2026-09-25", "2028-10-03"} {
+					due, err := time.Parse(time.DateOnly, day)
+					if err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(due.Add(10 * time.Hour).Sub(time.Now()))
+					scheduler.ProcessDueReminders()
+					scheduler.ProcessDueReminders()
+					if day < tc.want {
+						if len(mail.calls) != 0 {
+							t.Errorf("sent early on %s", day)
+						}
+					} else if len(mail.calls) != 1 || mail.calls[0].To != ch.Content || !strings.Contains(mail.calls[0].Body, tc.want) {
+						t.Errorf("on %s expected one email for %s to %s, got %+v", day, tc.want, ch.Content, mail.calls)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestLunarAnnualSubscriptionStart(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2027-01-01 00:30", func(t *testing.T) {
+		if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "America/Los_Angeles"}); err != nil {
+			t.Fatal(err)
+		}
+		var yearlessID uint
+		for _, tc := range []struct {
+			year *int
+			want string
+		}{{nil, "20260925"}, {new(2028), "20281003"}} {
+			r := models.ContactReminder{ContactID: ctx.contactID, Label: "Festival", Type: "recurring_year",
+				Year: tc.year, Month: new(10), Day: new(3), CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(15)}
+			if err := ctx.db.Create(&r).Error; err != nil {
+				t.Fatal(err)
+			}
+			if tc.year == nil {
+				yearlessID = r.ID
+			}
+			props := exportedReminder(t, ctx, r.ID)
+			start, dates := props.Get(ical.PropDateTimeStart), props.Get(ical.PropRecurrenceDates)
+			if start == nil || start.Value != tc.want || dates == nil || !strings.HasPrefix(dates.Value, tc.want+",") {
+				t.Errorf("want lunar series beginning %s, got %v", tc.want, props)
+			}
+			view, err := NewCalendarService(ctx.db).GetCalendar(ctx.vaultID, ctx.userID, 9, 2027, "en")
+			if err != nil || len(view.Reminders) != 1 || view.Reminders[0].ID != yearlessID || view.Reminders[0].Day == nil || *view.Reminders[0].Day != 15 {
+				t.Errorf("only the yearless anniversary should appear in September 2027, got %+v, %v", view, err)
+			}
+		}
+	})
+}
+
+func TestLunarOneTimeLegacySchedule(t *testing.T) {
+	for _, state := range []string{"pending", "delivered"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-09-26 10:00", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				r := models.ContactReminder{ContactID: ctx.contactID, Label: "Festival", Type: "one_time",
+					Year: new(2028), Month: new(10), Day: new(3), CalendarType: "lunar",
+					OriginalMonth: new(8), OriginalDay: new(15), Audience: models.ReminderAudienceAllVaultUsers,
+					CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+				early := time.Date(2026, 9, 25, 9, 0, 0, 0, time.UTC)
+				if state == "delivered" {
+					r.LastTriggeredAt, r.NumberTimesTriggered = &early, 1
+				}
+				if err := ctx.db.Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: early, TriggeredAt: r.LastTriggeredAt}
+				if err := ctx.db.Create(&row).Error; err != nil {
+					t.Fatal(err)
+				}
+				if state == "pending" {
+					checkOnlyReminderDay(t, ctx, r.ID, "2028-10-03")
+				}
+				for range 2 {
+					BackfillImportantDateReminderSchedules(ctx.db)
+				}
+				mail := &mockMailer{}
+				NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+				if len(mail.calls) != 0 {
+					t.Error("a stale schedule consumed the future reminder")
+				}
+				if state == "pending" {
+					checkOnlyReminderDay(t, ctx, r.ID, "2028-10-03")
+					if current := onlyPendingReminder(t, ctx, r.ID); current.ID != row.ID || !current.ScheduledAt.Equal(time.Date(2028, 10, 3, 9, 0, 0, 0, time.UTC)) {
+						t.Errorf("expected the same row on the correct day, got %+v", current)
+					}
+				} else {
+					if dt := exportedReminder(t, ctx, r.ID).Get(ical.PropDateTimeStart); dt == nil || dt.Value != "20260925" {
+						t.Errorf("already delivered on %s, got %v", early, dt)
+					}
+					var count int64
+					if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Count(&count).Error; err != nil || count != 0 {
+						t.Errorf("restored %d already delivered notifications: %v", count, err)
+					}
+				}
+			})
+		})
+	}
+}

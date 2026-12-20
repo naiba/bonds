@@ -17,20 +17,12 @@ type reminderSchedule struct {
 
 // Read the viewer's starts separately from their pending notifications.
 // The start still defines the calendar and ICS when no channel can send.
-func reminderScheduleDates(db *gorm.DB, userID string, reminders []models.ContactReminder) (map[uint]reminderSchedule, error) {
+func (v *CalendarViewer) reminderScheduleDates(db *gorm.DB, reminders []models.ContactReminder) (map[uint]reminderSchedule, error) {
 	dates := make(map[uint]reminderSchedule, len(reminders))
-	if len(reminders) == 0 {
-		return dates, nil
-	}
-	var user models.User
-	if err := db.Select("id", "timezone", "updated_at").Where("id = ?", userID).Take(&user).Error; err != nil {
-		return nil, err
-	}
 	// A one-off binds its ID in both the pending and history filters.
 	// Bound both lists, and use one clock reading across all batches.
-	now := time.Now().In(userLocation(&user))
 	for batch := range slices.Chunk(reminders, reminderQueryBatchSize) {
-		if err := loadReminderScheduleDates(db, &user, batch, now, dates); err != nil {
+		if err := loadReminderScheduleDates(db, &v.User, batch, v.Now, dates); err != nil {
 			return nil, err
 		}
 	}
@@ -90,6 +82,9 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		local := row.ScheduledAt.In(loc)
 		var start time.Time
 		if r.Type == "one_time" {
+			if starts[r.ID] == nil && staleLunarOneTimeSchedule(r, &row, loc) {
+				continue
+			}
 			// A past delivery is history only for its own definition. In
 			// particular, turning off a channel must not hide a date edit.
 			start = civilDay(local)
@@ -140,8 +135,14 @@ func hasLunarReminderSource(r *models.ContactReminder) bool {
 	return r.CalendarType == string(calendarPkg.Lunar) && r.OriginalMonth != nil && r.OriginalDay != nil
 }
 
-func isYearlessLunarReminder(r *models.ContactReminder) bool {
+// A missing original year permits an existing recipient start or delivery
+// to determine the series. It does not imply the stored date is yearless.
+func lacksLunarSourceYear(r *models.ContactReminder) bool {
 	return hasLunarReminderSource(r) && r.OriginalYear == nil
+}
+
+func isYearlessLunarReminder(r *models.ContactReminder) bool {
+	return lacksLunarSourceYear(r) && ReminderSourceYear(r) == nil
 }
 
 // A complete lunar source fixes the series even if an older row lacks its
@@ -163,7 +164,7 @@ func reminderDateChanged(r, previous *models.ContactReminder) bool {
 	}
 	// Explicitly clearing a legacy full date's year must reach its linked
 	// reminder even though neither record has an original lunar year.
-	if isYearlessLunarReminder(r) && !same(ReminderSourceYear(r), ReminderSourceYear(previous)) {
+	if lacksLunarSourceYear(r) && !same(ReminderSourceYear(r), ReminderSourceYear(previous)) {
 		return true
 	}
 	// Restoring a projection during a rename must not overwrite a separate
@@ -210,7 +211,13 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 			return projectLunarDtStart(converter, r.OriginalDay, r.OriginalMonth, r.OriginalYear, time.Time{}, origin.Year())
 		}
 	}
-	if isYearlessLunarReminder(r) {
+	if lacksLunarSourceYear(r) {
+		// Before original_year was saved, the Gregorian date could be
+		// the only complete start. Re-projecting it from creation can
+		// consume a future one-off years early when a channel is restored.
+		if year := ReminderSourceYear(r); year != nil {
+			return gregorianDay(*year, time.Month(*r.Month), *r.Day)
+		}
 		if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
 			first, err := converter.NextOccurrence(calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}, civilDay(origin).AddDate(0, 0, -1))
 			if err == nil {
@@ -229,7 +236,7 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 }
 
 func reminderMonthDay(r *models.ContactReminder, start time.Time) int {
-	if isYearlessLunarReminder(r) || r.Day == nil {
+	if lacksLunarSourceYear(r) || r.Day == nil {
 		return start.Day()
 	}
 	return *r.Day
@@ -267,6 +274,17 @@ func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
 		}
 	}
 	return false
+}
+
+// Before start_date, a pending row could be projected from creation even
+// for a fully dated lunar one-off. Without a recipient start, only an
+// actual delivery can justify using a different anniversary.
+func staleLunarOneTimeSchedule(r *models.ContactReminder, row *models.ContactReminderScheduled, loc *time.Location) bool {
+	if row.TriggeredAt != nil || row.StartDate != nil || !lacksLunarSourceYear(r) || ReminderSourceYear(r) == nil {
+		return false
+	}
+	local := row.ScheduledAt.In(loc)
+	return !civilDay(local).Equal(reminderSeriesStart(r, local))
 }
 
 func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminderScheduled, loc *time.Location) (time.Time, bool) {
@@ -367,7 +385,7 @@ func reminderOccurrencesInPeriod(r *models.ContactReminder, start time.Time, yea
 func matchesAnnualInterval(r *models.ContactReminder, start, occurrence time.Time) bool {
 	interval := reminderInterval(r)
 	// Only an anniversary with no source year extends into the past.
-	if interval == 1 && reminderSeriesYear(r) == nil {
+	if interval == 1 && reminderSeriesYear(r) == nil && ReminderSourceYear(r) == nil {
 		return true
 	}
 	first, current := start.Year(), occurrence.Year()

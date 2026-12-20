@@ -1,6 +1,8 @@
 package dav
 
 import (
+	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -533,6 +535,153 @@ func TestCalDAVLegacyLunarSummaryPreservesReminder(t *testing.T) {
 				var delivered models.ContactReminder
 				if err := db.First(&delivered, r.ID).Error; err != nil || delivered.NumberTimesTriggered != 1 {
 					t.Fatalf("deliveries after rename: %d, %v", delivered.NumberTimesTriggered, err)
+				}
+			})
+		})
+	}
+}
+
+func subscribedDate(t *testing.T, service *services.CalendarICSService, vault, user string) ical.Props {
+	t.Helper()
+	feed, err := service.ExportVault(vault, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cal, err := ical.NewDecoder(bytes.NewReader(feed)).Decode()
+	if err != nil || len(cal.Children) != 1 {
+		t.Fatalf("expected one subscription event: %v, %s", err, feed)
+	}
+	return cal.Children[0].Props
+}
+
+func TestCalDAVLunarCachedStart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		month, day int
+		original   *int
+		want       string
+	}{
+		{"yearless_reference", 1, 2, nil, "20260114"},
+		{"second_occurrence", 12, 21, nil, "20001221"},
+		{"previous_lunar_year", 1, 2, new(1999), "20000102"},
+		{"explicit_year", 12, 21, new(2000), "20001221"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Alice", "Calendar")
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Sub(time.Now()))
+				date := models.ContactImportantDate{ContactID: c.ID, UUID: new(uuid.NewString()), Label: "Festival",
+					CalendarType: "lunar", DatePrecision: "full", Year: new(2000), Month: &tc.month, Day: &tc.day,
+					OriginalYear: tc.original, OriginalMonth: new(11), OriginalDay: new(26)}
+				if err := db.Create(&date).Error; err != nil {
+					t.Fatal(err)
+				}
+				path := "/dav/calendars/" + user + "/" + vault + "/" + *date.UUID + ".ics"
+				event, err := b.GetCalendarObject(ctx, path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				props := event.Data.Children[0].Props
+				feed := subscribedDate(t, services.NewCalendarICSService(db), vault, user)
+				for _, p := range []ical.Props{props, feed} {
+					start := p.Get(ical.PropDateTimeStart)
+					if start == nil || start.Value != tc.want || p.Get(ical.PropRecurrenceDates) == nil {
+						t.Errorf("expected lunar DTSTART %s with recurrences, got %v", tc.want, p)
+					}
+				}
+				// Clients can retain the Gregorian DTSTART from before the upgrade.
+				start := props.Get(ical.PropDateTimeStart)
+				if start == nil {
+					t.Fatal("missing DTSTART")
+				}
+				start.Value = time.Date(2000, time.Month(tc.month), tc.day, 0, 0, 0, 0, time.UTC).Format("20060102")
+				props.SetText(ical.PropSummary, "Alice Calendar - Renamed")
+				saved, err := b.PutCalendarObject(ctx, path, event.Data, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := saved.Data.Children[0].Props.Get(ical.PropDateTimeStart); got == nil || got.Value != tc.want {
+					t.Errorf("PUT returned a different start: %v", got)
+				}
+				var after models.ContactImportantDate
+				if err := db.First(&after, date.ID).Error; err != nil || after.Label != "Renamed" ||
+					!reflect.DeepEqual(after.OriginalYear, date.OriginalYear) || !reflect.DeepEqual(after.Year, date.Year) ||
+					!reflect.DeepEqual(after.Month, date.Month) || !reflect.DeepEqual(after.Day, date.Day) ||
+					!reflect.DeepEqual(after.OriginalMonth, date.OriginalMonth) || !reflect.DeepEqual(after.OriginalDay, date.OriginalDay) {
+					t.Errorf("summary-only PUT changed source: %+v, %v", after, err)
+				}
+			})
+		})
+	}
+}
+
+func TestCalendarExportLocalYear(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind string
+		year *int
+	}{
+		{"gregorian", "gregorian", nil},
+		{"lunar", "lunar", nil},
+		{"dav_horizon", "lunar", new(2017)},
+		{"subscription_horizon", "lunar", new(1977)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Alice", "Calendar")
+			if err := services.NewPreferenceService(db).UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "America/Los_Angeles"}); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Date(2026, 12, 31, 23, 30, 0, 0, time.UTC).Sub(time.Now()))
+				req := dto.CreateImportantDateRequest{Label: "Birthday", CalendarType: tc.kind}
+				if tc.kind == "lunar" {
+					req.OriginalYear, req.OriginalMonth, req.OriginalDay = tc.year, new(11), new(23)
+				} else {
+					req.Month, req.Day = new(12), new(31)
+				}
+				if _, err := services.NewImportantDateService(db).Create(c.ID, vault, req); err != nil {
+					t.Fatal(err)
+				}
+				path := "/dav/calendars/" + user + "/" + vault + "/"
+				feed := services.NewCalendarICSService(db)
+				type projection struct{ etag, subscription string }
+				read := func(december bool) projection {
+					t.Helper()
+					list, err := b.ListCalendarObjects(ctx, path, nil)
+					if err != nil || len(list) != 1 {
+						t.Fatalf("expected one CalDAV event: %+v, %v", list, err)
+					}
+					obj, err := b.GetCalendarObject(ctx, list[0].Path, nil)
+					if err != nil || obj.ETag == "" || obj.ETag != list[0].ETag {
+						t.Fatalf("CalDAV GET and list differ: %+v, %v", obj, err)
+					}
+					dates := func(props ical.Props) string {
+						start := props.Get(ical.PropDateTimeStart)
+						if start == nil {
+							t.Fatal("missing DTSTART")
+						}
+						values := start.Value
+						for _, recurrence := range props.Values(ical.PropRecurrenceDates) {
+							values += "," + recurrence.Value
+						}
+						if december && !contains(strings.Split(values, ","), "20261231") {
+							t.Errorf("missing December 31 at %v: %s", time.Now(), values)
+						}
+						return values
+					}
+					dates(obj.Data.Children[0].Props)
+					return projection{obj.ETag, dates(subscribedDate(t, feed, vault, user))}
+				}
+				before := read(true)
+				time.Sleep(time.Hour)
+				if read(true) != before {
+					t.Error("UTC midnight changed the calendar during the same local day")
+				}
+				time.Sleep(7*time.Hour + 30*time.Minute)
+				if next := read(false); next.etag == before.etag || next.subscription == before.subscription {
+					t.Error("calendar did not advance at local New Year")
 				}
 			})
 		})

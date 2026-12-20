@@ -126,11 +126,11 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 		if !services.ImportantDateHasCalendarDay(&importantDate) {
 			return nil, calendarObjectError(services.ErrImportantDateNotFound)
 		}
-		nameOrder, err := services.GetUserNameOrder(b.db, userID)
+		viewer, err := services.GetCalendarViewer(b.db, userID)
 		if err != nil {
 			return nil, err
 		}
-		return importantDateToCalendarObject(&importantDate, userID, nameOrder)
+		return importantDateToCalendarObject(&importantDate, viewer)
 	}
 
 	// Try tasks
@@ -159,7 +159,7 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 	if err := b.verifyVaultAccess(userID, vaultID); err != nil {
 		return nil, err
 	}
-	nameOrder, err := services.GetUserNameOrder(b.db, userID)
+	viewer, err := services.GetCalendarViewer(b.db, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +194,7 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 				dates[i].UUID = &uid
 				b.db.Model(&dates[i]).Update("uuid", uid)
 			}
-			object, err := importantDateToCalendarObject(&dates[i], userID, nameOrder)
+			object, err := importantDateToCalendarObject(&dates[i], viewer)
 			if err != nil {
 				return nil, err
 			}
@@ -312,19 +312,19 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		if existing.Contact.VaultID != vaultID {
 			return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
 		}
-		nameOrder, err := services.GetUserNameOrder(b.db, userID)
+		viewer, err := services.GetCalendarViewer(b.db, userID)
 		if err != nil {
 			return nil, err
 		}
 		// Clients can edit just the label in the displayed SUMMARY.
 		// Remove exactly one contact prefix, even when the suffix changed.
-		summary = strings.TrimPrefix(summary, importantDateSummaryPrefix(&existing.Contact, nameOrder))
+		summary = strings.TrimPrefix(summary, importantDateSummaryPrefix(&existing.Contact, viewer.User.NameOrder))
 		updated, err := services.NewImportantDateService(b.db).UpdateCalendarFields(existing.ID, existing.ContactID, vaultID, summary, day, month, year)
 		if err != nil {
 			return nil, calendarObjectError(err)
 		}
 		updated.Contact = existing.Contact
-		return calendarObjectForWrite(updated, path, userID, nameOrder)
+		return calendarObjectForWrite(updated, path, viewer)
 	}
 
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -337,7 +337,7 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no contacts in vault"))
 	}
 
-	nameOrder, err := services.GetUserNameOrder(b.db, userID)
+	viewer, err := services.GetCalendarViewer(b.db, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +363,7 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 	}
 
 	importantDate.Contact = contact
-	return calendarObjectForWrite(&importantDate, path, userID, nameOrder)
+	return calendarObjectForWrite(&importantDate, path, viewer)
 }
 
 func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Component, vaultID, userID string) (*caldav.CalendarObject, error) {
@@ -512,8 +512,8 @@ func (b *CalDAVBackend) verifyVaultWriteAccess(userID, vaultID string) error {
 
 // A PUT can supply its own path. Its representation and validator must
 // still agree with a subsequent GET or REPORT.
-func calendarObjectForWrite(d *models.ContactImportantDate, path, userID, nameOrder string) (*caldav.CalendarObject, error) {
-	obj, err := importantDateToCalendarObject(d, userID, nameOrder)
+func calendarObjectForWrite(d *models.ContactImportantDate, path string, viewer *services.CalendarViewer) (*caldav.CalendarObject, error) {
+	obj, err := importantDateToCalendarObject(d, viewer)
 	if err != nil {
 		return nil, err
 	}
@@ -528,15 +528,15 @@ func importantDateSummaryPrefix(contact *models.Contact, nameOrder string) strin
 	return ""
 }
 
-func importantDateToCalendarObject(d *models.ContactImportantDate, userID, nameOrder string) (*caldav.CalendarObject, error) {
+func importantDateToCalendarObject(d *models.ContactImportantDate, viewer *services.CalendarViewer) (*caldav.CalendarObject, error) {
 	uid := ""
 	if d.UUID != nil {
 		uid = *d.UUID
 	}
 
-	summary := importantDateSummaryPrefix(&d.Contact, nameOrder) + d.Label
+	summary := importantDateSummaryPrefix(&d.Contact, viewer.User.NameOrder) + d.Label
 
-	cal := buildCalendarFromImportantDate(d, summary)
+	cal := buildCalendarFromImportantDate(d, summary, viewer.Now.Year())
 	// Both the rolling lunar RDATE window and a yearless DTSTART can
 	// change without a database write. Hash the same bytes DAV serves.
 	hash := sha256.New()
@@ -545,7 +545,7 @@ func importantDateToCalendarObject(d *models.ContactImportantDate, userID, nameO
 	}
 
 	return &caldav.CalendarObject{
-		Path:    "/dav/calendars/" + userID + "/" + d.Contact.VaultID + "/" + uid + ".ics",
+		Path:    "/dav/calendars/" + viewer.User.ID + "/" + d.Contact.VaultID + "/" + uid + ".ics",
 		ModTime: d.UpdatedAt,
 		ETag:    hex.EncodeToString(hash.Sum(nil)),
 		Data:    cal,
@@ -570,7 +570,7 @@ func taskToCalendarObject(t *models.ContactTask, userID string) *caldav.Calendar
 }
 
 // buildCalendarFromImportantDate creates an iCal VEVENT from a ContactImportantDate.
-func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary string) *ical.Calendar {
+func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary string, localYear int) *ical.Calendar {
 	cal := ical.NewCalendar()
 	cal.Props.SetText(ical.PropProductID, "-//Bonds//EN")
 	cal.Props.SetText(ical.PropVersion, "2.0")
@@ -588,7 +588,7 @@ func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary stri
 	event.Props.SetText(ical.PropSummary, summary)
 	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt.UTC())
 
-	services.SetImportantDateRecurrence(event, d, 10)
+	services.SetImportantDateRecurrence(event, d, localYear, 10)
 
 	cal.Children = append(cal.Children, event)
 	return cal

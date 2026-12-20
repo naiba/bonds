@@ -6,6 +6,7 @@ import (
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/utils"
 	"gorm.io/gorm"
 )
 
@@ -25,7 +26,7 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 	if len(contacts) == 0 {
 		return []dto.VaultReminderItem{}, nil
 	}
-	formatter, err := newContactNameFormatter(s.db, userID)
+	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -43,18 +44,14 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 
 	// The dashboard takes the first five rows. Sort by the next delivery,
 	// never the lunar date's stored reference-year projection.
-	dates, err := reminderScheduleDates(s.db, userID, reminders)
+	dates, err := viewer.reminderScheduleDates(s.db, reminders)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
 	result := make([]dto.VaultReminderItem, len(reminders))
 	for i, r := range reminders {
 		contact := contactMap[r.ContactID]
-		contactName, err := formatter.format(&contact, "")
-		if err != nil {
-			return nil, err
-		}
+		contactName := utils.FormatContactName(viewer.User.NameOrder, &contact, "")
 		result[i] = dto.VaultReminderItem{
 			ReminderResponse: toReminderResponse(&r),
 			ContactFirstName: ptrToStr(contact.FirstName),
@@ -63,7 +60,7 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 		}
 		// Keep history in the full list, but never let past or consumed
 		// occurrences displace an upcoming reminder on the dashboard.
-		if next, ok := dates[r.ID]; ok && !next.delivered && !next.date.Before(now) {
+		if next, ok := dates[r.ID]; ok && !next.delivered && !next.date.Before(viewer.Now) {
 			result[i].NextOccurrence = new(next.date.Format(time.DateOnly))
 		}
 	}

@@ -574,6 +574,9 @@ func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.U
 		}
 	}
 	for i := range rows {
+		if staleLunarOneTimeSchedule(r, &rows[i], loc) {
+			continue
+		}
 		if day, ok := deliveredReminderDay(r, &rows[i], loc); ok {
 			return new(day.Format(time.DateOnly)), nil
 		}

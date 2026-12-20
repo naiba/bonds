@@ -15,7 +15,7 @@ var ErrReminderInvalidDate = errors.New("invalid reminder date")
 // not replace the recipient's existing start date with a new series anchor.
 func keepsLunarProjection(stored *models.ContactReminder, kind string, year, month, day, originalYear, originalMonth, originalDay *int) bool {
 	if !validCalendarSource(kind, originalMonth, originalDay) ||
-		!isYearlessLunarReminder(stored) || ReminderSourceYear(stored) == nil || kind != stored.CalendarType ||
+		!lacksLunarSourceYear(stored) || ReminderSourceYear(stored) == nil || kind != stored.CalendarType ||
 		originalMonth == nil || *originalMonth != *stored.OriginalMonth ||
 		originalDay == nil || *originalDay != *stored.OriginalDay {
 		return false
