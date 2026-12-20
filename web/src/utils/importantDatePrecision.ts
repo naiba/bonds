@@ -19,14 +19,23 @@ export function canScheduleImportantDateReminder(
   return calendarDate.day != null && calendarDate.month != null;
 }
 
+export function hasLunarMonthDay(
+  date: ImportantDate,
+): date is ImportantDate & { original_month: number; original_day: number } {
+  return (
+    date.calendar_type === "lunar" &&
+    date.original_month != null &&
+    date.original_day != null
+  );
+}
+
 export function inferImportantDatePrecision(date: ImportantDate): ImportantDatePrecision {
+  const lunar = hasLunarMonthDay(date);
   // Older servers stored a reference year and full precision even when
   // the lunar date only supplied a month and day.
   if (
-    date.calendar_type === "lunar" &&
+    lunar &&
     date.original_year == null &&
-    date.original_month != null &&
-    date.original_day != null &&
     (date.year == null || date.year === 2000)
   ) return "month_day";
   switch (date.date_precision) {
@@ -39,13 +48,10 @@ export function inferImportantDatePrecision(date: ImportantDate): ImportantDateP
       break;
   }
   // Older responses can have a complete lunar date without a projection.
-  if (
-    date.calendar_type === "lunar" &&
-    date.original_year != null &&
-    date.original_month != null &&
-    date.original_day != null
-  ) return "full";
+  if (lunar && date.original_year != null) return "full";
   if (date.year != null && date.month != null && date.day != null) return "full";
+  // A partial conversion must not replace a lunar month and day with just a year.
+  if (lunar) return "month_day";
   if (date.year != null && date.month != null) return "month";
   if (date.year != null) return "year";
   return "month_day";

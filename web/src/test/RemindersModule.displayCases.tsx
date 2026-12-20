@@ -10,6 +10,22 @@ import {
 } from "./remindersModuleTestHarness";
 
 describe("RemindersModule display", () => {
+  it.each([
+    { year: null, month: null, day: null },
+    { year: null, month: 9, day: 25 },
+  ])("keeps the original lunar year with projection %o", (projection) => {
+    const reminder = {
+      ...mockReminders[1],
+      ...projection,
+      original_year: 2026,
+      original_month: 8,
+      original_day: 15,
+    };
+    setReminderQueryResult({ data: [reminder], isLoading: false });
+    renderRemindersModule();
+    expect(screen.getByText("2026年八月十五")).toBeVisible();
+  });
+
   it("shows the original yearless lunar leap month without assuming a year", () => {
     const date = {
       ...mockReminders[1],

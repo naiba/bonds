@@ -7,7 +7,10 @@ import {
   formatCalendarDay,
 } from "@/utils/dateOnlyInput";
 import type { DateFormatVariants } from "@/utils/dateFormat";
-import { inferImportantDatePrecision } from "@/utils/importantDatePrecision";
+import {
+  hasLunarMonthDay,
+  inferImportantDatePrecision,
+} from "@/utils/importantDatePrecision";
 
 // Compact lunar reminders use the month and day shown in the editor.
 // The Gregorian projection can change every year.
@@ -15,11 +18,7 @@ export function formatImportantMonthDay(
   date: ImportantDate,
   formats: DateFormatVariants,
 ): string {
-  if (
-    date.calendar_type === "lunar" &&
-    date.original_month != null &&
-    date.original_day != null
-  ) {
+  if (hasLunarMonthDay(date)) {
     return formatLunarMonthDay(date.original_month, date.original_day);
   }
   // Old lunar records can carry only original fields without a projection.
@@ -58,18 +57,16 @@ export function formatImportantDateDisplay(
       date.year != null && date.month != null && date.day != null
         ? formatCalendarDay(date.year, date.month, date.day, formats)
         : "";
-    if (
-      date.calendar_type === "lunar" &&
-      date.original_month != null &&
-      date.original_day != null
-    ) {
+    if (hasLunarMonthDay(date)) {
       const originalDate = formatLunarMonthDay(
         date.original_month,
         date.original_day,
       );
-      return gregorianDate
-        ? `${originalDate} (${gregorianDate})`
-        : originalDate;
+      if (gregorianDate) return `${originalDate} (${gregorianDate})`;
+      // Older records can retain the lunar year even when the conversion is missing.
+      return date.original_year == null
+        ? originalDate
+        : `${date.original_year}年${originalDate}`;
     }
     return gregorianDate;
   }
@@ -95,9 +92,12 @@ export function formatReminderDate(
   reminder: Reminder,
   formats: DateFormatVariants,
 ): string {
-  // Reminders require a day. An original lunar month/day is sufficient.
-  if (reminder.month == null || reminder.day == null) {
-    return formatImportantMonthDay(reminder, formats);
+  // A reminder can have a complete lunar date even without a Gregorian day.
+  if (
+    (reminder.month == null || reminder.day == null) &&
+    !hasLunarMonthDay(reminder)
+  ) {
+    return "";
   }
   return formatImportantDateDisplay(reminder, formats);
 }

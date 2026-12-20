@@ -10,6 +10,24 @@ import {
 } from "./importantDatesModuleTestHarness";
 
 describe("ImportantDatesModule display", () => {
+  it.each([
+    { year: null, month: null, day: null },
+    { year: null, month: 9, day: 25 },
+  ])("keeps the original lunar year with projection %o", (projection) => {
+    const date = {
+      ...mockDates[1],
+      ...projection,
+      date_precision: "full",
+      original_year: 2026,
+      original_month: 8,
+      original_day: 15,
+    };
+    renderImportantDatesModule({
+      datesReturn: { data: [date], isLoading: false },
+    });
+    expect(screen.getByText("2026年八月十五")).toBeVisible();
+  });
+
   it("shows the original yearless lunar leap month without assuming a year", () => {
     const date = {
       ...mockDates[1],

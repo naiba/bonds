@@ -3,8 +3,65 @@ import { describe, expect, it, vi } from "vitest";
 import {
   computeAgeAtImportantDate,
   computeImportantDateAge,
+  formatImportantDateDisplay,
   formatImportantMonthDay,
+  formatReminderDate,
 } from "@/utils/importantDateDisplay";
+
+const formats = {
+  full: "YYYY-MM-DD",
+  monthYear: "YYYY-MM",
+  short: "MM-DD",
+  dateTime: "YYYY-MM-DD HH:mm",
+  dateTimeFull: "YYYY-MM-DD HH:mm:ss",
+};
+
+describe("lunar date precision", () => {
+  it.each([{ year: 2025, month: 7 }, { year: 2025, day: 9 }])(
+    "preserves the source year only in full views with projection %o",
+    (projection) => {
+      const date = {
+        ...projection,
+        calendar_type: "lunar",
+        original_year: 2025,
+        original_month: -6,
+        original_day: 15,
+      };
+      expect(formatImportantDateDisplay(date, formats)).toBe("2025年闰六月十五");
+      expect(formatReminderDate(date, formats)).toBe("2025年闰六月十五");
+      expect(formatImportantMonthDay(date, formats)).toBe("闰六月十五");
+    },
+  );
+
+  it("distinguishes a known lunar year from the legacy reference year", () => {
+    const date = { calendar_type: "lunar", original_month: 8, original_day: 15 };
+    const known = { ...date, original_year: 2000 };
+    const yearless = { ...date, year: 2000, month: 9, day: 12 };
+    for (const display of [formatImportantDateDisplay, formatReminderDate]) {
+      expect(display(known, formats)).toBe("2000年八月十五");
+      expect(display(yearless, formats)).toBe("八月十五");
+    }
+    expect(formatImportantMonthDay(known, formats)).toBe("八月十五");
+  });
+
+  it.each([{ year: 2026, month: 9 }, { year: 2026, day: 25 }])(
+    "keeps a yearless lunar day with incomplete projection %o",
+    (projection) => {
+      const date = {
+        ...projection,
+        calendar_type: "lunar",
+        original_month: 8,
+        original_day: 15,
+      };
+      expect(formatReminderDate(date, formats)).toBe("八月十五");
+      expect(formatImportantDateDisplay(date, formats)).toBe("八月十五");
+    },
+  );
+
+  it("does not display a reminder without a source or projected day", () => {
+    expect(formatReminderDate({ year: 2026, month: 9 }, formats)).toBe("");
+  });
+});
 
 describe("birthday boundaries", () => {
   it("does not use the legacy lunar reference year to calculate age", () => {
@@ -36,13 +93,7 @@ describe("birthday boundaries", () => {
           original_month: 1,
           original_day: 15,
         },
-        {
-          full: "YYYY-MM-DD",
-          monthYear: "YYYY-MM",
-          short: "MM-DD",
-          dateTime: "YYYY-MM-DD HH:mm",
-          dateTimeFull: "YYYY-MM-DD HH:mm:ss",
-        },
+        formats,
       ),
     ).toBe("正月十五");
   });
