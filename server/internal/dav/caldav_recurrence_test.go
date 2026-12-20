@@ -60,8 +60,12 @@ func TestCalDAVImportantDateETagTracksCalendarContent(t *testing.T) {
 					if dates != next || after != tag {
 						t.Error("fixed Gregorian event changed during rollover")
 					}
-				} else if dates == next || after == tag || (kind == "lunar" && (!strings.Contains(dates, "20260925") || strings.Contains(next, "20260925"))) {
+				} else if dates == next || after == tag {
 					t.Errorf("rolling %s %s -> %s, ETag %q -> %q", kind, dates, next, tag, after)
+				}
+				if kind == "lunar" {
+					checkLunarAnniversaries(t, dates, 8, 15, 2016, 2035)
+					checkLunarAnniversaries(t, next, 8, 15, 2017, 2036)
 				}
 				list, err := backend.QueryCalendarObjects(ctx, path, nil)
 				if err != nil || len(list) != 1 || list[0].ETag != after {

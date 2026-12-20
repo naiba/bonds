@@ -616,6 +616,22 @@ func TestCalDAVLunarCachedStart(t *testing.T) {
 	}
 }
 
+func checkLunarAnniversaries(t *testing.T, dates string, month, day, first, last int) {
+	t.Helper()
+	converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+	var want []string
+	for year := first; year <= last; year++ {
+		date, err := converter.ToGregorian(calendarPkg.DateInfo{Year: year, Month: month, Day: day})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, formatYYYYMMDDDay(date))
+	}
+	if !reflect.DeepEqual(strings.Split(dates, ","), want) {
+		t.Errorf("RDATE for lunar years %d through %d: got %s, want %v", first, last, dates, want)
+	}
+}
+
 func TestCalendarExportLocalYear(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -657,7 +673,7 @@ func TestCalendarExportLocalYear(t *testing.T) {
 					if err != nil || obj.ETag == "" || obj.ETag != list[0].ETag {
 						t.Fatalf("CalDAV GET and list differ: %+v, %v", obj, err)
 					}
-					dates := func(props ical.Props) string {
+					dates := func(props ical.Props, horizon int) string {
 						start := props.Get(ical.PropDateTimeStart)
 						if start == nil {
 							t.Fatal("missing DTSTART")
@@ -666,13 +682,26 @@ func TestCalendarExportLocalYear(t *testing.T) {
 						for _, recurrence := range props.Values(ical.PropRecurrenceDates) {
 							values += "," + recurrence.Value
 						}
+						if tc.year != nil {
+							// Both lunar 2025 and 2026 fall in Gregorian 2026.
+							// Neither should vanish at the first horizon boundary.
+							first, last := 2025-horizon, 2025+horizon-1
+							if !december {
+								first, last = 2027-horizon, 2027+horizon-1
+							}
+							_, recurrence, _ := strings.Cut(values, ",")
+							checkLunarAnniversaries(t, recurrence, 11, 23, max(*tc.year, first), last)
+							if !contains(strings.Split(recurrence, ","), "20261231") {
+								t.Errorf("lost December 31 in %d-year export", horizon)
+							}
+						}
 						if december && !contains(strings.Split(values, ","), "20261231") {
 							t.Errorf("missing December 31 at %v: %s", time.Now(), values)
 						}
 						return values
 					}
-					dates(obj.Data.Children[0].Props)
-					return projection{obj.ETag, dates(subscribedDate(t, feed, vault, user))}
+					dates(obj.Data.Children[0].Props, 10)
+					return projection{obj.ETag, dates(subscribedDate(t, feed, vault, user), 50)}
 				}
 				before := read(true)
 				time.Sleep(time.Hour)

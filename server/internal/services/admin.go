@@ -322,6 +322,16 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 	var fileUUIDs []string
 	err := companyEmploymentTransaction(s.db, func(tx *gorm.DB) error {
 		fileUUIDs = nil // A retry must only publish file removals from its committed attempt.
+		// A vault invitation can leave the only home-account user in other
+		// accounts' vaults. Lock those memberships before the cascade locks
+		// users, so audience writes cannot select a departing recipient.
+		// Only surviving vaults need another manager.
+		homeVaults := tx.Model(&models.Vault{}).Select("id").Where("account_id = ?", user.AccountID)
+		external := tx.Where("user_id = ? AND vault_id NOT IN (?)", user.ID, homeVaults)
+		if err := ensureUserIsNotSoleVaultManager(tx, external); err != nil {
+			return err
+		}
+
 		// Collect physical file paths while the rows still exist; the files
 		// themselves are removed only after the transaction commits.
 		if err := tx.Model(&models.File{}).

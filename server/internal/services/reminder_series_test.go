@@ -291,3 +291,36 @@ func TestExportVaultICSOlderLunarReminderIncludesNextInterval(t *testing.T) {
 		t.Errorf("scheduled %v missing from recurring dates %v", next, dates)
 	}
 }
+
+func TestExportVaultICSLunarReminderHistoryInterval(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-06-01 12:00", func(t *testing.T) {
+		reminder, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Anniversary", Type: "recurring_year", FrequencyNumber: new(3),
+			CalendarType: "lunar", OriginalYear: new(1975), OriginalMonth: new(8), OriginalDay: new(15),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		props := exportedReminder(t, ctx, reminder.ID)
+		dates := props.Get(ical.PropRecurrenceDates)
+		start := props.Get(ical.PropDateTimeStart)
+		if start == nil || dates == nil {
+			t.Fatalf("missing DTSTART or RDATE: %v", props)
+		}
+		// 1975 remains DTSTART. Within [1976, 2076) the first
+		// anniversary in phase is 1978, not the window's first year.
+		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+		var want []string
+		for year := 1975; year <= 2074; year += 3 {
+			gd, err := converter.ToGregorian(calendarPkg.DateInfo{Year: year, Month: 8, Day: 15})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, calendarDay(gd).Format("20060102"))
+		}
+		if start.Value != want[0] || !slices.Equal(strings.Split(dates.Value, ","), want[1:]) {
+			t.Errorf("got DTSTART %s, RDATE %s, want %v", start.Value, dates.Value, want)
+		}
+	})
+}

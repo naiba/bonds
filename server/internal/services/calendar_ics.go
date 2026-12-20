@@ -340,21 +340,23 @@ func projectLunarDtStart(converter calendarPkg.Converter, origDay, origMonth, or
 
 func emitLunarRecurrence(c *ical.Component, converter calendarPkg.Converter, origDay, origMonth *int, dtStart time.Time, interval, localYear, horizonYears int) {
 	startYear := calendarYearForGregorianDate(converter, dtStart)
-	// Count the export horizon forward from today, even for a birthday
-	// decades ago. Retain recent history and skip older intervals in phase.
-	endYear := startYear + horizonYears
+	projectionYear := startYear
 	// UTC can enter January while the viewer still needs December 31.
 	if localYear > dtStart.Year() {
 		if gd, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Day: *origDay, Month: *origMonth}, localYear); err == nil {
-			first := calendarYearForGregorianDate(converter, calendarDay(gd))
-			endYear = first + horizonYears
-			if first-startYear >= horizonYears {
-				startYear += (first - startYear) / interval * interval
-			}
+			projectionYear = calendarYearForGregorianDate(converter, calendarDay(gd))
 		}
 	}
+	// Roll history and future dates independently. Jumping straight to the
+	// projection year at the horizon would erase the entire recent history.
+	// Round up to a whole interval from DTSTART to keep multi-year reminders in phase.
+	firstOffset := max(0, projectionYear-horizonYears-startYear)
+	if remainder := firstOffset % interval; remainder != 0 {
+		firstOffset += interval - remainder
+	}
+	endYear := projectionYear + horizonYears
 	values := []string{}
-	for offset := 0; offset < endYear-startYear; offset += interval {
+	for offset := firstOffset; offset < endYear-startYear; offset += interval {
 		gd, err := converter.ToGregorian(calendarPkg.DateInfo{
 			Day:   *origDay,
 			Month: *origMonth,

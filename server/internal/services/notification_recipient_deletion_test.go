@@ -215,7 +215,41 @@ func TestAccountCancelLocksRecipientsInOrder(t *testing.T) {
 }
 
 func TestReminderSelectionDuringMemberDeletion(t *testing.T) {
-	for _, action := range []string{"create", "update"} {
+	testReminderSelectionDuringDeletion(t, false)
+}
+
+func TestReminderSelectionDuringInvitedUserDeletion(t *testing.T) {
+	testReminderSelectionDuringDeletion(t, true)
+}
+
+func acceptRecipientInvitation(t *testing.T, db *gorm.DB, vaultID, ownerID string) models.User {
+	t.Helper()
+	service := NewInvitationService(db, &NoopMailer{}, "https://bonds.test")
+	response, err := service.CreateVault(vaultID, ownerID, dto.CreateVaultInvitationRequest{
+		Email: "invitee@example.test", Permission: models.PermissionViewer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var invitation models.Invitation
+	if err := db.First(&invitation, response.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Accept(dto.AcceptInvitationRequest{
+		Token: invitation.Token, FirstName: "Invitee", Password: "inviteepass1",
+	}, "en"); err != nil {
+		t.Fatal(err)
+	}
+	var user models.User
+	if err := db.First(&user, "email = ?", invitation.Email).Error; err != nil {
+		t.Fatal(err)
+	}
+	return user
+}
+
+func testReminderSelectionDuringDeletion(t *testing.T, external bool) {
+	t.Helper()
+	for _, action := range []string{"create", "update", "reschedule"} {
 		t.Run(action, func(t *testing.T) {
 			db := setupRecipientDeletion(t)
 			account := models.Account{}
@@ -223,13 +257,30 @@ func TestReminderSelectionDuringMemberDeletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			owner := createTestUser(t, db, account.ID, "manager@example.com")
-			user := createTestUser(t, db, account.ID, "recipient@example.com")
 			reminder := createRecipientReminder(t, db, account.ID, owner.ID)
 			var contact models.Contact
 			if err := db.First(&contact, "id = ?", reminder.ContactID).Error; err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Create(&models.UserVault{UserID: user.ID, VaultID: contact.VaultID, Permission: models.PermissionViewer}).Error; err != nil {
+			var user models.User
+			if external {
+				user = acceptRecipientInvitation(t, db, contact.VaultID, owner.ID)
+				if user.AccountID == account.ID {
+					t.Fatal("vault invitation unexpectedly joined the owner's account")
+				}
+			} else {
+				user = createTestUser(t, db, account.ID, "recipient@example.com")
+				if err := db.Create(&models.UserVault{UserID: user.ID, VaultID: contact.VaultID, Permission: models.PermissionViewer}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Seed the same date and label for an audience-only update, and
+			// retain the owner's selection to check rollback in all cases.
+			original := dto.UpdateReminderRequest{Label: reminder.Label, Type: reminder.Type, Month: new(6), Day: new(2)}
+			service := NewReminderService(db)
+			edit := original
+			edit.SelectedUserIDs = &[]string{owner.ID}
+			if _, err := service.Update(reminder.ID, contact.ID, contact.VaultID, edit); err != nil {
 				t.Fatal(err)
 			}
 			var done chan error
@@ -238,13 +289,16 @@ func TestReminderSelectionDuringMemberDeletion(t *testing.T) {
 				if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
 					return err
 				}
-				if err := NewUserManagementService(tx).Delete(user.ID, account.ID, owner.ID); err != nil {
+				if external {
+					if err := NewAdminService(tx, "").DeleteUser(owner.ID, user.ID); err != nil {
+						return err
+					}
+				} else if err := NewUserManagementService(tx).Delete(user.ID, account.ID, owner.ID); err != nil {
 					return err
 				}
 				// The old membership is still visible until this transaction commits.
 				done = make(chan error, 1)
 				go func() {
-					service := NewReminderService(db)
 					selected := []string{user.ID}
 					if action == "create" {
 						_, err := service.Create(contact.ID, contact.VaultID, dto.CreateReminderRequest{
@@ -254,10 +308,11 @@ func TestReminderSelectionDuringMemberDeletion(t *testing.T) {
 						done <- err
 						return
 					}
-					_, err := service.Update(reminder.ID, contact.ID, contact.VaultID, dto.UpdateReminderRequest{
-						Label: "Visit", Type: reminder.Type, Month: new(6), Day: new(2),
-						SelectedUserIDs: &selected,
-					})
+					edit.SelectedUserIDs = &selected
+					if action == "reschedule" {
+						edit.Label, edit.Day = "Visit", new(3)
+					}
+					_, err := service.Update(reminder.ID, contact.ID, contact.VaultID, edit)
 					done <- err
 				}()
 				return waitForReminderLockConflict(db, pid)
@@ -266,11 +321,25 @@ func TestReminderSelectionDuringMemberDeletion(t *testing.T) {
 				t.Fatalf("could not remove member: %v", err)
 			}
 			if editErr := <-done; err != nil || !errors.Is(editErr, ErrReminderAudienceUserNotInVault) {
-				t.Fatalf("delete = %v, reminder write = %v, want success and ineligible recipient", err, editErr)
+				t.Errorf("delete = %v, reminder write = %v, want success and ineligible recipient", err, editErr)
 			}
+			assertRecipientCount(t, db, &models.User{}, "id", user.ID, 0)
+			assertRecipientCount(t, db, &models.UserVault{}, "user_id", user.ID, 0)
+			assertRecipientCount(t, db, &models.ContactReminderStart{}, "user_id", user.ID, 0)
 			assertRecipientCount(t, db, &models.ContactReminderSelectedUser{}, "user_id", user.ID, 0)
 			assertRecipientCount(t, db, &models.ContactReminder{}, "contact_id", contact.ID, 1)
 			assertRecipientCount(t, db, &models.ContactReminder{}, "label", reminder.Label, 1)
+			list, err := service.List(contact.ID, contact.VaultID)
+			if err != nil || len(list) != 1 || list[0].ID != reminder.ID ||
+				list[0].Day == nil || *list[0].Day != *original.Day || list[0].Month == nil || *list[0].Month != *original.Month ||
+				len(list[0].SelectedUserIDs) != 1 || list[0].SelectedUserIDs[0] != owner.ID {
+				t.Errorf("expected the original date and selection, got %+v, %v", list, err)
+			}
+			original.Label = "Renamed"
+			updated, err := service.Update(reminder.ID, contact.ID, contact.VaultID, original)
+			if err != nil || updated.Label != original.Label || len(updated.SelectedUserIDs) != 1 || updated.SelectedUserIDs[0] != owner.ID {
+				t.Errorf("rename after deletion: %+v, %v", updated, err)
+			}
 		})
 	}
 }
@@ -320,4 +389,41 @@ func TestReminderDeliveryDuringRecipientDeletion(t *testing.T) {
 	assertRecipientCount(t, db, &models.UserNotificationChannel{}, "id", channel.ID, 0)
 	assertRecipientCount(t, db, &models.User{}, "id", user.ID, 0)
 	assertRecipientCount(t, db, &models.ContactReminder{}, "id", reminder.ID, 1)
+}
+
+func TestAdminDeleteUserProtectsExternalVaultManager(t *testing.T) {
+	admin, auth, vaults := setupAdminTest(t)
+	owner := registerTestUser(t, auth, "owner@example.test")
+	vault, err := vaults.CreateVault(owner.User.AccountID, owner.User.ID, dto.CreateVaultRequest{Name: "Shared"}, "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := admin.db
+	user := acceptRecipientInvitation(t, db, vault.ID, owner.User.ID)
+	home, err := vaults.CreateVault(user.AccountID, user.ID, dto.CreateVaultRequest{Name: "Personal"}, "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setPermission := func(id string, permission int) {
+		t.Helper()
+		if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id = ?", vault.ID, id).Update("permission", permission).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPermission(user.ID, models.PermissionManager)
+	setPermission(owner.User.ID, models.PermissionViewer)
+	if err := admin.DeleteUser(owner.User.ID, user.ID); !errors.Is(err, ErrLastVaultManager) {
+		t.Fatalf("delete sole external manager: %v, want ErrLastVaultManager", err)
+	}
+	assertRecipientCount(t, db, &models.User{}, "id", user.ID, 1)
+	assertRecipientCount(t, db, &models.UserVault{}, "user_id", user.ID, 2)
+	assertRecipientCount(t, db, &models.Vault{}, "id", home.ID, 1)
+
+	setPermission(owner.User.ID, models.PermissionManager)
+	if err := admin.DeleteUser(owner.User.ID, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertRecipientCount(t, db, &models.Vault{}, "id", home.ID, 0)
+	assertRecipientCount(t, db, &models.Vault{}, "id", vault.ID, 1)
+	assertRecipientCount(t, db, &models.UserVault{}, "user_id", user.ID, 0)
 }
