@@ -32,7 +32,20 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 					day = civilDay(row.ScheduledAt.In(previous))
 				}
 				// Compare the resolved wall time, including midnight gaps.
-				if row.ScheduledAt.Equal(atLocalReminderTime(day, hour, minute, next)) {
+				retimed := atLocalReminderTime(day, hour, minute, next)
+				if row.ScheduledAt.Equal(retimed) {
+					continue
+				}
+				// A pending attempt that is still due must survive midnight.
+				// Rebuilding from today would skip it, including failed sends.
+				if !row.ScheduledAt.After(local) && !retimed.After(local) {
+					// Only a zone change that shifts the displayed day needs
+					// a new instant for the original occurrence.
+					if !civilDay(row.ScheduledAt.In(next)).Equal(day) {
+						if err := pendingDelivery(tx, &row).UpdateColumn("scheduled_at", retimed.UTC()).Error; err != nil {
+							return err
+						}
+					}
 					continue
 				}
 				changed = append(changed, row.ID)

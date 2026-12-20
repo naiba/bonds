@@ -497,3 +497,94 @@ func TestReminderChannelDeletedDuringSend(t *testing.T) {
 		})
 	}
 }
+
+func TestReminderRetryAfterMidnight(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind         string
+		fail, changeZone   bool
+		editBeforeMidnight bool
+	}{
+		{name: "unscanned", kind: "one_time"},
+		{name: "retry", kind: "one_time", fail: true},
+		{name: "before_midnight", kind: "one_time", fail: true, editBeforeMidnight: true},
+		{name: "weekly", kind: "recurring_week", fail: true},
+		{name: "weekly_after_timezone_change", kind: "recurring_week", fail: true, changeZone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2028-06-02 23:57", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				setTime := func(clock string) {
+					t.Helper()
+					_, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: clock})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				setTime("23:59")
+				r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Visit", Type: tc.kind, Year: new(2028), Month: new(6), Day: new(2),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(2 * time.Minute)
+				before := onlyPendingReminder(t, ctx, r.ID)
+				if !before.ScheduledAt.Equal(time.Now()) {
+					t.Fatalf("expected due now, got %v", before.ScheduledAt)
+				}
+				if tc.fail {
+					failed := &mockMailer{sendErr: errors.New("offline")}
+					NewReminderSchedulerService(ctx.db, failed, nil).ProcessDueReminders()
+					if len(failed.calls) != 1 || reminderChannelForTest(t, ctx).Fails != 1 {
+						t.Fatalf("expected one failed attempt: %v", failed.calls)
+					}
+				}
+				if tc.editBeforeMidnight {
+					setTime("23:58")
+				}
+				time.Sleep(time.Minute)
+				if !tc.editBeforeMidnight {
+					setTime("23:58")
+				}
+				if tc.changeZone {
+					if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "Asia/Shanghai"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				pending := onlyPendingReminder(t, ctx, r.ID)
+				if pending.ID != before.ID || ptrToStr(pending.StartDate) != "2028-06-02" || pending.ScheduledAt.After(time.Now()) {
+					t.Errorf("lost original due occurrence: %+v", pending)
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				scheduler.ProcessDueReminders()
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != 1 || mail.calls[0].To != ch.Content || !strings.Contains(mail.calls[0].Body, "2028-06-02") || reminderChannelForTest(t, ctx).Fails != 0 {
+					t.Fatalf("expected just the June 2 delivery: %v", mail.calls)
+				}
+				if tc.kind == "one_time" {
+					time.Sleep(366 * 24 * time.Hour)
+					scheduler.ProcessDueReminders()
+					if len(mail.calls) != 1 {
+						t.Fatalf("repeated one-off: %v", mail.calls)
+					}
+					return
+				}
+				next := onlyPendingReminder(t, ctx, r.ID)
+				want := time.Date(2028, 6, 9, 23, 58, 0, 0, time.UTC)
+				if tc.changeZone {
+					want = want.Add(-8 * time.Hour)
+				}
+				if !next.ScheduledAt.Equal(want) || ptrToStr(next.StartDate) != "2028-06-09" {
+					t.Fatalf("next delivery %+v, want %v", next, want)
+				}
+				time.Sleep(want.Sub(time.Now()))
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != 2 || !strings.Contains(mail.calls[1].Body, "2028-06-09") {
+					t.Errorf("missing next delivery: %v", mail.calls)
+				}
+			})
+		})
+	}
+}

@@ -447,7 +447,8 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVau
 	}
 	// Rebuild future schedules and discard uncorrected legacy rows. Keep
 	// due deliveries (including retries) only for continuing members.
-	now := time.Now()
+	// SQLite orders scheduled_at as UTC text, including across vault moves.
+	now := time.Now().UTC()
 	for i := range reminders {
 		r := &reminders[i]
 		stale := tx.Where("start_date IS NULL OR scheduled_at > ?", now)

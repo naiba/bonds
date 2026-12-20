@@ -1,6 +1,10 @@
 package services
 
 import (
+	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,4 +115,98 @@ func TestRescheduleRecurringReminderRespectsUserTimezone(t *testing.T) {
 	if dueCount != 1 {
 		t.Fatalf("recurring schedule is not due at its UTC fire instant %s", rescheduled.ScheduledAt.UTC().Format(time.RFC3339))
 	}
+}
+
+// Run the same edits with a UTC recipient and different server clocks.
+// time.Local is process-wide and cached, so setting TZ in-process is unsafe.
+func TestReminderServerTimezones(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, zone := range []string{"UTC", "Asia/Shanghai", "America/Los_Angeles"} {
+		t.Run(zone, func(t *testing.T) {
+			if os.Getenv("TZ") != zone {
+				cmd := exec.Command(executable, "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
+				cmd.Env = append(os.Environ(), "TZ="+zone)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("server in %s: %v\n%s", zone, err, out)
+				}
+				return
+			}
+			if time.Local.String() != zone {
+				t.Fatalf("server location %s, want %s", time.Local, zone)
+			}
+			t.Run("future_interval", testFutureReminderInterval)
+			t.Run("move_retry", testMovedReminderRetry)
+			t.Run("audience", TestReminderAudienceChangeAfterDue)
+		})
+	}
+}
+
+func testFutureReminderInterval(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		svc := NewReminderService(ctx.db)
+		r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Friday", Type: "recurring_week", Year: new(2028), Month: new(5), Day: new(26),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := time.Now().Add(time.Hour)
+		if got := onlyPendingReminder(t, ctx, r.ID).ScheduledAt; !got.Equal(want) {
+			t.Fatalf("initial schedule %v, want %v", got, want)
+		}
+		if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+			Label: r.Label, Type: r.Type, Year: r.Year, Month: r.Month, Day: r.Day, FrequencyNumber: new(2),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+		time.Sleep(time.Hour)
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 0 {
+			t.Errorf("sent on the superseded weekly date: %v", mail.calls)
+		}
+		time.Sleep(7 * 24 * time.Hour)
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 1 || !strings.Contains(mail.calls[0].Body, "2028-06-09") {
+			t.Errorf("expected just the June 9 delivery: %v", mail.calls)
+		}
+	})
+}
+
+func testMovedReminderRetry(t *testing.T) {
+	move, contact, source, target, owner := setupContactMoveTest(t)
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		r, err := NewReminderService(move.db).Create(contact, source, dto.CreateReminderRequest{
+			Label: "Visit", Type: "one_time", Year: new(2028), Month: new(6), Day: new(2),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		mail := &mockMailer{sendErr: errors.New("offline")}
+		scheduler := NewReminderSchedulerService(move.db, mail, nil)
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 1 {
+			t.Fatalf("initial attempts: %v", mail.calls)
+		}
+		time.Sleep(time.Minute)
+		if _, err := move.Move(contact, source, target, owner); err != nil {
+			t.Fatal(err)
+		}
+		pending := onlyPendingReminder(t, importantDateTestCtx{db: move.db}, r.ID)
+		if !pending.ScheduledAt.Equal(time.Now().Add(-time.Minute)) {
+			t.Errorf("retry moved to %v", pending.ScheduledAt)
+		}
+		mail.sendErr = nil
+		scheduler.ProcessDueReminders()
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 2 || mail.calls[0].To != mail.calls[1].To || !strings.Contains(mail.calls[1].Body, "2028-06-02") {
+			t.Errorf("expected one successful retry for the continuing member: %v", mail.calls)
+		}
+	})
 }

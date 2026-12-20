@@ -34,6 +34,11 @@ for (const viewport of [
     expect(registration.status()).toBe(201);
     const auth = (await registration.json()).data;
     const headers = { Authorization: `Bearer ${auth.token}` };
+    const timezone = await request.post(
+      apiUrl("/settings/preferences/timezone"),
+      { headers, data: { timezone: "America/New_York" } },
+    );
+    expect(timezone.status()).toBe(200);
     const vaultResponse = await request.post(apiUrl("/vaults"), {
       headers,
       data: { name: "Synthetic contact merge" },
@@ -42,7 +47,11 @@ for (const viewport of [
     const vaultId = (await vaultResponse.json()).data.id;
     const contacts: { id: string; first_name: string }[] = [];
     for (const data of [
-      { first_name: "Alice", last_name: "Chen" },
+      {
+        first_name: "Alice",
+        last_name: "Chen",
+        first_met_at: "2025-01-01T00:00:00Z",
+      },
       { first_name: "Alicia", last_name: "Chen", nickname: "Ally" },
       { first_name: "Alice", last_name: "Work", nickname: "Work contact" },
     ]) {
@@ -244,6 +253,15 @@ for (const viewport of [
       .getByRole("button", { name: "Merge contacts", exact: true })
       .click();
     const dialog = page.getByRole("dialog");
+    const expectMergePreview = async () => {
+      // UTC midnight encodes the first-met day, even for a New York viewer.
+      await expect(
+        dialog.getByText("Jan 1, 2025", { exact: true }),
+      ).toBeVisible();
+      // The mobile radio buttons move during the opening zoom on each visit.
+      await expect(dialog).not.toHaveClass(/\bant-zoom-appear\b/);
+    };
+    await expectMergePreview();
     await expect(
       dialog
         .getByRole("radiogroup", { name: "Choose the contact to keep" })
@@ -264,6 +282,7 @@ for (const viewport of [
     await page
       .getByRole("button", { name: "Merge contacts", exact: true })
       .click();
+    await expectMergePreview();
     const targetIndex = viewport.name === "mobile" ? 1 : 0;
     const retainedId = contacts[targetIndex].id;
     await selectMergeOption(
@@ -390,6 +409,7 @@ for (const viewport of [
       first_name: "Alice",
       last_name: "Chen",
       nickname: "Ally",
+      first_met_at: "2025-01-01T00:00:00Z",
     });
     const notes = await request.get(
       apiUrl(`/vaults/${vaultId}/contacts/${retainedId}/notes`),
