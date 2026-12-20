@@ -178,14 +178,15 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		}
 	}
 	date.Label = label
-	date.DatePrecision = req.DatePrecision
-	date.Day = req.Day
-	date.Month = req.Month
-	date.Year = req.Year
 	date.ContactImportantDateTypeID = req.ContactImportantDateTypeID
-	applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
-		&date.Day, &date.Month, &date.Year,
-		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
+	var stored models.ContactReminder
+	setLinkedReminderDate(&stored, &previous)
+	if !keepsLunarProjection(&stored, req.CalendarType, req.Year, req.Month, req.Day, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
+		date.Day, date.Month, date.Year = req.Day, req.Month, req.Year
+		applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
+			&date.Day, &date.Month, &date.Year,
+			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
+	}
 	if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
 		return nil, err
 	}

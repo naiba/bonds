@@ -36,7 +36,7 @@ export function inferImportantDatePrecision(date: ImportantDate): ImportantDateP
   if (
     lunar &&
     date.original_year == null &&
-    (date.year == null || date.year === 2000)
+    (date.year == null || date.year === 2000 || date.month == null || date.day == null)
   ) return "month_day";
   switch (date.date_precision) {
     case "full":

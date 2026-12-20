@@ -25,6 +25,16 @@ function renderPicker(props: Parameters<typeof CalendarDatePicker>[0] = {}) {
 }
 
 describe("CalendarDatePicker", () => {
+  it("previews the regular month without dropping a saved leap month", () => {
+    renderPicker({
+      enableAlternativeCalendar: true,
+      enableDatePrecision: true,
+      value: { calendarType: "lunar", year: 2026, month: -6, day: 15 },
+    });
+    expect(screen.getByText("闰六月")).toBeVisible();
+    expect(screen.getByText(/2026-07-28/)).toBeVisible();
+  });
+
   it("uses the same regular month when changing to a year without the leap month", async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();

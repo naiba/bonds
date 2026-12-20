@@ -7,7 +7,8 @@ import type { Reminder, UserPreferences } from "@/api";
 import { useTranslation } from "react-i18next";
 import CalendarDatePicker from "@/components/CalendarDatePicker";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import type { CalendarType } from "@/utils/calendar";
+import { hasLunarMonthDay } from "@/utils/importantDatePrecision";
+import { buildImportantDatePickerValue } from "./importantDatesModuleHelpers";
 import { useDateFormat } from "@/utils/dateFormat";
 import type { NormalizedFeedSource } from "@/utils/feedSourceLink";
 import {
@@ -29,28 +30,10 @@ const CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS = ["full", "month_day"] as const;
 // Imported reminders without an initial date must stay empty until
 // the user picks a date. January 1 would start an unintended series.
 function reminderPickerDate(r: Reminder): CalendarDatePickerValue | undefined {
-  const calendarType = (r.calendar_type || "gregorian") as CalendarType;
-  if (
-    calendarType !== "gregorian" &&
-    r.original_day != null &&
-    r.original_month != null
-  ) {
-    return {
-      calendarType,
-      day: r.original_day,
-      month: r.original_month,
-      year: r.original_year ?? null,
-      datePrecision: r.original_year == null ? "month_day" : "full",
-    };
+  if (!hasLunarMonthDay(r) && (r.day == null || r.month == null)) {
+    return undefined;
   }
-  if (r.day == null || r.month == null) return undefined;
-  return {
-    calendarType: "gregorian",
-    day: r.day,
-    month: r.month,
-    year: r.year ?? null,
-    datePrecision: r.year == null ? "month_day" : "full",
-  };
+  return buildImportantDatePickerValue(r);
 }
 
 export default function RemindersModule({

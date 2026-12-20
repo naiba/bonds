@@ -34,6 +34,65 @@ const anniversary: ImportantDate = {
 };
 
 describe("contact important-date aggregate helpers", () => {
+  it.each([
+    { month: 9, day: 25, lunarMonth: 8, lunarDay: 15, lunarYear: 2026 },
+    { month: 2, day: 2, lunarMonth: 12, lunarDay: 15, lunarYear: 2025 },
+    { month: 10, day: 9, lunarMonth: 8, lunarDay: 30, lunarYear: 2026 },
+    { month: 7, day: 28, lunarMonth: -6, lunarDay: 15, lunarYear: 2026 },
+  ])(
+    "keeps the original lunar date projected to 2026-$month-$day when editing a profile",
+    ({ month, day, lunarMonth, lunarDay, lunarYear }) => {
+      const date = {
+        ...birthdate,
+        calendar_type: "lunar",
+        year: 2026,
+        month,
+        day,
+        original_month: lunarMonth,
+        original_day: lunarDay,
+      };
+      const [draft] = importantDatesToDrafts([date]);
+      expect(draft.calendarDate).toEqual({
+        calendarType: "lunar",
+        datePrecision: "full",
+        year: lunarYear,
+        month: lunarMonth,
+        day: lunarDay,
+      });
+      expect(buildImportantDateChanges([date], [draft]).update).toEqual([]);
+      const renamed = { ...draft, label: "Family celebration" };
+      expect(buildImportantDateChanges([date], [renamed]).update).toEqual([
+        {
+          id: date.id,
+          important_date: expect.objectContaining({
+            label: renamed.label,
+            calendar_type: "lunar",
+            date_precision: "full",
+            original_year: lunarYear,
+            original_month: lunarMonth,
+            original_day: lunarDay,
+            year: 2026,
+            month,
+            day,
+            remind_me: true,
+          }),
+        },
+      ]);
+      const edited = {
+        ...draft,
+        calendarDate: { ...draft.calendarDate!, year: lunarYear + 1 },
+      };
+      expect(buildImportantDateChanges([date], [edited]).update).toEqual([
+        {
+          id: date.id,
+          important_date: expect.objectContaining({
+            original_year: lunarYear + 1,
+          }),
+        },
+      ]);
+    },
+  );
+
   it("compares a yearless lunar anniversary by its original month and day", () => {
     const date = {
       ...anniversary,
@@ -50,7 +109,9 @@ describe("contact important-date aggregate helpers", () => {
       calendarType: "lunar",
       month: -6,
     });
-    expect(buildImportantDateChanges([legacy], legacyDrafts).update).toEqual([]);
+    expect(buildImportantDateChanges([legacy], legacyDrafts).update).toEqual(
+      [],
+    );
     const drafts = importantDatesToDrafts([date]);
     expect(buildImportantDateChanges([date], drafts).update).toEqual([]);
 

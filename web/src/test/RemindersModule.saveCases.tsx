@@ -97,6 +97,38 @@ describe("RemindersModule save mutations", () => {
     },
   );
 
+  it("keeps a full lunar reminder projected into the next Gregorian year", async () => {
+    const user = userEvent.setup();
+    const reminder = {
+      ...mockReminders[1],
+      year: 2026,
+      month: 2,
+      day: 2,
+      original_month: 12,
+      original_year: null,
+    };
+    setReminderQueryResult({ data: [reminder], isLoading: false });
+    renderRemindersModule();
+    await user.click(screen.getByRole("button", { name: "edit" }));
+    await user.click(screen.getByRole("button", { name: /ok|save/i }));
+    await waitFor(() =>
+      expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalledWith(
+        "v1", "c1", reminder.id,
+        {
+          calendar_type: "lunar",
+          original_year: 2025,
+          original_month: 12,
+          original_day: 15,
+          year: 2026,
+          month: 2,
+          day: 2,
+          label: reminder.label,
+          type: "recurring_year",
+        },
+      ),
+    );
+  });
+
   it.each([8, -6])(
     "preserves yearless lunar month %i on an unchanged edit",
     async (month) => {

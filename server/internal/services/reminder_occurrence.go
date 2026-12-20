@@ -161,6 +161,11 @@ func reminderDateChanged(r, previous *models.ContactReminder) bool {
 		!same(reminderSeriesYear(r), reminderSeriesYear(previous)) {
 		return true
 	}
+	// Explicitly clearing a legacy full date's year must reach its linked
+	// reminder even though neither record has an original lunar year.
+	if isYearlessLunarReminder(r) && !same(ReminderSourceYear(r), ReminderSourceYear(previous)) {
+		return true
+	}
 	// Restoring a projection during a rename must not overwrite a separate
 	// reminder day. Legacy rows without a lunar month/day use Gregorian fields.
 	if hasLunarReminderSource(r) || hasLunarReminderSource(previous) {

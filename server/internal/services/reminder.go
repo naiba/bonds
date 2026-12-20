@@ -139,7 +139,8 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 		// that absence intact. New or previously set dates must be complete.
 		dateOmitted := req.Day == nil && req.Month == nil && req.Year == nil &&
 			req.OriginalDay == nil && req.OriginalMonth == nil && req.OriginalYear == nil && req.CalendarType == ""
-		if hasReminderDate(&previous) || !dateOmitted {
+		if (hasReminderDate(&previous) || !dateOmitted) &&
+			!keepsLunarProjection(&previous, req.CalendarType, req.Year, req.Month, req.Day, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
 			reminder.Day, reminder.Month, reminder.Year = req.Day, req.Month, req.Year
 			if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
 				req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {

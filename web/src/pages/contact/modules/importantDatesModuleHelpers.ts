@@ -1,44 +1,41 @@
 import type { Dayjs } from "dayjs";
 import type { ImportantDate } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import { inferImportantDatePrecision } from "@/utils/importantDatePrecision";
+import { getCalendarSystem } from "@/utils/calendar";
+import {
+  hasLunarMonthDay,
+  inferImportantDatePrecision,
+} from "@/utils/importantDatePrecision";
 
 export function buildImportantDatePickerValue(
   date: ImportantDate,
 ): CalendarDatePickerValue {
   const datePrecision = inferImportantDatePrecision(date);
-  const calendarType = date.calendar_type === "lunar" ? "lunar" : "gregorian";
-
   if (
-    datePrecision === "full"
-    && calendarType !== "gregorian"
-    && date.original_day != null
-    && date.original_month != null
-    && date.original_year != null
+    hasLunarMonthDay(date) &&
+    (datePrecision === "full" || datePrecision === "month_day")
   ) {
+    // Older records kept the Gregorian conversion but omitted the lunar
+    // year. January and February can still belong to the previous lunar year.
+    let year = datePrecision === "full" ? (date.original_year ?? null) : null;
+    if (
+      datePrecision === "full" &&
+      year == null &&
+      date.year != null &&
+      date.month != null &&
+      date.day != null
+    ) {
+      year = getCalendarSystem("lunar").fromGregorian({
+        year: date.year,
+        month: date.month,
+        day: date.day,
+      }).year;
+    }
     return {
-      calendarType,
+      calendarType: "lunar",
       day: date.original_day,
       month: date.original_month,
-      year: date.original_year,
-      datePrecision,
-    };
-  }
-
-  // A yearless lunar date stores a Gregorian projection in month/day and the
-  // lunar month/day the user picked in original_*. Opening it as Gregorian
-  // used to turn it into a Gregorian date on the next save.
-  if (
-    datePrecision === "month_day"
-    && calendarType !== "gregorian"
-    && date.original_day != null
-    && date.original_month != null
-  ) {
-    return {
-      calendarType,
-      day: date.original_day,
-      month: date.original_month,
-      year: null,
+      year,
       datePrecision,
     };
   }

@@ -9083,3 +9083,174 @@ func TestCalendarMonthBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// Older clients could save a full Gregorian conversion and the lunar month
+// and day without saving the lunar year. The latter can differ by one.
+func TestImportantDateLunarProjectionRoundTrip(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "festival@example.com")
+	for _, tc := range []struct {
+		name                           string
+		lunarYear, lunarMonth          int
+		month, day, nextMonth, nextDay int
+		explicit                       bool
+	}{
+		{"mid_autumn", 2026, 8, 9, 25, 9, 15, false},
+		{"cross_year", 2025, 12, 2, 2, 1, 22, false},
+		{"explicit_year", 2025, 12, 2, 2, 1, 22, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault := ts.createTestVault(t, token, tc.name)
+			contact := ts.createTestContact(t, token, vault.ID, "Family")
+			base := "/api/vaults/" + vault.ID
+			path := base + "/contacts/" + contact.ID
+			request := func(method, url string, payload, dst any) {
+				t.Helper()
+				var body []byte
+				if payload != nil {
+					var err error
+					if body, err = json.Marshal(payload); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rec := ts.doRequest(method, url, string(body), token)
+				if rec.Code != http.StatusOK && !(method == http.MethodPost && rec.Code == http.StatusCreated) {
+					t.Fatalf("%s %s: %d %s", method, url, rec.Code, rec.Body)
+				}
+				if err := json.Unmarshal(parseResponse(t, rec).Data, dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := dto.CreateImportantDateRequest{
+				Label: "Festival", CalendarType: "lunar", OriginalDay: new(15), OriginalMonth: &tc.lunarMonth, RemindMe: new(true),
+			}
+			if tc.explicit {
+				req.OriginalYear = &tc.lunarYear
+			}
+			var created dto.ImportantDateResponse
+			request(http.MethodPost, path+"/dates", req, &created)
+			var linked models.ContactReminder
+			if err := ts.db.First(&linked, "important_date_id = ?", created.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !tc.explicit {
+				projection := map[string]any{"year": 2026, "month": tc.month, "day": tc.day}
+				if err := ts.db.Model(&linked).Updates(projection).Error; err != nil {
+					t.Fatal(err)
+				}
+				projection["date_precision"], projection["is_year_unknown"] = "full", false
+				if err := ts.db.Model(&models.ContactImportantDate{}).Where("id = ?", created.ID).Updates(projection).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var starts []models.ContactReminderStart
+			var pending []models.ContactReminderScheduled
+			check := func(name, label string) dto.ImportantDateResponse {
+				t.Helper()
+				var dates []dto.ImportantDateResponse
+				var detail dto.ContactResponse
+				request(http.MethodGet, path+"/dates", nil, &dates)
+				request(http.MethodGet, path, nil, &detail)
+				if detail.FirstName != name || len(dates) != 1 || !reflect.DeepEqual(dates, detail.ImportantDates) {
+					t.Fatalf("list and contact after saving %q: %+v, %+v", name, dates, detail)
+				}
+				d := dates[0]
+				if d.ID != created.ID || d.Label != label || d.CalendarType != "lunar" || !d.RemindMe || d.DatePrecision != "full" ||
+					d.Year == nil || *d.Year != 2026 || d.Month == nil || *d.Month != tc.month || d.Day == nil || *d.Day != tc.day ||
+					!reflect.DeepEqual(d.OriginalMonth, req.OriginalMonth) || !reflect.DeepEqual(d.OriginalDay, req.OriginalDay) || !reflect.DeepEqual(d.OriginalYear, req.OriginalYear) {
+					t.Fatalf("lost original date or conversion: %+v", d)
+				}
+
+				var cal dto.CalendarResponse
+				request(http.MethodGet, base+"/calendar?year=2027", nil, &cal)
+				if len(cal.ImportantDates) != 1 || len(cal.Reminders) != 1 {
+					t.Fatalf("unexpected occurrences: %+v", cal)
+				}
+				event, r := cal.ImportantDates[0], cal.Reminders[0]
+				if event.ID != d.ID || r.ID != linked.ID || r.CalendarType != "lunar" || event.CalendarType != "lunar" ||
+					!reflect.DeepEqual(event.Month, &tc.nextMonth) || !reflect.DeepEqual(r.Month, &tc.nextMonth) ||
+					!reflect.DeepEqual(event.Day, &tc.nextDay) || !reflect.DeepEqual(r.Day, &tc.nextDay) {
+					t.Fatalf("2027 anniversary or reminder moved: %+v", cal)
+				}
+				var current []models.ContactReminderStart
+				var due []models.ContactReminderScheduled
+				if err := ts.db.Where("contact_reminder_id = ?", linked.ID).Find(&current).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := ts.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", linked.ID).Find(&due).Error; err != nil {
+					t.Fatal(err)
+				}
+				if len(due) != 1 || (!tc.explicit && len(current) != 1) || (tc.explicit && len(current) != 0) {
+					t.Fatalf("unexpected starts or scheduled deliveries: %+v, %+v", current, due)
+				}
+				if pending == nil {
+					starts, pending = current, due
+				}
+				if !reflect.DeepEqual(starts, current) || !reflect.DeepEqual(pending, due) {
+					t.Fatalf("changed starts or scheduled deliveries: %+v %+v -> %+v %+v", starts, pending, current, due)
+				}
+				return d
+			}
+
+			d := check("Family", req.Label)
+			var profile dto.ContactResponse
+			request(http.MethodPut, path, dto.UpdateContactRequest{FirstName: "Renamed", ImportantDateChanges: &dto.ImportantDateChangesRequest{}}, &profile)
+			check("Renamed", req.Label)
+			edit := dto.UpdateImportantDateRequest{
+				Label: "Celebration", DatePrecision: d.DatePrecision, CalendarType: d.CalendarType,
+				Year: d.Year, Month: d.Month, Day: d.Day, OriginalYear: &tc.lunarYear, OriginalMonth: d.OriginalMonth, OriginalDay: d.OriginalDay, RemindMe: &d.RemindMe,
+			}
+			var saved dto.ImportantDateResponse
+			request(http.MethodPut, fmt.Sprintf("%s/dates/%d", path, d.ID), edit, &saved)
+			check("Renamed", edit.Label)
+			// A client can also echo the stored fields without deriving a year.
+			edit.Label, edit.OriginalYear = "Gathering", d.OriginalYear
+			request(http.MethodPut, path, dto.UpdateContactRequest{FirstName: "Renamed", ImportantDateChanges: &dto.ImportantDateChangesRequest{
+				Update: []dto.UpdateImportantDateWithIDRequest{{ID: d.ID, ImportantDate: edit}},
+			}}, &profile)
+			check("Renamed", edit.Label)
+			var reminder dto.ReminderResponse
+			request(http.MethodPut, fmt.Sprintf("%s/reminders/%d", path, linked.ID), dto.UpdateReminderRequest{
+				Label: "Plan", Type: linked.Type, CalendarType: d.CalendarType, Year: d.Year, Month: d.Month, Day: d.Day,
+				OriginalYear: &tc.lunarYear, OriginalMonth: d.OriginalMonth, OriginalDay: d.OriginalDay,
+			}, &reminder)
+			if reminder.Label != "Plan" || !reflect.DeepEqual(reminder.Year, d.Year) || !reflect.DeepEqual(reminder.OriginalYear, d.OriginalYear) {
+				t.Fatalf("unexpected reminder after rename: %+v", reminder)
+			}
+			check("Renamed", edit.Label)
+
+			if tc.name == "cross_year" {
+				edit.Year, edit.OriginalYear, edit.DatePrecision = nil, nil, "month_day"
+				var yearless dto.ImportantDateResponse
+				request(http.MethodPut, fmt.Sprintf("%s/dates/%d", path, d.ID), edit, &yearless)
+				var reminders []dto.ReminderResponse
+				request(http.MethodGet, path+"/reminders", nil, &reminders)
+				if yearless.DatePrecision != "month_day" || yearless.Year != nil || yearless.OriginalYear != nil ||
+					len(reminders) != 1 || reminders[0].ID != linked.ID || reminders[0].Year != nil || reminders[0].OriginalYear != nil ||
+					!reflect.DeepEqual(reminders[0].OriginalMonth, d.OriginalMonth) || !reflect.DeepEqual(reminders[0].OriginalDay, d.OriginalDay) {
+					t.Fatalf("explicit removal of lunar year did not propagate: %+v %+v", yearless, reminders)
+				}
+				return
+			}
+
+			// Deliberately keep the old Gregorian fields while changing the
+			// lunar year. A real edit must still move the linked reminder.
+			edit.OriginalYear = new(tc.lunarYear + 1)
+			var moved dto.ImportantDateResponse
+			request(http.MethodPut, fmt.Sprintf("%s/dates/%d", path, d.ID), edit, &moved)
+			if !reflect.DeepEqual(moved.OriginalYear, edit.OriginalYear) || !reflect.DeepEqual(moved.Year, new(2027)) ||
+				!reflect.DeepEqual(moved.Month, &tc.nextMonth) || !reflect.DeepEqual(moved.Day, &tc.nextDay) {
+				t.Fatalf("ignored new lunar year: %+v", moved)
+			}
+			var updated models.ContactReminder
+			if err := ts.db.First(&updated, linked.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(updated.OriginalYear, moved.OriginalYear) || !reflect.DeepEqual(updated.Year, moved.Year) ||
+				!reflect.DeepEqual(updated.Month, moved.Month) || !reflect.DeepEqual(updated.Day, moved.Day) {
+				t.Fatalf("linked reminder did not move: %+v", updated)
+			}
+		})
+	}
+}

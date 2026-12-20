@@ -165,6 +165,17 @@ export default function CalendarDatePicker({
     calendarType === "gregorian"
       ? buildGregorianMonthOptions()
       : calendarSystem.getMonths(displayYear);
+  // A saved leap month may have been projected to a regular month. Keep
+  // its name visible without offering other leap months absent this year.
+  if (
+    selectedMonth < 0 &&
+    !allSelectableMonths.some((m) => m.value === selectedMonth)
+  ) {
+    const saved = calendarSystem
+      .getMonths(null)
+      .find((m) => m.value === selectedMonth);
+    if (saved) allSelectableMonths.push(saved);
+  }
   const selectableMonths =
     maximumCalendarDate?.year === displayYear
       ? optionsThroughValue(allSelectableMonths, maximumCalendarDate.month)

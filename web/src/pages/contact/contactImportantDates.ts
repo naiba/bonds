@@ -4,7 +4,7 @@ import type {
   UpdateContactRequest,
 } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import { buildImportantDateRequest, inferImportantDatePrecision } from "@/utils/importantDatePrecision";
+import { buildImportantDateRequest } from "@/utils/importantDatePrecision";
 import { buildImportantDatePickerValue } from "./modules/importantDatesModuleHelpers";
 
 export type ContactImportantDateDraft = {
@@ -93,37 +93,24 @@ export function buildImportantDateCreates(
   return (drafts ?? []).map(draftToRequest);
 }
 
-function sameOptionalNumber(left?: number, right?: number): boolean {
-  return left === right || (left == null && right == null);
-}
-
-function importantDateMatchesRequest(
+function importantDateMatchesDraft(
   date: ImportantDate,
-  request: CreateImportantDateRequest,
+  draft: ContactImportantDateDraft,
 ): boolean {
-  // Filling in a missing Gregorian projection is not an edit to the lunar
-  // date. Compare all three original fields, including an optional year.
-  const hasLunarSource =
-    request.calendar_type === "lunar" &&
-    request.original_month != null &&
-    request.original_day != null;
+  // Compare the same source fields that populated the form. Serializing
+  // first can turn a recovered lunar year into an unintended date edit.
+  const original = buildImportantDatePickerValue(date);
+  const edited = draft.calendarDate;
   return (
-    (date.label ?? "") === (request.label ?? "") &&
-    inferImportantDatePrecision(date) === request.date_precision &&
-    (hasLunarSource ||
-      (sameOptionalNumber(date.day, request.day) &&
-        sameOptionalNumber(date.month, request.month) &&
-        sameOptionalNumber(date.year, request.year))) &&
-    (date.calendar_type || "gregorian") ===
-      (request.calendar_type || "gregorian") &&
-    sameOptionalNumber(date.original_day, request.original_day) &&
-    sameOptionalNumber(date.original_month, request.original_month) &&
-    sameOptionalNumber(date.original_year, request.original_year) &&
-    sameOptionalNumber(
-      date.contact_important_date_type_id,
-      request.contact_important_date_type_id,
-    ) &&
-    (date.remind_me ?? false) === (request.remind_me ?? false)
+    (date.label ?? "") === draft.label &&
+    original.calendarType === edited?.calendarType &&
+    original.datePrecision === (edited.datePrecision ?? "full") &&
+    original.year === edited.year &&
+    original.month === edited.month &&
+    original.day === edited.day &&
+    (date.contact_important_date_type_id ?? null) ===
+      (draft.contact_important_date_type_id ?? null) &&
+    (date.remind_me ?? false) === draft.remind_me
   );
 }
 
@@ -147,14 +134,13 @@ export function buildImportantDateChanges(
   const create: CreateImportantDateRequest[] = [];
   const update: ImportantDateChanges["update"] = [];
   for (const draft of currentDrafts) {
-    const request = draftToRequest(draft);
     if (draft.id === undefined) {
-      create.push(request);
+      create.push(draftToRequest(draft));
       continue;
     }
     const original = originalByID.get(draft.id);
-    if (!original || !importantDateMatchesRequest(original, request)) {
-      update.push({ id: draft.id, important_date: request });
+    if (!original || !importantDateMatchesDraft(original, draft)) {
+      update.push({ id: draft.id, important_date: draftToRequest(draft) });
     }
   }
 

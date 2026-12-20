@@ -239,6 +239,39 @@ describe("ImportantDatesModule payloads", () => {
     expect(payload.remind_me).toBe(false);
   }, 15000);
 
+  it("keeps both calendars when renaming a legacy full lunar date", async () => {
+    const user = userEvent.setup();
+    const date = {
+      label: "Festival",
+      date_precision: "full",
+      calendar_type: "lunar",
+      year: 2026,
+      month: 9,
+      day: 25,
+      original_month: 8,
+      original_day: 15,
+      remind_me: true,
+    };
+    renderImportantDatesModule({
+      datesReturn: {
+        data: [{ ...date, id: 77, original_year: null }],
+        isLoading: false,
+      },
+    });
+    await user.click(screen.getByRole("button", { name: "edit" }));
+    const input = await screen.findByDisplayValue("Festival");
+    await user.clear(input);
+    await user.type(input, "Celebration");
+    await user.click(screen.getByRole("button", { name: /Save|OK/i }));
+    await waitFor(() =>
+      expect(apiMock.contactsDatesUpdate.mock.calls.at(-1)?.[3]).toMatchObject({
+        ...date,
+        label: "Celebration",
+        original_year: 2026,
+      }),
+    );
+  });
+
   it("restores existing year-only dates and keeps sparse update payload", async () => {
     const user = userEvent.setup();
     Object.assign(mockDatesReturn as object, {

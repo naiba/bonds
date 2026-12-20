@@ -62,7 +62,14 @@ const lunarSystem: CalendarSystem = {
   labelKey: "calendar.lunar",
 
   toGregorian: (date) => {
-    const lunar = Lunar.fromYmd(date.year, date.month, date.day);
+    // Match the server's anniversary conversion without changing the saved
+    // leap month or day 30 when this year has a shorter, regular month.
+    const month =
+      date.month < 0 && !LunarMonth.fromYm(date.year, date.month)
+        ? -date.month
+        : date.month;
+    const days = lunarSystem.getDaysInMonth(date.year, month);
+    const lunar = Lunar.fromYmd(date.year, month, Math.min(date.day, days));
     const solar = lunar.getSolar();
     return { day: solar.getDay(), month: solar.getMonth(), year: solar.getYear() };
   },
