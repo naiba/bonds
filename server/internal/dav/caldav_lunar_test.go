@@ -3,6 +3,7 @@ package dav
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/emersion/go-ical"
@@ -435,5 +436,105 @@ func TestCalDAVImportantDateSummaryEdit(t *testing.T) {
 		if date.Label != edit.label || linked.Label != edit.label || date.Year != nil || linked.Year != nil {
 			t.Errorf("stored labels %q, %q or yearless precision changed", date.Label, linked.Label)
 		}
+	}
+}
+
+func TestCalDAVLegacyLunarSummaryPreservesReminder(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		reminderDay int
+		due         string
+	}{
+		{"birthday", 15, "2026-09-25"},
+		{"separately_edited_reminder", 16, "2026-09-26"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Alice", "Calendar")
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Sub(time.Now()))
+				// Older dates and reminders have no cached Gregorian projection.
+				date := models.ContactImportantDate{ContactID: c.ID, UUID: new(uuid.NewString()), Label: "Birthday",
+					CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(15), RemindMe: true}
+				if err := db.Create(&date).Error; err != nil {
+					t.Fatal(err)
+				}
+				r := models.ContactReminder{ContactID: c.ID, ImportantDateID: &date.ID, Label: date.Label, Type: "recurring_year",
+					CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: &tc.reminderDay, Audience: models.ReminderAudienceSelectedUsers}
+				if err := db.Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				recipient := models.ContactReminderSelectedUser{ContactReminderID: r.ID, UserID: user}
+				if err := db.Create(&recipient).Error; err != nil {
+					t.Fatal(err)
+				}
+				services.BackfillImportantDateReminderSchedules(db)
+				var start models.ContactReminderStart
+				var pending models.ContactReminderScheduled
+				if err := db.First(&start, "contact_reminder_id = ? AND user_id = ?", r.ID, user).Error; err != nil || start.StartDate != tc.due {
+					t.Fatalf("recipient start %q, want %s: %v", start.StartDate, tc.due, err)
+				}
+				if err := db.First(&pending, "contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Error; err != nil || pending.ScheduledAt.UTC().Format("2006-01-02 15:04") != tc.due+" 09:00" {
+					t.Fatalf("initial schedule %s: %v", pending.ScheduledAt, err)
+				}
+
+				path := "/dav/calendars/" + user + "/" + vault + "/" + *date.UUID + ".ics"
+				event, err := b.GetCalendarObject(ctx, path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dates := event.Data.Children[0].Props.Get(ical.PropRecurrenceDates)
+				if dates == nil || dates.Value == "" {
+					t.Fatal("missing initial lunar recurrence dates")
+				}
+				for _, label := range []string{"Birthday", "Anniversary", "Anniversary"} {
+					summary := "Alice Calendar - " + label
+					event.Data.Children[0].Props.SetText(ical.PropSummary, summary)
+					saved, err := b.PutCalendarObject(ctx, path, event.Data, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					event, err = b.GetCalendarObject(ctx, path, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, cal := range []*ical.Calendar{saved.Data, event.Data} {
+						props := cal.Children[0].Props
+						dt, recurrence := props.Get(ical.PropDateTimeStart), props.Get(ical.PropRecurrenceDates)
+						if got, _ := props.Text(ical.PropSummary); got != summary || dt == nil || dt.Value != "20260925" || recurrence == nil || recurrence.Value != dates.Value {
+							t.Fatalf("wrong lunar event after %q: %v", label, props)
+						}
+					}
+					var stored models.ContactImportantDate
+					if err := db.First(&stored, date.ID).Error; err != nil || stored.Label != label || !stored.RemindMe || stored.Year != nil || stored.Month != nil || stored.Day != nil ||
+						stored.CalendarType != "lunar" || stored.OriginalYear != nil || stored.OriginalMonth == nil || *stored.OriginalMonth != 8 || stored.OriginalDay == nil || *stored.OriginalDay != 15 {
+						t.Errorf("date or reminder switch changed after %q: %+v, %v", label, stored, err)
+					}
+					var linked models.ContactReminder
+					if err := db.Preload("SelectedUsers").First(&linked, r.ID).Error; err != nil || linked.Label != label || linked.ImportantDateID == nil || *linked.ImportantDateID != date.ID ||
+						linked.Audience != r.Audience || len(linked.SelectedUsers) != 1 || linked.SelectedUsers[0].ID != recipient.ID || linked.SelectedUsers[0].UserID != user ||
+						linked.CalendarType != "lunar" || linked.OriginalMonth == nil || *linked.OriginalMonth != 8 || linked.OriginalDay == nil || *linked.OriginalDay != tc.reminderDay || linked.DateChangedAt != nil {
+						t.Errorf("linked reminder or audience changed after %q: %+v, %v", label, linked, err)
+					}
+					var starts []models.ContactReminderStart
+					if err := db.Where("contact_reminder_id = ?", r.ID).Find(&starts).Error; err != nil || len(starts) != 1 || starts[0] != start {
+						t.Errorf("recipient start changed after %q: %v, %v", label, starts, err)
+					}
+					var rows []models.ContactReminderScheduled
+					if err := db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].ID != pending.ID ||
+						!rows[0].ScheduledAt.Equal(pending.ScheduledAt) || rows[0].UserNotificationChannelID != pending.UserNotificationChannelID || rows[0].StartDate == nil || *rows[0].StartDate != tc.due {
+						t.Fatalf("pending delivery changed after %q: %v, %v", label, rows, err)
+					}
+				}
+				scheduler := services.NewReminderSchedulerService(db, &services.NoopMailer{}, nil)
+				time.Sleep(pending.ScheduledAt.Sub(time.Now()))
+				scheduler.ProcessDueReminders()
+				scheduler.ProcessDueReminders()
+				var delivered models.ContactReminder
+				if err := db.First(&delivered, r.ID).Error; err != nil || delivered.NumberTimesTriggered != 1 {
+					t.Fatalf("deliveries after rename: %d, %v", delivered.NumberTimesTriggered, err)
+				}
+			})
+		})
 	}
 }

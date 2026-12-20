@@ -143,7 +143,7 @@ func isYearlessLunarReminder(r *models.ContactReminder) bool {
 
 // Changing units starts a new series even when the month/day stays
 // unchanged. A previous year's anniversary can fall on another weekday.
-func recordReminderDateChange(r, previous *models.ContactReminder) bool {
+func reminderDateChanged(r, previous *models.ContactReminder) bool {
 	same := func(a, b *int) bool { return a == b || a != nil && b != nil && *a == *b }
 	changed := r.Type != previous.Type ||
 		!same(ReminderSourceYear(r), ReminderSourceYear(previous)) || r.CalendarType != previous.CalendarType
@@ -156,6 +156,11 @@ func recordReminderDateChange(r, previous *models.ContactReminder) bool {
 	if r.CalendarType != string(calendarPkg.Lunar) || r.OriginalMonth == nil || r.OriginalDay == nil {
 		changed = changed || !same(r.Month, previous.Month) || !same(r.Day, previous.Day)
 	}
+	return changed
+}
+
+func recordReminderDateChange(r, previous *models.ContactReminder) bool {
+	changed := reminderDateChanged(r, previous)
 	// An edited week must start on the weekday of the newly chosen
 	// date, which can differ from that date in the creation year.
 	if ReminderSourceYear(r) != nil {

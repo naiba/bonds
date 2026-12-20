@@ -123,20 +123,18 @@ func responseImportantDatePrecision(date *models.ContactImportantDate) string {
 	return inferImportantDatePrecision(date)
 }
 
-func importantDateCanScheduleReminder(date *models.ContactImportantDate) bool {
-	return date.Day != nil && date.Month != nil
-}
-
-// ImportantDateHasCalendarDay reports whether an anniversary can be
-// published as a VEVENT. An unknown year is fine, an unknown day is not.
+// ImportantDateHasCalendarDay keeps calendar events and linked reminders
+// on the same source date. Older lunar rows can lack a Gregorian projection.
 func ImportantDateHasCalendarDay(date *models.ContactImportantDate) bool {
 	switch responseImportantDatePrecision(date) {
 	case importantDatePrecisionMonth, importantDatePrecisionYear:
 		return false
 	}
-	// Older lunar rows can have just the original month and day.
 	if date.CalendarType == "lunar" && date.OriginalMonth != nil && date.OriginalDay != nil {
-		return true
+		// A failed conversion can leave both fields populated. Negative
+		// months denote leap months, and day 30 can recur in a shorter month.
+		month, day := *date.OriginalMonth, *date.OriginalDay
+		return month != 0 && month >= -12 && month <= 12 && day >= 1 && day <= 30
 	}
-	return importantDateCanScheduleReminder(date) && validateImportantDateCalendarDay(date) == nil
+	return date.Day != nil && date.Month != nil && validateImportantDateCalendarDay(date) == nil
 }

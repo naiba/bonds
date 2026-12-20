@@ -154,26 +154,16 @@ func TestUpdateImportantDate_ChangesPrecisionAndClearsStaleFields(t *testing.T) 
 func TestImportantDate_RemindMe_DoesNotScheduleWithoutDayAndMonth(t *testing.T) {
 	ctx := setupImportantDateTest(t)
 
-	tests := []struct {
-		name      string
-		precision string
-		month     *int
-		year      *int
-	}{
-		{name: "year only", precision: "year", year: intPtr(1990)},
-		{name: "month and year", precision: "month", month: intPtr(6), year: intPtr(1990)},
+	tests := []dto.CreateImportantDateRequest{
+		{Label: "year only", DatePrecision: "year", Year: intPtr(1990)},
+		{Label: "month and year", DatePrecision: "month", Month: intPtr(6), Year: intPtr(1990)},
+		{Label: "invalid lunar month", CalendarType: "lunar", OriginalMonth: new(13), OriginalDay: new(15)},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			remindMe := true
-			date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{
-				Label:         tt.name,
-				DatePrecision: tt.precision,
-				Month:         tt.month,
-				Year:          tt.year,
-				RemindMe:      &remindMe,
-			})
+	for _, req := range tests {
+		t.Run(req.Label, func(t *testing.T) {
+			req.RemindMe = new(true)
+			date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, req)
 			if err != nil {
 				t.Fatalf("Create failed: %v", err)
 			}
@@ -287,5 +277,107 @@ func TestImportantDateLegacyLunarBirthdayHasNoAge(t *testing.T) {
 	card, err := NewVCardService(ctx.db).ExportContactToVCard(ctx.contactID, ctx.vaultID)
 	if err != nil || card.Value("BDAY") != "--0912" {
 		t.Errorf("yearless BDAY: %v %v", card.Value("BDAY"), err)
+	}
+}
+
+func TestImportantDateLabelPreservesSeparateReminderDay(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	req := dto.CreateImportantDateRequest{Label: "Birthday", CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(15), RemindMe: new(true)}
+	date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r models.ContactReminder
+	if err := ctx.db.First(&r, "important_date_id = ?", date.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewReminderService(ctx.db).Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+		Label: r.Label, Type: r.Type, CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(14),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := onlyPendingReminder(t, ctx, r.ID)
+	checkReminder := func(label string) {
+		t.Helper()
+		var after models.ContactReminder
+		if err := ctx.db.First(&after, r.ID).Error; err != nil || after.Label != label {
+			t.Fatalf("reminder label %q, want %q: %v", after.Label, label, err)
+		}
+		assertOptionalInt(t, "independent lunar day", after.OriginalDay, new(14))
+		if row := onlyPendingReminder(t, ctx, r.ID); row.ID != before.ID || !row.ScheduledAt.Equal(before.ScheduledAt) {
+			t.Errorf("renaming to %q moved reminder from %s to %s", label, before.ScheduledAt, row.ScheduledAt)
+		}
+	}
+
+	edit := dto.UpdateImportantDateRequest(req)
+	edit.Label, edit.RemindMe = "Anniversary", nil
+	if _, err := ctx.svc.Update(date.ID, ctx.contactID, ctx.vaultID, edit); err != nil {
+		t.Fatal(err)
+	}
+	checkReminder(edit.Label)
+
+	edit.Label, edit.RemindMe = "Family day", new(true)
+	if _, err := NewContactService(ctx.db).UpdateContact(ctx.contactID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{
+		FirstName: "John", ImportantDateChanges: &dto.ImportantDateChangesRequest{
+			Update: []dto.UpdateImportantDateWithIDRequest{{ID: date.ID, ImportantDate: edit}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkReminder(edit.Label)
+}
+
+func TestImportantDateSaveNormalizesLinkedLunarYear(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	for _, tc := range []struct {
+		name  string
+		month int
+		year  *int
+	}{
+		{"yearless", 8, nil},
+		{"leap_month", -6, nil},
+		{"known_year", 8, new(2000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := dto.CreateImportantDateRequest{Label: "Birthday", CalendarType: "lunar", OriginalMonth: &tc.month, OriginalDay: new(15), OriginalYear: tc.year, RemindMe: new(true)}
+			date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reminder models.ContactReminder
+			if err := ctx.db.First(&reminder, "important_date_id = ?", date.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			before := onlyPendingReminder(t, ctx, reminder.ID)
+			// Older versions persisted the projection year on both records.
+			if err := ctx.db.Model(&models.ContactImportantDate{}).Where("id = ?", date.ID).
+				Updates(map[string]any{"year": 2000, "date_precision": "full", "is_year_unknown": false}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := ctx.db.Model(&reminder).Update("year", 2000).Error; err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, err := ctx.svc.Update(date.ID, ctx.contactID, ctx.vaultID, dto.UpdateImportantDateRequest(req)); err != nil {
+					t.Fatal(err)
+				}
+				var stored models.ContactImportantDate
+				var linked models.ContactReminder
+				if err := ctx.db.First(&stored, date.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := ctx.db.First(&linked, reminder.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				assertOptionalInt(t, "stored year", stored.Year, tc.year)
+				assertOptionalInt(t, "linked year", linked.Year, tc.year)
+				assertOptionalInt(t, "linked source year", linked.OriginalYear, tc.year)
+				assertOptionalInt(t, "linked source month", linked.OriginalMonth, &tc.month)
+				after := onlyPendingReminder(t, ctx, reminder.ID)
+				if after.ID != before.ID || !after.ScheduledAt.Equal(before.ScheduledAt) {
+					t.Fatalf("unchanged date moved delivery from %v to %v", before, after)
+				}
+			}
+		})
 	}
 }
