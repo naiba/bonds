@@ -297,54 +297,19 @@ func (s *PreferenceService) updatePreferences(userID string, updates map[string]
 			return err
 		}
 		if changeZone && previous.String() != zone {
-			return rebuildPendingReminderSchedulesForUser(tx, userID, previous, userTimezone.Location(&zone))
+			return rebuildPendingReminderSchedulesForUser(tx, userID, previous)
 		}
 		return nil
 	})
 }
 
-func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string, previous, next *time.Location) error {
+func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string, previous *time.Location) error {
 	var channels []models.UserNotificationChannel
-	if err := reminderWrite(db).Select("id", "preferred_time").Where("user_id = ? AND active = ?", userID, true).Order("id").Find(&channels).Error; err != nil {
+	if err := reminderWrite(db).Select("id").Where("user_id = ? AND active = ?", userID, true).Order("id").Find(&channels).Error; err != nil {
 		return err
 	}
-	if len(channels) == 0 {
-		return nil
-	}
-	channelIDs := make([]uint, 0, len(channels))
-	preferred := make(map[uint]*string, len(channels))
 	for _, channel := range channels {
-		channelIDs = append(channelIDs, channel.ID)
-		preferred[channel.ID] = channel.PreferredTime
-	}
-	// Resolve the requested wall time in both zones. The offsets at an
-	// already shifted instant can agree even if only one zone skipped
-	// midnight. Preserve unchanged deliveries, including overdue retries.
-	var rows []models.ContactReminderScheduled
-	if err := db.Select("id", "user_notification_channel_id", "scheduled_at", "start_date").Where("user_notification_channel_id IN ? AND triggered_at IS NULL", channelIDs).
-		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
-			var changed []uint
-			for _, row := range rows {
-				day, err := time.Parse(time.DateOnly, ptrToStr(row.StartDate))
-				if err != nil {
-					day = civilDay(row.ScheduledAt.In(previous))
-				}
-				hour, minute := parsePreferredNotificationTime(preferred[row.UserNotificationChannelID])
-				before := atLocalReminderTime(day, hour, minute, previous)
-				after := atLocalReminderTime(day, hour, minute, next)
-				if !before.Equal(after) {
-					changed = append(changed, row.ID)
-				}
-			}
-			if len(changed) > 0 {
-				return deletePendingReminders(tx, "id IN ?", changed)
-			}
-			return nil
-		}).Error; err != nil {
-		return err
-	}
-	for _, channelID := range channelIDs {
-		if err := scheduleAllContactReminders(db, channelID, userID); err != nil {
+		if err := scheduleChannelReminders(db, channel.ID, userID, true, previous); err != nil {
 			return err
 		}
 	}

@@ -123,13 +123,18 @@ func TestReminderAudience_DeleteRemovesSelectedRecipients(t *testing.T) {
 // neither revoke an eligible member's pending attempt nor grant a late one.
 func TestReminderAudienceChangeAfterDue(t *testing.T) {
 	for _, scenario := range []struct {
-		kind  string
-		retry bool
+		kind     string
+		retry    bool
+		interval *int
 	}{
-		{"recurring_week", false}, {"one_time", false}, {"recurring_week", true}, {"one_time", true},
+		{"recurring_week", false, nil}, {"one_time", false, nil}, {"recurring_week", true, nil}, {"one_time", true, nil},
+		{"recurring_week", false, new(2)}, {"one_time", false, new(2)}, {"recurring_week", true, new(2)},
 	} {
 		kind := scenario.kind
 		name := kind
+		if scenario.interval != nil {
+			name += "/interval"
+		}
 		if scenario.retry {
 			name += "/retry"
 		}
@@ -159,7 +164,7 @@ func TestReminderAudienceChangeAfterDue(t *testing.T) {
 					}
 				}
 				_, err = ctx.service.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
-					Label: r.Label, Type: kind, Month: r.Month, Day: r.Day, Audience: new(models.ReminderAudienceSelectedUsers), SelectedUserIDs: &[]string{ctx.ownerID, added},
+					Label: r.Label, Type: kind, FrequencyNumber: scenario.interval, Month: r.Month, Day: r.Day, Audience: new(models.ReminderAudienceSelectedUsers), SelectedUserIDs: &[]string{ctx.ownerID, added},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -179,6 +184,13 @@ func TestReminderAudienceChangeAfterDue(t *testing.T) {
 					}
 					return
 				}
+				if scenario.interval != nil {
+					if len(mail.calls) != 1 {
+						t.Fatalf("sent on old interval: %v", mail.calls)
+					}
+					time.Sleep(7 * 24 * time.Hour)
+					scheduler.ProcessDueReminders()
+				}
 				got := map[string]int{}
 				for _, call := range mail.calls[1:] {
 					got[call.To]++
@@ -189,4 +201,147 @@ func TestReminderAudienceChangeAfterDue(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestImportantDateReminderBackfillAfterRecipientChange(t *testing.T) {
+	ctx := setupReminderAudienceTest(t)
+	added := ctx.createVaultMember(t, "new-member@example.com")
+	for id, address := range map[string]string{ctx.ownerID: "owner@example.com", added: "new-member@example.com"} {
+		if err := ctx.db.Create(&models.UserNotificationChannel{UserID: &id, Type: "email", Content: address, Active: true}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		var reminders []models.ContactReminder
+		for _, day := range []int{2, 3} {
+			d, err := NewImportantDateService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{Label: "Birthday", DatePrecision: "month_day", Month: new(6), Day: &day, RemindMe: new(true)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r models.ContactReminder
+			if err := ctx.db.First(&r, "important_date_id = ?", d.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			reminders = append(reminders, r)
+		}
+		change := func(r models.ContactReminder, user string) {
+			t.Helper()
+			_, err := ctx.service.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: r.Label, Type: "one_time", Month: r.Month, Day: r.Day, Audience: new(models.ReminderAudienceSelectedUsers), SelectedUserIDs: &[]string{user}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, r := range reminders {
+			change(r, ctx.ownerID)
+		}
+		time.Sleep(61 * time.Minute)
+		for _, r := range reminders {
+			change(r, added)
+		}
+		// Simulate a legacy missing schedule for tomorrow beside today's legitimate absence.
+		if err := ctx.db.Where("contact_reminder_id = ?", reminders[1].ID).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 0 {
+			t.Fatalf("before restart: %v", mail.calls)
+		}
+		for range 2 {
+			BackfillImportantDateReminderSchedules(ctx.db)
+			scheduler.ProcessDueReminders()
+		}
+		if len(mail.calls) != 0 {
+			t.Fatalf("retroactive delivery: %v", mail.calls)
+		}
+		time.Sleep(24 * time.Hour)
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 1 || mail.calls[0].To != "new-member@example.com" {
+			t.Fatalf("next day: %v", mail.calls)
+		}
+	})
+}
+
+func TestReminderLargeVaultRecipients(t *testing.T) {
+	ctx := setupReminderAudienceTest(t)
+	size := 32768
+	if ctx.db.Dialector.Name() == "postgres" {
+		size = 65536
+	}
+	if err := ctx.db.Exec(`WITH RECURSIVE members(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM members WHERE n<?)
+        INSERT INTO users(id,account_id,email)
+        SELECT 'member-' || n, ?, 'member-' || n || '@example.com' FROM members`, size, ctx.accountID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.db.Exec("INSERT INTO user_vault(vault_id,user_id,permission) SELECT ?,id,300 FROM users WHERE id LIKE 'member-%'", ctx.vaultID).Error; err != nil {
+		t.Fatal(err)
+	}
+	var members []string
+	if err := ctx.db.Model(&models.UserVault{}).Where("vault_id = ?", ctx.vaultID).Order("user_id").Pluck("user_id", &members).Error; err != nil || len(members) != size+1 {
+		t.Fatalf("members: %d %v", len(members), err)
+	}
+	first := ctx.createActiveChannel(t, members[0])
+	last := ctx.createActiveChannel(t, members[size])
+	for _, audience := range []string{models.ReminderAudienceAllVaultUsers, models.ReminderAudienceSelectedUsers} {
+		t.Run(audience, func(t *testing.T) {
+			req := dto.CreateReminderRequest{Label: "Meeting", Type: "one_time", Year: new(2099), Month: new(6), Day: new(2), Audience: audience}
+			if audience == models.ReminderAudienceSelectedUsers {
+				req.SelectedUserIDs = append(members, "unknown-member")
+				if _, err := ctx.service.Create(ctx.contactID, ctx.vaultID, req); !errors.Is(err, ErrReminderAudienceUserNotInVault) {
+					t.Fatalf("invalid recipient in last batch: %v", err)
+				}
+				req.SelectedUserIDs = members
+			}
+			r, err := ctx.service.Create(ctx.contactID, ctx.vaultID, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []models.ContactReminderScheduled
+			if err := ctx.db.Where("contact_reminder_id = ?", r.ID).Order("user_notification_channel_id").Find(&rows).Error; err != nil || len(rows) != 2 || rows[0].UserNotificationChannelID != first.ID || rows[1].UserNotificationChannelID != last.ID {
+				t.Fatalf("first and last member schedules: %v %v", rows, err)
+			}
+			if audience == models.ReminderAudienceSelectedUsers {
+				_, err := ctx.service.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: r.Label, Type: r.Type, Day: r.Day, Month: r.Month, Year: r.Year, SelectedUserIDs: new(members[1:])})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := ctx.db.Where("contact_reminder_id = ?", r.ID).Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].UserNotificationChannelID != last.ID {
+					t.Fatalf("after removal: %v %v", rows, err)
+				}
+			}
+		})
+	}
+}
+
+// Week two is due under the old interval but outside the new fortnightly
+// series. Its retry must not shift all later sends out of the calendar.
+func TestReminderIntervalEditBetweenOccurrences(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		svc := NewReminderService(ctx.db)
+		r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "recurring_week", Month: new(6), Day: new(2), Year: new(2028)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+		time.Sleep(61 * time.Minute)
+		scheduler.ProcessDueReminders()
+		time.Sleep(7 * 24 * time.Hour)
+		if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: r.Label, Type: r.Type, Month: r.Month, Day: r.Day, Year: r.Year, FrequencyNumber: new(2)}); err != nil {
+			t.Fatal(err)
+		}
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 2 {
+			t.Fatalf("missing due delivery: %v", mail.calls)
+		}
+		for i, want := range []int{3, 3, 4} {
+			time.Sleep(7 * 24 * time.Hour)
+			scheduler.ProcessDueReminders()
+			if len(mail.calls) != want {
+				t.Errorf("week %d: delivered %d, want %d", i+3, len(mail.calls), want)
+			}
+		}
+	})
 }

@@ -150,6 +150,22 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			return err
 		}
 		dateChanged := recordReminderDateChange(&reminder, &previous)
+		oldIDs := reminderSelectedUserIDs(&previous)
+		slices.Sort(oldIDs)
+		slices.Sort(selectedUserIDs)
+		audienceChanged := audience != reminderAudienceOrDefault(previous.Audience) || !slices.Equal(selectedUserIDs, oldIDs)
+		intervalChanged := reminder.Type != "one_time" && reminderInterval(&previous) != reminderInterval(&reminder)
+		if !dateChanged && (audienceChanged || intervalChanged) {
+			if err := lockReminderRecipients(tx, reminder.ID); err != nil {
+				return err
+			}
+			// The old selection is still available until the update below.
+			if audienceChanged && previous.Audience == models.ReminderAudienceSelectedUsers {
+				if err := discardIneligiblePendingReminders(tx, reminder.ID, reminderRecipients(tx)); err != nil {
+					return err
+				}
+			}
+		}
 		if err := updateContactRecord(tx, &reminder, contactID, vaultID, ErrReminderNotFound, "date_changed_at",
 			"label", "day", "month", "year",
 			"type", "frequency_number", "audience", "calendar_type",
@@ -157,27 +173,22 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 		); err != nil {
 			return err
 		}
-		oldIDs := reminderSelectedUserIDs(&previous)
-		slices.Sort(oldIDs)
-		slices.Sort(selectedUserIDs)
-		audienceChanged := audience != reminderAudienceOrDefault(previous.Audience) || !slices.Equal(selectedUserIDs, oldIDs)
 		if audienceChanged {
 			if err := replaceReminderSelectedUsers(tx, reminder.ID, selectedUserIDs); err != nil {
 				return err
 			}
 		}
-		if dateChanged || reminderInterval(&previous) != reminderInterval(&reminder) {
-			return rescheduleEditedReminder(tx, &reminder, dateChanged)
+		if dateChanged {
+			return rescheduleEditedReminder(tx, &reminder, audienceChanged)
 		}
-		if audienceChanged {
-			if err := lockReminderRecipients(tx, reminder.ID); err != nil {
-				return err
+		if audienceChanged || intervalChanged {
+			now := time.Now()
+			if intervalChanged {
+				if err := deletePendingReminders(tx.Where("scheduled_at > ?", now), "contact_reminder_id = ?", reminder.ID); err != nil {
+					return err
+				}
 			}
-			continuing := reminderRecipients(tx)
-			if reminderAudienceOrDefault(previous.Audience) == models.ReminderAudienceSelectedUsers {
-				continuing = continuing.Where("v.user_id IN ?", oldIDs)
-			}
-			return reconcileReminderAudience(tx, &reminder, continuing, time.Now())
+			return reconcileReminderAudience(tx, &reminder, reminderRecipients(tx), now)
 		}
 		return nil
 	}); err != nil {

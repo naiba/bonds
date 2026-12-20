@@ -1,6 +1,7 @@
 package services
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -88,12 +89,14 @@ func validateReminderAudienceUsers(db *gorm.DB, vaultID, audience string, select
 	if audience != models.ReminderAudienceSelectedUsers || len(selectedUserIDs) == 0 {
 		return nil
 	}
-	var count int64
-	if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id IN ?", vaultID, selectedUserIDs).Count(&count).Error; err != nil {
-		return err
-	}
-	if count != int64(len(selectedUserIDs)) {
-		return ErrReminderAudienceUserNotInVault
+	for batch := range slices.Chunk(selectedUserIDs, reminderQueryBatchSize) {
+		var count int64
+		if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id IN ?", vaultID, batch).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != int64(len(batch)) {
+			return ErrReminderAudienceUserNotInVault
+		}
 	}
 	return nil
 }
@@ -102,14 +105,17 @@ func replaceReminderSelectedUsers(db *gorm.DB, reminderID uint, selectedUserIDs 
 	if err := db.Where("contact_reminder_id = ?", reminderID).Delete(&models.ContactReminderSelectedUser{}).Error; err != nil {
 		return err
 	}
-	if len(selectedUserIDs) == 0 {
-		return nil
+	// Each selected member binds four columns, including the timestamps.
+	for batch := range slices.Chunk(selectedUserIDs, reminderQueryBatchSize/2) {
+		recipients := make([]models.ContactReminderSelectedUser, len(batch))
+		for i, id := range batch {
+			recipients[i] = models.ContactReminderSelectedUser{ContactReminderID: reminderID, UserID: id}
+		}
+		if err := db.Create(&recipients).Error; err != nil {
+			return err
+		}
 	}
-	recipients := make([]models.ContactReminderSelectedUser, len(selectedUserIDs))
-	for index := range selectedUserIDs {
-		recipients[index] = models.ContactReminderSelectedUser{ContactReminderID: reminderID, UserID: selectedUserIDs[index]}
-	}
-	return db.Create(&recipients).Error
+	return nil
 }
 
 func reminderAudienceOrDefault(audience string) string {

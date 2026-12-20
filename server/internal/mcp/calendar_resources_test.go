@@ -90,3 +90,40 @@ func TestCalendarStructuredSearchUsesLocalOccurrences(t *testing.T) {
 		}
 	}
 }
+
+func TestCalendarSearchBeyondParameterLimit(t *testing.T) {
+	ctx := setupMCPNameOrderTest(t)
+	searcher := NewBondsSearcher(ctx.db, nil, services.NewVaultService(ctx.db))
+	size := 32768
+	if ctx.db.Dialector.Name() == "postgres" {
+		size = 65536
+	}
+	today, err := searcher.localToday(ctx.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := time.Date(today.Year(), today.Month()+1, 1, 0, 0, 0, 0, today.Location())
+	for _, tc := range []struct {
+		query, title, insert string
+		date                 time.Time
+	}{
+		{"今天的提醒", "Visit", `INSERT INTO contact_reminders(contact_id,label,type,year,month,day)
+            SELECT ?, 'Visit','one_time',?,?,? FROM dates`, today},
+		{"下个月生日", "Birthday", `INSERT INTO contact_important_dates(contact_id,label,date_precision,year,month,day)
+            SELECT ?,CASE WHEN n <= 800 THEN 'Anniversary' ELSE 'Birthday' END,'full',?,?,? FROM dates`, next},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			const series = "WITH RECURSIVE dates(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM dates WHERE n<?) "
+			if err := ctx.db.Exec(series+tc.insert, size, ctx.contact.ID, tc.date.Year(), int(tc.date.Month()), tc.date.Day()).Error; err != nil {
+				t.Fatal(err)
+			}
+			got, err := searcher.Search(ctx.userID, SearchBondsArgs{VaultID: ctx.vaultID, Query: tc.query, PerPage: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Results) != 1 || got.Results[0].Title != tc.title {
+				t.Fatalf("search %q: %+v", tc.query, got.Results)
+			}
+		})
+	}
+}

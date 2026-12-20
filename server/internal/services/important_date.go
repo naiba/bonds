@@ -329,7 +329,7 @@ func (s *ImportantDateService) ensureReminder(contactID, vaultID string, date *m
 		if !dateChanged {
 			return nil
 		}
-		return rescheduleEditedReminder(s.db, &existing, dateChanged)
+		return rescheduleEditedReminder(s.db, &existing, false)
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err

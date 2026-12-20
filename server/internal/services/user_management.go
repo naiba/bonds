@@ -159,7 +159,7 @@ func (s *UserManagementService) Delete(id, accountID, currentUserID string) erro
 		if err := tx.Where("user_id = ?", id).Delete(&models.ContactReminderStart{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("user_id = ?", id).Delete(&models.UserNotificationChannel{}).Error; err != nil {
+		if err := deleteNotificationChannels(tx, tx.Where("user_id = ?", id)); err != nil {
 			return err
 		}
 		var externalVaults int64

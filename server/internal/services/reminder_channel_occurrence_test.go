@@ -248,6 +248,10 @@ func TestYearlessOneTimeReminderKeepsOccurrence(t *testing.T) {
 				switch change {
 				case "earlier_time":
 					clock("09:00")
+					s.ProcessDueReminders()
+					if len(m.calls) != 1 || m.calls[0].To != ch.Content {
+						t.Errorf("after moving earlier: %+v", m.calls)
+					}
 				case "resume":
 					time.Sleep(72 * time.Hour)
 					toggle()
@@ -275,6 +279,10 @@ func TestYearlessOneTimeReminderKeepsOccurrence(t *testing.T) {
 				check()
 				time.Sleep(365 * 24 * time.Hour)
 				s.ProcessDueReminders()
+				want := map[string]int{"earlier_time": 1, "two_channels": 2, "resume": 0}[change]
+				if len(m.calls) != want {
+					t.Errorf("after a year: got %d deliveries, want %d", len(m.calls), want)
+				}
 				for _, call := range m.calls {
 					if !strings.Contains(call.Body, "2026-12-19") {
 						t.Errorf("one-off rolled into next year: %s", call.Body)
@@ -378,4 +386,114 @@ func TestReminderLegacyYearlessPendingAcrossChannels(t *testing.T) {
 			t.Fatalf("both channels must fire on the same date: %+v", m.calls)
 		}
 	})
+}
+
+func TestNotificationDeleteWithReminderHistory(t *testing.T) {
+	for _, order := range []string{"channel_first", "reminder_first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			db := ctx.db
+			for name, model := range map[string]any{"UserNotificationChannel": &models.ContactReminderScheduled{}, "UserNotificationSent": &models.UserNotificationChannel{}} {
+				if err := db.Migrator().CreateConstraint(model, name); err != nil {
+					t.Fatal(err)
+				}
+				if !db.Migrator().HasConstraint(model, name) {
+					t.Fatalf("missing constraint %s", name)
+				}
+			}
+			if db.Dialector.Name() == "sqlite" {
+				if err := db.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			ch := reminderChannelForTest(t, ctx)
+			other := addEveningChannel(t, ctx)
+			atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+				svc := NewReminderService(db)
+				r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "recurring_week", Day: new(2), Month: new(6)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(11 * time.Hour)
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(db, mail, nil)
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != 2 {
+					t.Fatalf("before deletion: %v", mail.calls)
+				}
+				schedules := int64(2)
+				if order == "reminder_first" {
+					if err := svc.Delete(r.ID, ctx.contactID, ctx.vaultID); err != nil {
+						t.Fatal(err)
+					}
+					schedules = 0
+				}
+				check := func(id uint, pendingAndSent, logs int64) {
+					t.Helper()
+					for model, want := range map[any]int64{&models.ContactReminderScheduled{}: pendingAndSent, &models.UserNotificationSent{}: logs} {
+						var got int64
+						if err := db.Model(model).Where("user_notification_channel_id = ?", id).Count(&got).Error; err != nil || got != want {
+							t.Fatalf("channel %d %T: got %d want %d, %v", id, model, got, want, err)
+						}
+					}
+				}
+				check(ch.ID, schedules, 1)
+				notifications := NewNotificationService(db)
+				if err := notifications.Delete(ch.ID, ctx.userID); err != nil {
+					t.Fatal(err)
+				}
+				if err := notifications.Delete(ch.ID, ctx.userID); !errors.Is(err, ErrNotificationChannelNotFound) {
+					t.Fatalf("second delete: %v", err)
+				}
+				check(ch.ID, 0, 0)
+				check(other.ID, schedules, 1)
+				time.Sleep(7 * 24 * time.Hour)
+				scheduler.ProcessDueReminders()
+				if order == "channel_first" && (len(mail.calls) != 3 || mail.calls[2].To != other.Content) {
+					t.Fatalf("remaining channel: %v", mail.calls)
+				}
+			})
+		})
+	}
+}
+
+func TestReminderChannelDeletedDuringSend(t *testing.T) {
+	for _, kind := range []string{"success", "failure", "test_message"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			channels := NewNotificationService(ctx.db)
+			m := &preferenceChangeMailer{change: func() {
+				if err := channels.Delete(ch.ID, ctx.userID); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			if kind == "failure" {
+				m.sendErr = errors.New("failed")
+			}
+			atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+				if _, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "recurring_week", Month: new(6), Day: new(2)}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(61 * time.Minute)
+				if kind == "test_message" {
+					channels.SetMailer(m)
+					if err := channels.SendTest(ch.ID, ctx.userID); !errors.Is(err, ErrNotificationChannelNotFound) {
+						t.Fatalf("test after deletion: %v", err)
+					}
+				} else {
+					NewReminderSchedulerService(ctx.db, m, nil).ProcessDueReminders()
+				}
+				if len(m.calls) != 1 {
+					t.Fatalf("sends: %v", m.calls)
+				}
+				for _, model := range []any{&models.ContactReminderScheduled{}, &models.UserNotificationSent{}} {
+					var n int64
+					if err := ctx.db.Model(model).Where("user_notification_channel_id = ?", ch.ID).Count(&n).Error; err != nil || n != 0 {
+						t.Fatalf("orphan %T: %d %v", model, n, err)
+					}
+				}
+			})
+		})
+	}
 }

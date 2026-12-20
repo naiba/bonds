@@ -2,6 +2,7 @@ package services
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -155,7 +156,13 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 			ch.Fails = 0
 			fields = append(fields, "verification_token", "verified_at", "active", "fails")
 		}
-		return saveChannel(tx, ch, preferredTimeChanged, fields...)
+		if err := saveChannel(tx, ch, false, fields...); err != nil {
+			return err
+		}
+		if ch.Active && preferredTimeChanged {
+			return scheduleChannelReminders(tx, ch.ID, userID, true, nil)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -198,12 +205,31 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 	return &resp, nil
 }
 
-func (s *NotificationService) Delete(id uint, userID string) error {
-	_, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
-		if err := deletePendingReminders(tx, "user_notification_channel_id = ?", id); err != nil {
+// Both delivery history and logs reference the channel with NO ACTION.
+// Delete them under the same channel locks as the parent, including when
+// the whole user is being removed.
+func deleteNotificationChannels(tx *gorm.DB, scope *gorm.DB) error {
+	channels := scope.Model(&models.UserNotificationChannel{}).Session(&gorm.Session{})
+	var ids []uint
+	if err := reminderWrite(channels).Order("id").Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	for batch := range slices.Chunk(ids, reminderQueryBatchSize) {
+		for _, child := range []any{&models.ContactReminderScheduled{}, &models.UserNotificationSent{}} {
+			if err := tx.Where("user_notification_channel_id IN ?", batch).Delete(child).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Delete(&models.UserNotificationChannel{}, batch).Error; err != nil {
 			return err
 		}
-		return tx.Delete(ch).Error
+	}
+	return nil
+}
+
+func (s *NotificationService) Delete(id uint, userID string) error {
+	_, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
+		return deleteNotificationChannels(tx, tx.Where("id = ?", ch.ID))
 	})
 	return err
 }
@@ -261,7 +287,8 @@ func (s *NotificationService) SendTest(id uint, userID string) error {
 		errMsg := sendErr.Error()
 		sent.Error = &errMsg
 	}
-	if err := s.db.Create(&sent).Error; err != nil {
+	// The channel may be deleted while a test message is in flight.
+	if _, err := s.editChannel(id, userID, func(tx *gorm.DB, _ *models.UserNotificationChannel) error { return tx.Create(&sent).Error }); err != nil {
 		return err
 	}
 	return sendErr

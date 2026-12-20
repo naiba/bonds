@@ -431,10 +431,8 @@ func (s *AdminService) deleteUserOnly(user models.User) error {
 }
 
 func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
-	// UserNotificationSent has no user_id; it links through UserNotificationChannel
-	channelSubquery := tx.Model(&models.UserNotificationChannel{}).Select("id").Where("user_id = ?", userID)
-	if err := tx.Where("user_notification_channel_id IN (?)", channelSubquery).Delete(&models.UserNotificationSent{}).Error; err != nil {
-		return fmt.Errorf("delete user notification sent: %w", err)
+	if err := deleteNotificationChannels(tx, tx.Where("user_id = ?", userID)); err != nil {
+		return fmt.Errorf("delete user notification channels: %w", err)
 	}
 
 	userTables := []interface{}{
@@ -443,7 +441,6 @@ func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
 		&models.PersonalAccessToken{},
 		&models.MoodTrackingEvent{},
 		&models.ContactReminderStart{},
-		&models.UserNotificationChannel{},
 		&models.UserToken{},
 		&models.WebAuthnCredential{},
 		&models.UserVault{},

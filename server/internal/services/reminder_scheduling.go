@@ -51,7 +51,9 @@ func BackfillImportantDateReminderSchedules(db *gorm.DB) {
 			if count != 0 {
 				return nil
 			}
-			return scheduleReminderForVaultUsers(tx, &reminder)
+			// No pending row can also mean the recipient joined after the
+			// occurrence. Recovery must not grant the creation grace period.
+			return scheduleReminderRecipients(tx, &reminder, time.Now(), true)
 		})
 		if err != nil {
 			log.Printf("[reminder-backfill] schedule reminder %d: %v", id, err)
@@ -373,17 +375,20 @@ func deletePendingReminders(db *gorm.DB, condition string, value any) error {
 	return db.Where(condition, value).Where("triggered_at IS NULL").Delete(&models.ContactReminderScheduled{}).Error
 }
 
-func rescheduleEditedReminder(db *gorm.DB, r *models.ContactReminder, dateChanged bool) error {
+func rescheduleEditedReminder(db *gorm.DB, r *models.ContactReminder, audienceChanged bool) error {
 	if err := lockReminderRecipients(db, r.ID); err != nil {
 		return err
 	}
-	// Only a new date definition invalidates a recipient's original start.
-	if dateChanged {
-		if err := db.Where("contact_reminder_id = ?", r.ID).Delete(&models.ContactReminderStart{}).Error; err != nil {
-			return err
-		}
+	if err := db.Where("contact_reminder_id = ?", r.ID).Delete(&models.ContactReminderStart{}).Error; err != nil {
+		return err
 	}
-	return reschedulePendingReminder(db, r)
+	if !audienceChanged {
+		return reschedulePendingReminder(db, r)
+	}
+	if err := deletePendingReminders(db, "contact_reminder_id = ?", r.ID); err != nil {
+		return err
+	}
+	return scheduleReminderRecipients(db, r, time.Now(), audienceChanged)
 }
 
 func reschedulePendingReminder(db *gorm.DB, reminder *models.ContactReminder) error {
@@ -418,14 +423,19 @@ func createScheduledReminder(tx *gorm.DB, vaultID string, r *models.ContactRemin
 	return scheduleReminderForVaultUsers(tx, r)
 }
 
-// A change of audience must neither discard a continuing recipient's
-// overdue retry nor extend the creation grace period to a new recipient.
-func reconcileReminderAudience(tx *gorm.DB, r *models.ContactReminder, continuing *gorm.DB, now time.Time) error {
-	channels := continuing.Select("ch.id").
+// Check both sides of a membership change in SQL. Expanding the entire
+// previous selection as bind parameters fails for large vaults.
+func discardIneligiblePendingReminders(tx *gorm.DB, id uint, recipients *gorm.DB) error {
+	channels := recipients.Select("ch.id").
 		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
-		Where("r.id = ? AND ch.active = ?", r.ID, true)
-	stale := tx.Where("user_notification_channel_id NOT IN (?)", channels)
-	if err := deletePendingReminders(stale, "contact_reminder_id = ?", r.ID); err != nil {
+		Where("r.id = ? AND ch.active = ?", id, true)
+	return deletePendingReminders(tx.Where("user_notification_channel_id NOT IN (?)", channels), "contact_reminder_id = ?", id)
+}
+
+// Retain due attempts for continuing recipients. A changed interval only
+// invalidates future attempts, even when the audience changed in the same edit.
+func reconcileReminderAudience(tx *gorm.DB, r *models.ContactReminder, continuing *gorm.DB, now time.Time) error {
+	if err := discardIneligiblePendingReminders(tx, r.ID, continuing); err != nil {
 		return err
 	}
 	return scheduleReminderRecipients(tx, r, now, true)
@@ -439,34 +449,43 @@ func scheduleReminderRecipients(db *gorm.DB, reminder *models.ContactReminder, n
 	// A saved selection can outlive membership or a move to another vault.
 	userIDs := reminderRecipients(db).Select("v.user_id").Where("r.id = ?", reminder.ID)
 	var users []models.User
-	if err := reminderWrite(db).Select("id", "timezone").Preload("NotificationChannels", "active = ?", true).Where("id IN (?)", userIDs).Order("id").Find(&users).Error; err != nil {
+	// GORM preloads channels with an IN list for this batch of users.
+	// Keep the primary-key lock order across batches.
+	return reminderWrite(db).Select("id", "timezone").
+		Preload("NotificationChannels", "active = ?", true).Where("id IN (?)", userIDs).
+		FindInBatches(&users, reminderQueryBatchSize, func(tx *gorm.DB, _ int) error {
+			for i := range users {
+				if err := scheduleRecipientReminders(tx, reminder, &users[i], now, futureOnly); err != nil {
+					return err
+				}
+			}
+			return nil
+		}).Error
+}
+
+func scheduleRecipientReminders(db *gorm.DB, reminder *models.ContactReminder, user *models.User, now time.Time, futureOnly bool) error {
+	local := now.In(userLocation(user))
+	start, err := ensureReminderStart(db, reminder, user, local)
+	if err != nil {
 		return err
 	}
-	for i := range users {
-		user := &users[i]
-		local := now.In(userLocation(user))
-		start, err := ensureReminderStart(db, reminder, user, local)
+	for j := range user.NotificationChannels {
+		channel := &user.NotificationChannels[j]
+		if futureOnly {
+			if err := ensurePendingReminderSchedule(db, reminder, channel, local, start, false); err != nil {
+				return err
+			}
+			continue
+		}
+		pending, err := pendingReminderSchedule(db, reminder, channel, local, start)
 		if err != nil {
 			return err
 		}
-		for j := range user.NotificationChannels {
-			channel := &user.NotificationChannels[j]
-			if futureOnly {
-				if err := ensureFuturePendingReminderSchedule(db, reminder, channel, local, start); err != nil {
-					return err
-				}
-				continue
-			}
-			pending, err := pendingReminderSchedule(db, reminder, channel, local, start)
-			if err != nil {
-				return err
-			}
-			if pending == nil || expiredOneTimeReminder(reminder, pending.ScheduledAt, now) {
-				continue
-			}
-			if err := db.Create(pending).Error; err != nil {
-				return err
-			}
+		if pending == nil || expiredOneTimeReminder(reminder, pending.ScheduledAt, now) {
+			continue
+		}
+		if err := db.Create(pending).Error; err != nil {
+			return err
 		}
 	}
 	return nil

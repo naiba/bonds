@@ -86,7 +86,7 @@ func (s *AccountCancelService) Cancel(userID, accountID, password string) error 
 			if err := tx.Where("user_id = ?", owned.ID).Delete(&models.ContactReminderStart{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("user_id = ?", owned.ID).Delete(&models.UserNotificationChannel{}).Error; err != nil {
+			if err := deleteNotificationChannels(tx, tx.Where("user_id = ?", owned.ID)); err != nil {
 				return err
 			}
 			if err := tx.Delete(&owned).Error; err != nil {

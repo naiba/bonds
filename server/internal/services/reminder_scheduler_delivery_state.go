@@ -291,11 +291,17 @@ func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, c
 
 func (s *ReminderSchedulerService) handleFailure(scheduled *models.ContactReminderScheduled, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
+		// Deletion may have completed while the provider was responding.
+		var current models.UserNotificationChannel
+		result := reminderWrite(tx).Where("id = ?", channel.ID).Limit(1).Find(&current)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
 		errMsg := sendErr.Error()
 		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body, Error: &errMsg}).Error; err != nil {
 			return fmt.Errorf("create failure log: %w", err)
 		}
-		newFails := channel.Fails + 1
+		newFails := current.Fails + 1
 		updates := map[string]interface{}{"fails": newFails}
 		if newFails >= maxChannelFails {
 			updates["active"] = false
@@ -323,6 +329,12 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 	nextSchedule, ok := nextScheduleFromStart(reminder, channel.PreferredTime, base, location, start)
 	if !ok {
 		return nil
+	}
+	// A retained due attempt can be off the newly edited interval. Seek
+	// from the series start after this day, just like calendar expansion.
+	if reminderInterval(reminder) > 1 && !start.IsZero() {
+		tomorrow := atLocalReminderTime(civilDay(base).AddDate(0, 0, 1), 0, 0, location)
+		nextSchedule = scheduleFromStart(reminder, channel.PreferredTime, tomorrow, start)
 	}
 	next, err := undeliveredReminderSchedule(db, reminder, channel, nextSchedule, start)
 	if err != nil || next == nil {

@@ -104,7 +104,10 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 		if err := updateContactRecord(db, reminder, current.ID, current.VaultID, ErrReminderNotFound, "date_changed_at", "year", "month", "day"); err != nil {
 			return err
 		}
-		if err := rescheduleEditedReminder(db, reminder, dateChanged); err != nil {
+		if !dateChanged {
+			continue
+		}
+		if err := rescheduleEditedReminder(db, reminder, false); err != nil {
 			return err
 		}
 	}
