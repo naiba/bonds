@@ -131,3 +131,21 @@ describe("birthday boundaries", () => {
     ).toBe(1);
   });
 });
+
+it("distinguishes the first and second lunar occurrence in 2000", () => {
+  const date = {
+    calendar_type: "lunar",
+    year: 2000,
+    original_month: 11,
+    original_day: 26,
+  };
+  for (const display of [formatImportantDateDisplay, formatReminderDate]) {
+    expect(display({ ...date, month: 1, day: 2 }, formats)).toBe("十一月廿六");
+    expect(display({ ...date, month: 12, day: 21 }, formats)).toBe(
+      "十一月廿六 (2000-12-21)",
+    );
+    expect(
+      display({ ...date, month: 1, day: 2, original_year: 1999 }, formats),
+    ).toBe("十一月廿六 (2000-01-02)");
+  }
+});

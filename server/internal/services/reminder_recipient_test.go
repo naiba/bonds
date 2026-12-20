@@ -1,6 +1,7 @@
 package services
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -76,12 +77,23 @@ func TestReminderStartSurvivesChannelChanges(t *testing.T) {
 					}
 				}
 				check()
-				// An unrelated edit must not restore the expired delivery, even
-				// inside the grace period for newly created reminders.
+				// A label edit must preserve only the continuously active
+				// channel's pending delivery, never revive a paused one.
 				if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: "New title", Type: r.Type, Month: r.Month, Day: r.Day}); err != nil {
 					t.Fatal(err)
 				}
 				check()
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				scheduler.ProcessDueReminders()
+				scheduler.ProcessDueReminders()
+				if change == "active" {
+					if len(mail.calls) != 1 || mail.calls[0].To != ch.Content || !strings.Contains(mail.calls[0].Body, "2026-12-19") {
+						t.Fatalf("expected the original active delivery exactly once: %+v", mail.calls)
+					}
+				} else if len(mail.calls) != 0 {
+					t.Fatalf("expired delivery revived: %+v", mail.calls)
+				}
 				var count int64
 				if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Count(&count).Error; err != nil || count != 0 {
 					t.Errorf("expired occurrence left %d pending rows: %v", count, err)

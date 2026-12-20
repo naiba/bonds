@@ -13,14 +13,13 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 }
 
 // Only existing active deliveries can follow a clock change into the
-// past today. A new or reactivated channel has no such entitlement.
-func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChannel, previous *time.Location, local time.Time) (map[uint]bool, error) {
+// past. A new or reactivated channel has no such entitlement.
+func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChannel, previous *time.Location, local time.Time) (map[uint]time.Time, error) {
 	next := local.Location()
 	if previous == nil {
 		previous = next
 	}
-	today := civilDay(local)
-	due := make(map[uint]bool)
+	due := make(map[uint]time.Time)
 	hour, minute := parsePreferredNotificationTime(channel.PreferredTime)
 	var rows []models.ContactReminderScheduled
 	if err := db.Where("user_notification_channel_id = ? AND triggered_at IS NULL", channel.ID).
@@ -49,8 +48,10 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 					continue
 				}
 				changed = append(changed, row.ID)
-				if day.Equal(today) {
-					due[row.ContactReminderID] = true
+				// Crossing the date line can put this occurrence yesterday
+				// in the new zone. Keep its own day, not the new local date.
+				if !retimed.After(local) {
+					due[row.ContactReminderID] = retimed
 				}
 			}
 			if len(changed) > 0 {
@@ -73,10 +74,10 @@ func scheduleChannelReminders(db *gorm.DB, channelID uint, userID string, retime
 	}
 
 	local := time.Now().In(userLocation(channel.User))
-	var dueToday map[uint]bool
+	var retimedDue map[uint]time.Time
 	if retime {
 		var err error
-		dueToday, err = resetChangedDeliveryTimes(db, &channel, previous, local)
+		retimedDue, err = resetChangedDeliveryTimes(db, &channel, previous, local)
 		if err != nil {
 			return err
 		}
@@ -92,7 +93,7 @@ func scheduleChannelReminders(db *gorm.DB, channelID uint, userID string, retime
 		if err != nil {
 			return err
 		}
-		if err := ensurePendingReminderSchedule(db, r, &channel, local, start, dueToday[r.ID]); err != nil {
+		if err := ensurePendingReminderSchedule(db, r, &channel, local, start, retimedDue[r.ID]); err != nil {
 			return err
 		}
 	}
@@ -136,7 +137,7 @@ func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID stri
 			return err
 		}
 		for j := range user.NotificationChannels {
-			if err := ensurePendingReminderSchedule(db, r, &user.NotificationChannels[j], local, start, false); err != nil {
+			if err := ensurePendingReminderSchedule(db, r, &user.NotificationChannels[j], local, start, time.Time{}); err != nil {
 				return err
 			}
 		}
@@ -144,15 +145,11 @@ func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID stri
 	return nil
 }
 
-func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, local, start time.Time, dueToday bool) error {
+func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, local, start time.Time, retimedDue time.Time) error {
 	var pending *models.ContactReminderScheduled
 	var err error
-	if dueToday && hasReminderDate(reminder) {
-		// Keep today's previously eligible occurrence even if the next
-		// future occurrence now falls in another week, month or year.
-		hour, minute := parsePreferredNotificationTime(channel.PreferredTime)
-		instant := atLocalReminderTime(local, hour, minute, local.Location())
-		pending, err = undeliveredReminderSchedule(db, reminder, channel, instant, start)
+	if !retimedDue.IsZero() && hasReminderDate(reminder) {
+		pending, err = undeliveredReminderSchedule(db, reminder, channel, retimedDue, start)
 	} else {
 		// The occurrence search includes its lower bound. A newly eligible
 		// recipient needs the first instant strictly after it. Filtering an
@@ -162,7 +159,7 @@ func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder
 	if err != nil || pending == nil {
 		return err
 	}
-	if !dueToday && !pending.ScheduledAt.After(local) {
+	if retimedDue.IsZero() && !pending.ScheduledAt.After(local) {
 		return nil
 	}
 	var existing models.ContactReminderScheduled

@@ -29,6 +29,40 @@ export function hasLunarMonthDay(
   );
 }
 
+function validLunarMonthDay(month: number, day: number): boolean {
+  return (
+    Number.isInteger(month) &&
+    month !== 0 &&
+    Math.abs(month) <= 12 &&
+    Number.isInteger(day) &&
+    day >= 1 &&
+    day <= 30
+  );
+}
+
+// Match firstCalendarOccurrence on the server. The same lunar month/day
+// can occur twice in 2000, and only the first was a yearless reference.
+function isLunarReferenceDate(
+  date: ImportantDate & { original_month: number; original_day: number },
+): boolean {
+  if (
+    date.year !== 2000 ||
+    !validLunarMonthDay(date.original_month, date.original_day)
+  ) return false;
+  const lunar = getCalendarSystem("lunar");
+  const { year } = lunar.fromGregorian({ year: date.year, month: 1, day: 1 });
+  const source = { year, month: date.original_month, day: date.original_day };
+  let reference = lunar.toGregorian(source);
+  if (reference.year < date.year) {
+    reference = lunar.toGregorian({ ...source, year: year + 1 });
+  }
+  return (
+    reference.year === date.year &&
+    reference.month === date.month &&
+    reference.day === date.day
+  );
+}
+
 export function inferImportantDatePrecision(date: ImportantDate): ImportantDatePrecision {
   const lunar = hasLunarMonthDay(date);
   // Older servers stored a reference year and full precision even when
@@ -36,7 +70,7 @@ export function inferImportantDatePrecision(date: ImportantDate): ImportantDateP
   if (
     lunar &&
     date.original_year == null &&
-    (date.year == null || date.year === 2000 || date.month == null || date.day == null)
+    (date.year == null || date.month == null || date.day == null || isLunarReferenceDate(date))
   ) return "month_day";
   switch (date.date_precision) {
     case "full":
@@ -93,6 +127,10 @@ export function buildCalendarDateFields({
   year,
 }: CalendarDatePickerValue) {
   if (month == null || day == null) return {};
+  // Check before conversion can clamp an impossible source day to month end.
+  if (calendarType === "lunar" && !validLunarMonthDay(month, day)) {
+    throw new RangeError("Invalid lunar month or day");
+  }
   const original =
     calendarType === "gregorian"
       ? {}

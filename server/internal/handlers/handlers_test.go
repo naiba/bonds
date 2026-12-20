@@ -9104,23 +9104,7 @@ func TestImportantDateLunarProjectionRoundTrip(t *testing.T) {
 			contact := ts.createTestContact(t, token, vault.ID, "Family")
 			base := "/api/vaults/" + vault.ID
 			path := base + "/contacts/" + contact.ID
-			request := func(method, url string, payload, dst any) {
-				t.Helper()
-				var body []byte
-				if payload != nil {
-					var err error
-					if body, err = json.Marshal(payload); err != nil {
-						t.Fatal(err)
-					}
-				}
-				rec := ts.doRequest(method, url, string(body), token)
-				if rec.Code != http.StatusOK && !(method == http.MethodPost && rec.Code == http.StatusCreated) {
-					t.Fatalf("%s %s: %d %s", method, url, rec.Code, rec.Body)
-				}
-				if err := json.Unmarshal(parseResponse(t, rec).Data, dst); err != nil {
-					t.Fatal(err)
-				}
-			}
+			request := ts.calendarRequest(t, token)
 			req := dto.CreateImportantDateRequest{
 				Label: "Festival", CalendarType: "lunar", OriginalDay: new(15), OriginalMonth: &tc.lunarMonth, RemindMe: new(true),
 			}
@@ -9252,5 +9236,167 @@ func TestImportantDateLunarProjectionRoundTrip(t *testing.T) {
 				t.Fatalf("linked reminder did not move: %+v", updated)
 			}
 		})
+	}
+}
+
+func (ts *testServer) calendarRequest(t *testing.T, token string) func(method, url string, payload, dst any) {
+	return func(method, url string, payload, dst any) {
+		t.Helper()
+		var body []byte
+		if payload != nil {
+			var err error
+			if body, err = json.Marshal(payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rec := ts.doRequest(method, url, string(body), token)
+		if rec.Code != http.StatusOK && !(method == http.MethodPost && rec.Code == http.StatusCreated) {
+			t.Fatalf("%s %s: %d %s", method, url, rec.Code, rec.Body)
+		}
+		if err := json.Unmarshal(parseResponse(t, rec).Data, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestImportantDateLunarReferenceYear(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "reference@example.com")
+	vault := ts.createTestVault(t, token, "Family")
+	for _, tc := range []struct {
+		name                             string
+		month, day                       int
+		originalYear, editYear, wantYear *int
+		precision                        string
+	}{
+		{"reference", 1, 2, nil, nil, nil, "month_day"},
+		{"second_occurrence", 12, 21, nil, new(2000), new(2000), "full"},
+		{"explicit_previous_year", 1, 2, new(1999), new(1999), new(2000), "full"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contact := ts.createTestContact(t, token, vault.ID, "Family")
+			path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID
+			request := ts.calendarRequest(t, token)
+			var created dto.ImportantDateResponse
+			request(http.MethodPost, path+"/dates", dto.CreateImportantDateRequest{
+				Label: "Festival", CalendarType: "lunar", OriginalYear: tc.originalYear, OriginalMonth: new(11), OriginalDay: new(26), RemindMe: new(true),
+			}, &created)
+			var linked models.ContactReminder
+			if err := ts.db.First(&linked, "important_date_id = ?", created.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			projection := map[string]any{"year": 2000, "month": tc.month, "day": tc.day}
+			if err := ts.db.Model(&linked).Updates(projection).Error; err != nil {
+				t.Fatal(err)
+			}
+			projection["date_precision"], projection["is_year_unknown"] = "full", false
+			if err := ts.db.Model(&models.ContactImportantDate{}).Where("id = ?", created.ID).Updates(projection).Error; err != nil {
+				t.Fatal(err)
+			}
+			var pending models.ContactReminderScheduled
+			check := func(label, reminderLabel string) {
+				t.Helper()
+				var dates []dto.ImportantDateResponse
+				var reminders []dto.ReminderResponse
+				request(http.MethodGet, path+"/dates", nil, &dates)
+				request(http.MethodGet, path+"/reminders", nil, &reminders)
+				if len(dates) != 1 || len(reminders) != 1 {
+					t.Fatal(dates, reminders)
+				}
+				d, r := dates[0], reminders[0]
+				if d.ID != created.ID || r.ID != linked.ID || d.Label != label || r.Label != reminderLabel || d.DatePrecision != tc.precision || !d.RemindMe ||
+					!reflect.DeepEqual(d.Year, tc.wantYear) || !reflect.DeepEqual(d.Month, &tc.month) || !reflect.DeepEqual(d.Day, &tc.day) ||
+					!reflect.DeepEqual(d.OriginalYear, tc.originalYear) || !reflect.DeepEqual(d.OriginalMonth, new(11)) || !reflect.DeepEqual(d.OriginalDay, new(26)) ||
+					!reflect.DeepEqual(r.Year, d.Year) || !reflect.DeepEqual(r.Month, d.Month) || !reflect.DeepEqual(r.Day, d.Day) ||
+					!reflect.DeepEqual(r.OriginalYear, d.OriginalYear) || !reflect.DeepEqual(r.OriginalMonth, d.OriginalMonth) || !reflect.DeepEqual(r.OriginalDay, d.OriginalDay) {
+					t.Fatalf("lost lunar date or projection: %+v %+v", d, r)
+				}
+				var rows []models.ContactReminderScheduled
+				if err := ts.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", linked.ID).Find(&rows).Error; err != nil || len(rows) != 1 || pending.ID != 0 && !reflect.DeepEqual(pending, rows[0]) {
+					t.Fatalf("schedule changed: %+v -> %+v %v", pending, rows, err)
+				}
+				pending = rows[0]
+			}
+			check("Festival", "Festival")
+			edit := dto.UpdateImportantDateRequest{Label: "Celebration", CalendarType: "lunar", DatePrecision: tc.precision, Year: tc.wantYear, Month: &tc.month, Day: &tc.day, OriginalYear: tc.editYear, OriginalMonth: new(11), OriginalDay: new(26)}
+			request(http.MethodPut, fmt.Sprintf("%s/dates/%d", path, created.ID), edit, &created)
+			check("Celebration", "Celebration")
+			var saved dto.ReminderResponse
+			request(http.MethodPut, fmt.Sprintf("%s/reminders/%d", path, linked.ID), dto.UpdateReminderRequest{
+				Label: "Plan", Type: linked.Type, CalendarType: "lunar", Year: edit.Year, Month: edit.Month, Day: edit.Day, OriginalYear: edit.OriginalYear, OriginalMonth: edit.OriginalMonth, OriginalDay: edit.OriginalDay,
+			}, &saved)
+			check("Celebration", "Plan")
+		})
+	}
+}
+
+func TestImportantDateInvalidLunarRollsBack(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "bounds@example.com")
+	vault := ts.createTestVault(t, token, "Family")
+	contact := ts.createTestContact(t, token, vault.ID, "Family")
+	path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID
+	request := ts.calendarRequest(t, token)
+	var date dto.ImportantDateResponse
+	request(http.MethodPost, path+"/dates", dto.CreateImportantDateRequest{Label: "Birthday", CalendarType: "lunar", OriginalMonth: new(-6), OriginalDay: new(30), RemindMe: new(true)}, &date)
+	if !date.RemindMe || !reflect.DeepEqual(date.OriginalDay, new(30)) || !reflect.DeepEqual(date.OriginalMonth, new(-6)) {
+		t.Fatal(date)
+	}
+	type state struct {
+		Profile   dto.ContactResponse
+		Reminders []dto.ReminderResponse
+		Starts    []models.ContactReminderStart
+		Schedules []models.ContactReminderScheduled
+	}
+	read := func() state {
+		t.Helper()
+		var s state
+		request(http.MethodGet, path, nil, &s.Profile)
+		request(http.MethodGet, path+"/reminders", nil, &s.Reminders)
+		if err := ts.db.Find(&s.Starts).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.db.Find(&s.Schedules).Error; err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := read()
+	if len(before.Profile.ImportantDates) != 1 || len(before.Reminders) != 1 || len(before.Starts) != 1 || len(before.Schedules) != 1 {
+		t.Fatalf("missing initial data: %+v", before)
+	}
+	reject := func(method, url string, body any) {
+		t.Helper()
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := ts.doRequest(method, url, string(data), token)
+		want := http.StatusBadRequest
+		resp := parseResponse(t, rec)
+		if strings.HasPrefix(url, path+"/reminders") {
+			want = http.StatusUnprocessableEntity
+			if resp.Error == nil || resp.Error.Details["validation"] != services.ErrReminderInvalidDate.Error() {
+				t.Fatalf("expected reminder date validation: %s", rec.Body)
+			}
+		}
+		if rec.Code != want || resp.Success || resp.Error == nil {
+			t.Errorf("%s %s: %d %s", method, url, rec.Code, rec.Body)
+		}
+		if after := read(); !reflect.DeepEqual(after, before) {
+			t.Fatalf("invalid lunar date changed profile or reminder state: %+v", after)
+		}
+	}
+	for _, source := range [][2]int{{6, 31}, {0, 1}, {13, 1}, {-13, 15}, {-6, 0}, {6, -1}} {
+		// A valid Gregorian fallback must never conceal invalid source fields.
+		edit := dto.UpdateImportantDateRequest{Label: "Changed", CalendarType: "lunar", Month: new(8), Day: new(22), OriginalMonth: &source[0], OriginalDay: &source[1]}
+		reject(http.MethodPut, fmt.Sprintf("%s/dates/%d", path, date.ID), edit)
+		reject(http.MethodPut, path, dto.UpdateContactRequest{FirstName: "Changed", ImportantDateChanges: &dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: date.ID, ImportantDate: edit}}}})
+		edit.OriginalYear = new(2025)
+		reject(http.MethodPost, path+"/dates", dto.CreateImportantDateRequest(edit))
+		reminder := dto.CreateReminderRequest{Label: "Plan", Type: "recurring_year", CalendarType: "lunar", Day: edit.Day, Month: edit.Month, OriginalDay: edit.OriginalDay, OriginalMonth: edit.OriginalMonth}
+		reject(http.MethodPost, path+"/reminders", reminder)
+		reminder.OriginalYear = edit.OriginalYear
+		reject(http.MethodPut, fmt.Sprintf("%s/reminders/%d", path, before.Reminders[0].ID), reminder)
 	}
 }

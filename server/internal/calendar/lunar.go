@@ -17,6 +17,12 @@ func (l *lunarConverter) Type() CalendarType {
 	return Lunar
 }
 
+// ValidLunarMonthDay checks the source before projecting a recurring day.
+// A negative month denotes a leap month. Only day 30 can need clamping.
+func ValidLunarMonthDay(month, day int) bool {
+	return month != 0 && month >= -12 && month <= 12 && day >= 1 && day <= 30
+}
+
 func (l *lunarConverter) ToGregorian(date DateInfo) (result GregorianDate, err error) {
 	// lunar-go 对不存在的农历日期（比如当年没有的闰月）直接 panic。
 	// 日历导出会把同一个日期按之后几十年逐年投影，这里必须把它变成普通错误，
@@ -27,9 +33,12 @@ func (l *lunarConverter) ToGregorian(date DateInfo) (result GregorianDate, err e
 		}
 	}()
 
+	if !ValidLunarMonthDay(date.Month, date.Day) {
+		return GregorianDate{}, fmt.Errorf("invalid lunar month/day %d/%d", date.Month, date.Day)
+	}
 	month := date.Month
 	if date.IsLeapMonth() && lunarCalendar.NewLunarYear(date.Year).GetLeapMonth() != date.AbsMonth() {
-		// 这一年没有对应的闰月：按习惯落在同名的平月，与 tryOccurrenceInYear 保持一致。
+		// 这一年没有对应的闰月：按习惯落在同名的平月。
 		month = date.AbsMonth()
 	}
 	day := date.Day
@@ -64,7 +73,8 @@ func (l *lunarConverter) NextOccurrence(originalDate DateInfo, after time.Time) 
 	afterLunar := afterSolar.GetLunar()
 
 	for _, lunarYear := range []int{afterLunar.GetYear(), afterLunar.GetYear() + 1} {
-		gd, err := l.tryOccurrenceInYear(originalDate, lunarYear)
+		originalDate.Year = lunarYear
+		gd, err := l.ToGregorian(originalDate)
 		if err != nil {
 			continue
 		}
@@ -75,38 +85,4 @@ func (l *lunarConverter) NextOccurrence(originalDate DateInfo, after time.Time) 
 	}
 
 	return GregorianDate{}, fmt.Errorf("cannot find next occurrence for lunar date %d/%d after %v", originalDate.Month, originalDate.Day, after)
-}
-
-func (l *lunarConverter) tryOccurrenceInYear(originalDate DateInfo, lunarYear int) (GregorianDate, error) {
-	month := originalDate.Month
-	day := originalDate.Day
-
-	if originalDate.IsLeapMonth() {
-		absMonth := originalDate.AbsMonth()
-		lunarYearObj := lunarCalendar.NewLunarYear(lunarYear)
-		leapMonth := lunarYearObj.GetLeapMonth()
-		if leapMonth != absMonth {
-			month = absMonth
-		} else {
-			month = -absMonth
-		}
-	}
-
-	lunarMonthObj := lunarCalendar.NewLunarMonthFromYm(lunarYear, month)
-	if lunarMonthObj == nil {
-		return GregorianDate{}, fmt.Errorf("invalid lunar month %d in year %d", month, lunarYear)
-	}
-	dayCount := lunarMonthObj.GetDayCount()
-	if day > dayCount {
-		day = dayCount
-	}
-
-	lunar := lunarCalendar.NewLunarFromYmd(lunarYear, month, day)
-	solar := lunar.GetSolar()
-
-	return GregorianDate{
-		Day:   solar.GetDay(),
-		Month: solar.GetMonth(),
-		Year:  solar.GetYear(),
-	}, nil
 }

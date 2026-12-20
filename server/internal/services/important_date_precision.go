@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 
+	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/models"
 )
 
@@ -85,12 +86,21 @@ func clearFieldsOutsideImportantDatePrecision(date *models.ContactImportantDate)
 	}
 }
 
-// A partial Gregorian projection or its reference year cannot supply a
-// missing lunar birth year. A real lunar birthday in 2000 has an original year.
+// A lunar anniversary can occur twice in the reference year. Only the
+// first occurrence is indistinguishable from the old yearless projection.
 func calendarSourceYear(year, month, day *int, kind string, originalYear, originalMonth, originalDay *int) *int {
-	if kind == "lunar" && originalYear == nil && originalMonth != nil && originalDay != nil &&
-		(month == nil || day == nil || year != nil && *year == calendarProjectionReferenceYear) {
+	if kind != "lunar" || originalYear != nil || originalMonth == nil || originalDay == nil {
+		return year
+	}
+	if year == nil || month == nil || day == nil {
 		return nil
+	}
+	if *year == calendarProjectionReferenceYear {
+		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+		reference, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Month: *originalMonth, Day: *originalDay}, calendarProjectionReferenceYear)
+		if err == nil && reference.Year == *year && reference.Month == *month && reference.Day == *day {
+			return nil
+		}
 	}
 	return year
 }
@@ -114,16 +124,17 @@ func importantDateYear(date *models.ContactImportantDate) *int {
 func responseImportantDatePrecision(date *models.ContactImportantDate) string {
 	// Inferring year/month precision from a partial conversion makes the
 	// editor discard the lunar day and its linked reminder on a label edit.
+	year := importantDateYear(date)
 	if (date.DatePrecision == "" || date.DatePrecision == importantDatePrecisionFull) &&
 		date.CalendarType == "lunar" && date.OriginalMonth != nil && date.OriginalDay != nil {
 		if date.OriginalYear != nil {
 			return importantDatePrecisionFull
 		}
-		if importantDateYear(date) == nil {
+		if year == nil {
 			return importantDatePrecisionMonthDay
 		}
 	}
-	if importantDateYear(date) == nil && date.Day != nil && date.Month != nil {
+	if year == nil && date.Day != nil && date.Month != nil {
 		return importantDatePrecisionMonthDay
 	}
 	if date.DatePrecision != "" {
@@ -143,10 +154,7 @@ func ImportantDateHasCalendarDay(date *models.ContactImportantDate) bool {
 		return false
 	}
 	if date.CalendarType == "lunar" && date.OriginalMonth != nil && date.OriginalDay != nil {
-		// A failed conversion can leave both fields populated. Negative
-		// months denote leap months, and day 30 can recur in a shorter month.
-		month, day := *date.OriginalMonth, *date.OriginalDay
-		return month != 0 && month >= -12 && month <= 12 && day >= 1 && day <= 30
+		return calendarPkg.ValidLunarMonthDay(*date.OriginalMonth, *date.OriginalDay)
 	}
 	return date.Day != nil && date.Month != nil && validateImportantDateCalendarDay(date) == nil
 }

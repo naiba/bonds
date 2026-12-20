@@ -165,6 +165,16 @@ func TestImportantDate_RemindMe_DoesNotScheduleWithoutDayAndMonth(t *testing.T) 
 		t.Run(req.Label, func(t *testing.T) {
 			req.RemindMe = new(true)
 			date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, req)
+			if req.CalendarType == "lunar" {
+				if err != ErrImportantDateInvalidPrecision || date != nil {
+					t.Fatalf("invalid month must be rejected: %+v %v", date, err)
+				}
+				var count int64
+				if err := ctx.db.Model(&models.ContactReminder{}).Where("contact_id = ?", ctx.contactID).Count(&count).Error; err != nil || count != 0 {
+					t.Fatalf("unexpected reminders after rejected month: %d %v", count, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("Create failed: %v", err)
 			}

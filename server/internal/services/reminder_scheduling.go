@@ -477,7 +477,7 @@ func scheduleRecipientReminders(db *gorm.DB, reminder *models.ContactReminder, u
 	for j := range user.NotificationChannels {
 		channel := &user.NotificationChannels[j]
 		if futureOnly {
-			if err := ensurePendingReminderSchedule(db, reminder, channel, local, start, false); err != nil {
+			if err := ensurePendingReminderSchedule(db, reminder, channel, local, start, time.Time{}); err != nil {
 				return err
 			}
 			continue

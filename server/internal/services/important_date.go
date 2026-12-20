@@ -67,6 +67,9 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
 		return nil, err
 	}
+	if !validCalendarSource(req.CalendarType, req.OriginalMonth, req.OriginalDay) {
+		return nil, ErrImportantDateInvalidPrecision
+	}
 	label := req.Label
 	var dateType *models.ContactImportantDateType
 	if label == "" && req.ContactImportantDateTypeID != nil {
@@ -153,6 +156,9 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		return nil, err
 	}
 	previous := date
+	if !validCalendarSource(req.CalendarType, req.OriginalMonth, req.OriginalDay) {
+		return nil, ErrImportantDateInvalidPrecision
+	}
 	label := req.Label
 	var dateType *models.ContactImportantDateType
 	if label == "" && req.ContactImportantDateTypeID != nil {

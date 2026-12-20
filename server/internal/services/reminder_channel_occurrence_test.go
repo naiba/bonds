@@ -702,3 +702,145 @@ func TestReminderDeliveryDuringTargetEdit(t *testing.T) {
 		})
 	}
 }
+
+func TestReminderPendingAcrossDateline(t *testing.T) {
+	for _, kind := range []string{"one_time", "birthday"} {
+		for _, zone := range []string{"Pacific/Honolulu", "UTC", "Pacific/Kiritimati"} {
+			t.Run(kind+"/"+zone, func(t *testing.T) {
+				ctx := setupImportantDateTest(t)
+				atReminderTime(t, "2026-12-19 18:00", func(t *testing.T) {
+					change := func(name string) {
+						t.Helper()
+						if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: name}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					change("Pacific/Honolulu")
+					ch := reminderChannelForTest(t, ctx)
+					var id uint
+					if kind == "birthday" {
+						id = decemberBirthdayReminder(t, ctx)
+					} else {
+						r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+							Label: "Visit", Type: kind, Year: new(2026), Month: new(12), Day: new(19),
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						id = r.ID
+					}
+					due := onlyPendingReminder(t, ctx, id)
+					if !due.ScheduledAt.Equal(time.Now().Add(time.Hour)) {
+						t.Fatal(due.ScheduledAt)
+					}
+					change(zone)
+					m := &mockMailer{}
+					s := NewReminderSchedulerService(ctx.db, m, nil)
+					s.ProcessDueReminders()
+					if zone == "Pacific/Honolulu" {
+						if len(m.calls) != 0 {
+							t.Fatal("premature delivery")
+						}
+						time.Sleep(time.Hour)
+					}
+					s.ProcessDueReminders()
+					if len(m.calls) != 1 || m.calls[0].To != ch.Content || !strings.Contains(m.calls[0].Body, "2026-12-19") {
+						t.Fatalf("expected original occurrence once, got %+v", m.calls)
+					}
+					// Returning to the earlier zone must not create another copy.
+					change("Pacific/Honolulu")
+					time.Sleep(2 * time.Hour)
+					s.ProcessDueReminders()
+					if len(m.calls) != 1 {
+						t.Fatal("duplicate delivery after return", m.calls)
+					}
+					if kind == "birthday" {
+						if got := onlyPendingReminder(t, ctx, id).ScheduledAt.UTC().Format("2006-01-02 15:04"); got != "2027-12-19 19:00" {
+							t.Fatalf("next birthday %s", got)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestReminderDatelineNewChannelStartsInFuture(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 18:00", func(t *testing.T) {
+		prefs := NewPreferenceService(ctx.db)
+		if err := prefs.UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "Pacific/Honolulu"}); err != nil {
+			t.Fatal(err)
+		}
+		ch := reminderChannelForTest(t, ctx)
+		id := decemberBirthdayReminder(t, ctx)
+		// A channel with no pending delivery gains no right to yesterday's mail.
+		newChannel := addEveningChannel(t, ctx)
+		if _, err := prefs.UpdateAll(ctx.userID, dto.UpdatePreferencesRequest{Timezone: "Pacific/Kiritimati"}); err != nil {
+			t.Fatal(err)
+		}
+		m := &mockMailer{}
+		s := NewReminderSchedulerService(ctx.db, m, nil)
+		s.ProcessDueReminders()
+		s.ProcessDueReminders()
+		if len(m.calls) != 1 || m.calls[0].To != ch.Content {
+			t.Fatalf("expected only existing channel, got %+v", m.calls)
+		}
+		var row models.ContactReminderScheduled
+		if err := ctx.db.First(&row, "contact_reminder_id = ? AND user_notification_channel_id = ? AND triggered_at IS NULL", id, newChannel.ID).Error; err != nil || ptrToStr(row.StartDate) != "2027-12-19" {
+			t.Fatalf("new channel start: %+v %v", row, err)
+		}
+	})
+}
+
+func TestReminderDatelineNewRecipient(t *testing.T) {
+	ctx := setupReminderAudienceTest(t)
+	added := ctx.createVaultMember(t, "added@example.com")
+	for id, address := range map[string]string{ctx.ownerID: "owner@example.com", added: "added@example.com"} {
+		ch := models.UserNotificationChannel{UserID: &id, Type: "email", Content: address, Active: true, PreferredTime: new("09:00")}
+		if err := ctx.db.Create(&ch).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	atReminderTime(t, "2026-12-19 18:00", func(t *testing.T) {
+		change := func(userID, zone string) {
+			t.Helper()
+			if err := NewPreferenceService(ctx.db).UpdateTimezone(userID, dto.UpdateTimezoneRequest{Timezone: zone}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		change(ctx.ownerID, "Pacific/Honolulu")
+		change(added, "Pacific/Kiritimati")
+		r, err := ctx.service.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Visit", Type: "recurring_year", Year: new(2026), Month: new(12), Day: new(19),
+			Audience: models.ReminderAudienceSelectedUsers, SelectedUserIDs: []string{ctx.ownerID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(ctx.ownerID, "Pacific/Kiritimati")
+		if _, err := ctx.service.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+			Label: r.Label, Type: r.Type, Year: r.Year, Month: r.Month, Day: r.Day,
+			Audience: new(models.ReminderAudienceSelectedUsers), SelectedUserIDs: &[]string{ctx.ownerID, added},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+		scheduler.ProcessDueReminders()
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 1 || mail.calls[0].To != "owner@example.com" {
+			t.Fatalf("expected only the continuing recipient: %+v", mail.calls)
+		}
+		time.Sleep(365 * 24 * time.Hour)
+		scheduler.ProcessDueReminders()
+		scheduler.ProcessDueReminders()
+		got := map[string]int{}
+		for _, call := range mail.calls[1:] {
+			got[call.To]++
+		}
+		if len(got) != 2 || got["owner@example.com"] != 1 || got["added@example.com"] != 1 {
+			t.Fatalf("expected one delivery each next year: %v", got)
+		}
+	})
+}

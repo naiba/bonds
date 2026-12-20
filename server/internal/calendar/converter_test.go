@@ -226,3 +226,29 @@ func TestConverterType(t *testing.T) {
 		t.Errorf("Expected Lunar, got %s", lc.Type())
 	}
 }
+
+func TestLunarSourceBounds(t *testing.T) {
+	converter, _ := Get(Lunar)
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, date := range []DateInfo{
+		{Month: 6, Day: 31}, {Month: -6, Day: 0}, {Month: 6, Day: -1},
+		{Month: 0, Day: 1}, {Month: 13, Day: 1}, {Month: -13, Day: 1},
+	} {
+		date.Year = 2025
+		if got, err := converter.ToGregorian(date); err == nil {
+			t.Errorf("converted invalid date %+v to %+v", date, got)
+		}
+		if got, err := converter.NextOccurrence(date, start); err == nil {
+			t.Errorf("scheduled invalid date %+v on %+v", date, got)
+		}
+	}
+	// Leap June 2025 has 29 days. A recurring thirtieth still falls on its last day.
+	date := DateInfo{Year: 2025, Month: -6, Day: 30}
+	want := GregorianDate{Year: 2025, Month: 8, Day: 22}
+	if got, err := converter.ToGregorian(date); err != nil || got != want {
+		t.Errorf("short leap month projection: %+v %v", got, err)
+	}
+	if got, err := converter.NextOccurrence(date, start); err != nil || got != want {
+		t.Errorf("short leap month occurrence: %+v %v", got, err)
+	}
+}

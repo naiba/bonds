@@ -94,3 +94,34 @@ it("edits the legacy lunar reference year as an unknown year only when original_
     year: 2000,
   });
 });
+
+describe("lunar dates occurring twice in the reference year", () => {
+  it.each([
+    { month: 1, day: 2, original_year: undefined, year: null },
+    { month: 12, day: 21, original_year: undefined, year: 2000 },
+    { month: 1, day: 2, original_year: 1999, year: 1999 },
+  ])("edits the source year for %o", ({ month, day, original_year, year }) => {
+    const calendarDate = buildImportantDatePickerValue({
+      calendar_type: "lunar",
+      date_precision: "full",
+      year: 2000,
+      month,
+      day,
+      original_year,
+      original_month: 11,
+      original_day: 26,
+    });
+    expect(calendarDate).toEqual({
+      calendarType: "lunar",
+      datePrecision: year == null ? "month_day" : "full",
+      year,
+      month: 11,
+      day: 26,
+    });
+    const saved = buildImportantDateRequest({ label: "Festival", calendarDate }, "");
+    expect(saved.year).toBe(year == null ? undefined : 2000);
+    expect(saved.original_year).toBe(year ?? undefined);
+    expect(saved).toMatchObject({ original_month: 11, original_day: 26 });
+    if (year != null) expect(saved).toMatchObject({ month, day });
+  });
+});

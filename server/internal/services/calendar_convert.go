@@ -49,6 +49,15 @@ func anniversariesInYear(kind string, day, month, originalDay, originalMonth *in
 	return []time.Time{gregorianDay(year, time.Month(*month), *day)}
 }
 
+// Older clients may send only Gregorian fields. When source fields are
+// supplied, an invalid month/day must not fall back to a valid projection.
+func validCalendarSource(kind string, month, day *int) bool {
+	if kind != "lunar" || month == nil && day == nil {
+		return true
+	}
+	return month != nil && day != nil && calendarPkg.ValidLunarMonthDay(*month, *day)
+}
+
 func applyCalendarFields(
 	modelCalType *string, modelOrigDay, modelOrigMonth, modelOrigYear **int,
 	modelDay, modelMonth, modelYear **int,
