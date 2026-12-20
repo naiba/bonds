@@ -126,8 +126,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 // An import can retain a reminder without an initial date. Calendar
 // defaults such as January 1 must never turn that record into an event.
 func hasReminderDate(r *models.ContactReminder) bool {
-	return r.Month != nil && r.Day != nil ||
-		r.CalendarType == string(calendarPkg.Lunar) && r.OriginalMonth != nil && r.OriginalDay != nil
+	return r.Month != nil && r.Day != nil || hasLunarReminderSource(r)
 }
 
 func reminderInterval(r *models.ContactReminder) int {
@@ -137,33 +136,44 @@ func reminderInterval(r *models.ContactReminder) int {
 	return 1
 }
 
+func hasLunarReminderSource(r *models.ContactReminder) bool {
+	return r.CalendarType == string(calendarPkg.Lunar) && r.OriginalMonth != nil && r.OriginalDay != nil
+}
+
 func isYearlessLunarReminder(r *models.ContactReminder) bool {
-	return r.CalendarType == string(calendarPkg.Lunar) && r.OriginalYear == nil && r.OriginalMonth != nil && r.OriginalDay != nil
+	return hasLunarReminderSource(r) && r.OriginalYear == nil
+}
+
+// A complete lunar source fixes the series even if an older row lacks its
+// Gregorian projection. Only the latter belongs in the API's Gregorian year.
+func reminderSeriesYear(r *models.ContactReminder) *int {
+	if hasLunarReminderSource(r) {
+		return r.OriginalYear
+	}
+	return r.Year
 }
 
 // Changing units starts a new series even when the month/day stays
 // unchanged. A previous year's anniversary can fall on another weekday.
 func reminderDateChanged(r, previous *models.ContactReminder) bool {
 	same := func(a, b *int) bool { return a == b || a != nil && b != nil && *a == *b }
-	changed := r.Type != previous.Type ||
-		!same(ReminderSourceYear(r), ReminderSourceYear(previous)) || r.CalendarType != previous.CalendarType
-	// Two lunar years can project to the same Gregorian year. If the
-	// source month/day is missing, scheduling uses the stored month/day.
-	if r.CalendarType == string(calendarPkg.Lunar) {
-		changed = changed || !same(r.OriginalYear, previous.OriginalYear) ||
-			!same(r.OriginalMonth, previous.OriginalMonth) || !same(r.OriginalDay, previous.OriginalDay)
+	if r.Type != previous.Type || r.CalendarType != previous.CalendarType ||
+		!same(reminderSeriesYear(r), reminderSeriesYear(previous)) {
+		return true
 	}
-	if r.CalendarType != string(calendarPkg.Lunar) || r.OriginalMonth == nil || r.OriginalDay == nil {
-		changed = changed || !same(r.Month, previous.Month) || !same(r.Day, previous.Day)
+	// Restoring a projection during a rename must not overwrite a separate
+	// reminder day. Legacy rows without a lunar month/day use Gregorian fields.
+	if hasLunarReminderSource(r) || hasLunarReminderSource(previous) {
+		return !same(r.OriginalMonth, previous.OriginalMonth) || !same(r.OriginalDay, previous.OriginalDay)
 	}
-	return changed
+	return !same(r.Month, previous.Month) || !same(r.Day, previous.Day)
 }
 
 func recordReminderDateChange(r, previous *models.ContactReminder) bool {
 	changed := reminderDateChanged(r, previous)
 	// An edited week must start on the weekday of the newly chosen
 	// date, which can differ from that date in the creation year.
-	if ReminderSourceYear(r) != nil {
+	if reminderSeriesYear(r) != nil {
 		r.DateChangedAt = nil
 	} else if changed {
 		r.DateChangedAt = new(time.Now().UTC())
@@ -190,7 +200,7 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	if !hasReminderDate(r) {
 		return time.Time{}
 	}
-	if r.CalendarType == string(calendarPkg.Lunar) && r.OriginalYear != nil && r.OriginalMonth != nil && r.OriginalDay != nil && (r.Month == nil || r.Day == nil) {
+	if hasLunarReminderSource(r) && r.OriginalYear != nil && (r.Year == nil || r.Month == nil || r.Day == nil) {
 		if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
 			return projectLunarDtStart(converter, r.OriginalDay, r.OriginalMonth, r.OriginalYear, time.Time{}, origin.Year())
 		}
@@ -207,7 +217,7 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	start := gregorianDay(year, month, day)
 	// Choose the day once. A channel whose preferred hour has already
 	// passed today must not move the event to the following year.
-	if r.Type == "one_time" && ReminderSourceYear(r) == nil && start.Before(civilDay(origin)) {
+	if r.Type == "one_time" && reminderSeriesYear(r) == nil && start.Before(civilDay(origin)) {
 		return gregorianDay(year+1, month, day)
 	}
 	return start
@@ -227,7 +237,7 @@ func civilDay(local time.Time) time.Time {
 // A label or notification preference change keeps the original series.
 // Only reuse a stored start if it still matches the source calendar date.
 func storedSeriesStart(r *models.ContactReminder, saved *string, fallback time.Time) time.Time {
-	if saved != nil && ReminderSourceYear(r) == nil {
+	if saved != nil && reminderSeriesYear(r) == nil {
 		if start, err := time.Parse(time.DateOnly, *saved); err == nil && matchesReminderDate(r, start) {
 			return start
 		}
@@ -243,7 +253,7 @@ func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
 	}
 	// A dated one-off matches its exact projection, even when a different
 	// lunar year has another anniversary in the same Gregorian year.
-	if ReminderSourceYear(r) != nil {
+	if reminderSeriesYear(r) != nil {
 		return day.Equal(reminderSeriesStart(r, day))
 	}
 	for _, candidate := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, day.Year()) {
@@ -352,7 +362,7 @@ func reminderOccurrencesInPeriod(r *models.ContactReminder, start time.Time, yea
 func matchesAnnualInterval(r *models.ContactReminder, start, occurrence time.Time) bool {
 	interval := reminderInterval(r)
 	// Only an anniversary with no source year extends into the past.
-	if interval == 1 && ReminderSourceYear(r) == nil {
+	if interval == 1 && reminderSeriesYear(r) == nil {
 		return true
 	}
 	first, current := start.Year(), occurrence.Year()

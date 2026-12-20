@@ -38,6 +38,13 @@ export function inferImportantDatePrecision(date: ImportantDate): ImportantDateP
     default:
       break;
   }
+  // Older responses can have a complete lunar date without a projection.
+  if (
+    date.calendar_type === "lunar" &&
+    date.original_year != null &&
+    date.original_month != null &&
+    date.original_day != null
+  ) return "full";
   if (date.year != null && date.month != null && date.day != null) return "full";
   if (date.year != null && date.month != null) return "month";
   if (date.year != null) return "year";

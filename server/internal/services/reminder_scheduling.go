@@ -77,7 +77,9 @@ func backfillReminderStarts(db *gorm.DB) error {
 	for {
 		query := reminderRecipients(db).Select("r.id AS contact_reminder_id, v.user_id").
 			Where("(r.month IS NOT NULL AND r.day IS NOT NULL) OR (r.calendar_type = ? AND r.original_month IS NOT NULL AND r.original_day IS NOT NULL)", "lunar").
-			Where("r.year IS NULL OR (r.year = ? AND r.calendar_type = ? AND r.original_year IS NULL)", calendarProjectionReferenceYear, "lunar").
+			// Match reminderSeriesYear even before old projections have been populated.
+			Where(`CASE WHEN r.calendar_type = ? AND r.original_month IS NOT NULL AND r.original_day IS NOT NULL
+				THEN r.original_year ELSE r.year END IS NULL`, "lunar").
 			Where("NOT EXISTS (SELECT 1 FROM contact_reminder_starts s WHERE s.contact_reminder_id = r.id AND s.user_id = v.user_id)")
 		if last.ContactReminderID != 0 {
 			query = query.Where("(r.id, v.user_id) > (?, ?)", last.ContactReminderID, last.UserID)
@@ -94,7 +96,7 @@ func backfillReminderStarts(db *gorm.DB) error {
 		if err := db.Transaction(func(tx *gorm.DB) error {
 			var r models.ContactReminder
 			parent := reminderWrite(tx).Where("id = ?", missing.ContactReminderID).Limit(1).Find(&r)
-			if parent.Error != nil || parent.RowsAffected == 0 || ReminderSourceYear(&r) != nil {
+			if parent.Error != nil || parent.RowsAffected == 0 || reminderSeriesYear(&r) != nil {
 				return parent.Error
 			}
 			var user models.User
@@ -249,7 +251,7 @@ func pendingOnReminderDay(db *gorm.DB, reminderID, channelID uint, day time.Time
 // A timezone or preference change can remove every pending row. The
 // original local day must outlive those rows and be shared by new channels.
 func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.User, local time.Time) (time.Time, error) {
-	if ReminderSourceYear(r) != nil || user == nil || !hasReminderDate(r) {
+	if reminderSeriesYear(r) != nil || user == nil || !hasReminderDate(r) {
 		return reminderSeriesStart(r, local), nil
 	}
 	var saved models.ContactReminderStart

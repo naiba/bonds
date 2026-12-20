@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -379,5 +380,154 @@ func TestImportantDateSaveNormalizesLinkedLunarYear(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestImportantDateLunarProjectionKeepsReminder(t *testing.T) {
+	for _, editor := range []string{"important_date", "contact", "reminder"} {
+		t.Run(editor, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-01-01 08:00", func(t *testing.T) {
+				req := dto.CreateImportantDateRequest{
+					Label: "Mid-Autumn", CalendarType: "lunar", DatePrecision: "full", RemindMe: new(true),
+					OriginalYear: new(2026), OriginalMonth: new(8), OriginalDay: new(15),
+				}
+				date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var linked models.ContactReminder
+				if err := ctx.db.First(&linked, "important_date_id = ?", date.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				reminders := NewReminderService(ctx.db)
+				advance := dto.UpdateReminderRequest{
+					Label: linked.Label, Type: linked.Type, CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(14),
+				}
+				if editor == "reminder" {
+					advance.OriginalYear = req.OriginalYear
+				}
+				if _, err := reminders.Update(linked.ID, ctx.contactID, ctx.vaultID, advance); err != nil {
+					t.Fatal(err)
+				}
+
+				// Legacy rows can contain only the original lunar fields.
+				source := ctx.db.Model(&models.ContactImportantDate{}).Where("id = ?", date.ID)
+				var start models.ContactReminderStart
+				if editor == "reminder" {
+					source = ctx.db.Model(&linked)
+				} else if err := ctx.db.First(&start, "contact_reminder_id = ? AND user_id = ?", linked.ID, ctx.userID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if result := source.Updates(map[string]any{"year": nil, "month": nil, "day": nil}); result.Error != nil || result.RowsAffected != 1 {
+					t.Fatalf("clear projection: rows=%d err=%v", result.RowsAffected, result.Error)
+				}
+				if editor == "reminder" {
+					BackfillImportantDateReminderSchedules(ctx.db)
+					var count int64
+					if err := ctx.db.Model(&models.ContactReminderStart{}).Where("contact_reminder_id = ?", linked.ID).Count(&count).Error; err != nil || count != 0 {
+						t.Errorf("known lunar year should not need a yearless start: %d, %v", count, err)
+					}
+					view, err := NewCalendarService(ctx.db).GetCalendar(ctx.vaultID, ctx.userID, 0, 2025, "en")
+					if err != nil || len(view.Reminders) != 0 {
+						t.Errorf("reminder appeared before its original lunar year: %+v, %v", view, err)
+					}
+				}
+				before := onlyPendingReminder(t, ctx, linked.ID)
+				due := time.Date(2026, 9, 24, 9, 0, 0, 0, time.UTC)
+				if !before.ScheduledAt.Equal(due) {
+					t.Fatalf("initial schedule %v, want %v", before.ScheduledAt, due)
+				}
+
+				edit := dto.UpdateImportantDateRequest(req)
+				edit.Label = "Family celebration"
+				switch editor {
+				case "important_date":
+					edit.RemindMe = nil
+					_, err = ctx.svc.Update(date.ID, ctx.contactID, ctx.vaultID, edit)
+				case "contact":
+					_, err = NewContactService(ctx.db).UpdateContact(ctx.contactID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{
+						FirstName: "John", ImportantDateChanges: &dto.ImportantDateChangesRequest{
+							Update: []dto.UpdateImportantDateWithIDRequest{{ID: date.ID, ImportantDate: edit}},
+						},
+					})
+				case "reminder":
+					advance.Label = edit.Label
+					_, err = reminders.Update(linked.ID, ctx.contactID, ctx.vaultID, advance)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var saved models.ContactReminder
+				if err := ctx.db.First(&saved, linked.ID).Error; err != nil || saved.Label != edit.Label || saved.ImportantDateID == nil || *saved.ImportantDateID != date.ID {
+					t.Fatalf("linked reminder after rename: %+v, %v", saved, err)
+				}
+				if editor == "reminder" {
+					assertOptionalInt(t, "projected reminder year", saved.Year, new(2026))
+					assertOptionalInt(t, "projected reminder month", saved.Month, new(9))
+					assertOptionalInt(t, "projected reminder day", saved.Day, new(24))
+				} else {
+					var stored models.ContactImportantDate
+					if err := ctx.db.First(&stored, date.ID).Error; err != nil || !stored.RemindMe || stored.Label != edit.Label {
+						t.Fatalf("important date after rename: %+v, %v", stored, err)
+					}
+					assertOptionalInt(t, "projected year", stored.Year, new(2026))
+					assertOptionalInt(t, "projected month", stored.Month, new(9))
+					assertOptionalInt(t, "projected day", stored.Day, new(25))
+					assertOptionalInt(t, "source year", stored.OriginalYear, req.OriginalYear)
+					assertOptionalInt(t, "source month", stored.OriginalMonth, req.OriginalMonth)
+					assertOptionalInt(t, "source day", stored.OriginalDay, req.OriginalDay)
+					var current models.ContactReminderStart
+					if err := ctx.db.First(&current, start.ID).Error; err != nil || current != start {
+						t.Errorf("recipient start changed from %+v to %+v: %v", start, current, err)
+					}
+				}
+				if after := onlyPendingReminder(t, ctx, linked.ID); after.ID != before.ID || !after.ScheduledAt.Equal(due) {
+					t.Errorf("rename moved pending delivery %d at %v to %d at %v", before.ID, due, after.ID, after.ScheduledAt)
+				}
+				assertOptionalInt(t, "reminder source year", saved.OriginalYear, advance.OriginalYear)
+				assertOptionalInt(t, "reminder source month", saved.OriginalMonth, new(8))
+				assertOptionalInt(t, "reminder source day", saved.OriginalDay, new(14))
+				mailer := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mailer, nil)
+				for _, scan := range []time.Time{due, due.AddDate(0, 0, 1)} {
+					time.Sleep(scan.Sub(time.Now()))
+					scheduler.ProcessDueReminders()
+					if len(mailer.calls) != 1 {
+						t.Errorf("sent %d reminders by %v, want one", len(mailer.calls), scan)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestImportantDateListLunarSourcePrecision(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	for _, tc := range []struct {
+		label, precision string
+		month, day       *int
+	}{
+		{"missing projection and precision", "", nil, nil},
+		{"missing projected year", "full", new(9), new(25)},
+	} {
+		date := models.ContactImportantDate{
+			ContactID: ctx.contactID, Label: tc.label, CalendarType: "lunar",
+			OriginalYear: new(2026), OriginalMonth: new(8), OriginalDay: new(15),
+			DatePrecision: tc.precision, Month: tc.month, Day: tc.day,
+		}
+		if err := ctx.db.Create(&date).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	dates, err := ctx.svc.List(ctx.contactID, ctx.vaultID)
+	if err != nil || len(dates) != 2 {
+		t.Fatalf("list lunar dates: %+v, %v", dates, err)
+	}
+	for _, date := range dates {
+		if date.DatePrecision != "full" || date.Year != nil {
+			t.Errorf("%s: lunar year requires full precision without inventing a Gregorian year, got %q, %v", date.Label, date.DatePrecision, date.Year)
+		}
+		assertOptionalInt(t, "source year", date.OriginalYear, new(2026))
 	}
 }

@@ -70,6 +70,54 @@ describe("contact important-date aggregate helpers", () => {
     ]);
   });
 
+  it.each(["full", undefined])(
+    "edits the original lunar date without a Gregorian projection (precision %s)",
+    (precision) => {
+      const date: ImportantDate = {
+        id: 12,
+        label: "Mid-Autumn",
+        calendar_type: "lunar",
+        date_precision: precision,
+        original_year: 2026,
+        original_month: 8,
+        original_day: 15,
+        remind_me: true,
+      };
+      const drafts = importantDatesToDrafts([date]);
+      const draft = drafts[0]!;
+      expect(draft.calendarDate).toMatchObject({
+        datePrecision: "full",
+        year: 2026,
+        month: 8,
+        day: 15,
+      });
+      expect(buildImportantDateChanges([date], drafts).update).toEqual([]);
+      const renamed = { ...draft, label: "Family celebration" };
+      expect(buildImportantDateChanges([date], [renamed]).update).toEqual([
+        {
+          id: date.id,
+          important_date: expect.objectContaining({
+            label: renamed.label,
+            original_year: 2026,
+            original_month: 8,
+            original_day: 15,
+            remind_me: true,
+          }),
+        },
+      ]);
+      const moved = {
+        ...draft,
+        calendarDate: { ...draft.calendarDate!, year: 2027 },
+      };
+      expect(buildImportantDateChanges([date], [moved]).update).toEqual([
+        {
+          id: date.id,
+          important_date: expect.objectContaining({ original_year: 2027 }),
+        },
+      ]);
+    },
+  );
+
   it("does not emit updates for unchanged dates", () => {
     const drafts = importantDatesToDrafts([birthdate, anniversary]);
 

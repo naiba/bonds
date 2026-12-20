@@ -101,20 +101,19 @@ function importantDateMatchesRequest(
   date: ImportantDate,
   request: CreateImportantDateRequest,
 ): boolean {
-  // The server projects a yearless lunar date to Gregorian fields for storage.
-  // Compare its original fields below to avoid rescheduling an unchanged date.
-  const hasLunarMonthDay =
-    request.date_precision === "month_day" &&
+  // Filling in a missing Gregorian projection is not an edit to the lunar
+  // date. Compare all three original fields, including an optional year.
+  const hasLunarSource =
     request.calendar_type === "lunar" &&
     request.original_month != null &&
     request.original_day != null;
   return (
     (date.label ?? "") === (request.label ?? "") &&
     inferImportantDatePrecision(date) === request.date_precision &&
-    (hasLunarMonthDay ||
+    (hasLunarSource ||
       (sameOptionalNumber(date.day, request.day) &&
-        sameOptionalNumber(date.month, request.month))) &&
-    (hasLunarMonthDay || sameOptionalNumber(date.year, request.year)) &&
+        sameOptionalNumber(date.month, request.month) &&
+        sameOptionalNumber(date.year, request.year))) &&
     (date.calendar_type || "gregorian") ===
       (request.calendar_type || "gregorian") &&
     sameOptionalNumber(date.original_day, request.original_day) &&

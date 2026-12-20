@@ -111,6 +111,12 @@ func importantDateYear(date *models.ContactImportantDate) *int {
 }
 
 func responseImportantDatePrecision(date *models.ContactImportantDate) string {
+	// Preserve an original lunar year when the Gregorian projection is
+	// incomplete. Otherwise the editor would save a yearless anniversary.
+	if (date.DatePrecision == "" || date.DatePrecision == importantDatePrecisionFull) &&
+		date.CalendarType == "lunar" && date.OriginalYear != nil && date.OriginalMonth != nil && date.OriginalDay != nil {
+		return importantDatePrecisionFull
+	}
 	if importantDateYear(date) == nil && date.Day != nil && date.Month != nil {
 		return importantDatePrecisionMonthDay
 	}
