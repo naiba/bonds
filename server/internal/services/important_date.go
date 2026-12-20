@@ -388,7 +388,7 @@ func validateImportantDateCalendarDay(date *models.ContactImportantDate) error {
 	if date.Day == nil || date.Month == nil {
 		return nil
 	}
-	if !isValidReminderMonth(*date.Month) {
+	if !isValidCalendarMonth(*date.Month) {
 		return ErrImportantDateInvalidPrecision
 	}
 	if date.Year == nil {

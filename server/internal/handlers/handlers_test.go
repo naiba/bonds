@@ -8933,3 +8933,153 @@ func TestContactLabelAssignByName_ManagerCreatesLabelEditorRejected(t *testing.T
 		t.Fatalf("rejected requests changed labels: count=%d", labelCount)
 	}
 }
+
+func TestImportantDateYearlessLunarLabelEdit(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "lunar-dates@example.com")
+	vault := ts.createTestVault(t, token, "Lunar dates")
+	for _, tc := range []struct {
+		name       string
+		month, day *int
+	}{
+		{"year_month", new(9), nil},
+		{"year", nil, nil},
+		{"year_day", nil, new(25)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contact := ts.createTestContact(t, token, vault.ID, tc.name)
+			path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID
+			request := func(method, suffix, body string, status int, dst any) {
+				t.Helper()
+				rec := ts.doRequest(method, path+suffix, body, token)
+				if rec.Code != status {
+					t.Fatalf("%s %s: got %d: %s", method, suffix, rec.Code, rec.Body.String())
+				}
+				if err := json.Unmarshal(parseResponse(t, rec).Data, dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var created dto.ImportantDateResponse
+			request(http.MethodPost, "/dates", `{"label":"Festival","calendar_type":"lunar","original_month":8,"original_day":15,"date_precision":"month_day","remind_me":true}`, http.StatusCreated, &created)
+			// Older imports can leave only a fragment of the Gregorian projection.
+			if err := ts.db.Model(&models.ContactImportantDate{}).Where("id = ?", created.ID).
+				Updates(map[string]any{"date_precision": "", "is_year_unknown": false, "year": 2026, "month": tc.month, "day": tc.day}).Error; err != nil {
+				t.Fatal(err)
+			}
+			check := func(date dto.ImportantDateResponse, label string) {
+				t.Helper()
+				if date.ID != created.ID || date.Label != label || !date.RemindMe ||
+					date.CalendarType != "lunar" || date.DatePrecision != "month_day" || date.Year != nil || date.OriginalYear != nil ||
+					date.OriginalMonth == nil || *date.OriginalMonth != 8 || date.OriginalDay == nil || *date.OriginalDay != 15 {
+					t.Fatalf("want yearless lunar 8/15 with reminder, got %+v", date)
+				}
+			}
+			read := func(label string) dto.ImportantDateResponse {
+				t.Helper()
+				var dates []dto.ImportantDateResponse
+				var detail dto.ContactResponse
+				request(http.MethodGet, "/dates", "", http.StatusOK, &dates)
+				request(http.MethodGet, "", "", http.StatusOK, &detail)
+				if len(dates) != 1 || len(detail.ImportantDates) != 1 {
+					t.Fatalf("list and detail: %+v, %+v", dates, detail.ImportantDates)
+				}
+				check(dates[0], label)
+				check(detail.ImportantDates[0], label)
+				return dates[0]
+			}
+			schedule := func(label string) (models.ContactReminderStart, models.ContactReminderScheduled) {
+				t.Helper()
+				var linked models.ContactReminder
+				if err := ts.db.Where("important_date_id = ?", created.ID).First(&linked).Error; err != nil || linked.Label != label {
+					t.Fatalf("linked reminder %+v: %v", linked, err)
+				}
+				var start models.ContactReminderStart
+				if err := ts.db.Where("contact_reminder_id = ?", linked.ID).First(&start).Error; err != nil {
+					t.Fatal(err)
+				}
+				var pending []models.ContactReminderScheduled
+				if err := ts.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", linked.ID).Find(&pending).Error; err != nil || len(pending) != 1 {
+					t.Fatalf("pending %+v: %v", pending, err)
+				}
+				return start, pending[0]
+			}
+			before, due := schedule("Festival")
+			date := read("Festival")
+			body, err := json.Marshal(dto.UpdateImportantDateRequest{
+				Label: "Renamed", DatePrecision: date.DatePrecision, CalendarType: date.CalendarType,
+				Day: date.OriginalDay, Month: date.OriginalMonth, OriginalDay: date.OriginalDay, OriginalMonth: date.OriginalMonth, RemindMe: &date.RemindMe,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result dto.ImportantDateResponse
+			request(http.MethodPut, fmt.Sprintf("/dates/%d", date.ID), string(body), http.StatusOK, &result)
+			check(result, "Renamed")
+			read("Renamed")
+			after, pending := schedule("Renamed")
+			if before != after || due.ID != pending.ID || !pending.ScheduledAt.Equal(due.ScheduledAt) {
+				t.Fatalf("renaming changed start or delivery: %+v / %+v -> %+v / %+v", before, due, after, pending)
+			}
+		})
+	}
+}
+
+func TestCalendarMonthBoundaries(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "calendar-months@example.com")
+	vault := ts.createTestVault(t, token, "Calendar months")
+	contact := ts.createTestContact(t, token, vault.ID, "Monthly")
+	path := "/api/vaults/" + vault.ID
+	rec := ts.doRequest(http.MethodPost, path+"/contacts/"+contact.ID+"/reminders", `{"label":"Monthly","type":"recurring_month","year":2027,"month":1,"day":1}`, token)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create monthly reminder: %d %s", rec.Code, rec.Body.String())
+	}
+	get := func(suffix string, status int) dto.CalendarResponse {
+		t.Helper()
+		rec := ts.doRequest(http.MethodGet, path+"/calendar"+suffix, "", token)
+		resp := parseResponse(t, rec)
+		if rec.Code != status || resp.Success != (status == http.StatusOK) {
+			t.Errorf("%s: got %d, want %d (success=%v)", suffix, rec.Code, status, resp.Success)
+		}
+		var result dto.CalendarResponse
+		if len(resp.Data) > 0 {
+			if err := json.Unmarshal(resp.Data, &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result
+	}
+	for _, tc := range []struct {
+		suffix                  string
+		year, firstMonth, count int
+	}{
+		{"?year=2027", 2027, 1, 12},
+		{"?year=2027&month=0", 2027, 1, 12},
+		{"?year=2027&month=12", 2027, 12, 1},
+		{"/years/2027/months/12", 2027, 12, 1},
+		{"/years/2028/months/1/days/1", 2028, 1, 1},
+	} {
+		items := get(tc.suffix, http.StatusOK).Reminders
+		if len(items) != tc.count {
+			t.Fatalf("%s: want %d reminders, got %+v", tc.suffix, tc.count, items)
+		}
+		for i, r := range items {
+			if r.Year == nil || *r.Year != tc.year || r.Month == nil || *r.Month != tc.firstMonth+i || r.Day == nil || *r.Day != 1 {
+				t.Errorf("%s: unexpected monthly occurrence %+v", tc.suffix, r)
+			}
+		}
+	}
+	get("?year=2027&month=", http.StatusBadRequest)
+	for _, month := range []string{"-1", "0", "13", "invalid", "999999999999999999999"} {
+		path := "/years/2027/months/" + month
+		paths := []string{path, path + "/days/1"}
+		if month != "0" {
+			paths = append(paths, "?year=2027&month="+month)
+		}
+		for _, suffix := range paths {
+			if items := get(suffix, http.StatusBadRequest).Reminders; len(items) != 0 {
+				t.Errorf("%s returned %d reminders outside the requested month", suffix, len(items))
+			}
+		}
+	}
+}

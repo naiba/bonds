@@ -99,7 +99,7 @@ func (s *ReportService) ImportantDatesReport(vaultID, userID string) ([]dto.Impo
 			Label:         r.Label,
 			Day:           r.Day,
 			Month:         r.Month,
-			Year:          calendarSourceYear(r.Year, r.CalendarType, r.OriginalYear, r.OriginalMonth, r.OriginalDay),
+			Year:          calendarSourceYear(r.Year, r.Month, r.Day, r.CalendarType, r.OriginalYear, r.OriginalMonth, r.OriginalDay),
 			CalendarType:  r.CalendarType,
 			OriginalDay:   r.OriginalDay,
 			OriginalMonth: r.OriginalMonth,

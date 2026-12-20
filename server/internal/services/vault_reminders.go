@@ -80,12 +80,15 @@ func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminder
 
 // GetCalendarMonth returns calendar data for a specific year/month
 func (s *CalendarService) GetCalendarMonth(vaultID, userID string, year, month int, locale string) (*dto.CalendarResponse, error) {
+	if month == 0 {
+		return nil, ErrInvalidCalendarMonth
+	}
 	return s.GetCalendar(vaultID, userID, month, year, locale)
 }
 
 // GetCalendarDay returns calendar data for a specific day
 func (s *CalendarService) GetCalendarDay(vaultID, userID string, year, month, day int, locale string) (*dto.CalendarResponse, error) {
-	resp, err := s.GetCalendar(vaultID, userID, month, year, locale)
+	resp, err := s.GetCalendarMonth(vaultID, userID, year, month, locale)
 	if err != nil {
 		return nil, err
 	}

@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/labstack/echo/v5"
 	"github.com/naiba/bonds/internal/dto"
@@ -9,8 +11,6 @@ import (
 	"github.com/naiba/bonds/internal/services"
 	"github.com/naiba/bonds/pkg/response"
 )
-
-var _ dto.CalendarResponse
 
 type CalendarHandler struct {
 	calendarService *services.CalendarService
@@ -29,17 +29,32 @@ func NewCalendarHandler(calendarService *services.CalendarService, icsService *s
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
-//	@Param			month		query		integer	false	"Month"
+//	@Param			month		query		integer	false	"Month (omit or use 0 for the whole year)" minimum(0) maximum(12)
 //	@Param			year		query		integer	false	"Year"
 //	@Success		200			{object}	response.APIResponse{data=dto.CalendarResponse}
+//	@Failure		400			{object}	response.APIResponse
 //	@Failure		500			{object}	response.APIResponse
 //	@Router			/vaults/{vault_id}/calendar [get]
 func (h *CalendarHandler) Get(c *echo.Context) error {
 	vaultID := c.Param("vault_id")
-	month := services.ParseIntParam(c.QueryParam("month"), 0)
+	var month int
+	if c.QueryParams().Has("month") {
+		var err error
+		month, err = strconv.Atoi(c.QueryParam("month"))
+		if err != nil {
+			return response.BadRequest(c, "err.invalid_month", nil)
+		}
+	}
 	year := services.ParseIntParam(c.QueryParam("year"), 0)
 
 	calendar, err := h.calendarService.GetCalendar(vaultID, middleware.GetUserID(c), month, year, middleware.GetLocale(c))
+	return calendarResponse(c, calendar, err)
+}
+
+func calendarResponse(c *echo.Context, calendar *dto.CalendarResponse, err error) error {
+	if errors.Is(err, services.ErrInvalidCalendarMonth) {
+		return response.BadRequest(c, "err.invalid_month", nil)
+	}
 	if err != nil {
 		return response.InternalError(c, "err.failed_to_get_calendar_data")
 	}

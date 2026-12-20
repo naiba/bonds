@@ -15,7 +15,7 @@ func validateAndApplyReminderDate(day **int, month **int, year **int, calendarTy
 	if *day == nil || *month == nil {
 		return ErrReminderInvalidDate
 	}
-	if !isValidReminderMonth(**month) {
+	if !isValidCalendarMonth(**month) {
 		return ErrReminderInvalidDate
 	}
 
@@ -32,7 +32,7 @@ func validateAndApplyReminderDate(day **int, month **int, year **int, calendarTy
 	return nil
 }
 
-func isValidReminderMonth(month int) bool {
+func isValidCalendarMonth(month int) bool {
 	return month >= 1 && month <= 12
 }
 

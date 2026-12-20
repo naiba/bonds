@@ -444,3 +444,20 @@ func TestParseIntParam(t *testing.T) {
 		t.Errorf("Expected 42, got %d", v)
 	}
 }
+
+func TestCalendarInvalidMonth(t *testing.T) {
+	svc, vault, user, _ := setupCalendarTest(t)
+	for _, month := range []int{-1, 0, 13} {
+		if month != 0 {
+			if view, err := svc.GetCalendar(vault, user, month, 2027, "en"); err != ErrInvalidCalendarMonth || view != nil {
+				t.Errorf("calendar accepted month %d", month)
+			}
+		}
+		if view, err := svc.GetCalendarMonth(vault, user, 2027, month, "en"); err != ErrInvalidCalendarMonth || view != nil {
+			t.Errorf("month view accepted month %d", month)
+		}
+		if view, err := svc.GetCalendarDay(vault, user, 2027, month, 1, "en"); err != ErrInvalidCalendarMonth || view != nil {
+			t.Errorf("day view accepted month %d", month)
+		}
+	}
+}

@@ -49,7 +49,7 @@ func (h *VaultReminderHandler) List(c *echo.Context) error {
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
 //	@Param			year		path		integer	true	"Year"
-//	@Param			month		path		integer	true	"Month"
+//	@Param			month		path		integer	true	"Month" minimum(1) maximum(12)
 //	@Success		200			{object}	response.APIResponse
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		500			{object}	response.APIResponse
@@ -65,10 +65,7 @@ func (h *CalendarHandler) GetMonth(c *echo.Context) error {
 		return response.BadRequest(c, "err.invalid_month", nil)
 	}
 	calendar, err := h.calendarService.GetCalendarMonth(vaultID, middleware.GetUserID(c), year, month, middleware.GetLocale(c))
-	if err != nil {
-		return response.InternalError(c, "err.failed_to_get_calendar_data")
-	}
-	return response.OK(c, calendar)
+	return calendarResponse(c, calendar, err)
 }
 
 // GetDay godoc
@@ -80,7 +77,7 @@ func (h *CalendarHandler) GetMonth(c *echo.Context) error {
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
 //	@Param			year		path		integer	true	"Year"
-//	@Param			month		path		integer	true	"Month"
+//	@Param			month		path		integer	true	"Month" minimum(1) maximum(12)
 //	@Param			day			path		integer	true	"Day"
 //	@Success		200			{object}	response.APIResponse
 //	@Failure		400			{object}	response.APIResponse
@@ -101,10 +98,7 @@ func (h *CalendarHandler) GetDay(c *echo.Context) error {
 		return response.BadRequest(c, "err.invalid_day", nil)
 	}
 	calendar, err := h.calendarService.GetCalendarDay(vaultID, middleware.GetUserID(c), year, month, day, middleware.GetLocale(c))
-	if err != nil {
-		return response.InternalError(c, "err.failed_to_get_calendar_data")
-	}
-	return response.OK(c, calendar)
+	return calendarResponse(c, calendar, err)
 }
 
 // Index godoc

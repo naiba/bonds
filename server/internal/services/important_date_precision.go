@@ -85,10 +85,11 @@ func clearFieldsOutsideImportantDatePrecision(date *models.ContactImportantDate)
 	}
 }
 
-// Older rows may claim full precision because the reference year was
-// persisted. A real lunar birthday in 2000 also has an original year.
-func calendarSourceYear(year *int, kind string, originalYear, originalMonth, originalDay *int) *int {
-	if kind == "lunar" && originalYear == nil && originalMonth != nil && originalDay != nil && year != nil && *year == calendarProjectionReferenceYear {
+// A partial Gregorian projection or its reference year cannot supply a
+// missing lunar birth year. A real lunar birthday in 2000 has an original year.
+func calendarSourceYear(year, month, day *int, kind string, originalYear, originalMonth, originalDay *int) *int {
+	if kind == "lunar" && originalYear == nil && originalMonth != nil && originalDay != nil &&
+		(month == nil || day == nil || year != nil && *year == calendarProjectionReferenceYear) {
 		return nil
 	}
 	return year
@@ -103,19 +104,24 @@ func NormalizeImportantDateResponse(date *models.ContactImportantDate) {
 }
 
 func ReminderSourceYear(r *models.ContactReminder) *int {
-	return calendarSourceYear(r.Year, r.CalendarType, r.OriginalYear, r.OriginalMonth, r.OriginalDay)
+	return calendarSourceYear(r.Year, r.Month, r.Day, r.CalendarType, r.OriginalYear, r.OriginalMonth, r.OriginalDay)
 }
 
 func importantDateYear(date *models.ContactImportantDate) *int {
-	return calendarSourceYear(date.Year, date.CalendarType, date.OriginalYear, date.OriginalMonth, date.OriginalDay)
+	return calendarSourceYear(date.Year, date.Month, date.Day, date.CalendarType, date.OriginalYear, date.OriginalMonth, date.OriginalDay)
 }
 
 func responseImportantDatePrecision(date *models.ContactImportantDate) string {
-	// Preserve an original lunar year when the Gregorian projection is
-	// incomplete. Otherwise the editor would save a yearless anniversary.
+	// Inferring year/month precision from a partial conversion makes the
+	// editor discard the lunar day and its linked reminder on a label edit.
 	if (date.DatePrecision == "" || date.DatePrecision == importantDatePrecisionFull) &&
-		date.CalendarType == "lunar" && date.OriginalYear != nil && date.OriginalMonth != nil && date.OriginalDay != nil {
-		return importantDatePrecisionFull
+		date.CalendarType == "lunar" && date.OriginalMonth != nil && date.OriginalDay != nil {
+		if date.OriginalYear != nil {
+			return importantDatePrecisionFull
+		}
+		if importantDateYear(date) == nil {
+			return importantDatePrecisionMonthDay
+		}
 	}
 	if importantDateYear(date) == nil && date.Day != nil && date.Month != nil {
 		return importantDatePrecisionMonthDay

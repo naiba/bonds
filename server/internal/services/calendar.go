@@ -1,6 +1,7 @@
 package services
 
 import (
+	"errors"
 	"strconv"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
@@ -10,6 +11,8 @@ import (
 	"github.com/naiba/bonds/internal/utils"
 	"gorm.io/gorm"
 )
+
+var ErrInvalidCalendarMonth = errors.New("invalid calendar month")
 
 type CalendarService struct {
 	db *gorm.DB
@@ -26,6 +29,11 @@ func calendarContactIDs(db *gorm.DB, vaultID string) *gorm.DB {
 }
 
 func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, locale string) (*dto.CalendarResponse, error) {
+	// Zero requests the whole year. Reject other out-of-range values before
+	// time.Date can normalize the recurrence window into a different year.
+	if month != 0 && !isValidCalendarMonth(month) {
+		return nil, ErrInvalidCalendarMonth
+	}
 	nameOrder, err := GetUserNameOrder(s.db, userID)
 	if err != nil {
 		return nil, err

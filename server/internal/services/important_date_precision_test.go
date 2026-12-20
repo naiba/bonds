@@ -200,18 +200,30 @@ func assertOptionalInt(t *testing.T, name string, got, want *int) {
 
 func TestImportantDateLegacyLunarEditPreservesPrecision(t *testing.T) {
 	ctx := setupImportantDateTest(t)
-	for _, originalYear := range []*int{nil, new(2000)} {
-		d := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Mid-Autumn", CalendarType: "lunar", DatePrecision: "full", Year: new(2000), Month: new(9), Day: new(12), OriginalYear: originalYear, OriginalMonth: new(8), OriginalDay: new(15)}
+	cases := []struct {
+		year              int
+		day, originalYear *int
+	}{
+		{2000, new(12), nil},
+		{2000, new(12), new(2000)},
+		{2026, nil, nil},
+		{2026, nil, new(2026)},
+	}
+	for _, tc := range cases {
+		d := models.ContactImportantDate{
+			ContactID: ctx.contactID, Label: "Mid-Autumn", CalendarType: "lunar", DatePrecision: "full",
+			Year: &tc.year, Month: new(9), Day: tc.day, OriginalYear: tc.originalYear, OriginalMonth: new(8), OriginalDay: new(15),
+		}
 		if err := ctx.db.Create(&d).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
 	dates, err := ctx.svc.List(ctx.contactID, ctx.vaultID)
-	if err != nil || len(dates) != 2 {
+	if err != nil || len(dates) != len(cases) {
 		t.Fatalf("dates: %+v %v", dates, err)
 	}
 	report, err := NewReportService(ctx.db).ImportantDatesReport(ctx.vaultID, ctx.userID)
-	if err != nil || len(report) != 2 {
+	if err != nil || len(report) != len(cases) {
 		t.Fatalf("report: %+v %v", report, err)
 	}
 	for _, d := range report {
