@@ -11,6 +11,7 @@ import (
 	"github.com/emersion/go-ical"
 	"github.com/emersion/go-webdav"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/dto"
@@ -713,6 +714,96 @@ func TestCalendarExportLocalYear(t *testing.T) {
 					t.Error("calendar did not advance at local New Year")
 				}
 			})
+		})
+	}
+}
+
+func TestLunarAnniversaryCalendarYearLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		year, month, day int
+		legacy           bool
+		dates            []string
+	}{
+		{"new_year", 9998, 1, 1, false, []string{"99980120", "99990208"}},
+		{"legacy_projection", 9998, 1, 1, true, []string{"99980120", "99990208"}},
+		// Lunar 9999-12-15 is already Gregorian 10000-01-13.
+		{"cross_year", 9997, 12, 15, false, []string{"99980105", "99990124"}},
+		{"legacy_cross_year", 9997, 12, 15, true, []string{"99980105", "99990124"}},
+		{"last_occurrence", 9999, 12, 1, false, []string{"99991230"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Alice", "Calendar")
+			date, err := services.NewImportantDateService(db).Create(c.ID, vault, dto.CreateImportantDateRequest{
+				Label: "Birthday", CalendarType: "lunar", OriginalYear: &tc.year, OriginalMonth: &tc.month, OriginalDay: &tc.day, RemindMe: new(true),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.legacy {
+				// Old rows retained the Gregorian start and only the lunar month/day.
+				for _, result := range []*gorm.DB{
+					db.Model(&models.ContactImportantDate{}).Where("id = ?", date.ID).Update("original_year", nil),
+					db.Model(&models.ContactReminder{}).Where("important_date_id = ?", date.ID).Update("original_year", nil),
+				} {
+					if result.Error != nil || result.RowsAffected != 1 {
+						t.Fatalf("legacy projection: %d rows, %v", result.RowsAffected, result.Error)
+					}
+				}
+			}
+			check := func(source string, props ical.Props) {
+				t.Helper()
+				start := props.Get(ical.PropDateTimeStart)
+				if start == nil || start.ValueType() != ical.ValueDate || start.Value != tc.dates[0] {
+					t.Errorf("%s DTSTART %v, want %s", source, start, tc.dates[0])
+				}
+				var dates []string
+				for _, prop := range props.Values(ical.PropRecurrenceDates) {
+					if prop.ValueType() != ical.ValueDate {
+						t.Errorf("%s RDATE has type %s", source, prop.ValueType())
+					}
+					dates = append(dates, strings.Split(prop.Value, ",")...)
+				}
+				for _, value := range dates {
+					if dt, err := time.Parse("20060102", value); err != nil || len(value) != 8 || dt.Year() == 0 {
+						t.Errorf("%s invalid RDATE %q", source, value)
+						break
+					}
+				}
+				if !reflect.DeepEqual(dates, tc.dates) || props.Get(ical.PropRecurrenceRule) != nil {
+					t.Errorf("%s got %d recurrence dates, want %v without RRULE", source, len(dates), tc.dates)
+				}
+			}
+			list, err := b.ListCalendarObjects(ctx, "/dav/calendars/"+user+"/"+vault+"/", nil)
+			if err != nil || len(list) != 1 {
+				t.Fatalf("CalDAV list: %v, %v", list, err)
+			}
+			check("CalDAV list", list[0].Data.Children[0].Props)
+			obj, err := b.GetCalendarObject(ctx, list[0].Path, nil)
+			if err != nil || obj.ETag != list[0].ETag {
+				t.Fatalf("CalDAV GET: %v, %v", obj, err)
+			}
+			check("CalDAV GET", obj.Data.Children[0].Props)
+			feed, err := services.NewCalendarICSService(db).ExportVault(vault, user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cal, err := ical.NewDecoder(bytes.NewReader(feed)).Decode()
+			if err != nil || len(cal.Children) != 2 {
+				t.Fatalf("expected date and linked reminder: %v, %s", err, feed)
+			}
+			reminders := 0
+			for _, event := range cal.Children {
+				uid, _ := event.Props.Text(ical.PropUID)
+				if strings.HasPrefix(uid, "bonds-reminder-") {
+					reminders++
+				}
+				check("ICS "+uid, event.Props)
+			}
+			if reminders != 1 {
+				t.Errorf("got %d linked reminders", reminders)
+			}
 		})
 	}
 }

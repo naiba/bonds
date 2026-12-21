@@ -7,7 +7,16 @@ import (
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 )
 
-const calendarProjectionReferenceYear = 2000
+const (
+	calendarProjectionReferenceYear = 2000
+	lastCalendarYear                = 9999
+)
+
+// ValidCalendarYear is the common year range for calendar dates, reminder
+// start dates and iCalendar DATE values. Year zero is not a missing year.
+func ValidCalendarYear(year int) bool {
+	return year >= 1 && year <= lastCalendarYear
+}
 
 // A lunar anniversary may fall twice in a Gregorian year or skip it.
 // For storage and DTSTART we want the first occurrence on or after Jan 1,

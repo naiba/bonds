@@ -279,7 +279,7 @@ func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.Us
 			return time.Time{}, err
 		}
 	}
-	if !validReminderYear(start.Year()) {
+	if !ValidCalendarYear(start.Year()) {
 		return time.Time{}, nil
 	}
 	saved = models.ContactReminderStart{ContactReminderID: r.ID, UserID: user.ID, StartDate: start.Format(time.DateOnly)}
@@ -549,7 +549,7 @@ func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *mod
 // Check just this occurrence. Advancing a retry from an old interval
 // would create a successor out of phase with the current series.
 func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant time.Time) (*models.ContactReminderScheduled, error) {
-	if !validReminderYear(instant.Year()) || !validReminderYear(instant.UTC().Year()) {
+	if !ValidCalendarYear(instant.Year()) || !ValidCalendarYear(instant.UTC().Year()) {
 		return nil, nil
 	}
 	delivered, err := occurrenceAlreadyDelivered(db, r, ch, civilDay(instant), instant.Location())
@@ -654,7 +654,7 @@ func atLocalReminderTime(day time.Time, hour, minute int, loc *time.Location) ti
 }
 
 func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, start time.Time) time.Time {
-	if !validReminderYear(start.Year()) || !validReminderYear(now.Year()) {
+	if !ValidCalendarYear(start.Year()) || !ValidCalendarYear(now.Year()) {
 		return time.Time{}
 	}
 	location := now.Location()

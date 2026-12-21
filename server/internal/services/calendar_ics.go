@@ -365,6 +365,11 @@ func emitLunarRecurrence(c *ical.Component, converter calendarPkg.Converter, ori
 		if err != nil {
 			continue
 		}
+		// Late lunar months can cross into Gregorian year 10000 even
+		// when the source year still fits. Keep all earlier anniversaries.
+		if !ValidCalendarYear(gd.Year) {
+			break
+		}
 		values = append(values, fmt.Sprintf("%04d%02d%02d", gd.Year, gd.Month, gd.Day))
 	}
 	if len(values) == 0 {

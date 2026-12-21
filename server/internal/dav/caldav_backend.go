@@ -299,7 +299,9 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("missing DTSTART"))
 	}
 	dt, err := start.DateTime(time.UTC)
-	if err != nil {
+	// Go accepts year 0000, but calendar reads cannot represent it.
+	// Validate before either the insert or the linked reminder update.
+	if err != nil || !services.ValidCalendarYear(dt.Year()) {
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("invalid DTSTART"))
 	}
 	day, month, year := new(dt.Day()), new(int(dt.Month())), new(dt.Year())

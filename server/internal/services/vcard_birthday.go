@@ -43,7 +43,7 @@ func parseVCardBirthday(card vcard.Card) (year, month, day int, err error) {
 			return 0, 0, 0, ErrVCardInvalidData
 		}
 		omittedYear, parseErr := strconv.Atoi(markers[0])
-		if parseErr != nil || omittedYear <= 0 || omittedYear > 9999 || fmt.Sprintf("%04d", omittedYear) != markers[0] {
+		if parseErr != nil || !ValidCalendarYear(omittedYear) || fmt.Sprintf("%04d", omittedYear) != markers[0] {
 			return 0, 0, 0, ErrVCardInvalidData
 		}
 		if year == omittedYear {

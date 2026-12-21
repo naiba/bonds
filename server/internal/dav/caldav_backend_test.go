@@ -2,6 +2,7 @@ package dav
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -680,10 +681,12 @@ func TestCalDAVImportantDateRequiresCalendarDay(t *testing.T) {
 func TestCalDAVRejectsEventWithoutValidStart(t *testing.T) {
 	b, db, ctx, vault, user := setupCalDAVTest(t)
 	c := createTestContact(t, db, vault, user, "Sam", "Bell")
-	for _, value := range []string{"", "200104"} {
+	for _, value := range []string{"", "200104", "00000101", "00000229", "20250229", "100000101"} {
 		uid := uuid.NewString()
 		payload := calendarOwnershipPayload(uid, ical.CompEvent)
-		payload.Children[0].Props.Get(ical.PropDateTimeStart).Value = value
+		start := payload.Children[0].Props.Get(ical.PropDateTimeStart)
+		start.SetValueType(ical.ValueDate)
+		start.Value = value
 		path := "/dav/calendars/" + user + "/" + vault + "/" + uid + ".ics"
 		if _, err := b.PutCalendarObject(ctx, path, payload, nil); err == nil || !strings.HasPrefix(err.Error(), "400 ") {
 			t.Errorf("PUT with DTSTART %q: %v", value, err)
@@ -692,5 +695,85 @@ func TestCalDAVRejectsEventWithoutValidStart(t *testing.T) {
 	var count int64
 	if err := db.Model(&models.ContactImportantDate{}).Where("contact_id = ?", c.ID).Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("invalid events saved: %d, %v", count, err)
+	}
+}
+
+func TestCalDAVRejectsYearZeroWithoutChangingReminder(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	c := createTestContact(t, db, vault, user, "Sam", "Bell")
+	date, err := services.NewImportantDateService(db).Create(c.ID, vault, dto.CreateImportantDateRequest{
+		Label: "Birthday", Year: new(2025), Month: new(6), Day: new(30), RemindMe: new(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection := "/dav/calendars/" + user + "/" + vault + "/"
+	list, err := b.ListCalendarObjects(ctx, collection, nil)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("original event: %v, %v", list, err)
+	}
+	original := list[0]
+	type records struct {
+		date     models.ContactImportantDate
+		reminder models.ContactReminder
+		pending  []models.ContactReminderScheduled
+	}
+	read := func() records {
+		t.Helper()
+		var rows records
+		if err := db.First(&rows.date, date.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.First(&rows.reminder, "important_date_id = ?", date.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Where("contact_reminder_id = ? AND triggered_at IS NULL", rows.reminder.ID).Find(&rows.pending).Error; err != nil || len(rows.pending) != 1 {
+			t.Fatalf("pending reminders: %v, %v", rows.pending, err)
+		}
+		return rows
+	}
+	before := read()
+	for _, value := range []string{"00000101", "00000101T090000Z"} {
+		payload := calendarOwnershipPayload(*before.date.UUID, ical.CompEvent)
+		start := payload.Children[0].Props.Get(ical.PropDateTimeStart)
+		if len(value) == 8 {
+			start.SetValueType(ical.ValueDate)
+		}
+		start.Value = value
+		if _, err := b.PutCalendarObject(ctx, original.Path, payload, nil); err == nil || !strings.HasPrefix(err.Error(), "400 ") {
+			t.Errorf("replacement DTSTART %q: %v", value, err)
+		}
+		if after := read(); !reflect.DeepEqual(before, after) {
+			t.Errorf("invalid PUT changed date, reminder or delivery: %+v -> %+v", before, after)
+		}
+		got, err := b.GetCalendarObject(ctx, original.Path, nil)
+		if err != nil || got.ETag != original.ETag || got.Data.Children[0].Props.Get(ical.PropDateTimeStart).Value != "20250630" {
+			t.Fatalf("GET lost the original date: %v, %v", got, err)
+		}
+		list, err = b.ListCalendarObjects(ctx, collection, nil)
+		if err != nil || len(list) != 1 || list[0].Path != original.Path || list[0].ETag != original.ETag {
+			t.Fatalf("list changed after rejected PUT: %v, %v", list, err)
+		}
+	}
+}
+
+func TestCalDAVCalendarYearEndpoints(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	createTestContact(t, db, vault, user, "Sam", "Bell")
+	uid := uuid.NewString()
+	path := "/dav/calendars/" + user + "/" + vault + "/" + uid + ".ics"
+	payload := calendarOwnershipPayload(uid, ical.CompEvent)
+	start := payload.Children[0].Props.Get(ical.PropDateTimeStart)
+	start.SetValueType(ical.ValueDate)
+	for _, value := range []string{"00010101", "99991231", "20240229"} {
+		start.Value = value
+		saved, err := b.PutCalendarObject(ctx, path, payload, nil)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", value, err)
+		}
+		got, err := b.GetCalendarObject(ctx, path, nil)
+		if err != nil || got.ETag != saved.ETag || got.Data.Children[0].Props.Get(ical.PropDateTimeStart).Value != value {
+			t.Fatalf("round trip for %s: %v, %v", value, got, err)
+		}
 	}
 }

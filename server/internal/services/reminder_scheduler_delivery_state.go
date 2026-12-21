@@ -369,7 +369,7 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 	base = civilDay(base.In(location))
 	// An unrepresentable successor must not roll back a successful
 	// delivery. Bound intervals before multiplication, including old rows.
-	remainingYears := lastReminderYear - base.Year()
+	remainingYears := lastCalendarYear - base.Year()
 	var next time.Time
 	switch reminder.Type {
 	case "recurring_week":
@@ -401,7 +401,7 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 	default:
 		return time.Time{}, false
 	}
-	if !validReminderYear(next.Year()) {
+	if !ValidCalendarYear(next.Year()) {
 		return time.Time{}, false
 	}
 	hour, minute := parsePreferredNotificationTime(preferredTime)
