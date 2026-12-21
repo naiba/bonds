@@ -1457,3 +1457,149 @@ func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
 		})
 	}
 }
+
+func TestVaultReminderDeliveryAcrossAudienceChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		deleteFirst, disable, evening, move bool
+	}{
+		{name: "exclude then delete"},
+		{name: "exclude then disable and delete", disable: true},
+		{name: "delete then exclude", deleteFirst: true},
+		{name: "restore with evening channel", evening: true},
+		{name: "delete while contact is in another vault", move: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			var user models.User
+			if err := ctx.db.First(&user, "id = ?", ctx.userID).Error; err != nil {
+				t.Fatal(err)
+			}
+			audience := reminderAudienceTestContext{db: ctx.db, vaultID: ctx.vaultID, accountID: user.AccountID}
+			other := audience.createVaultMember(t, "other@example.com")
+			atReminderTime(t, "2026-12-19 06:50", func(t *testing.T) {
+				channels := NewNotificationService(ctx.db)
+				if _, err := channels.Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{
+					Content: ch.Content, PreferredTime: "07:00",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.evening {
+					addEveningChannel(t, ctx)
+				}
+				id := decemberBirthdayReminder(t, ctx)
+				svc := NewReminderService(ctx.db)
+				birthdays, err := svc.List(ctx.contactID, ctx.vaultID)
+				if err != nil || len(birthdays) != 1 || birthdays[0].ID != id {
+					t.Fatalf("birthday reminder: %+v, %v", birthdays, err)
+				}
+				r := birthdays[0]
+				var upcoming []uint
+				for day := 20; day <= 24; day++ {
+					item, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+						Label: "Visit", Type: "one_time", Year: new(2026), Month: new(12), Day: &day,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					upcoming = append(upcoming, item.ID)
+				}
+				check := func(viewer string, today bool) {
+					t.Helper()
+					items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, viewer)
+					if err != nil || len(items) != len(upcoming)+1 {
+						t.Fatalf("list: %+v, %v", items, err)
+					}
+					position, date := len(upcoming), "2027-12-19"
+					if today {
+						position, date = 0, "2026-12-19"
+					}
+					if got := items[position]; got.ID != id || ptrToStr(got.NextOccurrence) != date {
+						t.Errorf("at %v want birthday at index %d on %s, got first %d (%s), last %d (%s)",
+							time.Now(), position, date, items[0].ID, ptrToStr(items[0].NextOccurrence),
+							items[len(upcoming)].ID, ptrToStr(items[len(upcoming)].NextOccurrence))
+					}
+					if !today {
+						for i, want := range upcoming {
+							if items[i].ID != want || items[i].NextOccurrence == nil {
+								t.Errorf("dashboard item %d: got %d, want %d", i, items[i].ID, want)
+								break
+							}
+						}
+					}
+				}
+				changeAudience := func(mode string, users ...string) {
+					t.Helper()
+					updated, err := svc.Update(id, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+						Label: r.Label, Type: r.Type, Year: r.Year, Month: r.Month, Day: r.Day,
+						Audience: &mode, SelectedUserIDs: &users,
+					})
+					if err != nil || updated.Audience != mode {
+						t.Fatalf("change audience to %s: %+v, %v", mode, updated, err)
+					}
+				}
+				time.Sleep(10 * time.Minute)
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != 1 || !strings.Contains(mail.calls[0].Body, "2026-12-19") {
+					t.Fatalf("morning birthday delivery: %+v", mail.calls)
+				}
+				time.Sleep(time.Hour)
+				check(ctx.userID, tc.evening)
+				if !tc.deleteFirst {
+					changeAudience(models.ReminderAudienceSelectedUsers, other)
+					check(ctx.userID, false)
+				}
+				var targetID string
+				if tc.move {
+					target, err := NewVaultService(ctx.db).CreateVault(user.AccountID, other, dto.CreateVaultRequest{Name: "Other vault"}, "en")
+					if err != nil {
+						t.Fatal(err)
+					}
+					targetID = target.ID
+					if _, err := NewContactMoveService(ctx.db).Move(ctx.contactID, ctx.vaultID, targetID, other); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.disable {
+					if updated, err := channels.Toggle(ch.ID, ctx.userID); err != nil || updated.Active {
+						t.Fatalf("disable channel: %+v, %v", updated, err)
+					}
+				}
+				if err := channels.Delete(ch.ID, ctx.userID); err != nil {
+					t.Fatal(err)
+				}
+				assertRecipientCount(t, ctx.db, &models.UserNotificationChannel{}, "id", ch.ID, 0)
+				for _, model := range []any{&models.ContactReminderScheduled{}, &models.UserNotificationSent{}} {
+					assertRecipientCount(t, ctx.db, model, "user_notification_channel_id", ch.ID, 0)
+				}
+				if tc.move {
+					if _, err := NewContactMoveService(ctx.db).Move(ctx.contactID, targetID, ctx.vaultID, other); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.deleteFirst {
+					changeAudience(models.ReminderAudienceSelectedUsers, other)
+				}
+				check(ctx.userID, false)
+				check(other, true)
+				changeAudience(models.ReminderAudienceAllVaultUsers)
+				check(ctx.userID, tc.evening)
+				check(other, true)
+				time.Sleep(10 * time.Hour)
+				scheduler.ProcessDueReminders()
+				scheduler.ProcessDueReminders()
+				want := 1
+				if tc.evening {
+					want = 2
+				}
+				if len(mail.calls) != want {
+					t.Fatalf("got %+v, want %d deliveries", mail.calls, want)
+				}
+				check(ctx.userID, false)
+			})
+		})
+	}
+}

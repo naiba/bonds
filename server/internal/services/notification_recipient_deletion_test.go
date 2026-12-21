@@ -427,3 +427,55 @@ func TestAdminDeleteUserProtectsExternalVaultManager(t *testing.T) {
 	assertRecipientCount(t, db, &models.Vault{}, "id", vault.ID, 1)
 	assertRecipientCount(t, db, &models.UserVault{}, "user_id", user.ID, 0)
 }
+
+// A former recipient is outside the user locks taken by reminder deletion.
+// Deleting their channel must not recreate a personal date after its parent is gone.
+func TestFormerRecipientChannelAndReminderDeletion(t *testing.T) {
+	ctx := setupReminderSchedulerTest(t)
+	db := ctx.db
+	if db.Dialector.Name() != "postgres" {
+		t.Skip("requires PostgreSQL row locks")
+	}
+	user := createTestUser(t, db, ctx.accountID, "former@example.com")
+	channel := models.UserNotificationChannel{UserID: &user.ID, Type: "email", Content: user.Email}
+	now := time.Now().UTC()
+	reminder := models.ContactReminder{
+		ContactID: ctx.contactID, Label: "Visit", Type: "recurring_year",
+		Year: new(now.Year()), Month: new(int(now.Month())), Day: new(now.Day()),
+	}
+	for _, row := range []any{&channel, &reminder} {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx.createScheduled(t, reminder.ID, channel.ID, now, &now)
+
+	var done chan error
+	if err := db.Callback().Create().Before("gorm:create").Register("delete_reminder_before_saving_delivery", func(tx *gorm.DB) {
+		if tx.Statement.Table != "contact_reminder_starts" {
+			return
+		}
+		var pid int
+		if err := tx.Session(&gorm.Session{NewDB: true}).Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+			tx.AddError(err)
+			return
+		}
+		done = make(chan error, 1)
+		go func() { done <- NewReminderService(db).Delete(reminder.ID, ctx.contactID, ctx.vaultID) }()
+		tx.AddError(waitForReminderLockConflict(db, pid))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := NewNotificationService(db).Delete(channel.ID, user.ID)
+	if done == nil {
+		t.Fatalf("channel deletion did not retain the delivered day: %v", err)
+	}
+	if deleteErr := <-done; err != nil || deleteErr != nil {
+		t.Fatalf("delete channel = %v, delete reminder = %v", err, deleteErr)
+	}
+	assertRecipientCount(t, db, &models.UserNotificationChannel{}, "id", channel.ID, 0)
+	assertRecipientCount(t, db, &models.ContactReminder{}, "id", reminder.ID, 0)
+	for _, model := range []any{&models.ContactReminderStart{}, &models.ContactReminderScheduled{}} {
+		assertRecipientCount(t, db, model, "contact_reminder_id", reminder.ID, 0)
+	}
+}

@@ -258,20 +258,24 @@ func retainDeliveredReminderDays(db *gorm.DB, ch *models.UserNotificationChannel
 		return err
 	}
 	earliest := civilDay(viewer.Now.UTC().Add(-12 * time.Hour))
-	reminders := reminderRecipients(db).Select("r.id").Where("v.user_id = ?", viewer.User.ID)
+	// The channel proves past delivery even if the recipient was deselected
+	// or the contact moved. Lock those rows until cleanup: a reminder deletion
+	// locks current vault members only, and removes schedules before starts.
 	var rows []models.ContactReminderScheduled
-	return db.Preload("ContactReminder").
+	return reminderWrite(db).Preload("ContactReminder").
 		Where("user_notification_channel_id = ? AND triggered_at IS NOT NULL", ch.ID).
-		Where("contact_reminder_id IN (?)", reminders).
 		Where("start_date >= ? OR (start_date IS NULL AND scheduled_at >= ?)", earliest.Format(time.DateOnly), earliest.Add(-14*time.Hour)).
 		FindInBatches(&rows, reminderQueryBatchSize, func(tx *gorm.DB, _ int) error {
 			for i := range rows {
 				row := &rows[i]
 				r := &row.ContactReminder
+				if !hasReminderDate(r) {
+					continue
+				}
 				row.UserNotificationChannel = *ch
 				row.UserNotificationChannel.User = &viewer.User
 				day, matches := deliveredReminderDay(r, row, viewer.Now.Location())
-				if day.Before(earliest) || !ValidCalendarYear(day.Year()) || !hasReminderDate(r) || (r.Type == "one_time" && !matches) {
+				if day.Before(earliest) || !ValidCalendarYear(day.Year()) || (r.Type == "one_time" && !matches) {
 					continue
 				}
 				start, err := ensureReminderStart(tx, r, &viewer.User, viewer.Now)
