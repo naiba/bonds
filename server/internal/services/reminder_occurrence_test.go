@@ -334,3 +334,37 @@ func TestYearlessLunarCalendarUsesOnlyViewerSchedules(t *testing.T) {
 		}
 	})
 }
+
+func TestYearlessLunarAnniversaryInFirstGregorianYear(t *testing.T) {
+	svc, vault, user, contact := setupCalendarTest(t)
+	converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+	january := calendarPkg.GregorianDate{Year: 1, Month: 1, Day: 10}
+	source, err := converter.FromGregorian(january)
+	if err != nil || source.Year != 0 || source.Month != 11 || source.Day != 27 {
+		t.Fatalf("lunar source: %+v, %v", source, err)
+	}
+	if back, err := converter.ToGregorian(source); err != nil || back != january {
+		t.Fatalf("Gregorian projection: %+v, %v", back, err)
+	}
+	event, err := NewImportantDateService(svc.db).Create(contact, vault, dto.CreateImportantDateRequest{
+		Label: "Anniversary", CalendarType: "lunar", DatePrecision: "month_day",
+		OriginalMonth: &source.Month, OriginalDay: &source.Day, RemindMe: new(true),
+	})
+	if err != nil || !event.RemindMe || event.OriginalYear != nil {
+		t.Fatalf("create yearless anniversary: %+v, %v", event, err)
+	}
+	current, err := converter.NextOccurrence(source, time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, date := range []calendarPkg.GregorianDate{january, current} {
+		day, err := svc.GetCalendarDay(vault, user, date.Year, date.Month, date.Day, "en")
+		if err != nil || len(day.ImportantDates) != 1 || day.ImportantDates[0].ID != event.ID ||
+			len(day.Reminders) != 1 || day.Reminders[0].Type != "recurring_year" || day.Reminders[0].OriginalYear != nil {
+			t.Errorf("expected yearless anniversary and linked reminder on %+v, got %+v, %v", date, day, err)
+		}
+	}
+	if _, err := svc.GetCalendarDay(vault, user, 0, 1, 10, "en"); err != ErrInvalidCalendarYear {
+		t.Fatalf("Gregorian year zero: %v", err)
+	}
+}

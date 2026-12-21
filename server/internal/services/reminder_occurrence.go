@@ -58,6 +58,10 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 	}
 	// Project the two channel fields needed to interpret legacy history
 	// from the existing recipient join, without loading each channel.
+	// A disabled channel can already have delivered today's occurrence
+	// before the default hour. Older recurring history cannot affect a
+	// future projection. Include the earliest possible legacy UTC instant.
+	today := civilDay(now)
 	var rows []models.ContactReminderScheduled
 	if err := db.Table("contact_reminder_scheduled AS s").
 		Select(`s.contact_reminder_id, s.scheduled_at, s.triggered_at, s.start_date, s.created_at,
@@ -65,16 +69,49 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			c.updated_at AS "UserNotificationChannel__updated_at"`).
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("c.user_id = ? AND s.contact_reminder_id IN ?", user.ID, ids).
-		Where("(s.triggered_at IS NULL AND c.active = ?) OR (s.triggered_at IS NOT NULL AND s.contact_reminder_id IN ?)", true, oneTime).
+		Where(`(s.triggered_at IS NULL AND c.active = ?) OR
+			(s.triggered_at IS NOT NULL AND (s.contact_reminder_id IN ? OR s.start_date >= ?
+				OR (s.start_date IS NULL AND s.scheduled_at >= ?)))`, true, oneTime, today.Format(time.DateOnly), today.Add(-14*time.Hour)).
 		Order("s.triggered_at IS NOT NULL, s.triggered_at DESC, s.scheduled_at ASC").
 		Find(&rows).Error; err != nil {
 		return err
+	}
+	// Only inferred occurrences are consumed across this viewer's channels.
+	// An actual pending notification on a different channel still wins.
+	type occurrence struct {
+		id  uint
+		day time.Time
+	}
+	delivered := make(map[occurrence]bool)
+	for i := range rows {
+		row := &rows[i]
+		r := byID[row.ContactReminderID]
+		if row.TriggeredAt != nil && r.Type != "one_time" {
+			row.UserNotificationChannel.User = user
+			day, _ := deliveredReminderDay(r, row, loc)
+			delivered[occurrence{r.ID, day}] = true
+		}
+	}
+	project := func(r *models.ContactReminder, preferredTime *string, start time.Time) time.Time {
+		next := scheduleFromStart(r, preferredTime, now, start)
+		for !next.IsZero() && delivered[occurrence{r.ID, civilDay(next)}] {
+			later, ok := nextScheduleFromStart(r, preferredTime, next, loc, start)
+			if !ok || !later.After(next) {
+				return time.Time{}
+			}
+			next = later
+		}
+		return next
 	}
 	// An overdue attempt may be the only pending row until the scheduler
 	// succeeds. Keep projections separate so an actual upcoming delivery
 	// always wins, even when another channel is still retrying.
 	projected := make(map[uint]reminderSchedule)
 	for _, row := range rows {
+		r := byID[row.ContactReminderID]
+		if row.TriggeredAt != nil && r.Type != "one_time" {
+			continue
+		}
 		// Pending rows are ordered by send time. A failed
 		// morning attempt stays pending but cannot hide a later delivery.
 		if prev, ok := dates[row.ContactReminderID]; ok {
@@ -82,7 +119,6 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 				continue
 			}
 		}
-		r := byID[row.ContactReminderID]
 		local := row.ScheduledAt.In(loc)
 		var start time.Time
 		if r.Type == "one_time" {
@@ -105,7 +141,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		} else {
 			start = storedSeriesStart(r, starts[r.ID], local)
 			if local.Before(now) {
-				next := scheduleFromStart(r, row.UserNotificationChannel.PreferredTime, now, start)
+				next := project(r, row.UserNotificationChannel.PreferredTime, start)
 				// A zero date means the series has reached its last year.
 				if prev, ok := projected[r.ID]; !ok || prev.date.IsZero() || (!next.IsZero() && next.Before(prev.date)) {
 					projected[r.ID] = reminderSchedule{date: next, start: start}
@@ -127,7 +163,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		// No active channel (or not a recipient). Resolve the same civil day
 		// without consulting another member's notifications.
 		start := storedSeriesStart(r, starts[r.ID], now)
-		date := scheduleFromStart(r, nil, now, start)
+		date := project(r, nil, start)
 		// A missing channel does not turn a one-time date into an anniversary.
 		dates[r.ID] = reminderSchedule{date: date, start: start}
 	}
@@ -137,7 +173,15 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 // An import can retain a reminder without an initial date. Calendar
 // defaults such as January 1 must never turn that record into an event.
 func hasReminderDate(r *models.ContactReminder) bool {
-	return r.Month != nil && r.Day != nil || hasLunarReminderSource(r)
+	if !hasLunarReminderSource(r) {
+		return r.Month != nil && r.Day != nil
+	}
+	if r.OriginalYear == nil || (r.Year != nil && r.Month != nil && r.Day != nil) {
+		return true
+	}
+	// Without a complete Gregorian fallback the source must convert.
+	_, ok := projectedLunarReminderDate(r)
+	return ok
 }
 
 func reminderInterval(r *models.ContactReminder) int {
@@ -224,10 +268,6 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	}
 	if date, ok := projectedLunarReminderDate(r); ok {
 		return calendarDay(date)
-	}
-	if hasLunarReminderSource(r) && r.OriginalYear != nil && (r.Year == nil || r.Month == nil || r.Day == nil) {
-		// A failed conversion has no complete Gregorian fallback.
-		return time.Time{}
 	}
 	if lacksLunarSourceYear(r) {
 		// Before original_year was saved, the Gregorian date could be

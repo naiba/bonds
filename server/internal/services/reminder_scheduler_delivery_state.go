@@ -342,7 +342,8 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 	var nextSchedule time.Time
 	// A retained due attempt can be off the newly edited interval. Seek
 	// from the series start after this day, just like calendar expansion.
-	if reminderInterval(reminder) > 1 && !start.IsZero() {
+	// 0001-01-01 UTC is both a valid series start and Go's zero time.
+	if reminderInterval(reminder) > 1 && hasReminderDate(reminder) {
 		tomorrow := atLocalReminderTime(civilDay(base).AddDate(0, 0, 1), 0, 0, location)
 		nextSchedule = scheduleFromStart(reminder, channel.PreferredTime, tomorrow, start)
 	} else {
@@ -383,7 +384,7 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 		}
 		// A legacy delivery can predate the stored series date. Use
 		// its local day, never day 1 from Go's zero time.
-		if start.IsZero() {
+		if !hasReminderDate(reminder) {
 			start = base
 		}
 		day := reminderMonthDay(reminder, start)

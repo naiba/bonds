@@ -314,7 +314,8 @@ func legacyRecurringStart(db *gorm.DB, r *models.ContactReminder, userID string,
 	onSeries := func(start, day time.Time) bool {
 		return civilDay(scheduleFromStart(r, nil, day, start)).Equal(day)
 	}
-	var pending, created time.Time
+	var pending *time.Time
+	var created time.Time
 	for rows.Next() {
 		var row models.ContactReminderScheduled
 		if err := db.ScanRows(rows, &row); err != nil {
@@ -324,16 +325,16 @@ func legacyRecurringStart(db *gorm.DB, r *models.ContactReminder, userID string,
 		if row.TriggeredAt == nil {
 			// Other recipients can update the parent after this channel
 			// already scheduled its successor.
-			pending, created = day, row.CreatedAt
+			pending, created = &day, row.CreatedAt
 			continue
 		}
-		if pending.IsZero() {
+		if pending == nil {
 			break
 		}
 		series := *r
 		series.DateChangedAt = &row.CreatedAt
 		start := reminderSeriesStart(&series, local)
-		if onSeries(start, day) && onSeries(start, pending) {
+		if onSeries(start, day) && onSeries(start, *pending) {
 			return start, nil
 		}
 	}
@@ -342,10 +343,10 @@ func legacyRecurringStart(db *gorm.DB, r *models.ContactReminder, userID string,
 	}
 	// Another member's first delivery overwrites both timestamps on
 	// the parent. The recipient's own pending row still dates the edit.
-	if !pending.IsZero() && created.After(r.CreatedAt) {
+	if pending != nil && created.After(r.CreatedAt) {
 		edited := *r
 		edited.DateChangedAt = &created
-		if start := reminderSeriesStart(&edited, local); onSeries(start, pending) {
+		if start := reminderSeriesStart(&edited, local); onSeries(start, *pending) {
 			return start, nil
 		}
 	}

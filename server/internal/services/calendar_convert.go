@@ -210,7 +210,9 @@ func calendarYearForGregorianDate(converter calendarPkg.Converter, date time.Tim
 		Month: int(date.Month()),
 		Year:  date.Year(),
 	})
-	if err == nil && converted.Year != 0 {
+	// Gregorian January of year 1 can still belong to lunar year 0.
+	// A successful source year is not subject to Gregorian input bounds.
+	if err == nil {
 		return converted.Year
 	}
 	return date.Year()

@@ -1289,3 +1289,125 @@ func TestVaultReminderOverdueAcrossIntervals(t *testing.T) {
 		}
 	})
 }
+
+func TestReminderIntervalEditAtFirstCalendarDay(t *testing.T) {
+	for _, attempt := range []string{"awaiting scan", "failed"} {
+		t.Run(attempt, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-14 08:50", func(t *testing.T) {
+				svc := NewReminderService(ctx.db)
+				r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Call", Type: "recurring_week", Year: new(1), Month: new(1), Day: new(1),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				time.Sleep(10 * time.Minute)
+				failed := 0
+				if attempt == "failed" {
+					mail.sendErr = errors.New("offline")
+					scheduler.ProcessDueReminders()
+					if len(mail.calls) != 1 || onlyPendingReminder(t, ctx, r.ID).AttemptedAt == nil {
+						t.Fatal("expected a retry after the first attempt")
+					}
+					failed++
+					mail.sendErr = nil
+				}
+				time.Sleep(time.Minute)
+				if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+					Label: r.Label, Type: r.Type, Year: r.Year, Month: r.Month, Day: r.Day, FrequencyNumber: new(2),
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				// Dec 14 was already due. Only Dec 21 is on the new cadence.
+				for _, want := range []struct {
+					day, events, sent int
+					next              string
+				}{{14, 0, 1, "2026-12-21"}, {21, 1, 2, "2027-01-04"}, {28, 0, 2, "2027-01-04"}} {
+					day, err := NewCalendarService(ctx.db).GetCalendarDay(ctx.vaultID, ctx.userID, 2026, 12, want.day, "en")
+					if err != nil || len(day.Reminders) != want.events {
+						t.Fatalf("Dec %d calendar: %+v, %v", want.day, day, err)
+					}
+					scheduler.ProcessDueReminders()
+					scheduler.ProcessDueReminders()
+					if len(mail.calls)-failed != want.sent {
+						t.Fatalf("Dec %d: got %d successful sends, want %d", want.day, len(mail.calls)-failed, want.sent)
+					}
+					if got := onlyPendingReminder(t, ctx, r.ID); ptrToStr(got.StartDate) != want.next {
+						t.Fatalf("Dec %d: next %v, want %s", want.day, got.ScheduledAt, want.next)
+					}
+					time.Sleep(7 * 24 * time.Hour)
+				}
+			})
+		})
+	}
+}
+
+func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
+	for _, scenario := range []string{"only channel", "legacy history", "evening pending"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			var user models.User
+			if err := ctx.db.First(&user, "id = ?", ctx.userID).Error; err != nil {
+				t.Fatal(err)
+			}
+			audience := reminderAudienceTestContext{db: ctx.db, vaultID: ctx.vaultID, accountID: user.AccountID}
+			other := audience.createVaultMember(t, "second@example.com")
+			atReminderTime(t, "2026-12-19 06:50", func(t *testing.T) {
+				channels := NewNotificationService(ctx.db)
+				if _, err := channels.Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "07:00"}); err != nil {
+					t.Fatal(err)
+				}
+				want, sends := "2027-12-19", 1
+				if scenario == "evening pending" {
+					addEveningChannel(t, ctx)
+					want, sends = "2026-12-19", 2
+				}
+				id := decemberBirthdayReminder(t, ctx)
+				check := func(viewer, date string) {
+					t.Helper()
+					items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, viewer)
+					if err != nil || len(items) != 1 || items[0].ID != id {
+						t.Fatalf("list: %+v, %v", items, err)
+					}
+					if got := ptrToStr(items[0].NextOccurrence); got != date {
+						t.Errorf("at %v next_occurrence = %q, want %q", time.Now(), got, date)
+					}
+				}
+				check(ctx.userID, "2026-12-19")
+				time.Sleep(10 * time.Minute)
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != 1 || !strings.Contains(mail.calls[0].Body, "2026-12-19") {
+					t.Fatalf("expected morning birthday notification, got %+v", mail.calls)
+				}
+				if scenario == "legacy history" {
+					result := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND triggered_at IS NOT NULL", id).Update("start_date", nil)
+					if result.Error != nil || result.RowsAffected != 1 {
+						t.Fatalf("clearing legacy date: %v, rows=%d", result.Error, result.RowsAffected)
+					}
+				}
+				time.Sleep(time.Hour)
+				check(ctx.userID, want)
+				if updated, err := channels.Toggle(ch.ID, ctx.userID); err != nil || updated.Active {
+					t.Fatalf("disable morning channel: %+v, %v", updated, err)
+				}
+				check(ctx.userID, want)
+				check(other, "2026-12-19")
+				time.Sleep(61 * time.Minute)
+				check(ctx.userID, want)
+				time.Sleep(9 * time.Hour)
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != sends {
+					t.Fatalf("expected %d deliveries, got %+v", sends, mail.calls)
+				}
+				check(ctx.userID, "2027-12-19")
+			})
+		})
+	}
+}
