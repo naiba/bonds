@@ -60,9 +60,10 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
 		Where("r.id = ? AND ch.id = ? AND ch.user_id = ? AND ch.active = ?", reminder.ID, channel.ID, channel.UserID, true).
 		Where("ch.type = ? AND ch.content = ?", channel.Type, channel.Content)
+	attemptedAt := time.Now().UTC()
 	attempt := pendingDelivery(s.db, current).
 		Where("contact_reminder_id = ? AND user_notification_channel_id IN (?)", reminder.ID, eligibleChannels).
-		UpdateColumn("updated_at", time.Now().UTC())
+		Update("attempted_at", attemptedAt)
 	if attempt.Error != nil {
 		log.Printf("[reminder-scheduler] Start delivery for scheduled reminder %d: %v", current.ID, attempt.Error)
 		return
@@ -70,6 +71,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	if attempt.RowsAffected == 0 {
 		return
 	}
+	current.AttemptedAt = &attemptedAt
 	sendErr := s.sendReminder(channel, subject, htmlBody)
 	if sendErr != nil {
 		if err := s.handleFailure(channel, subject, htmlBody, sendErr, time.Now()); err != nil {
@@ -264,7 +266,7 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 // the next occurrence, so only consume a replacement for the same day.
 func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder, day, now time.Time) (bool, error) {
 	history := models.ContactReminderScheduled{ID: sent.ID, UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID,
-		ScheduledAt: sent.ScheduledAt, StartDate: new(day.Format(time.DateOnly)), TriggeredAt: &now, CreatedAt: sent.CreatedAt}
+		ScheduledAt: sent.ScheduledAt, AttemptedAt: sent.AttemptedAt, StartDate: new(day.Format(time.DateOnly)), TriggeredAt: &now, CreatedAt: sent.CreatedAt}
 	// A correction can reuse the ID for a different instant while the
 	// transport is sending. Keep its future row and log the original
 	// delivery separately. A previously consumed row needs no second log.
@@ -337,15 +339,14 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 	if err != nil {
 		return err
 	}
-	nextSchedule, ok := nextScheduleFromStart(reminder, channel.PreferredTime, base, location, start)
-	if !ok {
-		return nil
-	}
+	var nextSchedule time.Time
 	// A retained due attempt can be off the newly edited interval. Seek
 	// from the series start after this day, just like calendar expansion.
 	if reminderInterval(reminder) > 1 && !start.IsZero() {
 		tomorrow := atLocalReminderTime(civilDay(base).AddDate(0, 0, 1), 0, 0, location)
 		nextSchedule = scheduleFromStart(reminder, channel.PreferredTime, tomorrow, start)
+	} else {
+		nextSchedule, _ = nextScheduleFromStart(reminder, channel.PreferredTime, base, location, start)
 	}
 	next, err := undeliveredReminderSchedule(db, reminder, channel, nextSchedule, start)
 	if err != nil || next == nil {
@@ -366,11 +367,20 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 	// Advance calendar days before attaching the preferred time. AddDate
 	// in the recipient's zone can itself land in a skipped hour.
 	base = civilDay(base.In(location))
+	// An unrepresentable successor must not roll back a successful
+	// delivery. Bound intervals before multiplication, including old rows.
+	remainingYears := lastReminderYear - base.Year()
 	var next time.Time
 	switch reminder.Type {
 	case "recurring_week":
+		if frequency > (remainingYears+1)*53 {
+			return time.Time{}, false
+		}
 		next = base.AddDate(0, 0, frequency*7)
 	case "recurring_month":
+		if frequency > remainingYears*12+int(time.December-base.Month()) {
+			return time.Time{}, false
+		}
 		// A legacy delivery can predate the stored series date. Use
 		// its local day, never day 1 from Go's zero time.
 		if start.IsZero() {
@@ -379,12 +389,19 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 		day := reminderMonthDay(reminder, start)
 		next = addMonthsOnAnchorDay(base, frequency, &day)
 	case "recurring_year":
+		// A lunar year can begin in the preceding Gregorian year.
+		if frequency > remainingYears+1 {
+			return time.Time{}, false
+		}
 		if yearly, ok := calcNextYearlySchedule(reminder, base, time.UTC); ok {
 			next = yearly
 		} else {
 			next = addMonthsOnAnchorDay(base, 12*frequency, reminder.Day)
 		}
 	default:
+		return time.Time{}, false
+	}
+	if !validReminderYear(next.Year()) {
 		return time.Time{}, false
 	}
 	hour, minute := parsePreferredNotificationTime(preferredTime)

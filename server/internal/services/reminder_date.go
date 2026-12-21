@@ -94,8 +94,15 @@ func isValidCalendarMonth(month int) bool {
 	return month >= 1 && month <= 12
 }
 
+// start_date and the public date format use exactly four year digits.
+const lastReminderYear = 9999
+
+func validReminderYear(year int) bool {
+	return year >= 1 && year <= lastReminderYear
+}
+
 func isValidReminderDay(year, month, day int) bool {
-	if day < 1 {
+	if !validReminderYear(year) || day < 1 {
 		return false
 	}
 	lastDayOfMonth := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()

@@ -279,6 +279,9 @@ func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.Us
 			return time.Time{}, err
 		}
 	}
+	if !validReminderYear(start.Year()) {
+		return time.Time{}, nil
+	}
 	saved = models.ContactReminderStart{ContactReminderID: r.ID, UserID: user.ID, StartDate: start.Format(time.DateOnly)}
 	inserted := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&saved)
 	if inserted.Error != nil {
@@ -441,8 +444,14 @@ func discardIneligiblePendingReminders(tx *gorm.DB, id uint, recipients *gorm.DB
 	return deletePendingReminders(tx.Where("user_notification_channel_id NOT IN (?)", channels), "contact_reminder_id = ?", id)
 }
 
-// Retain due attempts for continuing recipients. A changed interval only
-// invalidates future attempts, even when the audience changed in the same edit.
+// An attempted occurrence can be scheduled for later today after a clock
+// edit. Only unattempted future rows are projections of the old interval.
+// SQLite compares the stored timestamps as UTC text.
+func futureReminderProjections(tx *gorm.DB, now time.Time) *gorm.DB {
+	return tx.Where("attempted_at IS NULL AND scheduled_at > ?", now.UTC())
+}
+
+// Retain due deliveries and retries only for continuing recipients.
 func reconcileReminderAudience(tx *gorm.DB, r *models.ContactReminder, continuing *gorm.DB, now time.Time) error {
 	if err := discardIneligiblePendingReminders(tx, r.ID, continuing); err != nil {
 		return err
@@ -484,7 +493,7 @@ func scheduleRecipientReminders(db *gorm.DB, reminder *models.ContactReminder, u
 	for j := range user.NotificationChannels {
 		channel := &user.NotificationChannels[j]
 		if futureOnly {
-			if err := ensurePendingReminderSchedule(db, reminder, channel, local, start, time.Time{}); err != nil {
+			if err := ensurePendingReminderSchedule(db, reminder, channel, local, start, nil); err != nil {
 				return err
 			}
 			continue
@@ -523,7 +532,7 @@ func pendingReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.
 }
 
 func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant, start time.Time) (*models.ContactReminderScheduled, error) {
-	for {
+	for !instant.IsZero() {
 		pending, err := undeliveredReminderOccurrence(db, r, ch, instant)
 		if err != nil || pending != nil {
 			return pending, err
@@ -534,11 +543,15 @@ func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *mod
 		}
 		instant = next
 	}
+	return nil, nil
 }
 
 // Check just this occurrence. Advancing a retry from an old interval
 // would create a successor out of phase with the current series.
 func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant time.Time) (*models.ContactReminderScheduled, error) {
+	if !validReminderYear(instant.Year()) || !validReminderYear(instant.UTC().Year()) {
+		return nil, nil
+	}
 	delivered, err := occurrenceAlreadyDelivered(db, r, ch, civilDay(instant), instant.Location())
 	if err != nil || delivered {
 		return nil, err
@@ -641,6 +654,9 @@ func atLocalReminderTime(day time.Time, hour, minute int, loc *time.Location) ti
 }
 
 func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, start time.Time) time.Time {
+	if !validReminderYear(start.Year()) || !validReminderYear(now.Year()) {
+		return time.Time{}
+	}
 	location := now.Location()
 	hour, minute := parsePreferredNotificationTime(preferredTime)
 	atPreferredTime := func(day time.Time) time.Time {
@@ -680,9 +696,9 @@ func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, st
 	}
 	scheduled := atPreferredTime(candidate)
 	if scheduled.Before(now) {
-		if next, ok := nextScheduleFromStart(r, preferredTime, scheduled, location, start); ok {
-			return next
-		}
+		// Never fall back to an already consumed occurrence at the date limit.
+		next, _ := nextScheduleFromStart(r, preferredTime, scheduled, location, start)
+		return next
 	}
 	return scheduled
 }

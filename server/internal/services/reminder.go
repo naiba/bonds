@@ -199,11 +199,9 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			return rescheduleEditedReminder(tx, &reminder, nil)
 		}
 		if audienceChanged || intervalChanged {
-			// SQLite compares timestamp text. Use the same UTC offset as
-			// scheduled_at and the due scan, regardless of the server zone.
 			now := time.Now().UTC()
 			if intervalChanged {
-				if err := deletePendingReminders(tx.Where("scheduled_at > ?", now), "contact_reminder_id = ?", reminder.ID); err != nil {
+				if err := deletePendingReminders(futureReminderProjections(tx, now), "contact_reminder_id = ?", reminder.ID); err != nil {
 					return err
 				}
 			}

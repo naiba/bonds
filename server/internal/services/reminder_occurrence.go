@@ -369,11 +369,11 @@ func reminderOccurrencesInPeriod(r *models.ContactReminder, start time.Time, yea
 			if !date.Before(first) {
 				dates = append(dates, date)
 			}
-			next := date.AddDate(0, 0, 7*interval)
-			if !next.After(date) {
+			// Check the window before multiplying an imported interval.
+			if interval > int((end.Unix()-date.Unix())/(7*86400)) {
 				break
 			}
-			date = next
+			date = date.AddDate(0, 0, 7*interval)
 		}
 	} else {
 		day := reminderMonthDay(r, start)

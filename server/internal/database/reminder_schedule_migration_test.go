@@ -18,8 +18,10 @@ func TestAutoMigrateLegacyReminderScheduleDates(t *testing.T) {
 	if err := db.Exec("INSERT INTO contact_reminders (id,contact_id,label,type,month,day) VALUES (2,'contact','Visit','one_time',9,25)").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Migrator().DropColumn(&models.ContactReminderScheduled{}, "start_date"); err != nil {
-		t.Fatal(err)
+	for _, column := range []string{"start_date", "attempted_at"} {
+		if err := db.Migrator().DropColumn(&models.ContactReminderScheduled{}, column); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := db.Exec("INSERT INTO contact_reminder_scheduled (user_notification_channel_id,contact_reminder_id,scheduled_at) VALUES (1,2,'2026-09-25 09:00:00+00:00')").Error; err != nil {
 		t.Fatal(err)
@@ -36,10 +38,10 @@ func TestAutoMigrateLegacyReminderScheduleDates(t *testing.T) {
 			t.Errorf("migration changed yearless one-off %+v", reminder)
 		}
 		var row models.ContactReminderScheduled
-		if err := db.Select("id, start_date, scheduled_at, triggered_at").First(&row).Error; err != nil {
+		if err := db.Select("id, start_date, scheduled_at, attempted_at, triggered_at").First(&row).Error; err != nil {
 			t.Fatal(err)
 		}
-		if row.StartDate != nil || row.TriggeredAt != nil || !row.ScheduledAt.Equal(time.Date(2026, 9, 25, 9, 0, 0, 0, time.UTC)) {
+		if row.StartDate != nil || row.AttemptedAt != nil || row.TriggeredAt != nil || !row.ScheduledAt.Equal(time.Date(2026, 9, 25, 9, 0, 0, 0, time.UTC)) {
 			t.Errorf("migration changed pending row %+v", row)
 		}
 	}

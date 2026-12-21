@@ -974,30 +974,45 @@ func TestReminderDatelineNewRecipient(t *testing.T) {
 }
 
 func TestReminderRetryAfterIntervalAndClockChange(t *testing.T) {
+	for _, weekly := range []bool{false, true} {
+		testReminderRetryEdits(t, weekly)
+	}
+}
+
+func testReminderRetryEdits(t *testing.T, weekly bool) {
+	req := dto.CreateReminderRequest{
+		Label: "Visit", Type: "recurring_month", CalendarType: "lunar",
+		OriginalYear: new(2025), OriginalMonth: new(1), OriginalDay: new(15),
+	}
+	first, next, following := "2025-02-12", "2025-04-12", "2025-06-12"
+	if weekly {
+		req = dto.CreateReminderRequest{Label: "Visit", Type: "recurring_week", Year: new(2025), Month: new(3), Day: new(5)}
+		first, next, following = "2025-03-05", "2025-03-19", "2025-04-02"
+	}
 	for _, tc := range []struct {
-		action string
-		weekly bool
-		hour   int // UTC after the preference edit
+		name, clock, order, state string
+		hour                      int // UTC after the preference edit
 	}{
-		{"preferred_time", false, 18},
-		{"timezone", false, 13},
-		{"preferred_time", true, 18},
-		{"timezone", true, 13},
-		{"both", false, 22},
-		{"delivered", false, 18},
-		{"revoked", false, 18},
+		{"preferred_time", "time", "", "", 18},
+		{"timezone", "zone", "", "", 13},
+		{"both", "both", "", "", 22},
+		{"delivered", "time", "", "delivered", 18},
+		{"revoked", "time", "", "revoked", 18},
+		{"unattempted_time_then_interval", "time", "clock_first", "unattempted", 18},
+		{"time_then_interval", "time", "clock_first", "", 18},
+		{"zone_then_interval", "zone", "clock_first", "", 13},
+		{"interval_time_interval", "time", "repeat", "", 18},
+		{"interval_zone_interval", "zone", "repeat", "", 13},
+		{"time_then_move", "time", "move", "", 18},
+		{"zone_then_move", "zone", "move", "", 13},
+		{"time_then_bulk_move", "time", "bulk_move", "", 18},
+		{"zone_then_bulk_move", "zone", "bulk_move", "", 13},
+		{"delivered_then_move", "time", "move", "delivered", 18},
+		{"revoked_then_move", "zone", "move", "revoked", 13},
 	} {
-		req := dto.CreateReminderRequest{
-			Label: "Visit", Type: "recurring_month", CalendarType: "lunar",
-			OriginalYear: new(2025), OriginalMonth: new(1), OriginalDay: new(15),
-		}
-		first, next, following := "2025-02-12", "2025-04-12", "2025-06-12"
-		if tc.weekly {
-			req = dto.CreateReminderRequest{Label: "Visit", Type: "recurring_week", Year: new(2025), Month: new(3), Day: new(5)}
-			first, next, following = "2025-03-05", "2025-03-19", "2025-04-02"
-		}
-		t.Run(req.Type+"/"+tc.action, func(t *testing.T) {
-			ctx := setupImportantDateTest(t)
+		t.Run(req.Type+"/"+tc.name, func(t *testing.T) {
+			move, contact, source, target, user := setupContactMoveTest(t)
+			ctx := importantDateTestCtx{db: move.db, vaultID: source, contactID: contact, userID: user}
 			ch := reminderChannelForTest(t, ctx)
 			atReminderTime(t, first+" 08:00", func(t *testing.T) {
 				svc := NewReminderService(ctx.db)
@@ -1048,9 +1063,13 @@ func TestReminderRetryAfterIntervalAndClockChange(t *testing.T) {
 				deliver(first, 9)
 				const retry = "2025-03-12"
 				checkPending(9, retry)
-				if tc.action == "delivered" {
+				switch tc.state {
+				case "unattempted":
+					// An ordinary future projection must still follow the new interval.
+					time.Sleep(at(retry, 8).Sub(time.Now()))
+				case "delivered":
 					deliver(retry, 9)
-				} else {
+				default:
 					mail.sendErr = errors.New("offline")
 					time.Sleep(at(retry, 9).Sub(time.Now()))
 					scheduler.ProcessDueReminders()
@@ -1061,47 +1080,75 @@ func TestReminderRetryAfterIntervalAndClockChange(t *testing.T) {
 				}
 				time.Sleep(time.Minute)
 				edit := dto.UpdateReminderRequest{
-					Label: r.Label, Type: r.Type, FrequencyNumber: new(2),
+					Label: r.Label, Type: r.Type,
 					Year: r.Year, Month: r.Month, Day: r.Day, CalendarType: r.CalendarType,
 					OriginalYear: r.OriginalYear, OriginalMonth: r.OriginalMonth, OriginalDay: r.OriginalDay,
 				}
-				if tc.action == "revoked" {
+				if tc.state == "revoked" {
 					edit.Audience, edit.SelectedUserIDs = new(models.ReminderAudienceSelectedUsers), &[]string{}
 				}
-				if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, edit); err != nil {
-					t.Fatal(err)
+				changeInterval := func(interval int) {
+					t.Helper()
+					edit.FrequencyNumber = &interval
+					if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, edit); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.order != "clock_first" {
+					if tc.order == "repeat" {
+						changeInterval(3)
+					} else {
+						changeInterval(2)
+					}
 				}
 				days := []string{retry, next}
-				switch tc.action {
-				case "delivered":
+				switch tc.state {
+				case "delivered", "unattempted":
 					days = []string{next}
 				case "revoked":
 					days = nil
 				}
-				checkPending(9, days...)
-				if tc.action == "delivered" || tc.action == "revoked" {
+				if tc.order != "clock_first" && tc.order != "repeat" {
+					checkPending(9, days...)
+				}
+				if tc.state == "delivered" || tc.state == "revoked" {
 					// Even a stale copy from an older scheduler must not give
 					// this channel another attempt after success or removal.
 					stale := models.ContactReminderScheduled{
 						ContactReminderID: r.ID, UserNotificationChannelID: ch.ID,
-						ScheduledAt: at(retry, 9), StartDate: new(retry),
+						ScheduledAt: at(retry, 9), StartDate: new(retry), AttemptedAt: new(at(retry, 9)),
 					}
 					if err := ctx.db.Create(&stale).Error; err != nil {
 						t.Fatal(err)
 					}
 				}
-				if tc.action != "timezone" {
+				if tc.clock != "zone" {
 					if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "18:00"}); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if tc.action == "timezone" || tc.action == "both" {
+				if tc.clock != "time" {
 					if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "America/New_York"}); err != nil {
 						t.Fatal(err)
 					}
 				}
+				if tc.order == "clock_first" || tc.order == "repeat" {
+					changeInterval(2)
+				}
+				if tc.order == "move" || tc.order == "bulk_move" {
+					if tc.order == "bulk_move" {
+						_, err = move.MoveMany([]string{contact}, source, target, user)
+					} else {
+						_, err = move.Move(contact, source, target, user)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctx.vaultID = target
+				}
+				BackfillImportantDateReminderSchedules(ctx.db)
 				checkPending(tc.hour, days...)
-				if tc.action == "revoked" {
+				if tc.state == "revoked" {
 					time.Sleep(at(next, tc.hour).Sub(time.Now()))
 					scheduler.ProcessDueReminders()
 					if len(mail.calls) != 2 {
@@ -1113,7 +1160,7 @@ func TestReminderRetryAfterIntervalAndClockChange(t *testing.T) {
 				if err != nil || len(items) != 1 || items[0].ID != r.ID || ptrToStr(items[0].NextOccurrence) != days[0] {
 					t.Fatalf("dashboard expected %s, got %+v %v", days[0], items, err)
 				}
-				if tc.action != "delivered" {
+				if tc.state == "" {
 					deliver(retry, tc.hour)
 					checkPending(tc.hour, next)
 				}

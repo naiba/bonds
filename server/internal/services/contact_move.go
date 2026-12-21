@@ -445,13 +445,12 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVau
 	if err := lockRecipientsForReminders(tx, tx.Where("contact_id IN ?", contactIDs), sourceVaultID); err != nil {
 		return err
 	}
-	// Rebuild future schedules and discard uncorrected legacy rows. Keep
-	// due deliveries (including retries) only for continuing members.
-	// SQLite orders scheduled_at as UTC text, including across vault moves.
+	// Rebuild projections and uncorrected legacy rows. Recheck membership
+	// on both sides of the move before retaining any retries.
 	now := time.Now().UTC()
 	for i := range reminders {
 		r := &reminders[i]
-		stale := tx.Where("start_date IS NULL OR scheduled_at > ?", now)
+		stale := tx.Where(futureReminderProjections(tx, now).Or("start_date IS NULL AND attempted_at IS NULL"))
 		if err := deletePendingReminders(stale, "contact_reminder_id = ?", r.ID); err != nil {
 			return err
 		}

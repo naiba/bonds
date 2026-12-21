@@ -63,7 +63,9 @@ type ContactReminderScheduled struct {
 	ScheduledAt               time.Time `json:"scheduled_at" gorm:"not null"`
 	// Local day of this occurrence, retained on delivery. Legacy schedules
 	// have no local day until their UTC instant has been reconciled.
-	StartDate   *string    `json:"-" gorm:"size:10"`
+	StartDate *string `json:"-" gorm:"size:10"`
+	// A preference edit can move an attempted delivery back into the future.
+	AttemptedAt *time.Time `json:"-"`
 	TriggeredAt *time.Time `json:"triggered_at"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
