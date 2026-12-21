@@ -405,3 +405,190 @@ func checkEditedWeekAfterDelivery(t *testing.T, delay time.Duration) {
 		}
 	})
 }
+
+func TestMonthlyLunarReminderUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		name, clock  string
+		pendingDay   int
+		birthdayYear *int
+		rename       bool
+	}{
+		{"first_schedule", "2027-01-01 08:00", 0, nil, false},
+		{"stale_schedule_and_rename", "2027-01-01 08:00", 15, nil, true},
+		{"full_birthday_and_rename", "2027-01-01 08:00", 15, new(1990), true},
+		{"overdue_retry", "2027-01-13 08:00", 12, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			useLegacyReminderSchema(t, ctx.db)
+			atReminderTime(t, tc.clock, func(t *testing.T) {
+				// A legacy vCard birthday edit replaced only the Gregorian fields
+				// of a linked reminder originally set to lunar 2025-01-15.
+				birthday := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Birthday", Year: tc.birthdayYear, Month: new(5), Day: new(15), IsYearUnknown: tc.birthdayYear == nil, RemindMe: true}
+				if err := ctx.db.Create(&birthday).Error; err != nil {
+					t.Fatal(err)
+				}
+				r := models.ContactReminder{
+					ContactID: ctx.contactID, ImportantDateID: &birthday.ID, Label: "Visit", Type: "recurring_month",
+					CalendarType: "lunar", OriginalYear: new(2025), OriginalMonth: new(1), OriginalDay: new(15),
+					Year: birthday.Year, Month: birthday.Month, Day: birthday.Day,
+				}
+				if err := ctx.db.Omit("DateChangedAt").Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				var old models.ContactReminderScheduled
+				if tc.pendingDay != 0 {
+					old = models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID,
+						ScheduledAt: time.Date(2027, 1, tc.pendingDay, 9, 0, 0, 0, time.UTC)}
+					if err := ctx.db.Omit("StartDate").Create(&old).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := database.AutoMigrate(ctx.db); err != nil {
+					t.Fatal(err)
+				}
+				for range 2 {
+					BackfillImportantDateReminderSchedules(ctx.db)
+				}
+
+				due := time.Date(2027, 1, 12, 9, 0, 0, 0, time.UTC)
+				check := func(label string, hasYear bool) uint {
+					t.Helper()
+					pending := onlyPendingReminder(t, ctx, r.ID)
+					if !pending.ScheduledAt.Equal(due) || ptrToStr(pending.StartDate) != "2027-01-12" {
+						t.Errorf("%s: scheduled %v (%s), want %v", label, pending.ScheduledAt, ptrToStr(pending.StartDate), due)
+					}
+					if time.Now().Before(due) {
+						list, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+						if err != nil || len(list) != 1 || list[0].ID != r.ID || ptrToStr(list[0].NextOccurrence) != "2027-01-12" {
+							t.Errorf("%s: dashboard missing January 12: %+v, %v", label, list, err)
+						}
+					}
+					month, err := NewCalendarService(ctx.db).GetCalendarMonth(ctx.vaultID, ctx.userID, 2027, 1, "en")
+					if err != nil || len(month.Reminders) != 1 || month.Reminders[0].ID != r.ID || month.Reminders[0].Label != label {
+						t.Fatalf("January calendar: %+v, %v", month, err)
+					}
+					if day := month.Reminders[0].Day; day == nil || *day != 12 {
+						t.Errorf("%s: missing January 12 in calendar", label)
+					}
+					list, err := NewReminderService(ctx.db).List(ctx.contactID, ctx.vaultID)
+					if err != nil || len(list) != 1 {
+						t.Fatalf("reminders: %+v, %v", list, err)
+					}
+					var expectedYear *int
+					if hasYear {
+						expectedYear = new(2025)
+					}
+					assertOptionalInt(t, "projected year", list[0].Year, expectedYear)
+					assertOptionalInt(t, "projected month", list[0].Month, new(2))
+					assertOptionalInt(t, "projected day", list[0].Day, new(12))
+					props := exportedReminder(t, ctx, r.ID)
+					start, rule := props.Get(ical.PropDateTimeStart), props.Get(ical.PropRecurrenceRule)
+					if start == nil || start.Value != "20250212" || rule == nil || rule.Value != "FREQ=MONTHLY" {
+						t.Errorf("unexpected monthly subscription: %v %v", start, rule)
+					}
+					return pending.ID
+				}
+				id := check(r.Label, tc.birthdayYear != nil)
+				if old.ID != 0 && old.ID != id {
+					t.Error("upgrade replaced the pending delivery")
+				}
+				if tc.rename {
+					_, err := NewReminderService(ctx.db).Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+						Label: "Call", Type: r.Type, CalendarType: r.CalendarType,
+						OriginalYear: r.OriginalYear, OriginalMonth: r.OriginalMonth, OriginalDay: r.OriginalDay,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if check("Call", true) != id {
+						t.Error("rename replaced the pending delivery")
+					}
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				scan := func(at time.Time, count int) {
+					t.Helper()
+					if at.After(time.Now()) {
+						time.Sleep(at.Sub(time.Now()))
+					}
+					for range 2 {
+						scheduler.ProcessDueReminders()
+					}
+					if len(mail.calls) != count {
+						t.Fatalf("at %v sent %d messages, want %d", time.Now(), len(mail.calls), count)
+					}
+				}
+				if time.Now().Before(due) {
+					scan(due.Add(-time.Minute), 0)
+				}
+				scan(due, 1)
+				scan(due.AddDate(0, 0, 3), 1)
+				scan(due.AddDate(0, 1, 0), 2)
+				for i, msg := range mail.calls {
+					if msg.To != ch.Content || !strings.Contains(msg.Body, due.AddDate(0, i, 0).Format(time.DateOnly)) {
+						t.Errorf("wrong delivery %d: %+v", i, msg)
+					}
+				}
+				if next := onlyPendingReminder(t, ctx, r.ID); !next.ScheduledAt.Equal(due.AddDate(0, 2, 0)) {
+					t.Errorf("expected March 12, got %v", next.ScheduledAt)
+				}
+			})
+		})
+	}
+}
+
+func TestMonthlyLunarReminderShortMonth(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		year, month, day *int
+	}{
+		{"complete", new(2025), new(1), new(31)},
+		{"missing_year", nil, new(5), new(15)},
+		{"missing_month", new(2025), nil, new(15)},
+		{"missing_day", new(2025), new(5), nil},
+		{"replaced_by_birthday", new(1990), new(5), new(15)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Lunar 2025-01-03 falls on January 31.
+			r := models.ContactReminder{Type: "recurring_month", CalendarType: "lunar",
+				OriginalYear: new(2025), OriginalMonth: new(1), OriginalDay: new(3),
+				Year: tc.year, Month: tc.month, Day: tc.day}
+			start := reminderSeriesStart(&r, time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+			props := icsReminderEvent(&r, start, 2025).Props
+			dt, rule := props.Get(ical.PropDateTimeStart), props.Get(ical.PropRecurrenceRule)
+			if dt == nil || dt.Value != "20250131" || rule == nil || rule.Value != "FREQ=MONTHLY;BYMONTHDAY=31,-1;BYSETPOS=1" {
+				t.Errorf("month-end subscription: %v %v", dt, rule)
+			}
+			feb := calcInitialScheduleAt(&r, nil, time.UTC, time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC))
+			march, ok := nextRecurringSchedule(&r, nil, feb, time.UTC)
+			if !ok || feb.Format(time.DateOnly) != "2025-02-28" || march.Format(time.DateOnly) != "2025-03-31" {
+				t.Errorf("expected February 28 then March 31, got %v and %v", feb, march)
+			}
+		})
+	}
+}
+
+func TestLunarReminderProjectionAfterBirthdayChange(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	r := models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: "recurring_year",
+		CalendarType: "lunar", OriginalYear: new(2025), OriginalMonth: new(1), OriginalDay: new(15),
+		Year: new(1990), Month: new(5), Day: new(15)}
+	if err := ctx.db.Create(&r).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A calendar without a year returns the definition, a month returns
+	// the anniversary. Both must preserve the original Gregorian year.
+	for _, tc := range []struct{ year, month, day int }{{0, 2, 12}, {2026, 3, 3}} {
+		got, err := NewCalendarService(ctx.db).GetCalendar(ctx.vaultID, ctx.userID, tc.month, tc.year, "en")
+		if err != nil || len(got.Reminders) != 1 {
+			t.Errorf("calendar %d/%d: %+v, %v", tc.year, tc.month, got, err)
+			continue
+		}
+		item := got.Reminders[0]
+		if item.Year == nil || *item.Year != 2025 || item.Month == nil || *item.Month != tc.month || item.Day == nil || *item.Day != tc.day {
+			t.Errorf("calendar %d/%d lost the original date", tc.year, tc.month)
+		}
+	}
+}

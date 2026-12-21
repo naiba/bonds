@@ -206,10 +206,12 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 	if !hasReminderDate(r) {
 		return time.Time{}
 	}
+	if date, ok := projectedLunarReminderDate(r); ok {
+		return calendarDay(date)
+	}
 	if hasLunarReminderSource(r) && r.OriginalYear != nil && (r.Year == nil || r.Month == nil || r.Day == nil) {
-		if converter, ok := calendarPkg.Get(calendarPkg.Lunar); ok {
-			return projectLunarDtStart(converter, r.OriginalDay, r.OriginalMonth, r.OriginalYear, time.Time{}, origin.Year())
-		}
+		// A failed conversion has no complete Gregorian fallback.
+		return time.Time{}
 	}
 	if lacksLunarSourceYear(r) {
 		// Before original_year was saved, the Gregorian date could be
@@ -236,7 +238,10 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 }
 
 func reminderMonthDay(r *models.ContactReminder, start time.Time) int {
-	if lacksLunarSourceYear(r) || r.Day == nil {
+	// Lunar monthly reminders repeat on the converted start day, even if
+	// a birthday edit left a stale day. Keep the requested Gregorian day
+	// so it returns after a short month.
+	if hasLunarReminderSource(r) || r.Day == nil {
 		return start.Day()
 	}
 	return *r.Day

@@ -127,3 +127,24 @@ func TestCalendarSearchBeyondParameterLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestReminderResourceUsesLunarSourceAfterBirthdayEdit(t *testing.T) {
+	ctx := setupMCPNameOrderTest(t)
+	r := models.ContactReminder{
+		ContactID: ctx.contact.ID, Label: "Visit", Type: "recurring_month",
+		CalendarType: "lunar", OriginalYear: new(2025), OriginalMonth: new(1), OriginalDay: new(15),
+		Year: new(1990), Month: new(5), Day: new(15),
+	}
+	if err := ctx.db.Create(&r).Error; err != nil {
+		t.Fatal(err)
+	}
+	fetcher := NewResourceFetcher(ctx.db, services.NewVaultService(ctx.db))
+	result, err := fetcher.Fetch(ctx.userID, FetchResourceArgs{URI: fmt.Sprintf("bonds://reminder/%d", r.ID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := result.(models.ContactReminder)
+	if got.Year == nil || *got.Year != 2025 || got.Month == nil || *got.Month != 2 || got.Day == nil || *got.Day != 12 {
+		t.Error("exposed the linked birthday instead of the reminder's Gregorian date")
+	}
+}

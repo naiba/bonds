@@ -10,6 +10,38 @@ import (
 
 var ErrReminderInvalidDate = errors.New("invalid reminder date")
 
+// Older vCard birthday edits could overwrite any or all Gregorian fields
+// on a linked reminder without changing its own lunar date.
+func projectedLunarReminderDate(r *models.ContactReminder) (calendarPkg.GregorianDate, bool) {
+	if !hasLunarReminderSource(r) || r.OriginalYear == nil {
+		return calendarPkg.GregorianDate{}, false
+	}
+	converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+	date, err := converter.ToGregorian(calendarPkg.DateInfo{
+		Year: *r.OriginalYear, Month: *r.OriginalMonth, Day: *r.OriginalDay,
+	})
+	return date, err == nil
+}
+
+// ReminderResponseDate corrects stale Gregorian fields without adding
+// missing parts to a partial date or changing the stored reminder.
+func ReminderResponseDate(r *models.ContactReminder) (year, month, day *int) {
+	date, ok := projectedLunarReminderDate(r)
+	if !ok {
+		return ReminderSourceYear(r), r.Month, r.Day
+	}
+	if r.Year != nil {
+		year = &date.Year
+	}
+	if r.Month != nil {
+		month = &date.Month
+	}
+	if r.Day != nil {
+		day = &date.Day
+	}
+	return year, month, day
+}
+
 // Older clients saved a full Gregorian conversion and the lunar month/day,
 // but no lunar year. Echoing the row or filling that year in the picker must
 // not replace the recipient's existing start date with a new series anchor.

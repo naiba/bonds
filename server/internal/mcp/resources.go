@@ -91,7 +91,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		if err := f.vaultService.CheckUserVaultAccess(userID, reminder.Contact.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
-		reminder.Year = services.ReminderSourceYear(&reminder)
+		reminder.Year, reminder.Month, reminder.Day = services.ReminderResponseDate(&reminder)
 		return reminder, nil
 	case "important-date":
 		var date models.ContactImportantDate
