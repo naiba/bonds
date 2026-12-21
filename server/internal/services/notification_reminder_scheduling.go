@@ -13,8 +13,8 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 }
 
 type retimedDelivery struct {
-	instant     time.Time
-	attemptedAt *time.Time
+	instant  time.Time
+	dueSince *time.Time
 }
 
 // Recover deliveries that crossed the due boundary and attempts that
@@ -54,9 +54,15 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 					continue
 				}
 				changed = append(changed, row.ID)
-				if row.AttemptedAt != nil || !row.ScheduledAt.After(local) || !retimed.After(local) {
+				// The scheduler may not have scanned a due row yet. Carry its
+				// original due time through every edit, even when the first
+				// edit moves it into the future and off the new interval.
+				if row.DueSince == nil && !row.ScheduledAt.After(local) {
+					row.DueSince = &row.ScheduledAt
+				}
+				if row.DueSince != nil || !retimed.After(local) {
 					id := row.ContactReminderID
-					deliveries[id] = append(deliveries[id], retimedDelivery{retimed, row.AttemptedAt})
+					deliveries[id] = append(deliveries[id], retimedDelivery{retimed, row.DueSince})
 				}
 			}
 			if len(changed) > 0 {
@@ -160,7 +166,7 @@ func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder
 	if err != nil {
 		return err
 	}
-	// An attempted day may no longer be on the current interval. Restore
+	// A due day may no longer be on the current interval. Restore
 	// it only after checking the current audience and delivery history.
 	for _, delivery := range retimed {
 		previous, err := undeliveredReminderOccurrence(db, reminder, channel, delivery.instant)
@@ -168,7 +174,7 @@ func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder
 			return err
 		}
 		if previous != nil {
-			previous.AttemptedAt = delivery.attemptedAt
+			previous.DueSince = delivery.dueSince
 			if err := createPendingReminderOnce(db, previous, local.Location()); err != nil {
 				return err
 			}

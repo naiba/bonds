@@ -60,10 +60,12 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
 		Where("r.id = ? AND ch.id = ? AND ch.user_id = ? AND ch.active = ?", reminder.ID, channel.ID, channel.UserID, true).
 		Where("ch.type = ? AND ch.content = ?", channel.Type, channel.Content)
-	attemptedAt := time.Now().UTC()
+	if current.DueSince == nil {
+		current.DueSince = &current.ScheduledAt
+	}
 	attempt := pendingDelivery(s.db, current).
 		Where("contact_reminder_id = ? AND user_notification_channel_id IN (?)", reminder.ID, eligibleChannels).
-		Update("attempted_at", attemptedAt)
+		Update("due_since", current.DueSince)
 	if attempt.Error != nil {
 		log.Printf("[reminder-scheduler] Start delivery for scheduled reminder %d: %v", current.ID, attempt.Error)
 		return
@@ -71,7 +73,6 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	if attempt.RowsAffected == 0 {
 		return
 	}
-	current.AttemptedAt = &attemptedAt
 	sendErr := s.sendReminder(channel, subject, htmlBody)
 	if sendErr != nil {
 		if err := s.handleFailure(channel, subject, htmlBody, sendErr, time.Now()); err != nil {
@@ -266,7 +267,7 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 // the next occurrence, so only consume a replacement for the same day.
 func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder, day, now time.Time) (bool, error) {
 	history := models.ContactReminderScheduled{ID: sent.ID, UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID,
-		ScheduledAt: sent.ScheduledAt, AttemptedAt: sent.AttemptedAt, StartDate: new(day.Format(time.DateOnly)), TriggeredAt: &now, CreatedAt: sent.CreatedAt}
+		ScheduledAt: sent.ScheduledAt, DueSince: sent.DueSince, StartDate: new(day.Format(time.DateOnly)), TriggeredAt: &now, CreatedAt: sent.CreatedAt}
 	// A correction can reuse the ID for a different instant while the
 	// transport is sending. Keep its future row and log the original
 	// delivery separately. A previously consumed row needs no second log.

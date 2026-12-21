@@ -83,6 +83,15 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		day time.Time
 	}
 	delivered := make(map[occurrence]bool)
+	// Channel deletion removes the joined rows above. The personal date
+	// only suppresses fallback projection, never another real delivery.
+	for _, series := range saved {
+		if series.LastDeliveredDate != nil {
+			if day, err := time.Parse(time.DateOnly, *series.LastDeliveredDate); err == nil {
+				delivered[occurrence{series.ContactReminderID, day}] = true
+			}
+		}
+	}
 	for i := range rows {
 		row := &rows[i]
 		r := byID[row.ContactReminderID]

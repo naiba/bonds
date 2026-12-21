@@ -248,6 +248,56 @@ func pendingOnReminderDay(db *gorm.DB, reminderID, channelID uint, day time.Time
 	return nil, rows.Err()
 }
 
+// A channel owns its logs and schedules, but deleting it must not make
+// a delivered day upcoming again for this recipient. Keep only the latest
+// day still relevant to a projection, even after a move to UTC-12.
+// The caller holds the user and channel locks until deletion commits.
+func retainDeliveredReminderDays(db *gorm.DB, ch *models.UserNotificationChannel) error {
+	viewer, err := GetCalendarViewer(db, *ch.UserID)
+	if err != nil {
+		return err
+	}
+	earliest := civilDay(viewer.Now.UTC().Add(-12 * time.Hour))
+	reminders := reminderRecipients(db).Select("r.id").Where("v.user_id = ?", viewer.User.ID)
+	var rows []models.ContactReminderScheduled
+	return db.Preload("ContactReminder").
+		Where("user_notification_channel_id = ? AND triggered_at IS NOT NULL", ch.ID).
+		Where("contact_reminder_id IN (?)", reminders).
+		Where("start_date >= ? OR (start_date IS NULL AND scheduled_at >= ?)", earliest.Format(time.DateOnly), earliest.Add(-14*time.Hour)).
+		FindInBatches(&rows, reminderQueryBatchSize, func(tx *gorm.DB, _ int) error {
+			for i := range rows {
+				row := &rows[i]
+				r := &row.ContactReminder
+				row.UserNotificationChannel = *ch
+				row.UserNotificationChannel.User = &viewer.User
+				day, matches := deliveredReminderDay(r, row, viewer.Now.Location())
+				if day.Before(earliest) || !ValidCalendarYear(day.Year()) || !hasReminderDate(r) || (r.Type == "one_time" && !matches) {
+					continue
+				}
+				start, err := ensureReminderStart(tx, r, &viewer.User, viewer.Now)
+				if err != nil {
+					return err
+				}
+				if !ValidCalendarYear(start.Year()) {
+					continue
+				}
+				saved := models.ContactReminderStart{
+					ContactReminderID: r.ID, UserID: viewer.User.ID,
+					StartDate: start.Format(time.DateOnly), LastDeliveredDate: new(day.Format(time.DateOnly)),
+				}
+				// A second channel can be removed out of delivery order.
+				if err := tx.Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "contact_reminder_id"}, {Name: "user_id"}},
+					DoUpdates: clause.AssignmentColumns([]string{"last_delivered_date"}),
+					Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("contact_reminder_starts.last_delivered_date IS NULL OR contact_reminder_starts.last_delivered_date < excluded.last_delivered_date")}},
+				}).Create(&saved).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}).Error
+}
+
 // A timezone or preference change can remove every pending row. The
 // original local day must outlive those rows and be shared by new channels.
 func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.User, local time.Time) (time.Time, error) {
@@ -445,11 +495,11 @@ func discardIneligiblePendingReminders(tx *gorm.DB, id uint, recipients *gorm.DB
 	return deletePendingReminders(tx.Where("user_notification_channel_id NOT IN (?)", channels), "contact_reminder_id = ?", id)
 }
 
-// An attempted occurrence can be scheduled for later today after a clock
-// edit. Only unattempted future rows are projections of the old interval.
+// A clock edit may defer an already due delivery beyond now, even
+// before its first scan. Only replace dates that have never been due.
 // SQLite compares the stored timestamps as UTC text.
 func futureReminderProjections(tx *gorm.DB, now time.Time) *gorm.DB {
-	return tx.Where("attempted_at IS NULL AND scheduled_at > ?", now.UTC())
+	return tx.Where("due_since IS NULL AND scheduled_at > ?", now.UTC())
 }
 
 // Retain due deliveries and retries only for continuing recipients.

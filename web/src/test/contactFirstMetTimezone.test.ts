@@ -64,3 +64,20 @@ it("keeps first met on the stored day even if local midnight did not exist", ({
     ),
   ).toBe("2011-12-30");
 });
+
+it("does not roll a legacy first meeting into another year", () => {
+  const formats = {
+    full: "YYYY-MM-DD",
+    short: "MM-DD",
+    monthYear: "YYYY-MM",
+    dateTime: "YYYY-MM-DD HH:mm",
+    dateTimeFull: "YYYY-MM-DD HH:mm:ss",
+  };
+  for (const contact of [
+    { first_met_year: 0 },
+    { first_met_year: 2025, first_met_month: 13 },
+    { first_met_at: "2025-02-29T00:00:00Z" },
+  ]) {
+    expect(formatContactFirstMetDisplay(contact, formats)).toBe("");
+  }
+});

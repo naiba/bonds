@@ -107,9 +107,6 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 	if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
 		return nil, err
 	}
-	if err := validateImportantDateCalendarDay(&date); err != nil {
-		return nil, err
-	}
 	date.RemindMe = req.RemindMe != nil && *req.RemindMe && ImportantDateHasCalendarDay(&date)
 	if err := s.db.Create(&date).Error; err != nil {
 		return nil, err
@@ -194,9 +191,6 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
 	}
 	if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
-		return nil, err
-	}
-	if err := validateImportantDateCalendarDay(&date); err != nil {
 		return nil, err
 	}
 	if req.RemindMe != nil {
@@ -389,25 +383,6 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 		CreatedAt:                  d.CreatedAt,
 		UpdatedAt:                  d.UpdatedAt,
 	}
-}
-
-func validateImportantDateCalendarDay(date *models.ContactImportantDate) error {
-	if date.Day == nil || date.Month == nil {
-		return nil
-	}
-	if !isValidCalendarMonth(*date.Month) {
-		return ErrImportantDateInvalidPrecision
-	}
-	if date.Year == nil {
-		if !isValidReminderMonthDay(*date.Month, *date.Day) {
-			return ErrImportantDateInvalidPrecision
-		}
-		return nil
-	}
-	if !isValidReminderDay(*date.Year, *date.Month, *date.Day) {
-		return ErrImportantDateInvalidPrecision
-	}
-	return nil
 }
 
 // A client may still have the UID of an event whose day has since been

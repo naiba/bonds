@@ -2,7 +2,6 @@ package services
 
 import (
 	"errors"
-	"time"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/models"
@@ -70,38 +69,8 @@ func validateAndApplyReminderDate(day **int, month **int, year **int, calendarTy
 	applyCalendarFields(calendarType, originalDay, originalMonth, originalYear, day, month, year,
 		requestedCalendarType, requestedOriginalDay, requestedOriginalMonth, requestedOriginalYear)
 
-	if *day == nil || *month == nil {
-		return ErrReminderInvalidDate
-	}
-	if !isValidCalendarMonth(**month) {
-		return ErrReminderInvalidDate
-	}
-
-	if *year == nil {
-		if !isValidReminderMonthDay(**month, **day) {
-			return ErrReminderInvalidDate
-		}
-		return nil
-	}
-
-	if !isValidReminderDay(**year, **month, **day) {
+	if *day == nil || !validCalendarParts(*year, *month, *day) {
 		return ErrReminderInvalidDate
 	}
 	return nil
-}
-
-func isValidCalendarMonth(month int) bool {
-	return month >= 1 && month <= 12
-}
-
-func isValidReminderDay(year, month, day int) bool {
-	if !ValidCalendarYear(year) || day < 1 {
-		return false
-	}
-	lastDayOfMonth := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
-	return day <= lastDayOfMonth
-}
-
-func isValidReminderMonthDay(month, day int) bool {
-	return isValidReminderDay(2000, month, day)
 }

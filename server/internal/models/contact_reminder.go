@@ -47,13 +47,14 @@ func (ContactReminderSelectedUser) TableName() string {
 	return "contact_reminder_selected_users"
 }
 
-// ContactReminderStart records the first civil day of a yearless reminder.
-// It belongs to the recipient, even when none of their channels can send.
+// ContactReminderStart keeps the personal series start for yearless dates
+// and the last consumed day that would otherwise be lost on channel deletion.
 type ContactReminderStart struct {
-	ID                uint   `gorm:"primaryKey;autoIncrement"`
-	ContactReminderID uint   `gorm:"not null;uniqueIndex:idx_reminder_recipient_start"`
-	UserID            string `gorm:"type:text;not null;index;uniqueIndex:idx_reminder_recipient_start"`
-	StartDate         string `gorm:"size:10;not null"`
+	ID                uint    `gorm:"primaryKey;autoIncrement"`
+	ContactReminderID uint    `gorm:"not null;uniqueIndex:idx_reminder_recipient_start"`
+	UserID            string  `gorm:"type:text;not null;index;uniqueIndex:idx_reminder_recipient_start"`
+	StartDate         string  `gorm:"size:10;not null"`
+	LastDeliveredDate *string `gorm:"size:10"`
 }
 
 type ContactReminderScheduled struct {
@@ -64,8 +65,9 @@ type ContactReminderScheduled struct {
 	// Local day of this occurrence, retained on delivery. Legacy schedules
 	// have no local day until their UTC instant has been reconciled.
 	StartDate *string `json:"-" gorm:"size:10"`
-	// A preference edit can move an attempted delivery back into the future.
-	AttemptedAt *time.Time `json:"-"`
+	// First due time observed by the scheduler or a preference edit.
+	// A later scheduled_at does not cancel an already due occurrence.
+	DueSince    *time.Time `json:"-"`
 	TriggeredAt *time.Time `json:"triggered_at"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`

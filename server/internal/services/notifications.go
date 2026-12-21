@@ -251,6 +251,9 @@ func deleteNotificationChannels(tx *gorm.DB, scope *gorm.DB) error {
 
 func (s *NotificationService) Delete(id uint, userID string) error {
 	_, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
+		if err := retainDeliveredReminderDays(tx, ch); err != nil {
+			return err
+		}
 		return deleteNotificationChannels(tx, tx.Where("id = ?", ch.ID))
 	})
 	return err

@@ -996,6 +996,9 @@ func testReminderRetryEdits(t *testing.T, weekly bool) {
 		{"preferred_time", "time", "", "", 18},
 		{"timezone", "zone", "", "", 13},
 		{"both", "both", "", "", 22},
+		{"due_time_then_zone", "both", "", "due", 22},
+		{"due_time_then_interval", "time", "clock_first", "due", 18},
+		{"due_zone_then_move", "zone", "move", "due", 13},
 		{"delivered", "time", "", "delivered", 18},
 		{"revoked", "time", "", "revoked", 18},
 		{"unattempted_time_then_interval", "time", "clock_first", "unattempted", 18},
@@ -1064,6 +1067,8 @@ func testReminderRetryEdits(t *testing.T, weekly bool) {
 				const retry = "2025-03-12"
 				checkPending(9, retry)
 				switch tc.state {
+				case "due":
+					time.Sleep(at(retry, 9).Sub(time.Now()))
 				case "unattempted":
 					// An ordinary future projection must still follow the new interval.
 					time.Sleep(at(retry, 8).Sub(time.Now()))
@@ -1116,7 +1121,7 @@ func testReminderRetryEdits(t *testing.T, weekly bool) {
 					// this channel another attempt after success or removal.
 					stale := models.ContactReminderScheduled{
 						ContactReminderID: r.ID, UserNotificationChannelID: ch.ID,
-						ScheduledAt: at(retry, 9), StartDate: new(retry), AttemptedAt: new(at(retry, 9)),
+						ScheduledAt: at(retry, 9), StartDate: new(retry), DueSince: new(at(retry, 9)),
 					}
 					if err := ctx.db.Create(&stale).Error; err != nil {
 						t.Fatal(err)
@@ -1160,7 +1165,7 @@ func testReminderRetryEdits(t *testing.T, weekly bool) {
 				if err != nil || len(items) != 1 || items[0].ID != r.ID || ptrToStr(items[0].NextOccurrence) != days[0] {
 					t.Fatalf("dashboard expected %s, got %+v %v", days[0], items, err)
 				}
-				if tc.state == "" {
+				if tc.state == "" || tc.state == "due" {
 					deliver(retry, tc.hour)
 					checkPending(tc.hour, next)
 				}
@@ -1224,7 +1229,7 @@ func TestVaultReminderWhileDeliveryOverdue(t *testing.T) {
 				}
 				time.Sleep(time.Second)
 				pending := onlyPendingReminder(t, ctx, id)
-				if !pending.ScheduledAt.Before(time.Now()) || (pending.AttemptedAt == nil) != tc.awaitingScan || len(mail.calls) != attempts {
+				if !pending.ScheduledAt.Before(time.Now()) || (pending.DueSince == nil) != tc.awaitingScan || len(mail.calls) != attempts {
 					t.Fatalf("expected an overdue delivery, got %+v and %d attempts", pending, len(mail.calls))
 				}
 				check(tc.next)
@@ -1291,7 +1296,7 @@ func TestVaultReminderOverdueAcrossIntervals(t *testing.T) {
 }
 
 func TestReminderIntervalEditAtFirstCalendarDay(t *testing.T) {
-	for _, attempt := range []string{"awaiting scan", "failed"} {
+	for _, attempt := range []string{"awaiting scan", "failed", "awaiting scan retimed twice", "failed retimed twice"} {
 		t.Run(attempt, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
 			atReminderTime(t, "2026-12-14 08:50", func(t *testing.T) {
@@ -1306,10 +1311,10 @@ func TestReminderIntervalEditAtFirstCalendarDay(t *testing.T) {
 				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
 				time.Sleep(10 * time.Minute)
 				failed := 0
-				if attempt == "failed" {
+				if strings.HasPrefix(attempt, "failed") {
 					mail.sendErr = errors.New("offline")
 					scheduler.ProcessDueReminders()
-					if len(mail.calls) != 1 || onlyPendingReminder(t, ctx, r.ID).AttemptedAt == nil {
+					if len(mail.calls) != 1 || onlyPendingReminder(t, ctx, r.ID).DueSince == nil {
 						t.Fatal("expected a retry after the first attempt")
 					}
 					failed++
@@ -1322,6 +1327,20 @@ func TestReminderIntervalEditAtFirstCalendarDay(t *testing.T) {
 					t.Fatal(err)
 				}
 
+				if strings.HasSuffix(attempt, "retimed twice") {
+					ch := reminderChannelForTest(t, ctx)
+					for _, hour := range []string{"18:00", "19:00"} {
+						if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: hour}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					time.Sleep(9*time.Hour + 58*time.Minute)
+					scheduler.ProcessDueReminders()
+					if len(mail.calls) != failed {
+						t.Fatalf("delivery before 19:00: %+v", mail.calls)
+					}
+					time.Sleep(time.Minute)
+				}
 				// Dec 14 was already due. Only Dec 21 is on the new cadence.
 				for _, want := range []struct {
 					day, events, sent int
@@ -1347,7 +1366,7 @@ func TestReminderIntervalEditAtFirstCalendarDay(t *testing.T) {
 }
 
 func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
-	for _, scenario := range []string{"only channel", "legacy history", "evening pending"} {
+	for _, scenario := range []string{"only channel", "legacy history", "evening pending", "delete", "disable then delete", "delete legacy history", "delete evening pending", "delete one time"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
 			ch := reminderChannelForTest(t, ctx)
@@ -1363,11 +1382,22 @@ func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
 					t.Fatal(err)
 				}
 				want, sends := "2027-12-19", 1
-				if scenario == "evening pending" {
+				if strings.HasSuffix(scenario, "evening pending") {
 					addEveningChannel(t, ctx)
 					want, sends = "2026-12-19", 2
 				}
-				id := decemberBirthdayReminder(t, ctx)
+				var id uint
+				if scenario == "delete one time" {
+					r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+						Label: "Visit", Type: "one_time", Year: new(2026), Month: new(12), Day: new(19),
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					id, want = r.ID, ""
+				} else {
+					id = decemberBirthdayReminder(t, ctx)
+				}
 				check := func(viewer, date string) {
 					t.Helper()
 					items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, viewer)
@@ -1386,7 +1416,7 @@ func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
 				if len(mail.calls) != 1 || !strings.Contains(mail.calls[0].Body, "2026-12-19") {
 					t.Fatalf("expected morning birthday notification, got %+v", mail.calls)
 				}
-				if scenario == "legacy history" {
+				if strings.HasSuffix(scenario, "legacy history") {
 					result := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND triggered_at IS NOT NULL", id).Update("start_date", nil)
 					if result.Error != nil || result.RowsAffected != 1 {
 						t.Fatalf("clearing legacy date: %v, rows=%d", result.Error, result.RowsAffected)
@@ -1394,10 +1424,22 @@ func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
 				}
 				time.Sleep(time.Hour)
 				check(ctx.userID, want)
-				if updated, err := channels.Toggle(ch.ID, ctx.userID); err != nil || updated.Active {
-					t.Fatalf("disable morning channel: %+v, %v", updated, err)
+				if !strings.HasPrefix(scenario, "delete") {
+					if updated, err := channels.Toggle(ch.ID, ctx.userID); err != nil || updated.Active {
+						t.Fatalf("disable morning channel: %+v, %v", updated, err)
+					}
+					check(ctx.userID, want)
 				}
-				check(ctx.userID, want)
+				if strings.Contains(scenario, "delete") {
+					if err := channels.Delete(ch.ID, ctx.userID); err != nil {
+						t.Fatal(err)
+					}
+					assertRecipientCount(t, ctx.db, &models.UserNotificationChannel{}, "id", ch.ID, 0)
+					for _, model := range []any{&models.ContactReminderScheduled{}, &models.UserNotificationSent{}} {
+						assertRecipientCount(t, ctx.db, model, "user_notification_channel_id", ch.ID, 0)
+					}
+					check(ctx.userID, want)
+				}
 				check(other, "2026-12-19")
 				time.Sleep(61 * time.Minute)
 				check(ctx.userID, want)
@@ -1406,7 +1448,11 @@ func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
 				if len(mail.calls) != sends {
 					t.Fatalf("expected %d deliveries, got %+v", sends, mail.calls)
 				}
-				check(ctx.userID, "2027-12-19")
+				if scenario == "delete one time" {
+					check(ctx.userID, "")
+				} else {
+					check(ctx.userID, "2027-12-19")
+				}
 			})
 		})
 	}

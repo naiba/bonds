@@ -18,6 +18,30 @@ func ValidCalendarYear(year int) bool {
 	return year >= 1 && year <= lastCalendarYear
 }
 
+func isValidCalendarMonth(month int) bool {
+	return month >= 1 && month <= 12
+}
+
+// Check each supplied part before constructing a date. A year or month
+// without a day is still bounded, and time.Date normalizes month 0 or 13.
+func validCalendarParts(year, month, day *int) bool {
+	if year != nil && !ValidCalendarYear(*year) || month != nil && !isValidCalendarMonth(*month) {
+		return false
+	}
+	if day == nil {
+		return true
+	}
+	if month == nil || *day < 1 {
+		return false
+	}
+	// A yearless February 29 recurs even in a non-leap reference year.
+	y := calendarProjectionReferenceYear
+	if year != nil {
+		y = *year
+	}
+	return *day <= time.Date(y, time.Month(*month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+}
+
 // A lunar anniversary may fall twice in a Gregorian year or skip it.
 // For storage and DTSTART we want the first occurrence on or after Jan 1,
 // even if that is in the following Gregorian year.

@@ -5,6 +5,7 @@ import { formatLunarMonthDay } from "@/utils/calendar";
 import {
   calendarDateFromParts,
   formatCalendarDay,
+  validCalendarYear,
 } from "@/utils/dateOnlyInput";
 import type { DateFormatVariants } from "@/utils/dateFormat";
 import {
@@ -34,7 +35,7 @@ export function computeImportantDateAge(
   if (date.year == null || date.month == null || date.day == null) return null;
 
   const birth = calendarDateFromParts(date.year, date.month, date.day);
-  if (!birth.isValid()) return null;
+  if (!birth || !reference.isValid()) return null;
 
   let age = reference.year() - birth.year();
   if (
@@ -72,13 +73,12 @@ export function formatImportantDateDisplay(
   }
 
   if (precision === "month" && date.year != null && date.month != null) {
-    return calendarDateFromParts(date.year, date.month, 1).format(
-      formats.monthYear,
-    );
+    const first = calendarDateFromParts(date.year, date.month, 1);
+    return first?.format(formats.monthYear) ?? "";
   }
 
   if (precision === "year" && date.year != null) {
-    return String(date.year);
+    return validCalendarYear(date.year) ? String(date.year) : "";
   }
 
   if (precision === "month_day") {
@@ -152,5 +152,5 @@ export function computeAgeAtImportantDate(
     referenceDate.month,
     referenceDate.day,
   );
-  return computeImportantDateAge(subjectDate, reference);
+  return reference ? computeImportantDateAge(subjectDate, reference) : null;
 }

@@ -17,6 +17,9 @@ const (
 var ErrImportantDateInvalidPrecision = errors.New("invalid important date precision")
 
 func applyImportantDatePrecision(date *models.ContactImportantDate, requestedPrecision string) error {
+	if !validCalendarParts(date.Year, date.Month, date.Day) {
+		return ErrImportantDateInvalidPrecision
+	}
 	precision := requestedPrecision
 	if precision == "" {
 		precision = inferImportantDatePrecision(date)
@@ -156,5 +159,5 @@ func ImportantDateHasCalendarDay(date *models.ContactImportantDate) bool {
 	if date.CalendarType == "lunar" && date.OriginalMonth != nil && date.OriginalDay != nil {
 		return calendarPkg.ValidLunarMonthDay(*date.OriginalMonth, *date.OriginalDay)
 	}
-	return date.Day != nil && date.Month != nil && validateImportantDateCalendarDay(date) == nil
+	return date.Day != nil && date.Month != nil && validCalendarParts(date.Year, date.Month, date.Day)
 }

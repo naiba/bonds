@@ -138,6 +138,24 @@ beforeEach(() => {
 });
 
 describe("VaultReports", () => {
+  it("keeps invalid legacy dates out of neighboring months and years", async () => {
+    mocks.preferences.mockResolvedValue({ data: { date_format: "DD/MM/YYYY" } });
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { label: "Overflow", year: 2025, month: 13, date_precision: "month" },
+        { label: "Underflow", year: 2025, month: 0 },
+        { label: "Ancient", year: 0 },
+        { label: "Distant", year: 10000, date_precision: "year" },
+        { label: "Valid", year: 2025, month: 12 },
+      ],
+    });
+    renderPage(<VaultReports />);
+    for (const label of ["Overflow", "Underflow", "Ancient", "Distant", "Valid"]) {
+      const row = await screen.findByRole("row", { name: new RegExp(label) });
+      expect(within(row).getByText(label === "Valid" ? "12/2025" : "—")).toBeVisible();
+    }
+  });
+
   it("shows the original lunar dates and the preferred Gregorian format in the overview", async () => {
     mocks.preferences.mockResolvedValue({
       data: { date_format: "DD/MM/YYYY", timezone: "America/New_York" },

@@ -450,7 +450,7 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVau
 	now := time.Now().UTC()
 	for i := range reminders {
 		r := &reminders[i]
-		stale := tx.Where(futureReminderProjections(tx, now).Or("start_date IS NULL AND attempted_at IS NULL"))
+		stale := tx.Where(futureReminderProjections(tx, now).Or("start_date IS NULL AND due_since IS NULL"))
 		if err := deletePendingReminders(stale, "contact_reminder_id = ?", r.ID); err != nil {
 			return err
 		}

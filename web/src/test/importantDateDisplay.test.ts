@@ -149,3 +149,31 @@ it("distinguishes the first and second lunar occurrence in 2000", () => {
     ).toBe("十一月廿六 (2000-01-02)");
   }
 });
+
+describe("Gregorian calendar bounds", () => {
+  it.each([
+    { year: -1 },
+    { year: 0 },
+    { year: 10000 },
+    { year: 2025, month: 0 },
+    { year: 2025, month: 13 },
+    { month: 4, day: 31 },
+    { year: 2025, month: 2, day: 29 },
+  ])("does not normalize historical fields %o", (invalid) => {
+    expect(formatImportantDateDisplay(invalid, formats)).toBe("");
+  });
+
+  it("does not derive ages from rolled dates", () => {
+    const invalid = { year: 2025, month: 2, day: 29 };
+    expect(computeImportantDateAge(invalid, dayjs("2026-03-01"))).toBeNull();
+    expect(
+      computeAgeAtImportantDate({ year: 1990, month: 1, day: 1 }, invalid),
+    ).toBeNull();
+  });
+
+  it("preserves valid boundary years and yearless leap days", () => {
+    expect(formatImportantDateDisplay({ year: 1, month: 1 }, formats)).toBe("0001-01");
+    expect(formatImportantDateDisplay({ year: 9999 }, formats)).toBe("9999");
+    expect(formatImportantDateDisplay({ month: 2, day: 29 }, formats)).toBe("02-29");
+  });
+});

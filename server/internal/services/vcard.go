@@ -303,7 +303,7 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 func parseBirthdayString(bday string) (year, month, day int) {
 	bday = strings.TrimSpace(bday)
 	for _, layout := range []string{"2006-01-02", "20060102"} {
-		if date, err := time.Parse(layout, bday); err == nil {
+		if date, err := time.Parse(layout, bday); err == nil && ValidCalendarYear(date.Year()) {
 			return date.Year(), int(date.Month()), date.Day()
 		}
 	}
@@ -312,7 +312,7 @@ func parseBirthdayString(bday string) (year, month, day int) {
 		if len(value) == 4 {
 			month, monthErr := strconv.Atoi(value[:2])
 			day, dayErr := strconv.Atoi(value[2:])
-			if monthErr == nil && dayErr == nil && isValidReminderMonthDay(month, day) {
+			if monthErr == nil && dayErr == nil && validCalendarParts(nil, &month, &day) {
 				return 0, month, day
 			}
 		}

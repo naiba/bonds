@@ -9473,3 +9473,92 @@ func TestImportantDateInvalidLunarRollsBack(t *testing.T) {
 		reject(http.MethodPut, fmt.Sprintf("%s/reminders/%d", path, before.Reminders[0].ID), reminder)
 	}
 }
+
+func TestImportantDatePartialCalendarBounds(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "precision@example.com")
+	vault := ts.createTestVault(t, token, "Family")
+	contact := ts.createTestContact(t, token, vault.ID, "Family")
+	path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID
+	request := ts.calendarRequest(t, token)
+	var date dto.ImportantDateResponse
+	request(http.MethodPost, path+"/dates", dto.CreateImportantDateRequest{Label: "Birthday", Month: new(2), Day: new(29), RemindMe: new(true)}, &date)
+	type state struct {
+		Contact   dto.ContactResponse
+		Reminders []dto.ReminderResponse
+		Schedules []models.ContactReminderScheduled
+	}
+	read := func() state {
+		t.Helper()
+		var s state
+		request(http.MethodGet, path, nil, &s.Contact)
+		request(http.MethodGet, path+"/reminders", nil, &s.Reminders)
+		if err := ts.db.Find(&s.Schedules).Error; err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := read()
+	if date.DatePrecision != "month_day" || len(before.Contact.ImportantDates) != 1 || len(before.Reminders) != 1 || len(before.Schedules) != 1 {
+		t.Fatalf("missing linked leap day: %+v", before)
+	}
+	reject := func(method, url string, body any) {
+		t.Helper()
+		payload, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := ts.doRequest(method, url, string(payload), token)
+		result := parseResponse(t, rec)
+		if rec.Code != http.StatusBadRequest || result.Success || result.Error == nil {
+			t.Errorf("%s %s %s: status %d, want 400", method, url, payload, rec.Code)
+		}
+	}
+	for _, invalid := range []dto.UpdateImportantDateRequest{
+		{DatePrecision: "month", Year: new(2025), Month: new(13)},
+		{Year: new(2025), Month: new(0)},
+		{Year: new(-1), Month: new(4)},
+		{DatePrecision: "year", Year: new(0)},
+		{Year: new(10000)},
+	} {
+		invalid.Label = "Changed"
+		reject(http.MethodPost, path+"/dates", dto.CreateImportantDateRequest(invalid))
+		reject(http.MethodPut, fmt.Sprintf("%s/dates/%d", path, date.ID), invalid)
+		reject(http.MethodPut, path, dto.UpdateContactRequest{FirstName: "Changed", ImportantDateChanges: &dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: date.ID, ImportantDate: invalid}}}})
+	}
+	if after := read(); !reflect.DeepEqual(before, after) {
+		t.Fatal("rejected dates changed the contact, linked reminder or schedule")
+	}
+	for _, valid := range []dto.CreateImportantDateRequest{
+		{Label: "Lower", Year: new(1), Month: new(1), DatePrecision: "month"},
+		{Label: "Upper", Year: new(9999), Month: new(12), DatePrecision: "month"},
+		{Label: "Year", Year: new(1), DatePrecision: "year"},
+	} {
+		var got dto.ImportantDateResponse
+		request(http.MethodPost, path+"/dates", valid, &got)
+		if !reflect.DeepEqual(got.Year, valid.Year) || !reflect.DeepEqual(got.Month, valid.Month) || got.Day != nil || got.DatePrecision != valid.DatePrecision {
+			t.Errorf("partial date changed: %+v", got)
+		}
+	}
+}
+
+func TestContactFirstMetCalendarBounds(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "first-calendar@example.com")
+	vault := ts.createTestVault(t, token, "Family")
+	contact := ts.createTestContact(t, token, vault.ID, "Family")
+	path := "/api/vaults/" + vault.ID + "/contacts"
+	for _, body := range []string{
+		`{"first_name":"Changed","first_met_date_precision":"year","first_met_year":0}`,
+		`{"first_name":"Changed","first_met_date_precision":"month","first_met_year":10000,"first_met_month":12}`,
+		`{"first_name":"Changed","first_met_date_precision":"full","first_met_year":-1,"first_met_month":1,"first_met_day":1}`,
+		`{"first_name":"Changed","first_met_at":"0000-01-01T00:00:00Z"}`,
+	} {
+		for method, url := range map[string]string{http.MethodPost: path, http.MethodPut: path + "/" + contact.ID} {
+			rec := ts.doRequest(method, url, body, token)
+			if rec.Code != http.StatusUnprocessableEntity || parseResponse(t, rec).Success {
+				t.Errorf("%s %s: got %d, want 422", method, body, rec.Code)
+			}
+		}
+	}
+}

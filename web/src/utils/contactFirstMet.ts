@@ -1,7 +1,11 @@
 import type { CreateContactRequest, Contact, UpdateContactRequest } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import type { DateFormatVariants } from "@/utils/dateFormat";
-import { calendarDateFromParts, formatCalendarDay } from "@/utils/dateOnlyInput";
+import {
+  calendarDateFromParts,
+  formatCalendarDay,
+  validCalendarYear,
+} from "@/utils/dateOnlyInput";
 
 type ContactFirstMetPrecision = "full" | "month" | "year";
 
@@ -115,13 +119,12 @@ export function formatContactFirstMetDisplay(
 ): string {
   // Use the editor's calendar fields. Parsing a local midnight can skip a day.
   const value = contactFirstMetToCalendarDate(contact);
-  if (value?.year == null) return "";
+  if (value?.year == null || !validCalendarYear(value.year)) return "";
   if (value.datePrecision === "year") return String(value.year);
   if (value.month == null) return "";
   if (value.datePrecision === "month") {
-    return calendarDateFromParts(value.year, value.month, 1).format(
-      formats.monthYear,
-    );
+    const first = calendarDateFromParts(value.year, value.month, 1);
+    return first?.format(formats.monthYear) ?? "";
   }
   if (value.day != null) {
     return formatCalendarDay(value.year, value.month, value.day, formats);

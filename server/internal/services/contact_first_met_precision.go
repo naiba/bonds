@@ -17,6 +17,9 @@ var ErrContactInvalidFirstMetPrecision = errors.New("invalid contact first met p
 
 func applyContactFirstMet(reqFirstMetAt *time.Time, reqPrecision *string, reqYear *int, reqMonth *int, reqDay *int, contact *models.Contact) error {
 	if reqFirstMetAt != nil {
+		if !ValidCalendarYear(reqFirstMetAt.Year()) {
+			return ErrContactInvalidFirstMetPrecision
+		}
 		contact.FirstMetAt = reqFirstMetAt
 		fullPrecision := contactFirstMetPrecisionFull
 		contact.FirstMetDatePrecision = &fullPrecision
@@ -40,6 +43,9 @@ func applyContactFirstMet(reqFirstMetAt *time.Time, reqPrecision *string, reqYea
 		return nil
 	}
 
+	if !validCalendarParts(reqYear, reqMonth, reqDay) {
+		return ErrContactInvalidFirstMetPrecision
+	}
 	switch precision {
 	case contactFirstMetPrecisionYear:
 		if reqYear == nil || reqMonth != nil || reqDay != nil {
@@ -49,14 +55,8 @@ func applyContactFirstMet(reqFirstMetAt *time.Time, reqPrecision *string, reqYea
 		if reqYear == nil || reqMonth == nil || reqDay != nil {
 			return ErrContactInvalidFirstMetPrecision
 		}
-		if !isValidMonth(*reqMonth) {
-			return ErrContactInvalidFirstMetPrecision
-		}
 	case contactFirstMetPrecisionFull:
 		if reqYear == nil || reqMonth == nil || reqDay == nil {
-			return ErrContactInvalidFirstMetPrecision
-		}
-		if !isValidMonth(*reqMonth) || !isValidDay(*reqYear, *reqMonth, *reqDay) {
 			return ErrContactInvalidFirstMetPrecision
 		}
 		fullDate := time.Date(*reqYear, time.Month(*reqMonth), *reqDay, 0, 0, 0, 0, time.UTC)
@@ -93,16 +93,4 @@ func responseContactFirstMetPrecision(contact *models.Contact) string {
 		return contactFirstMetPrecisionYear
 	}
 	return ""
-}
-
-func isValidMonth(month int) bool {
-	return month >= 1 && month <= 12
-}
-
-func isValidDay(year, month, day int) bool {
-	if day < 1 {
-		return false
-	}
-	lastDayOfMonth := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
-	return day <= lastDayOfMonth
 }

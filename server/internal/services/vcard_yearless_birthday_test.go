@@ -79,6 +79,8 @@ func TestVCardYearlessBirthdayImportExport(t *testing.T) {
 func TestVCardYearlessBirthdayInvalidImportRollsBack(t *testing.T) {
 	for _, property := range []string{
 		"BDAY;X-APPLE-OMIT-YEAR=1604:1604-02-30",
+		"BDAY;X-APPLE-OMIT-YEAR=1604:--1301",
+		"BDAY;X-APPLE-OMIT-YEAR=1604:0000-01-01",
 		"BDAY;X-APPLE-OMIT-YEAR=unknown:1604-02-27",
 		"BDAY;X-APPLE-OMIT-YEAR=:1604-02-27",
 		"BDAY;X-APPLE-OMIT-YEAR=1604: ",
