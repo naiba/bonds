@@ -188,11 +188,13 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 				}
 				update = update.Where("triggered_at IS NULL AND scheduled_at = ?", row.ScheduledAt)
 				midnight := atLocalReminderTime(local, 0, 0, loc)
-				expected := scheduleFromStart(r, ch.PreferredTime, midnight, start)
+				now := time.Now().In(loc)
 				candidate := local
-				if !civilDay(expected).Equal(civilDay(local)) {
-					// Correct off-series rows only. Leave legitimate overdue retries intact.
-					candidate = scheduleFromStart(r, ch.PreferredTime, time.Now().In(loc), start)
+				// A legacy label edit could skip months while still landing on
+				// the series. Seek from now for future days and off-series rows,
+				// but keep today's deliveries and overdue retries on their day.
+				if now.Before(midnight) || !civilDay(scheduleFromStart(r, ch.PreferredTime, midnight, start)).Equal(civilDay(local)) {
+					candidate = scheduleFromStart(r, ch.PreferredTime, now, start)
 				}
 				// An old preference edit can leave another delivery on an already
 				// consumed birthday. Check the corrected day for this channel too.
@@ -201,6 +203,11 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 					return err
 				}
 				if pending != nil {
+					// After skipping consumed dates the original day can still be
+					// correct. Preserve its actual delivery time in that case.
+					if *pending.StartDate == local.Format(time.DateOnly) {
+						pending.ScheduledAt = row.ScheduledAt
+					}
 					// Keep an existing on-day retry ahead of a corrected copy.
 					// Earlier corrections are visible in this same transaction.
 					first, err := pendingOnReminderDay(tx, r.ID, ch.ID, civilDay(pending.ScheduledAt.In(loc)), loc)
@@ -211,7 +218,7 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 						pending = nil
 					}
 				}
-				if pending == nil || (!candidate.Equal(local) && expiredOneTimeReminder(r, candidate, time.Now())) {
+				if pending == nil || (!candidate.Equal(local) && expiredOneTimeReminder(r, candidate, now)) {
 					if err := update.Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 						return err
 					}

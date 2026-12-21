@@ -219,3 +219,94 @@ func TestCardDAVYearlessBirthdayHTTPCreate(t *testing.T) {
 		t.Fatalf("stored birthday: %+v", date)
 	}
 }
+
+func TestCardDAVUnchangedLegacyBirthday(t *testing.T) {
+	for _, tc := range []struct{ year, month, day int }{
+		{0, 1, 1}, {1999, 4, 31}, {1, 1, 1}, {2000, 2, 29},
+	} {
+		value := fmt.Sprintf("%04d-%02d-%02d", tc.year, tc.month, tc.day)
+		t.Run(value, func(t *testing.T) {
+			e, db := setupDAVHTTPTestWithDB(t)
+			user, email, password := createDAVHTTPTestUser(t, db)
+			vault, contact := createDAVHTTPTestContact(t, db, user, "Legacy", "Birthday")
+			var kind models.ContactImportantDateType
+			if err := db.Where("vault_id = ? AND internal_type = ?", vault, "birthdate").First(&kind).Error; err != nil {
+				t.Fatal(err)
+			}
+			birthday := models.ContactImportantDate{ContactID: contact, Label: "Birthday", ContactImportantDateTypeID: &kind.ID, Year: &tc.year, Month: &tc.month, Day: &tc.day, DatePrecision: "full"}
+			if err := db.Create(&birthday).Error; err != nil {
+				t.Fatal(err)
+			}
+			linked := models.ContactReminder{ContactID: contact, ImportantDateID: &birthday.ID, Label: "Call", Type: "recurring_year", Month: &tc.month, Day: &tc.day}
+			if err := db.Create(&linked).Error; err != nil {
+				t.Fatal(err)
+			}
+			path := "/dav/addressbooks/" + user + "/" + vault + "/" + contact + ".vcf"
+			request := func(method, body string, status int) string {
+				t.Helper()
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req.SetBasicAuth(email, password)
+				req.Header.Set("Content-Type", "text/vcard")
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				if rec.Code != status {
+					t.Fatalf("%s: got %d, want %d: %s", method, rec.Code, status, rec.Body.String())
+				}
+				return rec.Body.String()
+			}
+			line := "BDAY:" + value + "\r\n"
+			body := request(http.MethodGet, "", http.StatusOK)
+			if !strings.Contains(body, line) {
+				t.Fatalf("missing original birthday: %s", body)
+			}
+			changed := strings.Replace(body, line, line+"NICKNAME:River\r\n", 1)
+			request(http.MethodPut, changed, http.StatusCreated)
+			for _, invalid := range []string{"BDAY:0000-02-01\r\n", line + "BDAY:2001-01-01\r\n", "BDAY;X-APPLE-OMIT-YEAR=0000:" + value + "\r\n"} {
+				bad := strings.Replace(strings.Replace(changed, line, invalid, 1), "NICKNAME:River", "NICKNAME:Rejected", 1)
+				request(http.MethodPut, bad, http.StatusBadRequest)
+			}
+			after := request(http.MethodGet, "", http.StatusOK)
+			if !strings.Contains(after, line) || !strings.Contains(after, "NICKNAME:River\r\n") {
+				t.Fatalf("lost birthday or nickname: %s", after)
+			}
+			var stored models.ContactImportantDate
+			if err := db.First(&stored, birthday.ID).Error; err != nil || stored.Year == nil || *stored.Year != tc.year || stored.IsYearUnknown {
+				t.Fatalf("original birthday changed: %+v, %v", stored, err)
+			}
+			var reminder models.ContactReminder
+			if err := db.First(&reminder, linked.ID).Error; err != nil || reminder.ImportantDateID == nil || *reminder.ImportantDateID != birthday.ID || reminder.Label != "Call" {
+				t.Fatalf("linked reminder changed: %+v, %v", reminder, err)
+			}
+			request(http.MethodPut, strings.Replace(after, line, "BDAY:1996-02-29\r\n", 1), http.StatusCreated)
+			if !strings.Contains(request(http.MethodGet, "", http.StatusOK), "BDAY:1996-02-29\r\n") {
+				t.Fatal("valid birthday correction was ignored")
+			}
+		})
+	}
+}
+
+func TestCardDAVCorrectLegacyBirthdayToYearless(t *testing.T) {
+	backend, db, ctx, vault, user := setupCardDAVTest(t)
+	contact := createTestContact(t, db, vault, user, "Legacy", "Birthday")
+	var kind models.ContactImportantDateType
+	if err := db.Where("vault_id = ? AND internal_type = ?", vault, "birthdate").First(&kind).Error; err != nil {
+		t.Fatal(err)
+	}
+	date := models.ContactImportantDate{ContactID: contact.ID, Label: "Birthdate", ContactImportantDateTypeID: &kind.ID, Year: new(0), Month: new(1), Day: new(1), DatePrecision: "full"}
+	if err := db.Create(&date).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := "/dav/addressbooks/" + user + "/" + vault + "/" + contact.ID + ".vcf"
+	obj, err := backend.GetAddressObject(ctx, path, &carddav.AddressDataRequest{AllProp: true})
+	if err != nil || obj.Card.Value(vcard.FieldBirthday) != "0000-01-01" {
+		t.Fatalf("legacy birthday: %v, %v", obj, err)
+	}
+	obj.Card.SetValue(vcard.FieldBirthday, "--0101")
+	if _, err := backend.PutAddressObject(ctx, path, obj.Card, nil); err != nil {
+		t.Fatal(err)
+	}
+	var corrected models.ContactImportantDate
+	if err := db.First(&corrected, date.ID).Error; err != nil || corrected.Year != nil || !corrected.IsYearUnknown || corrected.DatePrecision != "month_day" || corrected.Month == nil || *corrected.Month != 1 || corrected.Day == nil || *corrected.Day != 1 {
+		t.Fatalf("yearless correction not saved: %+v, %v", corrected, err)
+	}
+}

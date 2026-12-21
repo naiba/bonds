@@ -46,12 +46,18 @@ func ReplaceContactVCardFields(db *gorm.DB, card vcard.Card, contactID, vaultID,
 
 func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contact) error {
 	birthday := contactBirthdayImportantDate(current.ImportantDates)
-	incoming := strings.TrimSpace(card.Value(vcard.FieldBirthday))
 	year, month, day, err := parseVCardBirthday(card)
 	if err != nil {
 		return err
 	}
+	incoming := strings.TrimSpace(card.Value(vcard.FieldBirthday))
 	if incoming != "" && (month == 0 || day == 0) {
+		// Older imports allowed invalid dates such as 0000-01-01. A client
+		// echoing our own BDAY can still edit unrelated fields. Duplicate
+		// fields and invalid omit-year markers were rejected above.
+		if incoming == contactBirthdayVCardValue(current.ImportantDates) {
+			return nil
+		}
 		return ErrVCardInvalidData
 	}
 	// Partial dates have no BDAY projection, so omission cannot mean deletion.
@@ -65,7 +71,9 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 		return ImportContactVCardFields(db, vcard.Card{vcard.FieldBirthday: card[vcard.FieldBirthday]}, current.ID, current.VaultID, "")
 	}
 	currentYear := importantDateYear(birthday)
-	if incoming != "" && birthday.Month != nil && birthday.Day != nil && *birthday.Month == month && *birthday.Day == day && ((currentYear == nil && year == 0) || (currentYear != nil && *currentYear == year)) {
+	// A reduced BDAY explicitly removes the year, even a stored year zero.
+	sameYear := (currentYear == nil && year == 0) || (currentYear != nil && year != 0 && *currentYear == year)
+	if incoming != "" && sameYear && birthday.Month != nil && birthday.Day != nil && *birthday.Month == month && *birthday.Day == day {
 		return nil
 	}
 	// The Gregorian projection cannot edit a lunar source or a separately synced

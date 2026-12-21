@@ -245,34 +245,6 @@ func (s *ReportService) ageDimension(contactIDs []string, total int) (*dto.Demog
 	return &dimension, nil
 }
 
-// ageFromPartialBirthdate computes an age from whatever precision the
-// birthday was recorded at. Only a missing year makes the age unknowable;
-// when the month (and day) are known they decide whether this year's birthday
-// has passed, and when they are not, the year difference alone is at worst
-// one off — invisible at the band widths this report draws.
-//
-// calculateAgeFromDate is deliberately not reused: it answers "how old is
-// this person, exactly", which needs the full date, while this answers
-// "which decade of life are they in".
-func ageFromPartialBirthdate(date *models.ContactImportantDate, now time.Time) *int {
-	if importantDateYear(date) == nil {
-		return nil
-	}
-	age := now.Year() - *date.Year
-	if date.Month != nil {
-		beforeBirthdayMonth := int(now.Month()) < *date.Month
-		inBirthdayMonth := int(now.Month()) == *date.Month
-		beforeBirthday := date.Day != nil && now.Day() < *date.Day
-		if beforeBirthdayMonth || (inBirthdayMonth && beforeBirthday) {
-			age--
-		}
-	}
-	if age < 0 {
-		return nil
-	}
-	return &age
-}
-
 func ageBandKey(age int) string {
 	for _, band := range ageBands {
 		if age >= band.from && (band.to == 0 || age < band.to) {

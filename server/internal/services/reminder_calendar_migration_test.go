@@ -592,3 +592,88 @@ func TestLunarReminderProjectionAfterBirthdayChange(t *testing.T) {
 		}
 	}
 }
+
+func TestReminderUpgradeSkippedOccurrences(t *testing.T) {
+	for _, tc := range []struct {
+		kind             string
+		due, stale, next time.Time
+	}{
+		{"recurring_month", time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC), time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC), time.Date(2026, 2, 15, 9, 0, 0, 0, time.UTC)},
+		{"recurring_week", time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC), time.Date(2026, 1, 26, 9, 0, 0, 0, time.UTC), time.Date(2026, 1, 12, 9, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			evening := addEveningChannel(t, ctx)
+			useLegacyReminderSchema(t, ctx.db)
+			atReminderTime(t, tc.due.Add(-time.Hour).Format("2006-01-02 15:04"), func(t *testing.T) {
+				first := time.Date(2025, 12, 15, 9, 0, 0, 0, time.UTC)
+				// The old editor replaced the pending row on a label edit.
+				// The other channel already sent today, then moved to 18:00.
+				sent := tc.due.Add(-2 * time.Hour)
+				r := models.ContactReminder{ContactID: ctx.contactID, Label: "Renamed visit", Type: tc.kind,
+					Month: new(12), Day: new(15), CreatedAt: first.Add(-time.Hour), UpdatedAt: time.Now(), LastTriggeredAt: &sent, NumberTimesTriggered: 2}
+				if err := ctx.db.Omit("DateChangedAt").Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				rows := []models.ContactReminderScheduled{
+					{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: first, TriggeredAt: &first, CreatedAt: r.CreatedAt},
+					{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: tc.stale},
+					{ContactReminderID: r.ID, UserNotificationChannelID: evening.ID, ScheduledAt: sent, TriggeredAt: &sent, CreatedAt: first},
+					{ContactReminderID: r.ID, UserNotificationChannelID: evening.ID, ScheduledAt: tc.stale.Add(9 * time.Hour)},
+				}
+				if err := ctx.db.Omit("StartDate").Create(&rows).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := database.AutoMigrate(ctx.db); err != nil {
+					t.Fatal(err)
+				}
+				for range 2 {
+					BackfillImportantDateReminderSchedules(ctx.db)
+				}
+				checkPending := func(morning time.Time) {
+					t.Helper()
+					var pending []models.ContactReminderScheduled
+					if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Order("user_notification_channel_id").Find(&pending).Error; err != nil || len(pending) != 2 {
+						t.Fatalf("pending rows: %d, %v", len(pending), err)
+					}
+					for i, want := range []time.Time{morning, tc.next.Add(9 * time.Hour)} {
+						p := pending[i]
+						if p.UserNotificationChannelID != rows[i*2].UserNotificationChannelID || !p.ScheduledAt.Equal(want) || ptrToStr(p.StartDate) != want.Format(time.DateOnly) {
+							t.Errorf("channel %d: pending %v (%s), want %v", p.UserNotificationChannelID, p.ScheduledAt, ptrToStr(p.StartDate), want)
+						}
+					}
+				}
+				checkPending(tc.due)
+				list, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+				if err != nil || len(list) != 1 || list[0].ID != r.ID || ptrToStr(list[0].NextOccurrence) != tc.due.Format(time.DateOnly) {
+					t.Errorf("dashboard omitted %v: %+v, %v", tc.due, list, err)
+				}
+				calendar, err := NewCalendarService(ctx.db).GetCalendarMonth(ctx.vaultID, ctx.userID, 2026, 1, "en")
+				if err != nil || len(calendar.Reminders) == 0 || calendar.Reminders[0].ID != r.ID || calendar.Reminders[0].Day == nil || *calendar.Reminders[0].Day != tc.due.Day() {
+					t.Fatalf("January calendar: %+v, %v", calendar, err)
+				}
+				mail := &mockMailer{}
+				scan := NewReminderSchedulerService(ctx.db, mail, nil)
+				scan.ProcessDueReminders()
+				if len(mail.calls) != 0 {
+					t.Error("sent before the preferred time")
+				}
+				time.Sleep(time.Hour)
+				scan.ProcessDueReminders()
+				time.Sleep(9 * time.Hour)
+				scan.ProcessDueReminders()
+				if len(mail.calls) != 1 || mail.calls[0].To != ch.Content {
+					t.Errorf("expected one morning delivery, got %+v", mail.calls)
+				}
+				checkPending(tc.next)
+				for _, original := range []models.ContactReminderScheduled{rows[0], rows[2]} {
+					var history models.ContactReminderScheduled
+					if err := ctx.db.First(&history, original.ID).Error; err != nil || history.TriggeredAt == nil || !history.TriggeredAt.Equal(*original.TriggeredAt) || ptrToStr(history.StartDate) != original.ScheduledAt.Format(time.DateOnly) {
+						t.Errorf("lost delivery %d: %v", original.ID, err)
+					}
+				}
+			})
+		})
+	}
+}

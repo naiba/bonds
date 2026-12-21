@@ -553,3 +553,76 @@ func TestImportantDateListLunarSourcePrecision(t *testing.T) {
 		assertOptionalInt(t, "source year", date.OriginalYear, new(2026))
 	}
 }
+
+func TestImportantDateAgeRequiresValidBirthday(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	var kind models.ContactImportantDateType
+	if err := ctx.db.Where("vault_id = ? AND internal_type = ?", ctx.vaultID, "birthdate").First(&kind).Error; err != nil {
+		t.Fatal(err)
+	}
+	contacts := NewContactService(ctx.db)
+	thisYear := time.Now().Year()
+	for _, tc := range []struct {
+		name                  string
+		year, month, day, age *int
+		band                  string
+	}{
+		{"zero_year", new(0), new(1), new(1), nil, ""},
+		{"out_of_range_month", new(1980), new(13), nil, nil, ""},
+		{"invalid_day", new(1999), new(4), new(31), nil, ""},
+		{"invalid_leap_day", new(1999), new(2), new(29), nil, ""},
+		{"unknown_year", nil, new(2), new(29), nil, ""},
+		{"first_year", new(1), new(1), new(1), new(thisYear - 1), "65_plus"},
+		{"newborn", new(thisYear), new(1), new(1), new(0), "0_17"},
+		{"year", new(thisYear - 30), nil, nil, nil, "25_34"},
+		{"month", new(thisYear - 30), new(7), nil, nil, "25_34"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Birthday", ContactImportantDateTypeID: &kind.ID, Year: tc.year, Month: tc.month, Day: tc.day, IsYearUnknown: tc.year == nil}
+			if err := ctx.db.Create(&d).Error; err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := ctx.db.Unscoped().Delete(&d).Error; err != nil {
+					t.Error(err)
+				}
+			})
+			detail, err := contacts.GetContact(ctx.contactID, ctx.userID, ctx.vaultID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			list, _, err := contacts.ListContacts(ctx.vaultID, ctx.userID, 1, 20, "", "first_name", "")
+			if err != nil || len(list) != 1 {
+				t.Fatalf("contacts: %v, %v", list, err)
+			}
+			for view, c := range map[string]*dto.ContactResponse{"detail": detail, "list": &list[0]} {
+				if c.Birthdate == nil || c.Birthdate.ID != d.ID {
+					t.Fatalf("%s lost birthday: %+v", view, c.Birthdate)
+				}
+				if tc.age == nil && c.Age != nil {
+					t.Errorf("%s inferred age %d from incomplete or invalid birthday", view, *c.Age)
+				} else {
+					assertOptionalInt(t, view+" age", c.Age, tc.age)
+				}
+			}
+			report, err := NewReportService(ctx.db).DemographicsReport(ctx.vaultID, "en")
+			if err != nil || report.TotalContacts != 1 {
+				t.Fatalf("report: %+v, %v", report, err)
+			}
+			for _, a := range report.Dimensions {
+				if a.Key != "age" {
+					continue
+				}
+				if tc.band == "" {
+					if a.Known != 0 || a.Unset != 1 || len(a.Buckets) != 0 {
+						t.Errorf("expected unknown age: %+v", a)
+					}
+				} else if a.Known != 1 || a.Unset != 0 || len(a.Buckets) != 1 || a.Buckets[0].Value != tc.band || a.Buckets[0].Count != 1 {
+					t.Errorf("expected age band %s: %+v", tc.band, a)
+				}
+				return
+			}
+			t.Error("report missing age dimension")
+		})
+	}
+}

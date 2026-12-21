@@ -963,15 +963,28 @@ func enrichContactsWithBirthdayAndGroups(result []dto.ContactResponse, contacts 
 }
 
 func calculateAgeFromDate(d *models.ContactImportantDate) *int {
-	// A legacy lunar projection can have a stored year but no birth year.
-	year := importantDateYear(d)
-	if year == nil || d.Month == nil || d.Day == nil {
+	// Contact views show an exact age. Only age bands allow partial dates.
+	if d.Month == nil || d.Day == nil {
 		return nil
 	}
-	now := time.Now()
+	return ageFromPartialBirthdate(d, time.Now())
+}
+
+// A missing month or day can still give a useful age band. Invalid parts
+// from older imports (including a known year zero) cannot establish an age.
+func ageFromPartialBirthdate(date *models.ContactImportantDate, now time.Time) *int {
+	year := importantDateYear(date)
+	if year == nil || !validCalendarParts(year, date.Month, date.Day) {
+		return nil
+	}
 	age := now.Year() - *year
-	if int(now.Month()) < *d.Month || (int(now.Month()) == *d.Month && now.Day() < *d.Day) {
-		age--
+	if date.Month != nil {
+		beforeBirthdayMonth := int(now.Month()) < *date.Month
+		inBirthdayMonth := int(now.Month()) == *date.Month
+		beforeBirthday := date.Day != nil && now.Day() < *date.Day
+		if beforeBirthdayMonth || (inBirthdayMonth && beforeBirthday) {
+			age--
+		}
 	}
 	if age < 0 {
 		return nil
