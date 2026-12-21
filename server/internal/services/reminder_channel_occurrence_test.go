@@ -1460,10 +1460,12 @@ func TestVaultReminderAfterDisablingDeliveredChannel(t *testing.T) {
 
 func TestVaultReminderDeliveryAcrossAudienceChanges(t *testing.T) {
 	for _, tc := range []struct {
-		name                                string
-		deleteFirst, disable, evening, move bool
+		name                                            string
+		deleteFirst, disable, evening, move, duringSend bool
 	}{
 		{name: "exclude then delete"},
+		{name: "delete during delivery", duringSend: true, deleteFirst: true},
+		{name: "delete during delivery with evening channel", duringSend: true, deleteFirst: true, evening: true},
 		{name: "exclude then disable and delete", disable: true},
 		{name: "delete then exclude", deleteFirst: true},
 		{name: "restore with evening channel", evening: true},
@@ -1540,7 +1542,17 @@ func TestVaultReminderDeliveryAcrossAudienceChanges(t *testing.T) {
 					}
 				}
 				time.Sleep(10 * time.Minute)
-				mail := &mockMailer{}
+				deleteChannel := func() {
+					t.Helper()
+					if err := channels.Delete(ch.ID, ctx.userID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mail := &preferenceChangeMailer{change: func() {
+					if tc.duringSend {
+						deleteChannel()
+					}
+				}}
 				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
 				scheduler.ProcessDueReminders()
 				if len(mail.calls) != 1 || !strings.Contains(mail.calls[0].Body, "2026-12-19") {
@@ -1568,8 +1580,8 @@ func TestVaultReminderDeliveryAcrossAudienceChanges(t *testing.T) {
 						t.Fatalf("disable channel: %+v, %v", updated, err)
 					}
 				}
-				if err := channels.Delete(ch.ID, ctx.userID); err != nil {
-					t.Fatal(err)
+				if !tc.duringSend {
+					deleteChannel()
 				}
 				assertRecipientCount(t, ctx.db, &models.UserNotificationChannel{}, "id", ch.ID, 0)
 				for _, model := range []any{&models.ContactReminderScheduled{}, &models.UserNotificationSent{}} {
@@ -1599,6 +1611,71 @@ func TestVaultReminderDeliveryAcrossAudienceChanges(t *testing.T) {
 					t.Fatalf("got %+v, want %d deliveries", mail.calls, want)
 				}
 				check(ctx.userID, false)
+			})
+		})
+	}
+}
+
+func TestReminderLateReceiptAfterChannelDeletion(t *testing.T) {
+	for _, change := range []string{"failed", "deleted parent", "changed date", "one time"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			atReminderTime(t, "2026-12-19 06:50", func(t *testing.T) {
+				channels := NewNotificationService(ctx.db)
+				if _, err := channels.Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "07:00"}); err != nil {
+					t.Fatal(err)
+				}
+				svc := NewReminderService(ctx.db)
+				kind := "recurring_year"
+				if change == "one time" {
+					kind = "one_time"
+				}
+				r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: kind, Year: new(2026), Month: new(12), Day: new(19)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := &preferenceChangeMailer{change: func() {
+					if err := channels.Delete(ch.ID, ctx.userID); err != nil {
+						t.Fatal(err)
+					}
+					switch change {
+					case "deleted parent":
+						if err := svc.Delete(r.ID, ctx.contactID, ctx.vaultID); err != nil {
+							t.Fatal(err)
+						}
+					case "changed date":
+						if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: "Visit", Type: kind, Year: new(2026), Month: new(12), Day: new(20)}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}}
+				if change == "failed" {
+					m.sendErr = errors.New("delivery failed")
+				}
+				time.Sleep(10 * time.Minute)
+				NewReminderSchedulerService(ctx.db, m, nil).ProcessDueReminders()
+				if len(m.calls) != 1 {
+					t.Fatalf("sends: %v", m.calls)
+				}
+				time.Sleep(time.Hour)
+				list, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if change != "one time" {
+					assertRecipientCount(t, ctx.db, &models.ContactReminderStart{}, "contact_reminder_id", r.ID, 0)
+				}
+				if change == "deleted parent" {
+					if len(list) != 0 {
+						t.Fatalf("revived parent: %v", list)
+					}
+					return
+				}
+				want := map[string]string{"failed": "2026-12-19", "changed date": "2026-12-20", "one time": ""}[change]
+				if len(list) != 1 || ptrToStr(list[0].NextOccurrence) != want {
+					t.Fatalf("want %q after %s, got %+v", want, change, list)
+				}
 			})
 		})
 	}

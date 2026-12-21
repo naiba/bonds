@@ -275,31 +275,41 @@ func retainDeliveredReminderDays(db *gorm.DB, ch *models.UserNotificationChannel
 				row.UserNotificationChannel = *ch
 				row.UserNotificationChannel.User = &viewer.User
 				day, matches := deliveredReminderDay(r, row, viewer.Now.Location())
-				if day.Before(earliest) || !ValidCalendarYear(day.Year()) || (r.Type == "one_time" && !matches) {
+				if r.Type == "one_time" && !matches {
 					continue
 				}
-				start, err := ensureReminderStart(tx, r, &viewer.User, viewer.Now)
-				if err != nil {
-					return err
-				}
-				if !ValidCalendarYear(start.Year()) {
-					continue
-				}
-				saved := models.ContactReminderStart{
-					ContactReminderID: r.ID, UserID: viewer.User.ID,
-					StartDate: start.Format(time.DateOnly), LastDeliveredDate: new(day.Format(time.DateOnly)),
-				}
-				// A second channel can be removed out of delivery order.
-				if err := tx.Clauses(clause.OnConflict{
-					Columns:   []clause.Column{{Name: "contact_reminder_id"}, {Name: "user_id"}},
-					DoUpdates: clause.AssignmentColumns([]string{"last_delivered_date"}),
-					Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("contact_reminder_starts.last_delivered_date IS NULL OR contact_reminder_starts.last_delivered_date < excluded.last_delivered_date")}},
-				}).Create(&saved).Error; err != nil {
+				if err := retainDeliveredReminderDay(tx, r, viewer, day); err != nil {
 					return err
 				}
 			}
 			return nil
 		}).Error
+}
+
+// The user lock serializes this write with permanent deletion. Both
+// channel cleanup and a late receipt retain only a day that can still
+// affect this recipient's upcoming list in a supported timezone.
+func retainDeliveredReminderDay(tx *gorm.DB, r *models.ContactReminder, viewer *CalendarViewer, day time.Time) error {
+	if !ValidCalendarYear(day.Year()) || day.Before(civilDay(viewer.Now.UTC().Add(-12*time.Hour))) {
+		return nil
+	}
+	start, err := ensureReminderStart(tx, r, &viewer.User, viewer.Now)
+	if err != nil {
+		return err
+	}
+	if !ValidCalendarYear(start.Year()) {
+		return nil
+	}
+	saved := models.ContactReminderStart{
+		ContactReminderID: r.ID, UserID: viewer.User.ID,
+		StartDate: start.Format(time.DateOnly), LastDeliveredDate: new(day.Format(time.DateOnly)),
+	}
+	// A second channel can be removed out of delivery order.
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "contact_reminder_id"}, {Name: "user_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"last_delivered_date"}),
+		Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("contact_reminder_starts.last_delivered_date IS NULL OR contact_reminder_starts.last_delivered_date < excluded.last_delivered_date")}},
+	}).Create(&saved).Error
 }
 
 // A timezone or preference change can remove every pending row. The

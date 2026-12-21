@@ -119,6 +119,11 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			OriginalYear:  d.OriginalYear,
 		}
 		if year > 0 && (d.Day != nil && d.Month != nil || d.OriginalDay != nil && d.OriginalMonth != nil) {
+			// Clamp a valid leap day in a shorter target year, but never
+			// turn an invalid source such as April 31 into an anniversary.
+			if !ImportantDateHasCalendarDay(&d) {
+				continue
+			}
 			for _, date := range anniversariesInYear(d.CalendarType, d.Day, d.Month, d.OriginalDay, d.OriginalMonth, year) {
 				if month == 0 || int(date.Month()) == month {
 					item.Day, item.Month = new(date.Day()), new(int(date.Month()))

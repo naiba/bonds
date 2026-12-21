@@ -479,3 +479,30 @@ func TestFormerRecipientChannelAndReminderDeletion(t *testing.T) {
 		assertRecipientCount(t, db, model, "contact_reminder_id", reminder.ID, 0)
 	}
 }
+
+func TestReminderLateReceiptAfterRecipientDeletion(t *testing.T) {
+	ctx := setupReminderSchedulerTest(t)
+	db := ctx.db
+	user := createTestUser(t, db, ctx.accountID, "recipient@example.com")
+	ch := models.UserNotificationChannel{UserID: &user.ID, Type: "email", Content: user.Email, Active: true}
+	now := time.Now().UTC().Truncate(time.Minute)
+	reminder := models.ContactReminder{ContactID: ctx.contactID, Label: "Visit", Type: "recurring_year", Year: new(now.Year()), Month: new(int(now.Month())), Day: new(now.Day())}
+	for _, row := range []any{&models.UserVault{UserID: user.ID, VaultID: ctx.vaultID, Permission: models.PermissionViewer}, &ch, &reminder} {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx.createScheduled(t, reminder.ID, ch.ID, now, nil)
+	mail := &preferenceChangeMailer{change: func() {
+		if err := NewUserManagementService(db).Delete(user.ID, ctx.accountID, ctx.userID); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	NewReminderSchedulerService(db, mail, nil).ProcessDueReminders()
+	if len(mail.calls) != 1 || mail.calls[0].To != user.Email {
+		t.Fatalf("sends: %v", mail.calls)
+	}
+	assertRecipientCount(t, db, &models.User{}, "id", user.ID, 0)
+	assertRecipientCount(t, db, &models.ContactReminderStart{}, "user_id", user.ID, 0)
+	assertRecipientCount(t, db, &models.ContactReminder{}, "id", reminder.ID, 1)
+}

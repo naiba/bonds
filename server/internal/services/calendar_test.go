@@ -1,6 +1,7 @@
 package services
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -477,4 +478,67 @@ func TestCalendarInvalidYear(t *testing.T) {
 			t.Errorf("day view year %d: expected invalid year, got %+v, %v", year, view, err)
 		}
 	}
+}
+
+func TestCalendarValidatesAnniversarySourceBeforeProjection(t *testing.T) {
+	svc, vault, user, contact := setupCalendarTest(t)
+	for _, d := range []models.ContactImportantDate{
+		{Label: "InvalidApril", Year: new(1999), Month: new(4), Day: new(31)},
+		{Label: "InvalidLeap", Year: new(1999), Month: new(2), Day: new(29)},
+		{Label: "InvalidYear", Year: new(0), Month: new(4), Day: new(1)},
+		{Label: "Leap", Year: new(2000), Month: new(2), Day: new(29)},
+		{Label: "Yearless", Month: new(2), Day: new(29)},
+	} {
+		d.ContactID = contact
+		if err := svc.db.Create(&d).Error; err != nil {
+			t.Fatal(err)
+		}
+		r := models.ContactReminder{ContactID: contact, ImportantDateID: &d.ID, Label: d.Label + "Reminder", Type: "recurring_year", Year: d.Year, Month: d.Month, Day: d.Day}
+		if err := svc.db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, year := range []int{2027, 2028} {
+		day := 28
+		if year == 2028 {
+			day = 29
+		}
+		annual, err := svc.GetCalendar(vault, user, 0, year, "en")
+		if err != nil || len(annual.ImportantDates) != 2 || len(annual.Reminders) != 2 {
+			t.Errorf("%d annual: %+v, %v", year, annual, err)
+		}
+		april, err := svc.GetCalendarMonth(vault, user, year, 4, "en")
+		if err != nil || len(april.ImportantDates) != 0 || len(april.Reminders) != 0 {
+			t.Errorf("%d April: %+v, %v", year, april, err)
+		}
+		leap, err := svc.GetCalendarDay(vault, user, year, 2, day, "en")
+		if err != nil || len(leap.ImportantDates) != 2 || len(leap.Reminders) != 2 {
+			t.Errorf("%d February %d: %+v, %v", year, day, leap, err)
+			continue
+		}
+		for _, date := range leap.ImportantDates {
+			if date.Label != "Leap" && date.Label != "Yearless" {
+				t.Errorf("projected %q on February %d", date.Label, day)
+			}
+		}
+		for _, reminder := range leap.Reminders {
+			if reminder.Label != "LeapReminder" && reminder.Label != "YearlessReminder" {
+				t.Errorf("projected %q on February %d", reminder.Label, day)
+			}
+		}
+	}
+	ics, err := NewCalendarICSService(svc.db).ExportVault(vault, user)
+	if err != nil || strings.Contains(string(ics), "Invalid") || strings.Count(string(ics), "BEGIN:VEVENT") != 4 {
+		t.Errorf("export: %s, %v", ics, err)
+	}
+	defs, err := svc.GetCalendar(vault, user, 0, 0, "en")
+	if err != nil || len(defs.ImportantDates) != 5 {
+		t.Fatalf("definitions: %+v, %v", defs, err)
+	}
+	for _, d := range defs.ImportantDates {
+		if d.Label == "InvalidApril" && d.Day != nil && *d.Day == 31 {
+			return
+		}
+	}
+	t.Fatal("lost original April 31 definition")
 }

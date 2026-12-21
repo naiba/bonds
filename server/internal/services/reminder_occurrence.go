@@ -183,7 +183,12 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 // defaults such as January 1 must never turn that record into an event.
 func hasReminderDate(r *models.ContactReminder) bool {
 	if !hasLunarReminderSource(r) {
-		return r.Month != nil && r.Day != nil
+		// Validate the original date before any month-end adjustment,
+		// including for historical copies on linked reminders.
+		return r.Month != nil && r.Day != nil && validCalendarParts(r.Year, r.Month, r.Day)
+	}
+	if !calendarPkg.ValidLunarMonthDay(*r.OriginalMonth, *r.OriginalDay) {
+		return false
 	}
 	if r.OriginalYear == nil || (r.Year != nil && r.Month != nil && r.Day != nil) {
 		return true

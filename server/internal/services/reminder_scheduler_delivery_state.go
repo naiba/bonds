@@ -218,7 +218,21 @@ func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactRemind
 		var channel models.UserNotificationChannel
 		if err := reminderWrite(tx).Preload("User").First(&channel, scheduled.UserNotificationChannelID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
+				// The channel was removed while the provider was sending.
+				// Keep the original local day without recreating its logs or
+				// schedules. A deleted user or replaced series cannot inherit it.
+				owner := scheduled.UserNotificationChannel.UserID
+				if owner == nil || reminderDateChanged(&reminder, &scheduled.ContactReminder) || !hasReminderDate(&reminder) {
+					return nil
+				}
+				viewer, err := GetCalendarViewer(reminderWrite(tx), *owner)
+				if errors.Is(err, ErrUserNotFound) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				return retainDeliveredReminderDay(tx, &reminder, viewer, day)
 			}
 			return err
 		}

@@ -271,9 +271,11 @@ func (s *MonicaImportService) importContact(
 		lastTalkedTo = &t
 	}
 	var firstMetAt *time.Time
-	if mc.Properties.FirstMetDate != nil {
-		if t, ok := mc.Properties.FirstMetDate.ParsedDate(); ok {
+	if date := mc.Properties.FirstMetDate; date != nil && date.Date != "" {
+		if t, ok := date.ParsedDate(); ok && ValidCalendarYear(t.Year()) {
 			firstMetAt = &t
+		} else {
+			resp.Errors = append(resp.Errors, fmt.Sprintf("contact %s: invalid first_met_date", mc.UUID))
 		}
 	}
 	var stayInTouchFrequencyDays *int
@@ -504,6 +506,12 @@ func (s *MonicaImportService) importSpecialDate(
 		IsAgeBased:                 sd.IsAgeBased,
 		IsYearUnknown:              sd.IsYearUnknown,
 	}
+	// Monica may use year zero for a month/day. Only the explicit
+	// unknown-year flag permits dropping that year before validation.
+	if sd.Date != "" && (day == nil || !validCalendarParts(year, month, day)) {
+		resp.Errors = append(resp.Errors, fmt.Sprintf("importantdate %s: invalid date", internalType))
+		return
+	}
 	if err := createMonicaContactRecord(tx, &cid, contactID, vaultID, "important date", resp); err != nil {
 		resp.Errors = append(resp.Errors, fmt.Sprintf("importantdate %s: could not import important date", internalType))
 	}
@@ -716,6 +724,12 @@ func (s *MonicaImportService) importReminders(
 					reminder.Year = &y
 					break
 				}
+			}
+			// Preserve undated imports such as "unknown". A parsed year
+			// zero, however, would store an uneditable calendar date.
+			if reminder.Year != nil && !ValidCalendarYear(*reminder.Year) {
+				resp.Errors = append(resp.Errors, fmt.Sprintf("reminder %s: invalid initial_date", mr.UUID))
+				continue
 			}
 		}
 		if t, ok := parseMonicaTimestamp(mr.CreatedAt); ok {

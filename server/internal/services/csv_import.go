@@ -416,7 +416,8 @@ func genderNameToTranslationKey(name string) string {
 
 func parseBirthday(s string) (time.Time, bool) {
 	for _, layout := range birthdayLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
+		// time.Parse accepts year zero, but CSV birthdays have a known year.
+		if t, err := time.Parse(layout, s); err == nil && ValidCalendarYear(t.Year()) {
 			return t, true
 		}
 	}
