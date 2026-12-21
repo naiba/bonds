@@ -332,10 +332,15 @@ func TestReminderConcurrentBackfill(t *testing.T) {
 	}
 }
 
-// A batch cannot hold a recipient while waiting for another reminder
-// whose deletion needs that recipient. Make the delete own the second
-// reminder first, then wait for the real PostgreSQL lock conflict.
 func TestReminderBatchImportantDateEditDuringDelete(t *testing.T) {
+	testConcurrentBatchDateEdit(t, true)
+}
+
+func TestReminderBatchImportantDateEditDuringReschedule(t *testing.T) {
+	testConcurrentBatchDateEdit(t, false)
+}
+
+func testConcurrentBatchDateEdit(t *testing.T, deleting bool) {
 	ctx := setupImportantDateTest(t)
 	if ctx.db.Dialector.Name() != "postgres" {
 		t.Skip("requires PostgreSQL row locks")
@@ -381,7 +386,13 @@ func TestReminderBatchImportantDateEditDuringDelete(t *testing.T) {
 		if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
 			return err
 		}
-		if err := reminderWrite(tx).First(&models.ContactReminder{}, lastID).Error; err != nil {
+		if deleting {
+			// Leave the real deletion uncommitted. Pre-locking the reminder
+			// before Delete would invert its contact-first lock order.
+			if err := NewReminderService(tx).Delete(lastID, ctx.contactID, ctx.vaultID); err != nil {
+				return err
+			}
+		} else if err := reminderWrite(tx).First(&models.ContactReminder{}, lastID).Error; err != nil {
 			return err
 		}
 		edited = make(chan error, 1)
@@ -389,23 +400,31 @@ func TestReminderBatchImportantDateEditDuringDelete(t *testing.T) {
 			_, err := NewContactService(ctx.db).UpdateContact(ctx.contactID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{FirstName: "John", ImportantDateChanges: changes})
 			edited <- err
 		}()
-		if err := waitForReminderLockConflict(ctx.db, pid); err != nil {
+		if err := waitForReminderLockConflict(ctx.db, pid); err != nil || deleting {
 			return err
 		}
-		return NewReminderService(tx).Delete(lastID, ctx.contactID, ctx.vaultID)
+		// A direct reschedule owns the second reminder before it needs
+		// recipients. The batch must wait without holding those users.
+		_, err := NewReminderService(tx).Update(lastID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+			Label: "Visit", Type: "recurring_year", Year: new(2099), Month: new(5), Day: new(3),
+		})
+		return err
 	})
 	if edited == nil {
 		t.Fatalf("lock setup: %v", err)
 	}
 	if editErr := <-edited; err != nil || editErr != nil {
-		t.Fatalf("delete=%v edit=%v", err, editErr)
+		t.Fatalf("reminder=%v batch=%v", err, editErr)
 	}
 	var reminders []models.ContactReminder
 	if err := ctx.db.Order("important_date_id").Find(&reminders, "contact_id = ?", ctx.contactID).Error; err != nil || len(reminders) != 2 {
 		t.Fatalf("linked reminders=%d err=%v", len(reminders), err)
 	}
 	for i, r := range reminders {
-		if r.ID == lastID || r.ImportantDateID == nil || *r.ImportantDateID != changes.Update[i].ID || *r.Month != 6 || *r.Day != i+1 {
+		if (r.ID == lastID) != (i == 1 && !deleting) {
+			t.Fatalf("unexpected reminder identity %d after editing %d (deleting=%t)", r.ID, lastID, deleting)
+		}
+		if r.ImportantDateID == nil || *r.ImportantDateID != changes.Update[i].ID || *r.Month != 6 || *r.Day != i+1 {
 			t.Fatalf("stale reminder %+v", r)
 		}
 		var date models.ContactImportantDate

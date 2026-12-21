@@ -1,6 +1,9 @@
 package services
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -632,6 +635,91 @@ func TestDeleteReminderAfterDeliveryWithForeignKeys(t *testing.T) {
 		var sent int64
 		if err := db.Model(&models.UserNotificationSent{}).Where("user_notification_channel_id = ?", rows[0].UserNotificationChannelID).Count(&sent).Error; err != nil || sent != 1 || len(mail.calls) != 1 {
 			t.Errorf("notification history=%d sends=%d err=%v", sent, len(mail.calls), err)
+		}
+	})
+}
+
+// Commit a real move precisely at the delete transaction boundary, after
+// any preflight reads. A concurrent test with sleeps can miss this window.
+type moveBeforeReminderDelete struct {
+	*sql.DB
+	move func() error
+}
+
+func (db moveBeforeReminderDelete) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	if err := db.move(); err != nil {
+		return nil, err
+	}
+	return db.DB.BeginTx(ctx, opts)
+}
+
+func TestDeleteReminderAfterContactMove(t *testing.T) {
+	move, contact, source, target, owner := setupContactMoveTest(t)
+	db := move.db
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewReminderService(db)
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		r, err := svc.Create(contact, source, dto.CreateReminderRequest{
+			Label: "Visit", Type: "recurring_year", Month: new(6), Day: new(2),
+			Audience: models.ReminderAudienceSelectedUsers, SelectedUserIDs: []string{owner},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour + time.Minute)
+		mail := &mockMailer{}
+		NewReminderSchedulerService(db, mail, nil).ProcessDueReminders()
+		if len(mail.calls) != 1 {
+			t.Fatalf("deliveries = %d, want one before moving", len(mail.calls))
+		}
+
+		checkState := func(vaultID string, want int) {
+			t.Helper()
+			list, err := svc.List(contact, vaultID)
+			if err != nil || len(list) != want || (want == 1 && (list[0].ID != r.ID ||
+				len(list[0].SelectedUserIDs) != 1 || list[0].SelectedUserIDs[0] != owner)) {
+				t.Errorf("reminders = %+v, want %d with original recipient, err = %v", list, want, err)
+			}
+			checkRows := func(model any, condition string, args ...any) {
+				t.Helper()
+				var count int64
+				q := db.Model(model).Where("contact_reminder_id = ?", r.ID).Where(condition, args...)
+				if err := q.Count(&count).Error; err != nil || count != int64(want) {
+					t.Errorf("%T %s = %d, want %d, err = %v", model, condition, count, want, err)
+				}
+			}
+			checkRows(&models.ContactReminderScheduled{}, "triggered_at IS NULL")
+			checkRows(&models.ContactReminderScheduled{}, "triggered_at IS NOT NULL")
+			checkRows(&models.ContactReminderStart{}, "user_id = ?", owner)
+			checkRows(&models.ContactReminderSelectedUser{}, "user_id = ?", owner)
+		}
+		checkState(source, 1)
+		stale := db.WithContext(t.Context())
+		stale.Statement.ConnPool = moveBeforeReminderDelete{pool, func() error {
+			_, err := move.Move(contact, source, target, owner)
+			return err
+		}}
+		if err := NewReminderService(stale).Delete(r.ID, contact, source); !errors.Is(err, ErrContactNotFound) {
+			t.Errorf("source vault delete = %v, want contact not found", err)
+		}
+		checkState(target, 1)
+		other, err := NewContactService(db).CreateContact(target, owner, dto.CreateContactRequest{FirstName: "Other"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Delete(r.ID, other.ID, target); !errors.Is(err, ErrReminderNotFound) {
+			t.Errorf("different contact delete = %v, want reminder not found", err)
+		}
+		checkState(target, 1)
+		if err := svc.Delete(r.ID, contact, target); err != nil {
+			t.Fatal(err)
+		}
+		checkState(target, 0)
+		if err := svc.Delete(r.ID, contact, target); !errors.Is(err, ErrReminderNotFound) {
+			t.Errorf("repeated delete = %v, want reminder not found", err)
 		}
 	})
 }

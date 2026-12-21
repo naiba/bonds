@@ -53,3 +53,13 @@ func TestFormatReminderDateEmptyCalendarTypeTreatedAsGregorian(t *testing.T) {
 		t.Errorf("empty CalendarType must be treated as Gregorian: got %q", got)
 	}
 }
+
+func TestReminderContentWithoutLunarProjection(t *testing.T) {
+	r := &models.ContactReminder{CalendarType: "lunar", Label: "Visit"}
+	fireAt := time.Date(1582, 10, 10, 9, 0, 0, 0, time.UTC)
+	subject, body := reminderDeliveryContent(r, fireAt, "en", true, "Alex")
+	if !strings.Contains(subject, "Visit") || !strings.Contains(body, "Alex") ||
+		!strings.Contains(body, "1582-10-10") || strings.Contains(body, "农历") {
+		t.Fatalf("unavailable lunar preview changed notification: %q %q", subject, body)
+	}
+}

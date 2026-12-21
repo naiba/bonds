@@ -485,3 +485,66 @@ describe("CalendarAwareDatePicker", () => {
     await waitFor(() => expect(onChange).toHaveBeenCalledWith(null));
   });
 });
+
+describe("dates without a lunar preview", () => {
+  it("does not show a clamped Gregorian day for an impossible lunar date", async () => {
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    const { container } = renderPicker({
+      enableAlternativeCalendar: true,
+      enableDatePrecision: true,
+      value: { calendarType: "lunar", year: 2026, month: 4, day: 31 },
+      onChange,
+    });
+    const fields = container.querySelectorAll(".ant-select");
+    expect(fields[2]).toHaveTextContent("31");
+    expect(screen.queryByText(/Gregorian:/)).not.toBeInTheDocument();
+    await user.click(screen.getByText("Gregorian"));
+    expect(onChange).not.toHaveBeenCalled();
+    await user.click(fields[2]);
+    await user.click(await screen.findByTitle("1"));
+    expect(onChange).toHaveBeenCalledWith({
+      calendarType: "lunar",
+      year: 2026,
+      month: 4,
+      day: 1,
+      datePrecision: "full",
+    });
+  });
+
+  it.each([
+    { year: 1582, month: 10, day: 10, alternative: true },
+    { year: 1999, month: 4, day: 31, alternative: true },
+    { year: 1582, month: 10, day: 10, alternative: false },
+    { year: 1999, month: 4, day: 31, alternative: false },
+  ])(
+    "keeps the entered fields editable for %o",
+    async ({ year, month, day, alternative }) => {
+      const onChange = vi.fn();
+      const user = userEvent.setup();
+      const { container } = renderPicker({
+        enableAlternativeCalendar: alternative,
+        enableDatePrecision: true,
+        value: { calendarType: "gregorian", year, month, day },
+        onChange,
+      });
+      const fields = container.querySelectorAll(".ant-select");
+      expect(fields[0]).toHaveTextContent(String(year));
+      expect(fields[2]).toHaveTextContent(String(day));
+      expect(screen.queryByText(/Chinese Lunar:/)).not.toBeInTheDocument();
+      if (alternative) {
+        await user.click(screen.getByText("Chinese Lunar"));
+      }
+      expect(onChange).not.toHaveBeenCalled();
+      await user.click(fields[2]);
+      await user.click(await screen.findByTitle("1"));
+      expect(onChange).toHaveBeenCalledWith({
+        calendarType: "gregorian",
+        year,
+        month,
+        day: 1,
+        datePrecision: "full",
+      });
+    },
+  );
+});

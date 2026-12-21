@@ -860,7 +860,7 @@ func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, ch
 		return err
 	}
 	// Lock the entire batch before the first change locks recipients.
-	// Otherwise a delete can hold a later reminder and wait for those users.
+	// Otherwise a direct edit can hold a later reminder and wait for those users.
 	dateIDs := make([]uint, 0, len(changes.Delete)+len(changes.Update))
 	dateIDs = append(dateIDs, changes.Delete...)
 	for _, update := range changes.Update {

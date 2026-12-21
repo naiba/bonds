@@ -807,3 +807,58 @@ func TestLunarAnniversaryCalendarYearLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyLunarCalendarConversionGap(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	c := createTestContact(t, db, vault, user, "Archive", "Calendar")
+	// The stored Gregorian date exists even when the library cannot
+	// reconstruct a missing lunar year from it.
+	date := models.ContactImportantDate{
+		ContactID: c.ID, Label: "Anniversary", CalendarType: "lunar", DatePrecision: "full",
+		Year: new(1582), Month: new(10), Day: new(10), OriginalMonth: new(9), OriginalDay: new(14),
+	}
+	if err := db.Create(&date).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(source string, props ical.Props) {
+		t.Helper()
+		start := props.Get(ical.PropDateTimeStart)
+		if start == nil || start.ValueType() != ical.ValueDate || start.Value != "15821010" {
+			t.Errorf("%s lost original start: %v", source, start)
+		}
+		repeats := props.Get(ical.PropRecurrenceDates)
+		if repeats == nil || repeats.ValueType() != ical.ValueDate {
+			t.Fatalf("%s lost anniversary dates: %v", source, repeats)
+		}
+		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+		for _, value := range strings.Split(repeats.Value, ",") {
+			d, err := time.Parse("20060102", value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, err := converter.FromGregorian(calendarPkg.GregorianDate{Year: d.Year(), Month: int(d.Month()), Day: d.Day()})
+			if err != nil || original.Month != 9 || original.Day != 14 {
+				t.Fatalf("%s invalid anniversary %s: %+v, %v", source, value, original, err)
+			}
+		}
+	}
+	list, err := b.ListCalendarObjects(ctx, "/dav/calendars/"+user+"/"+vault+"/", nil)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("CalDAV list: %v, %v", list, err)
+	}
+	check("CalDAV list", list[0].Data.Children[0].Props)
+	obj, err := b.GetCalendarObject(ctx, list[0].Path, nil)
+	if err != nil || obj.ETag != list[0].ETag {
+		t.Fatalf("CalDAV GET: %v, %v", obj, err)
+	}
+	check("CalDAV GET", obj.Data.Children[0].Props)
+	feed, err := services.NewCalendarICSService(db).ExportVault(vault, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cal, err := ical.NewDecoder(bytes.NewReader(feed)).Decode()
+	if err != nil || len(cal.Children) != 1 {
+		t.Fatalf("got %s, %v", feed, err)
+	}
+	check("ICS", cal.Children[0].Props)
+}

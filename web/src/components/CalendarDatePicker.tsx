@@ -223,17 +223,18 @@ export default function CalendarDatePicker({
     onChange: constrainedOnChange,
   });
 
-  const previewText = hasCompleteSelection
-    ? formatCalendarDatePickerPreview({
-        calendarType,
-        datePrecision,
-        selectedDay,
-        selectedMonth,
-        selectedYear,
-        gregorianLabel: t("calendar.gregorian"),
-        lunarLabel: t("calendar.lunar"),
-      })
-    : "";
+  const previewText =
+    enableAlternativeCalendar && hasCompleteSelection
+      ? formatCalendarDatePickerPreview({
+          calendarType,
+          datePrecision,
+          selectedDay,
+          selectedMonth,
+          selectedYear,
+          gregorianLabel: t("calendar.gregorian"),
+          lunarLabel: t("calendar.lunar"),
+        })
+      : "";
 
   const calendarTypeOptions = supportedCalendarTypes.map((type) => ({
     value: type,
@@ -321,7 +322,10 @@ export default function CalendarDatePicker({
         value={calendarType}
         onChange={handlers.handleTypeChange}
         style={{ marginBottom: 8 }}
-        disabled={usesPrecisionLayout && datePrecision !== "full"}
+        disabled={
+          (usesPrecisionLayout && datePrecision !== "full") ||
+          (hasCompleteSelection && !previewText)
+        }
         block
       />
 

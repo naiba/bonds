@@ -1,6 +1,6 @@
 import type { CreateImportantDateRequest, ImportantDate } from "@/api";
 import type { CalendarDatePickerValue, ImportantDatePrecision } from "@/components/CalendarDatePicker";
-import { getCalendarSystem } from "@/utils/calendar";
+import { getCalendarSystem, validLunarMonthDay } from "@/utils/calendar";
 
 export type ImportantDateFormValues = {
   label: string;
@@ -26,17 +26,6 @@ export function hasLunarMonthDay(
     date.calendar_type === "lunar" &&
     date.original_month != null &&
     date.original_day != null
-  );
-}
-
-function validLunarMonthDay(month: number, day: number): boolean {
-  return (
-    Number.isInteger(month) &&
-    month !== 0 &&
-    Math.abs(month) <= 12 &&
-    Number.isInteger(day) &&
-    day >= 1 &&
-    day <= 30
   );
 }
 

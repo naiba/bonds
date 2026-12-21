@@ -217,26 +217,25 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 }
 
 func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return err
-	}
-	var reminder models.ContactReminder
-	if err := s.db.Where("id = ? AND contact_id = ?", id, contactID).First(&reminder).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrReminderNotFound
-		}
-		return err
-	}
-
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := deleteReminderDependents(tx, tx.Where("id = ?", reminder.ID)); err != nil {
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		// A move can change vaults before deletion starts. Keep the contact
+		// locked through both dependent cleanup and the scoped parent delete.
+		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
-		return tx.Delete(&reminder).Error
-	}); err != nil {
-		return err
-	}
-	return nil
+		reminder := tx.Where("id = ? AND contact_id = ?", id, contactID).Session(&gorm.Session{})
+		if err := deleteReminderDependents(tx, reminder); err != nil {
+			return err
+		}
+		result := reminder.Delete(&models.ContactReminder{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrReminderNotFound
+		}
+		return nil
+	})
 }
 
 // normalizeReminderFrequency 把小于 1 的重复间隔存成 nil（即默认间隔 1）。

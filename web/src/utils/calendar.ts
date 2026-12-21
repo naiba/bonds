@@ -1,4 +1,5 @@
 import { Solar, Lunar, LunarYear, LunarMonth, LunarUtil } from "lunar-javascript";
+import { calendarDateFromParts } from "@/utils/dateOnlyInput";
 
 export type CalendarType = "gregorian" | "lunar";
 
@@ -115,4 +116,37 @@ export const supportedCalendarTypes: CalendarType[] = Object.keys(systems) as Ca
 
 export function getCalendarSystem(type: CalendarType): CalendarSystem {
   return systems[type] ?? gregorianSystem;
+}
+
+export function validLunarMonthDay(month: number, day: number): boolean {
+  return (
+    Number.isInteger(month) &&
+    month !== 0 &&
+    Math.abs(month) <= 12 &&
+    Number.isInteger(day) &&
+    day >= 1 &&
+    day <= 30
+  );
+}
+
+// A Gregorian date can be valid even when the lunar library cannot map it
+// (e.g. October 1582). Optional projections must never prevent editing the
+// source, and invalid legacy dates must not be normalized into other days.
+export function tryConvertCalendarDate(
+  from: CalendarType,
+  to: CalendarType,
+  date: CalendarDate,
+): CalendarDate | undefined {
+  if (from === "lunar" && !validLunarMonthDay(date.month, date.day)) {
+    return undefined;
+  }
+  try {
+    const solar = getCalendarSystem(from).toGregorian(date);
+    if (!calendarDateFromParts(solar.year, solar.month, solar.day)) {
+      return undefined;
+    }
+    return getCalendarSystem(to).fromGregorian(solar);
+  } catch {
+    return undefined;
+  }
 }

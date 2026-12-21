@@ -125,3 +125,23 @@ describe("lunar dates occurring twice in the reference year", () => {
     if (year != null) expect(saved).toMatchObject({ month, day });
   });
 });
+
+it("keeps original lunar fields when the stored Gregorian day cannot supply a lunar year", () => {
+  expect(
+    buildImportantDatePickerValue({
+      calendar_type: "lunar",
+      date_precision: "full",
+      year: 1582,
+      month: 10,
+      day: 10,
+      original_month: 9,
+      original_day: 14,
+    }),
+  ).toEqual({
+    calendarType: "lunar",
+    datePrecision: "full",
+    year: null,
+    month: 9,
+    day: 14,
+  });
+});

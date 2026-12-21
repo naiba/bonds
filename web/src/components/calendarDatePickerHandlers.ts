@@ -1,4 +1,4 @@
-import { getCalendarSystem } from "@/utils/calendar";
+import { getCalendarSystem, tryConvertCalendarDate } from "@/utils/calendar";
 import type { CalendarType } from "@/utils/calendar";
 import { emitCalendarDatePickerValue } from "./calendarDatePickerEmit";
 import {
@@ -67,14 +67,12 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      const nextSystem = getCalendarSystem(valueToApply);
-      const converted = nextSystem.fromGregorian(
-        getCalendarSystem(calendarType).toGregorian({
-          day: selectedDay,
-          month: selectedMonth,
-          year: selectedYear,
-        }),
-      );
+      const converted = tryConvertCalendarDate(calendarType, valueToApply, {
+        day: selectedDay,
+        month: selectedMonth,
+        year: selectedYear,
+      });
+      if (!converted) return;
       emit(valueToApply, converted.year, converted.month, converted.day);
     },
 
@@ -99,16 +97,12 @@ export function createCalendarDatePickerHandlers({
 
       const month = monthInYear(selectedYear);
       if (valueToApply !== "full" && calendarType !== "gregorian") {
-        const system = getCalendarSystem(calendarType);
-        const day = Math.min(
-          selectedDay,
-          system.getDaysInMonth(selectedYear, month),
-        );
-        const gregorianDate = system.toGregorian({
-          day,
+        const gregorianDate = tryConvertCalendarDate(calendarType, "gregorian", {
+          day: selectedDay,
           month,
           year: selectedYear,
         });
+        if (!gregorianDate) return;
         emit(
           "gregorian",
           gregorianDate.year,

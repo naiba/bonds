@@ -58,9 +58,33 @@ func (l *lunarConverter) ToGregorian(date DateInfo) (result GregorianDate, err e
 	}, nil
 }
 
-func (l *lunarConverter) FromGregorian(date GregorianDate) (DateInfo, error) {
+func lunarFromGregorian(date GregorianDate) (result *lunarCalendar.Lunar, err error) {
+	// lunar-go rejects October 5–14, 1582 even though they are valid
+	// proleptic Gregorian dates. Let callers retain the stored date.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result, err = nil, fmt.Errorf("cannot convert Gregorian date %d-%d-%d: %v", date.Year, date.Month, date.Day, recovered)
+		}
+	}()
+
 	solar := lunarCalendar.NewSolarFromYmd(date.Year, date.Month, date.Day)
-	lunar := solar.GetLunar()
+	return solar.GetLunar(), nil
+}
+
+// FormatLunarMonthDay gives notifications the same conversion as calendar views.
+func FormatLunarMonthDay(date GregorianDate) (string, error) {
+	lunar, err := lunarFromGregorian(date)
+	if err != nil {
+		return "", err
+	}
+	return lunar.GetMonthInChinese() + "月" + lunar.GetDayInChinese(), nil
+}
+
+func (l *lunarConverter) FromGregorian(date GregorianDate) (DateInfo, error) {
+	lunar, err := lunarFromGregorian(date)
+	if err != nil {
+		return DateInfo{}, err
+	}
 	return DateInfo{
 		Day:   lunar.GetDay(),
 		Month: lunar.GetMonth(),
@@ -69,10 +93,10 @@ func (l *lunarConverter) FromGregorian(date GregorianDate) (DateInfo, error) {
 }
 
 func (l *lunarConverter) NextOccurrence(originalDate DateInfo, after time.Time) (GregorianDate, error) {
-	afterSolar := lunarCalendar.NewSolarFromYmd(after.Year(), int(after.Month()), after.Day())
-	afterLunar := afterSolar.GetLunar()
-
-	for _, lunarYear := range []int{afterLunar.GetYear(), afterLunar.GetYear() + 1} {
+	// The lunar year containing after starts in this Gregorian year or
+	// the previous one. Compare the candidate days directly so even a
+	// cutoff in the Gregorian reform gap can be used.
+	for lunarYear := max(0, after.Year()-1); lunarYear <= after.Year()+1; lunarYear++ {
 		originalDate.Year = lunarYear
 		gd, err := l.ToGregorian(originalDate)
 		if err != nil {

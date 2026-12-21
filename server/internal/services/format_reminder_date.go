@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"time"
 
-	lunarCalendar "github.com/6tail/lunar-go/calendar"
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/models"
 )
@@ -26,19 +25,16 @@ func formatReminderDate(reminder *models.ContactReminder, fireAt time.Time, enab
 	gregStr := fireAt.Format("2006-01-02")
 
 	ct := calendarPkg.CalendarType(reminder.CalendarType)
-	if !enableAltCalendar || ct == "" || ct == calendarPkg.Gregorian {
+	if !enableAltCalendar || ct != calendarPkg.Lunar {
 		return gregStr
 	}
 
-	if ct == calendarPkg.Lunar {
-		solar := lunarCalendar.NewSolarFromYmd(fireAt.Year(), int(fireAt.Month()), fireAt.Day())
-		lunar := solar.GetLunar()
-		return fmt.Sprintf("农历%s月%s (%s)",
-			lunar.GetMonthInChinese(),
-			lunar.GetDayInChinese(),
-			gregStr,
-		)
+	// An unavailable lunar annotation must not interrupt delivery.
+	monthDay, err := calendarPkg.FormatLunarMonthDay(calendarPkg.GregorianDate{
+		Year: fireAt.Year(), Month: int(fireAt.Month()), Day: fireAt.Day(),
+	})
+	if err != nil {
+		return gregStr
 	}
-
-	return gregStr
+	return fmt.Sprintf("农历%s (%s)", monthDay, gregStr)
 }

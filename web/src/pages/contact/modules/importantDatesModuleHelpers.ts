@@ -1,7 +1,7 @@
 import type { Dayjs } from "dayjs";
 import type { ImportantDate } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import { getCalendarSystem } from "@/utils/calendar";
+import { tryConvertCalendarDate } from "@/utils/calendar";
 import {
   hasLunarMonthDay,
   inferImportantDatePrecision,
@@ -25,11 +25,12 @@ export function buildImportantDatePickerValue(
       date.month != null &&
       date.day != null
     ) {
-      year = getCalendarSystem("lunar").fromGregorian({
-        year: date.year,
-        month: date.month,
-        day: date.day,
-      }).year;
+      year =
+        tryConvertCalendarDate("gregorian", "lunar", {
+          year: date.year,
+          month: date.month,
+          day: date.day,
+        })?.year ?? null;
     }
     return {
       calendarType: "lunar",

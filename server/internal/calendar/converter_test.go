@@ -252,3 +252,18 @@ func TestLunarSourceBounds(t *testing.T) {
 		t.Errorf("short leap month occurrence: %+v %v", got, err)
 	}
 }
+
+func TestLunarGregorianCalendarGap(t *testing.T) {
+	converter, _ := Get(Lunar)
+	gap := GregorianDate{Year: 1582, Month: 10, Day: 10}
+	if got, err := converter.FromGregorian(gap); err == nil || got != (DateInfo{}) {
+		t.Fatalf("expected unavailable conversion for Gregorian gap, got %+v, %v", got, err)
+	}
+	// A comparison against a Gregorian day doesn't require its lunar date.
+	after := time.Date(1582, 10, 10, 0, 0, 0, 0, time.UTC)
+	next, err := converter.NextOccurrence(DateInfo{Month: 1, Day: 1}, after)
+	want, wantErr := converter.ToGregorian(DateInfo{Year: 1583, Month: 1, Day: 1})
+	if err != nil || wantErr != nil || next != want || next.Year != 1583 {
+		t.Fatalf("next new year = %+v, %v, want %+v, %v", next, err, want, wantErr)
+	}
+}

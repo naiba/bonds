@@ -221,3 +221,97 @@ test("a saved important date matches its editor and linked reminder across New Y
   ).toBeVisible();
   expect(pageErrors).toEqual([]);
 });
+
+for (const example of [
+  { year: 1582, month: 10, day: 10, display: "Oct 10, 1582" },
+  { year: 1999, month: 4, day: 31, display: "Apr 30, 1999" },
+]) {
+  test(`an important date without a lunar preview stays editable (${example.year})`, async ({
+    page,
+  }) => {
+    const errors: Error[] = [];
+    page.on("pageerror", (error) => errors.push(error));
+    const vaultURL = await setupVault(page, "historical-calendar-day");
+    await createContact(page, vaultURL, "Historical");
+    const headers = {
+      Authorization:
+        "Bearer " + (await page.evaluate(() => localStorage.getItem("token"))),
+    };
+    const preferences = await page.request.put("/api/settings/preferences", {
+      headers,
+      data: { enable_alternative_calendar: true },
+    });
+    expect(preferences.status()).toBe(200);
+    expect(await preferences.json()).toMatchObject({
+      data: { enable_alternative_calendar: true },
+    });
+    const path = "/api" + new URL(page.url()).pathname + "/dates";
+    const { year, month, day, display } = example;
+    const invalid = day === 31;
+    const data = {
+      label: "Archive",
+      date_precision: "full",
+      calendar_type: "gregorian",
+      year,
+      month,
+      day: invalid ? 29 : day,
+    };
+    const created = await page.request.post(path, { headers, data });
+    expect(created.status()).toBe(201);
+    const record = (await created.json()).data;
+    expect(record).toMatchObject(data);
+    if (invalid) {
+      // Only substitute the legacy read. Writes must still use the real API.
+      const rejected = await page.request.put(path + "/" + record.id, {
+        headers,
+        data: { ...data, day },
+      });
+      expect(rejected.status()).toBe(400);
+      await page.route(path, (route) =>
+        route.fulfill({
+          json: { success: true, data: [{ ...record, day }] },
+        }),
+      );
+    }
+    await page.reload();
+    await page
+      .getByRole("navigation", { name: "Contact sections" })
+      .getByRole("button", { name: "Profile and contact" })
+      .click();
+    const dates = page
+      .locator(".ant-card")
+      .filter({ hasText: "Important Dates" });
+    await expect(dates.getByText("Archive")).toBeVisible();
+    await dates.getByRole("button", { name: /edit/i }).click();
+    const modal = page.locator(".ant-modal:visible");
+    await expect(modal).toHaveCSS("transform", "none");
+    const fields = modal.locator(".ant-space-compact .ant-select");
+    await expect(fields).toHaveText([
+      String(year),
+      monthNames[month - 1],
+      String(day),
+    ]);
+    await expect(
+      modal.getByText("Chinese Lunar", { exact: true }),
+    ).toBeVisible();
+    await expect(modal.getByText(/Chinese Lunar:/)).toHaveCount(0);
+    if (invalid) {
+      await page.unroute(path);
+      await pickCalendarOption(page, fields.nth(2), /^30$/);
+      await expect(modal.getByText(/Chinese Lunar:/)).toBeVisible();
+    }
+    const updated = page.waitForResponse(
+      (response) =>
+        response.url().endsWith(path + "/" + record.id) &&
+        response.request().method() === "PUT",
+    );
+    await modal.getByRole("button", { name: /ok/i }).click();
+    const response = await updated;
+    expect(response.status()).toBe(200);
+    const expected = { ...data, day: invalid ? 30 : day };
+    expect(response.request().postDataJSON()).toMatchObject(expected);
+    expect((await response.json()).data).toMatchObject(expected);
+    await expect(dates.getByText(display, { exact: true })).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+}
