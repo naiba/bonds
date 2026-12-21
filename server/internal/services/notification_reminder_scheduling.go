@@ -162,13 +162,19 @@ func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder
 	if retimedDue.IsZero() && !pending.ScheduledAt.After(local) {
 		return nil
 	}
-	var existing models.ContactReminderScheduled
-	err = db.Where("user_notification_channel_id = ? AND contact_reminder_id = ? AND triggered_at IS NULL", channel.ID, reminder.ID).First(&existing).Error
-	if err == nil {
-		return nil
-	}
-	if err != nil && err != gorm.ErrRecordNotFound {
+	// A retained overdue retry belongs to an earlier occurrence. It must
+	// not suppress the next delivery on this channel during a rebuild.
+	return createPendingReminderOnce(db, pending, local.Location())
+}
+
+func createPendingReminderOnce(db *gorm.DB, pending *models.ContactReminderScheduled, loc *time.Location) error {
+	day := civilDay(pending.ScheduledAt.In(loc))
+	existing, err := pendingOnReminderDay(db, pending.ContactReminderID, pending.UserNotificationChannelID, day, loc)
+	if err != nil {
 		return fmt.Errorf("pending schedule load: %w", err)
+	}
+	if existing != nil {
+		return nil
 	}
 	if err := db.Create(pending).Error; err != nil {
 		return fmt.Errorf("pending schedule create: %w", err)

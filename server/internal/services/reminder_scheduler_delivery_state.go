@@ -351,15 +351,8 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 	if err != nil || next == nil {
 		return err
 	}
-	// An upgraded series may already have a valid successor alongside
-	// a late retry. Sending the retry must not duplicate that successor.
-	if existing, err := pendingOnReminderDay(db, reminder.ID, channel.ID, civilDay(next.ScheduledAt.In(location)), location); err != nil || existing != nil {
-		return err
-	}
-	if err := db.Create(next).Error; err != nil {
-		return fmt.Errorf("create next schedule: %w", err)
-	}
-	return nil
+	// A rebuild or upgrade may already have scheduled the successor.
+	return createPendingReminderOnce(db, next, location)
 }
 
 func nextRecurringSchedule(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location) (time.Time, bool) {

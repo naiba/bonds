@@ -498,6 +498,126 @@ func TestReminderChannelDeletedDuringSend(t *testing.T) {
 	}
 }
 
+func pendingRetryAndSuccessor(t *testing.T, ctx importantDateTestCtx, id uint) (models.ContactReminderScheduled, models.ContactReminderScheduled) {
+	t.Helper()
+	var rows []models.ContactReminderScheduled
+	if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", id).Order("scheduled_at").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].ScheduledAt.After(time.Now()) || !rows[1].ScheduledAt.After(time.Now()) ||
+		rows[0].UserNotificationChannelID != rows[1].UserNotificationChannelID {
+		t.Fatalf("want one due retry and one future delivery on the same channel, got %+v", rows)
+	}
+	return rows[0], rows[1]
+}
+
+// A migrated series can have a failed delivery and its successor on the
+// same channel. Rebuilding the latter must preserve the former and vice versa.
+func TestReminderRetryAndSuccessor(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		offset time.Duration
+	}{
+		{"preferred_time", -15 * time.Minute},
+		{"timezone", -time.Hour},
+		{"move", 0},
+		{"bulk_move", 0},
+		{"equivalent_timezone", 0},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			move, contact, source, target, user := setupContactMoveTest(t)
+			ctx := importantDateTestCtx{db: move.db, vaultID: source, contactID: contact, userID: user}
+			prefs := NewPreferenceService(ctx.db)
+			if err := prefs.UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "Asia/Tokyo"}); err != nil {
+				t.Fatal(err)
+			}
+			ch := reminderChannelForTest(t, ctx)
+			atReminderTime(t, "2026-05-31 23:59", func(t *testing.T) {
+				r, err := NewReminderService(ctx.db).Create(contact, source, dto.CreateReminderRequest{
+					Label: "Visit", Type: "recurring_week", Year: new(2026), Month: new(6), Day: new(1),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				retry := onlyPendingReminder(t, ctx, r.ID)
+				time.Sleep(31 * time.Minute)
+				failed := &mockMailer{sendErr: errors.New("offline")}
+				NewReminderSchedulerService(ctx.db, failed, nil).ProcessDueReminders()
+				if len(failed.calls) != 1 || reminderChannelForTest(t, ctx).Fails != 1 {
+					t.Fatal("expected one failed delivery")
+				}
+
+				// Older versions could leave next week's row without a local day.
+				next := time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC)
+				legacy := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: next}
+				if err := ctx.db.Create(&legacy).Error; err != nil {
+					t.Fatal(err)
+				}
+				BackfillImportantDateReminderSchedules(ctx.db)
+				check := func(want time.Time) uint {
+					t.Helper()
+					items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, user)
+					if err != nil || len(items) != 1 || items[0].ID != r.ID || ptrToStr(items[0].NextOccurrence) != "2026-06-08" {
+						t.Errorf("dashboard missing June 8: %+v, %v", items, err)
+					}
+					due, future := pendingRetryAndSuccessor(t, ctx, r.ID)
+					if due.ID != retry.ID || !due.ScheduledAt.Equal(retry.ScheduledAt) || ptrToStr(due.StartDate) != "2026-06-01" ||
+						ptrToStr(future.StartDate) != "2026-06-08" || future.UserNotificationChannelID != ch.ID || !future.ScheduledAt.Equal(want) {
+						t.Fatalf("want retry %d and successor at %v, got %+v, %+v", retry.ID, want, due, future)
+					}
+					return future.ID
+				}
+				if check(next) != legacy.ID {
+					t.Fatal("backfill replaced valid successor")
+				}
+				switch tc.action {
+				case "preferred_time":
+					_, err = NewNotificationService(ctx.db).Update(ch.ID, user, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "08:45"})
+				case "timezone":
+					err = prefs.UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "Australia/Brisbane"})
+				case "equivalent_timezone":
+					err = prefs.UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "Asia/Seoul"})
+				case "move":
+					_, err = move.Move(contact, source, target, user)
+					ctx.vaultID = target
+				case "bulk_move":
+					_, err = move.MoveMany([]string{contact}, source, target, user)
+					ctx.vaultID = target
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				next = next.Add(tc.offset)
+				successorID := check(next)
+				if tc.action == "equivalent_timezone" && successorID != legacy.ID {
+					t.Fatal("unchanged successor replaced")
+				}
+
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				scan := func(count int, day string) {
+					t.Helper()
+					for range 2 {
+						scheduler.ProcessDueReminders()
+					}
+					if len(mail.calls) != count || mail.calls[count-1].To != ch.Content || !strings.Contains(mail.calls[count-1].Body, day) {
+						t.Fatalf("expected one delivery for %s, got %+v", day, mail.calls)
+					}
+				}
+				scan(1, "2026-06-01")
+				if pending := onlyPendingReminder(t, ctx, r.ID); pending.ID != successorID || !pending.ScheduledAt.Equal(next) {
+					t.Fatalf("retry replaced successor: %+v", pending)
+				}
+				time.Sleep(next.Sub(time.Now()))
+				scan(2, "2026-06-08")
+				if pending := onlyPendingReminder(t, ctx, r.ID); !pending.ScheduledAt.Equal(next.AddDate(0, 0, 7)) || ptrToStr(pending.StartDate) != "2026-06-15" {
+					t.Fatalf("unexpected following week: %+v", pending)
+				}
+			})
+		})
+	}
+}
+
 func TestReminderRetryAfterMidnight(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind         string
@@ -552,7 +672,19 @@ func TestReminderRetryAfterMidnight(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				pending := onlyPendingReminder(t, ctx, r.ID)
+				want := time.Date(2028, 6, 9, 23, 58, 0, 0, time.UTC)
+				if tc.changeZone {
+					want = want.Add(-8 * time.Hour)
+				}
+				var pending, successor models.ContactReminderScheduled
+				if tc.kind == "one_time" {
+					pending = onlyPendingReminder(t, ctx, r.ID)
+				} else {
+					pending, successor = pendingRetryAndSuccessor(t, ctx, r.ID)
+					if !successor.ScheduledAt.Equal(want) || ptrToStr(successor.StartDate) != "2028-06-09" {
+						t.Fatalf("successor before retry %+v, want %v", successor, want)
+					}
+				}
 				if pending.ID != before.ID || ptrToStr(pending.StartDate) != "2028-06-02" || pending.ScheduledAt.After(time.Now()) {
 					t.Errorf("lost original due occurrence: %+v", pending)
 				}
@@ -572,11 +704,7 @@ func TestReminderRetryAfterMidnight(t *testing.T) {
 					return
 				}
 				next := onlyPendingReminder(t, ctx, r.ID)
-				want := time.Date(2028, 6, 9, 23, 58, 0, 0, time.UTC)
-				if tc.changeZone {
-					want = want.Add(-8 * time.Hour)
-				}
-				if !next.ScheduledAt.Equal(want) || ptrToStr(next.StartDate) != "2028-06-09" {
+				if next.ID != successor.ID || !next.ScheduledAt.Equal(want) || ptrToStr(next.StartDate) != "2028-06-09" {
 					t.Fatalf("next delivery %+v, want %v", next, want)
 				}
 				time.Sleep(want.Sub(time.Now()))
