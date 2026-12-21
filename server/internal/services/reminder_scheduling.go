@@ -524,18 +524,24 @@ func pendingReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.
 
 func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant, start time.Time) (*models.ContactReminderScheduled, error) {
 	for {
-		delivered, err := occurrenceAlreadyDelivered(db, r, ch, civilDay(instant), instant.Location())
-		if err != nil {
-			return nil, err
-		}
-		if !delivered {
-			break
+		pending, err := undeliveredReminderOccurrence(db, r, ch, instant)
+		if err != nil || pending != nil {
+			return pending, err
 		}
 		next, ok := nextScheduleFromStart(r, ch.PreferredTime, instant, instant.Location(), start)
 		if !ok || !next.After(instant) {
 			return nil, nil
 		}
 		instant = next
+	}
+}
+
+// Check just this occurrence. Advancing a retry from an old interval
+// would create a successor out of phase with the current series.
+func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant time.Time) (*models.ContactReminderScheduled, error) {
+	delivered, err := occurrenceAlreadyDelivered(db, r, ch, civilDay(instant), instant.Location())
+	if err != nil || delivered {
+		return nil, err
 	}
 	// Persist the civil day before converting to UTC. Otherwise every
 	// normal pending row looks like an unprocessed legacy schedule.

@@ -972,3 +972,154 @@ func TestReminderDatelineNewRecipient(t *testing.T) {
 		}
 	})
 }
+
+func TestReminderRetryAfterIntervalAndClockChange(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		weekly bool
+		hour   int // UTC after the preference edit
+	}{
+		{"preferred_time", false, 18},
+		{"timezone", false, 13},
+		{"preferred_time", true, 18},
+		{"timezone", true, 13},
+		{"both", false, 22},
+		{"delivered", false, 18},
+		{"revoked", false, 18},
+	} {
+		req := dto.CreateReminderRequest{
+			Label: "Visit", Type: "recurring_month", CalendarType: "lunar",
+			OriginalYear: new(2025), OriginalMonth: new(1), OriginalDay: new(15),
+		}
+		first, next, following := "2025-02-12", "2025-04-12", "2025-06-12"
+		if tc.weekly {
+			req = dto.CreateReminderRequest{Label: "Visit", Type: "recurring_week", Year: new(2025), Month: new(3), Day: new(5)}
+			first, next, following = "2025-03-05", "2025-03-19", "2025-04-02"
+		}
+		t.Run(req.Type+"/"+tc.action, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			atReminderTime(t, first+" 08:00", func(t *testing.T) {
+				svc := NewReminderService(ctx.db)
+				r, err := svc.Create(ctx.contactID, ctx.vaultID, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				at := func(day string, hour int) time.Time {
+					t.Helper()
+					d, err := time.Parse(time.DateOnly, day)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return d.Add(time.Duration(hour) * time.Hour)
+				}
+				checkPending := func(hour int, days ...string) {
+					t.Helper()
+					var rows []models.ContactReminderScheduled
+					if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Order("scheduled_at").Find(&rows).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) != len(days) {
+						t.Fatalf("want pending %v at %d UTC, got %+v", days, hour, rows)
+					}
+					for i, day := range days {
+						if rows[i].UserNotificationChannelID != ch.ID || ptrToStr(rows[i].StartDate) != day || !rows[i].ScheduledAt.Equal(at(day, hour)) {
+							t.Fatalf("want channel %d on %s at %d UTC, got %+v", ch.ID, day, hour, rows[i])
+						}
+					}
+				}
+				deliver := func(day string, hour int) {
+					t.Helper()
+					before := len(mail.calls)
+					time.Sleep(at(day, hour).Sub(time.Now()) - time.Minute)
+					scheduler.ProcessDueReminders()
+					if len(mail.calls) != before {
+						t.Fatalf("early delivery on %s: %v", day, mail.calls)
+					}
+					time.Sleep(time.Minute)
+					scheduler.ProcessDueReminders()
+					scheduler.ProcessDueReminders()
+					if len(mail.calls) != before+1 || mail.calls[before].To != ch.Content || !strings.Contains(mail.calls[before].Body, day) || reminderChannelForTest(t, ctx).Fails != 0 {
+						t.Fatalf("want one successful delivery on %s, got %v", day, mail.calls)
+					}
+				}
+				deliver(first, 9)
+				const retry = "2025-03-12"
+				checkPending(9, retry)
+				if tc.action == "delivered" {
+					deliver(retry, 9)
+				} else {
+					mail.sendErr = errors.New("offline")
+					time.Sleep(at(retry, 9).Sub(time.Now()))
+					scheduler.ProcessDueReminders()
+					if len(mail.calls) != 2 || reminderChannelForTest(t, ctx).Fails != 1 {
+						t.Fatal("expected one failed March 12 attempt")
+					}
+					mail.sendErr = nil
+				}
+				time.Sleep(time.Minute)
+				edit := dto.UpdateReminderRequest{
+					Label: r.Label, Type: r.Type, FrequencyNumber: new(2),
+					Year: r.Year, Month: r.Month, Day: r.Day, CalendarType: r.CalendarType,
+					OriginalYear: r.OriginalYear, OriginalMonth: r.OriginalMonth, OriginalDay: r.OriginalDay,
+				}
+				if tc.action == "revoked" {
+					edit.Audience, edit.SelectedUserIDs = new(models.ReminderAudienceSelectedUsers), &[]string{}
+				}
+				if _, err := svc.Update(r.ID, ctx.contactID, ctx.vaultID, edit); err != nil {
+					t.Fatal(err)
+				}
+				days := []string{retry, next}
+				switch tc.action {
+				case "delivered":
+					days = []string{next}
+				case "revoked":
+					days = nil
+				}
+				checkPending(9, days...)
+				if tc.action == "delivered" || tc.action == "revoked" {
+					// Even a stale copy from an older scheduler must not give
+					// this channel another attempt after success or removal.
+					stale := models.ContactReminderScheduled{
+						ContactReminderID: r.ID, UserNotificationChannelID: ch.ID,
+						ScheduledAt: at(retry, 9), StartDate: new(retry),
+					}
+					if err := ctx.db.Create(&stale).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.action != "timezone" {
+					if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "18:00"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.action == "timezone" || tc.action == "both" {
+					if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "America/New_York"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				checkPending(tc.hour, days...)
+				if tc.action == "revoked" {
+					time.Sleep(at(next, tc.hour).Sub(time.Now()))
+					scheduler.ProcessDueReminders()
+					if len(mail.calls) != 2 {
+						t.Fatal("revoked recipient received a delivery")
+					}
+					return
+				}
+				items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+				if err != nil || len(items) != 1 || items[0].ID != r.ID || ptrToStr(items[0].NextOccurrence) != days[0] {
+					t.Fatalf("dashboard expected %s, got %+v %v", days[0], items, err)
+				}
+				if tc.action != "delivered" {
+					deliver(retry, tc.hour)
+					checkPending(tc.hour, next)
+				}
+				deliver(next, tc.hour)
+				checkPending(tc.hour, following)
+			})
+		})
+	}
+}

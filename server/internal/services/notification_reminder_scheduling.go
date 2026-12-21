@@ -12,22 +12,22 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 	return scheduleChannelReminders(db, channelID, userID, false, nil)
 }
 
-// Only existing active deliveries can follow a clock change into the
-// past. A new or reactivated channel has no such entitlement.
+// Remember the earliest changed occurrence on this active channel. A
+// new or reactivated channel has no previous delivery to carry over.
 func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChannel, previous *time.Location, local time.Time) (map[uint]time.Time, error) {
 	next := local.Location()
 	if previous == nil {
 		previous = next
 	}
-	due := make(map[uint]time.Time)
+	earliest := make(map[uint]time.Time)
 	hour, minute := parsePreferredNotificationTime(channel.PreferredTime)
 	var rows []models.ContactReminderScheduled
 	if err := db.Where("user_notification_channel_id = ? AND triggered_at IS NULL", channel.ID).
 		FindInBatches(&rows, reminderQueryBatchSize, func(tx *gorm.DB, _ int) error {
 			var changed []uint
 			for _, row := range rows {
-				day, err := time.Parse(time.DateOnly, ptrToStr(row.StartDate))
-				if err != nil {
+				day, parseErr := time.Parse(time.DateOnly, ptrToStr(row.StartDate))
+				if parseErr != nil {
 					day = civilDay(row.ScheduledAt.In(previous))
 				}
 				// Compare the resolved wall time, including midnight gaps.
@@ -48,10 +48,14 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 					continue
 				}
 				changed = append(changed, row.ID)
-				// Crossing the date line can put this occurrence yesterday
-				// in the new zone. Keep its own day, not the new local date.
-				if !retimed.After(local) {
-					due[row.ContactReminderID] = retimed
+				// A retry can move into the future, then be retimed again.
+				// Keep its recorded day even if the new interval skips it.
+				// Unmigrated future rows still need the series calculation.
+				if parseErr == nil || !row.ScheduledAt.After(local) || !retimed.After(local) {
+					id := row.ContactReminderID
+					if first, ok := earliest[id]; !ok || retimed.Before(first) {
+						earliest[id] = retimed
+					}
 				}
 			}
 			if len(changed) > 0 {
@@ -61,7 +65,7 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 		}).Error; err != nil {
 		return nil, err
 	}
-	return due, nil
+	return earliest, nil
 }
 
 func scheduleChannelReminders(db *gorm.DB, channelID uint, userID string, retime bool, previous *time.Location) error {
@@ -74,10 +78,10 @@ func scheduleChannelReminders(db *gorm.DB, channelID uint, userID string, retime
 	}
 
 	local := time.Now().In(userLocation(channel.User))
-	var retimedDue map[uint]time.Time
+	var retimed map[uint]time.Time
 	if retime {
 		var err error
-		retimedDue, err = resetChangedDeliveryTimes(db, &channel, previous, local)
+		retimed, err = resetChangedDeliveryTimes(db, &channel, previous, local)
 		if err != nil {
 			return err
 		}
@@ -93,7 +97,7 @@ func scheduleChannelReminders(db *gorm.DB, channelID uint, userID string, retime
 		if err != nil {
 			return err
 		}
-		if err := ensurePendingReminderSchedule(db, r, &channel, local, start, retimedDue[r.ID]); err != nil {
+		if err := ensurePendingReminderSchedule(db, r, &channel, local, start, retimed[r.ID]); err != nil {
 			return err
 		}
 	}
@@ -145,21 +149,28 @@ func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID stri
 	return nil
 }
 
-func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, local, start time.Time, retimedDue time.Time) error {
-	var pending *models.ContactReminderScheduled
-	var err error
-	if !retimedDue.IsZero() && hasReminderDate(reminder) {
-		pending, err = undeliveredReminderSchedule(db, reminder, channel, retimedDue, start)
-	} else {
-		// The occurrence search includes its lower bound. A newly eligible
-		// recipient needs the first instant strictly after it. Filtering an
-		// exact match below would also lose the next recurrence.
-		pending, err = pendingReminderSchedule(db, reminder, channel, local.Add(time.Nanosecond), start)
-	}
-	if err != nil || pending == nil {
+func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder, channel *models.UserNotificationChannel, local, start time.Time, retimed time.Time) error {
+	// The search includes its lower bound. A newly eligible recipient
+	// needs the first instant strictly after it.
+	pending, err := pendingReminderSchedule(db, reminder, channel, local.Add(time.Nanosecond), start)
+	if err != nil {
 		return err
 	}
-	if retimedDue.IsZero() && !pending.ScheduledAt.After(local) {
+	// A clock change can cross midnight or move an earlier retry ahead
+	// of now. It belongs to its own day, independent of the new series.
+	earlierRetry := reminder.Type != "one_time" && pending != nil && retimed.Before(pending.ScheduledAt)
+	if !retimed.IsZero() && hasReminderDate(reminder) && (!retimed.After(local) || earlierRetry) {
+		previous, err := undeliveredReminderOccurrence(db, reminder, channel, retimed)
+		if err != nil {
+			return err
+		}
+		if previous != nil {
+			if err := createPendingReminderOnce(db, previous, local.Location()); err != nil {
+				return err
+			}
+		}
+	}
+	if pending == nil || !pending.ScheduledAt.After(local) {
 		return nil
 	}
 	// A retained overdue retry belongs to an earlier occurrence. It must
