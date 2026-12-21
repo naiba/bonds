@@ -15,3 +15,17 @@ export async function pickCalendarOption(page: Page, select: Locator, label: Reg
   }
   throw new Error("option " + label + " not reachable");
 }
+
+export async function selectBirthdateType(page: Page, modal: Locator) {
+  const type = modal.locator(".ant-form-item").filter({ hasText: "Date Type" }).locator(".ant-select");
+  await type.click();
+  // Ant Design mounts the options before the dropdown scales into place.
+  // Clicking during that transition can leave the reminder switch off.
+  const dropdown = page.locator(".ant-select-dropdown:visible");
+  const birthdate = dropdown.locator(".ant-select-item-option").filter({ hasText: /^Birthdate$/ });
+  await expect(birthdate).toBeVisible();
+  await expect(dropdown).toHaveCSS("transform", "none");
+  await expect(dropdown).toHaveCSS("opacity", "1");
+  await birthdate.click();
+  await expect(type).toHaveText("Birthdate");
+}

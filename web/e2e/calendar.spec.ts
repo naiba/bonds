@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { pickCalendarOption } from './calendar-picker';
+import { pickCalendarOption, selectBirthdateType } from './calendar-picker';
 
 let counter = 0;
 
@@ -197,8 +197,7 @@ test.describe('Yearless lunar birthdays', () => {
       await dates.getByRole('button', { name: /add/i }).click();
       const modal = page.locator('.ant-modal:visible');
       await expect(modal).toHaveCSS('transform', 'none');
-      await modal.locator('.ant-form-item').filter({ hasText: 'Date Type' }).locator('.ant-select').click();
-      await page.locator('.ant-select-dropdown:visible .ant-select-item-option').filter({ hasText: 'Birthdate' }).click();
+      await selectBirthdateType(page, modal);
       await expect(modal.getByRole('switch')).toBeChecked();
       await modal.getByText('Chinese Lunar', { exact: true }).click();
       const fields = modal.locator('.ant-space-compact .ant-select');

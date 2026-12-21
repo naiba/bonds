@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { pickCalendarOption } from "./calendar-picker";
+import { pickCalendarOption, selectBirthdateType } from "./calendar-picker";
 
 // Calendar dates must not move when the browser is east of UTC. Every case here
 // runs in Asia/Shanghai (UTC+8), where "local midnight" and "this morning" are
@@ -174,15 +174,7 @@ test("a saved important date matches its editor and linked reminder across New Y
   await dates.getByRole("button", { name: /add/i }).click();
   const modal = page.locator(".ant-modal:visible");
   await expect(modal).toHaveCSS("transform", "none");
-  await modal
-    .locator(".ant-form-item")
-    .filter({ hasText: "Date Type" })
-    .locator(".ant-select")
-    .click();
-  await page
-    .locator(".ant-select-dropdown:visible .ant-select-item-option")
-    .filter({ hasText: "Birthdate" })
-    .click();
+  await selectBirthdateType(page, modal);
   await expect(modal.getByRole("switch")).toBeChecked();
   // Let the date type dropdown close before interacting with the day list.
   await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);

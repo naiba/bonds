@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { pickCalendarOption } from "./calendar-picker";
+import { pickCalendarOption, selectBirthdateType } from "./calendar-picker";
 
 let counter = 0;
 
@@ -1174,17 +1174,7 @@ test.describe("Vault Reports - Overview Counts", () => {
     const dateModal = page.locator(".ant-modal:visible");
     await expect(dateModal).toBeVisible({ timeout: 5000 });
 
-    // Select "Birthdate" type first (auto-fills label)
-    const dateTypeSelect = dateModal
-      .locator(".ant-form-item")
-      .filter({ hasText: "Date Type" })
-      .locator(".ant-select");
-    await dateTypeSelect.click();
-    await page
-      .locator(".ant-select-dropdown:visible .ant-select-item-option")
-      .filter({ hasText: "Birthdate" })
-      .click();
-
+    await selectBirthdateType(page, dateModal);
     // Close date-type dropdown by clicking modal header
     await dateModal.locator(".ant-modal-header").click();
 

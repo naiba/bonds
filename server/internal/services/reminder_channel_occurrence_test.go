@@ -1170,3 +1170,122 @@ func testReminderRetryEdits(t *testing.T, weekly bool) {
 		})
 	}
 }
+
+func TestVaultReminderWhileDeliveryOverdue(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, next string
+		interval         int
+		awaitingScan     bool
+	}{
+		{"weekly", "recurring_week", "2026-12-26", 1, false},
+		{"fortnightly", "recurring_week", "2027-01-02", 2, false},
+		{"monthly", "recurring_month", "2027-01-19", 1, false},
+		{"yearly", "recurring_year", "2027-12-19", 1, false},
+		{"birthday_retry", "", "2027-12-19", 0, false},
+		{"birthday_before_scan", "", "2027-12-19", 0, true},
+		{"one_time", "one_time", "", 1, false},
+		{"last_year", "recurring_year", "9999-12-19", 7973, false},
+		{"beyond_range", "recurring_year", "", 7974, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-19 08:59", func(t *testing.T) {
+				var id uint
+				if tc.kind == "" {
+					id = decemberBirthdayReminder(t, ctx)
+				} else {
+					reminder, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+						Label: "Call", Type: tc.kind, Year: new(2026), Month: new(12), Day: new(19), FrequencyNumber: &tc.interval,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					id = reminder.ID
+				}
+				check := func(want string) {
+					t.Helper()
+					items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+					if err != nil || len(items) != 1 || items[0].ID != id {
+						t.Fatalf("list: %+v, %v", items, err)
+					}
+					got := items[0].NextOccurrence
+					if ptrToStr(got) != want || (want == "") != (got == nil) {
+						t.Errorf("at %v next_occurrence = %q, want %q", time.Now(), ptrToStr(got), want)
+					}
+				}
+				mail := &mockMailer{sendErr: errors.New("offline")}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				time.Sleep(time.Minute)
+				check("2026-12-19") // The exact due instant is still upcoming.
+				attempts := 0
+				if !tc.awaitingScan {
+					scheduler.ProcessDueReminders()
+					attempts++
+				}
+				time.Sleep(time.Second)
+				pending := onlyPendingReminder(t, ctx, id)
+				if !pending.ScheduledAt.Before(time.Now()) || (pending.AttemptedAt == nil) != tc.awaitingScan || len(mail.calls) != attempts {
+					t.Fatalf("expected an overdue delivery, got %+v and %d attempts", pending, len(mail.calls))
+				}
+				check(tc.next)
+				if tc.next != "" {
+					next, err := time.Parse(time.DateOnly, tc.next)
+					if err != nil {
+						t.Fatal(err)
+					}
+					day, err := NewCalendarService(ctx.db).GetCalendarDay(ctx.vaultID, ctx.userID, next.Year(), int(next.Month()), next.Day(), "en")
+					if err != nil || len(day.Reminders) != 1 || day.Reminders[0].ID != id || (tc.kind == "" && len(day.ImportantDates) != 1) {
+						t.Fatalf("calendar on %s: %+v, %v", tc.next, day, err)
+					}
+				}
+				after := onlyPendingReminder(t, ctx, id)
+				if after.ID != pending.ID || !after.ScheduledAt.Equal(pending.ScheduledAt) || !after.UpdatedAt.Equal(pending.UpdatedAt) {
+					t.Fatalf("reading the dashboard changed the pending delivery: %+v", after)
+				}
+				mail.sendErr = nil
+				time.Sleep(59 * time.Second)
+				scheduler.ProcessDueReminders()
+				scheduler.ProcessDueReminders()
+				if len(mail.calls) != attempts+1 || !strings.Contains(mail.calls[attempts].Body, "2026-12-19") {
+					t.Fatalf("expected one successful original delivery, got %+v", mail.calls)
+				}
+				check(tc.next)
+				if tc.next != "" {
+					if got := onlyPendingReminder(t, ctx, id); ptrToStr(got.StartDate) != tc.next {
+						t.Fatalf("unexpected successor: %+v", got)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestVaultReminderOverdueAcrossIntervals(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2025-01-31 08:00", func(t *testing.T) {
+		addEveningChannel(t, ctx)
+		reminder, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Month end", Type: "recurring_month", Year: new(2025), Month: new(1), Day: new(31),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Both January deliveries are still pending. February's morning
+		// time has passed, but the evening channel still has a turn today.
+		for _, tc := range []struct{ at, next string }{
+			{"2025-02-28 12:00", "2025-02-28"},
+			{"2025-02-28 18:01", "2025-03-31"},
+			{"2025-04-30 08:00", "2025-04-30"},
+		} {
+			instant, err := time.Parse("2006-01-02 15:04", tc.at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(instant.Sub(time.Now()))
+			items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+			if err != nil || len(items) != 1 || items[0].ID != reminder.ID || ptrToStr(items[0].NextOccurrence) != tc.next {
+				t.Errorf("at %s want %s, got %+v, %v", tc.at, tc.next, items, err)
+			}
+		}
+	})
+}

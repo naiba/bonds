@@ -70,6 +70,10 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		Find(&rows).Error; err != nil {
 		return err
 	}
+	// An overdue attempt may be the only pending row until the scheduler
+	// succeeds. Keep projections separate so an actual upcoming delivery
+	// always wins, even when another channel is still retrying.
+	projected := make(map[uint]reminderSchedule)
 	for _, row := range rows {
 		// Pending rows are ordered by send time. A failed
 		// morning attempt stays pending but cannot hide a later delivery.
@@ -100,12 +104,24 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			}
 		} else {
 			start = storedSeriesStart(r, starts[r.ID], local)
+			if local.Before(now) {
+				next := scheduleFromStart(r, row.UserNotificationChannel.PreferredTime, now, start)
+				// A zero date means the series has reached its last year.
+				if prev, ok := projected[r.ID]; !ok || prev.date.IsZero() || (!next.IsZero() && next.Before(prev.date)) {
+					projected[r.ID] = reminderSchedule{date: next, start: start}
+				}
+				continue
+			}
 		}
 		dates[row.ContactReminderID] = reminderSchedule{date: local, start: start, delivered: row.TriggeredAt != nil}
 	}
 	for i := range reminders {
 		r := &reminders[i]
 		if _, ok := dates[r.ID]; ok || !hasReminderDate(r) {
+			continue
+		}
+		if next, ok := projected[r.ID]; ok {
+			dates[r.ID] = next
 			continue
 		}
 		// No active channel (or not a recipient). Resolve the same civil day

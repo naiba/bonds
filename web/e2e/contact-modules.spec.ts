@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { pickCalendarOption } from "./calendar-picker";
+import { pickCalendarOption, selectBirthdateType } from "./calendar-picker";
 
 let counter = 0;
 
@@ -1160,17 +1160,7 @@ test.describe("Contact Modules - Important Date Auto-fill", () => {
     const modal = page.locator(".ant-modal:visible");
     await expect(modal).toBeVisible({ timeout: 5000 });
 
-    // Select "Birthdate" from the date type dropdown (must select type FIRST, it auto-fills label)
-    const dateTypeSelect = modal
-      .locator(".ant-form-item")
-      .filter({ hasText: "Date Type" })
-      .locator(".ant-select");
-    await dateTypeSelect.click();
-    await page
-      .locator(".ant-select-dropdown:visible .ant-select-item-option")
-      .filter({ hasText: "Birthdate" })
-      .click();
-
+    await selectBirthdateType(page, modal);
     // Label auto-filled with "Birthdate"
     const labelInput = modal
       .locator(".ant-form-item")
