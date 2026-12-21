@@ -30,7 +30,7 @@ func NewCalendarHandler(calendarService *services.CalendarService, icsService *s
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
 //	@Param			month		query		integer	false	"Month (omit or use 0 for the whole year)" minimum(0) maximum(12)
-//	@Param			year		query		integer	false	"Year"
+//	@Param			year		query		integer	false	"Year (omit to read definitions without expanding recurrences)" minimum(1) maximum(9999)
 //	@Success		200			{object}	response.APIResponse{data=dto.CalendarResponse}
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		500			{object}	response.APIResponse
@@ -45,13 +45,23 @@ func (h *CalendarHandler) Get(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_month", nil)
 		}
 	}
-	year := services.ParseIntParam(c.QueryParam("year"), 0)
+	var year int
+	if c.QueryParams().Has("year") {
+		// Only an omitted year may select the unexpanded definitions.
+		year = services.ParseIntParam(c.QueryParam("year"), 0)
+		if year == 0 {
+			return response.BadRequest(c, "err.invalid_calendar_year", nil)
+		}
+	}
 
 	calendar, err := h.calendarService.GetCalendar(vaultID, middleware.GetUserID(c), month, year, middleware.GetLocale(c))
 	return calendarResponse(c, calendar, err)
 }
 
 func calendarResponse(c *echo.Context, calendar *dto.CalendarResponse, err error) error {
+	if errors.Is(err, services.ErrInvalidCalendarYear) {
+		return response.BadRequest(c, "err.invalid_calendar_year", nil)
+	}
 	if errors.Is(err, services.ErrInvalidCalendarMonth) {
 		return response.BadRequest(c, "err.invalid_month", nil)
 	}

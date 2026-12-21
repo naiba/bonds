@@ -461,3 +461,20 @@ func TestCalendarInvalidMonth(t *testing.T) {
 		}
 	}
 }
+
+func TestCalendarInvalidYear(t *testing.T) {
+	svc, vault, user, _ := setupCalendarTest(t)
+	for _, year := range []int{-1, 0, 10000} {
+		if year != 0 {
+			if view, err := svc.GetCalendar(vault, user, 0, year, "en"); err != ErrInvalidCalendarYear || view != nil {
+				t.Errorf("calendar year %d: expected invalid year, got %+v, %v", year, view, err)
+			}
+		}
+		if view, err := svc.GetCalendarMonth(vault, user, year, 1, "en"); err != ErrInvalidCalendarYear || view != nil {
+			t.Errorf("month view year %d: expected invalid year, got %+v, %v", year, view, err)
+		}
+		if view, err := svc.GetCalendarDay(vault, user, year, 1, 1, "en"); err != ErrInvalidCalendarYear || view != nil {
+			t.Errorf("day view year %d: expected invalid year, got %+v, %v", year, view, err)
+		}
+	}
+}

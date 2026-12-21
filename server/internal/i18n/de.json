@@ -202,6 +202,7 @@
   "err.company_not_found": "Unternehmen nicht gefunden",
   "err.failed_to_get_company": "Unternehmen konnte nicht abgerufen werden",
 
+  "err.invalid_calendar_year": "Das Kalenderjahr muss zwischen 1 und 9999 liegen",
   "err.failed_to_get_calendar_data": "Kalenderdaten konnten nicht abgerufen werden",
 
   "err.failed_to_get_address_report": "Adressbericht konnte nicht abgerufen werden",

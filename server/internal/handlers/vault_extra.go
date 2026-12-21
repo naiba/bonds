@@ -48,7 +48,7 @@ func (h *VaultReminderHandler) List(c *echo.Context) error {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
-//	@Param			year		path		integer	true	"Year"
+//	@Param			year		path		integer	true	"Year" minimum(1) maximum(9999)
 //	@Param			month		path		integer	true	"Month" minimum(1) maximum(12)
 //	@Success		200			{object}	response.APIResponse
 //	@Failure		400			{object}	response.APIResponse
@@ -58,7 +58,7 @@ func (h *CalendarHandler) GetMonth(c *echo.Context) error {
 	vaultID := c.Param("vault_id")
 	year, err := strconv.Atoi(c.Param("year"))
 	if err != nil {
-		return response.BadRequest(c, "err.invalid_year", nil)
+		return response.BadRequest(c, "err.invalid_calendar_year", nil)
 	}
 	month, err := strconv.Atoi(c.Param("month"))
 	if err != nil {
@@ -76,7 +76,7 @@ func (h *CalendarHandler) GetMonth(c *echo.Context) error {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
-//	@Param			year		path		integer	true	"Year"
+//	@Param			year		path		integer	true	"Year" minimum(1) maximum(9999)
 //	@Param			month		path		integer	true	"Month" minimum(1) maximum(12)
 //	@Param			day			path		integer	true	"Day"
 //	@Success		200			{object}	response.APIResponse
@@ -87,7 +87,7 @@ func (h *CalendarHandler) GetDay(c *echo.Context) error {
 	vaultID := c.Param("vault_id")
 	year, err := strconv.Atoi(c.Param("year"))
 	if err != nil {
-		return response.BadRequest(c, "err.invalid_year", nil)
+		return response.BadRequest(c, "err.invalid_calendar_year", nil)
 	}
 	month, err := strconv.Atoi(c.Param("month"))
 	if err != nil {

@@ -13,7 +13,10 @@ import (
 	"gorm.io/gorm"
 )
 
-var ErrInvalidCalendarMonth = errors.New("invalid calendar month")
+var (
+	ErrInvalidCalendarMonth = errors.New("invalid calendar month")
+	ErrInvalidCalendarYear  = errors.New("invalid calendar year")
+)
 
 // CalendarViewer captures a single local clock reading for a whole
 // calendar, including the reminder batches and the rolling export windows.
@@ -50,7 +53,12 @@ func calendarContactIDs(db *gorm.DB, vaultID string) *gorm.DB {
 }
 
 func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, locale string) (*dto.CalendarResponse, error) {
-	// Zero requests the whole year. Reject other out-of-range values before
+	// Year zero means definitions only. Go's time.Date also accepts years
+	// beyond 9999, so check the window before expanding any recurrence.
+	if year != 0 && !ValidCalendarYear(year) {
+		return nil, ErrInvalidCalendarYear
+	}
+	// Month zero requests the whole year. Reject other out-of-range values before
 	// time.Date can normalize the recurrence window into a different year.
 	if month != 0 && !isValidCalendarMonth(month) {
 		return nil, ErrInvalidCalendarMonth

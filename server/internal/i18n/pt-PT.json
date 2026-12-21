@@ -175,6 +175,7 @@
   "err.invalid_company_id": "ID de empresa inválido",
   "err.company_not_found": "Empresa não encontrada",
   "err.failed_to_get_company": "Falha ao obter empresa",
+  "err.invalid_calendar_year": "O ano do calendário deve estar entre 1 e 9999",
   "err.failed_to_get_calendar_data": "Falha ao obter dados do calendário",
   "err.failed_to_get_address_report": "Falha ao obter relatório de moradas",
   "err.failed_to_get_important_dates_report": "Falha ao obter relatório de datas importantes",

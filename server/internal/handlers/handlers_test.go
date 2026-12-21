@@ -9024,6 +9024,79 @@ func TestImportantDateYearlessLunarLabelEdit(t *testing.T) {
 	}
 }
 
+func TestCalendarYearBoundaries(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "calendar-years@example.com")
+	vault := ts.createTestVault(t, token, "Calendar years")
+	contact := ts.createTestContact(t, token, vault.ID, "Weekly and monthly")
+	base := "/api/vaults/" + vault.ID
+	request := ts.calendarRequest(t, token)
+	create := func(year int) {
+		t.Helper()
+		for _, kind := range []string{"recurring_week", "recurring_month"} {
+			var reminder dto.ReminderResponse
+			request(http.MethodPost, base+"/contacts/"+contact.ID+"/reminders", dto.CreateReminderRequest{
+				Label: kind, Type: kind, Year: &year, Month: new(1), Day: new(1),
+			}, &reminder)
+		}
+	}
+	create(2027)
+	paths := func(year string) []string {
+		month := "/years/" + year + "/months/1"
+		return []string{"?year=" + year + "&month=1", month, month + "/days/1"}
+	}
+	reject := func(suffix string) {
+		t.Helper()
+		rec := ts.doRequest(http.MethodGet, base+"/calendar"+suffix, "", token)
+		resp := parseResponse(t, rec)
+		if rec.Code != http.StatusBadRequest || resp.Success || len(resp.Data) != 0 || resp.Error == nil ||
+			resp.Error.Code != "BAD_REQUEST" || !strings.Contains(resp.Error.Message, "9999") {
+			t.Errorf("%s: want 400 without occurrences, got %d %s", suffix, rec.Code, rec.Body)
+		}
+	}
+	for _, year := range []string{"10000", "-1", "0", "0000", "invalid", "999999999999999999999"} {
+		for _, suffix := range paths(year) {
+			reject(suffix)
+		}
+	}
+	reject("?year=10000")
+	reject("?year=")
+
+	check := func(suffix string, year int, weeklyDays []int) {
+		t.Helper()
+		var cal dto.CalendarResponse
+		request(http.MethodGet, base+"/calendar"+suffix, nil, &cal)
+		days := make(map[string][]int)
+		for _, r := range cal.Reminders {
+			if r.Year == nil || *r.Year != year || r.Month == nil || *r.Month != 1 || r.Day == nil {
+				t.Fatalf("%s: expected January of %d, got %+v", suffix, year, r)
+			}
+			days[r.Type] = append(days[r.Type], *r.Day)
+		}
+		want := map[string][]int{"recurring_week": weeklyDays, "recurring_month": {1}}
+		if !reflect.DeepEqual(days, want) {
+			t.Errorf("%s: got %v, want %v", suffix, days, want)
+		}
+	}
+	// Without a year, clients read one definition per reminder.
+	check("", 2027, []int{1})
+	check("?month=1", 2027, []int{1})
+	for _, year := range []int{9999, 1} {
+		if year == 1 {
+			create(year)
+		}
+		// Both series begin on January 1. January 1, 9999 falls on
+		// the same weekday as January 1, 2027.
+		for _, suffix := range paths(fmt.Sprintf("%04d", year)) {
+			days := []int{1, 8, 15, 22, 29}
+			if strings.HasSuffix(suffix, "/days/1") {
+				days = []int{1}
+			}
+			check(suffix, year, days)
+		}
+	}
+}
+
 func TestCalendarMonthBoundaries(t *testing.T) {
 	ts := setupTestServer(t)
 	token, _ := ts.registerTestUser(t, "calendar-months@example.com")
