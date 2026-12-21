@@ -1,7 +1,11 @@
 import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
 import type { ImportantDate, Reminder, VaultReminderItem } from "@/api";
-import { formatLunarMonthDay, tryConvertCalendarDate } from "@/utils/calendar";
+import {
+  formatLunarMonthDay,
+  tryConvertCalendarDate,
+  validLunarMonthDay,
+} from "@/utils/calendar";
 import {
   calendarDateFromParts,
   formatCalendarDay,
@@ -28,14 +32,26 @@ export function formatImportantMonthDay(
   return formatCalendarDay(null, date.month, date.day, formats);
 }
 
+function dateForAgeCalculation(date: ImportantDate) {
+  // Legacy responses can pair an impossible lunar source with a valid
+  // Gregorian projection. Check both birthdays and dates of death.
+  if (
+    date.calendar_type === "lunar" &&
+    (date.original_month != null || date.original_day != null) &&
+    (!hasLunarMonthDay(date) ||
+      !validLunarMonthDay(date.original_month, date.original_day))
+  )
+    return null;
+  if (inferImportantDatePrecision(date) !== "full") return null;
+  if (date.year == null || date.month == null || date.day == null) return null;
+  return calendarDateFromParts(date.year, date.month, date.day);
+}
+
 export function computeImportantDateAge(
   date: ImportantDate,
   reference: Dayjs = dayjs(),
 ): number | null {
-  if (inferImportantDatePrecision(date) !== "full") return null;
-  if (date.year == null || date.month == null || date.day == null) return null;
-
-  const birth = calendarDateFromParts(date.year, date.month, date.day);
+  const birth = dateForAgeCalculation(date);
   if (!birth || !reference.isValid()) return null;
 
   let age = reference.year() - birth.year();
@@ -168,19 +184,7 @@ export function computeAgeAtImportantDate(
   subjectDate: ImportantDate | undefined,
   referenceDate: ImportantDate | undefined,
 ): number | null {
-  if (
-    !subjectDate ||
-    referenceDate?.year == null ||
-    inferImportantDatePrecision(referenceDate) !== "full" ||
-    referenceDate.month == null ||
-    referenceDate.day == null
-  )
-    return null;
-
-  const reference = calendarDateFromParts(
-    referenceDate.year,
-    referenceDate.month,
-    referenceDate.day,
-  );
+  if (!subjectDate || !referenceDate) return null;
+  const reference = dateForAgeCalculation(referenceDate);
   return reference ? computeImportantDateAge(subjectDate, reference) : null;
 }

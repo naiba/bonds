@@ -242,3 +242,61 @@ describe("upcoming reminder dates", () => {
     ).toBe("02-28");
   });
 });
+
+describe("legacy lunar birthday projections", () => {
+  it.each([
+    { original_month: 1, original_day: 31 },
+    { original_month: 0, original_day: 1 },
+    { original_month: -13, original_day: 1 },
+    { original_month: 1, original_day: 0 },
+    { original_month: 1, original_day: 31, original_year: 2000 },
+    { original_month: 1 },
+  ])("rejects %o on either side of an age calculation", (source) => {
+    const invalid = {
+      calendar_type: "lunar",
+      date_precision: "full",
+      year: 2000,
+      month: 3,
+      day: 5,
+      ...source,
+    };
+    expect(computeImportantDateAge(invalid, dayjs("2026-03-05"))).toBeNull();
+    expect(
+      computeAgeAtImportantDate(invalid, { year: 2026, month: 3, day: 5 }),
+    ).toBeNull();
+    expect(
+      computeAgeAtImportantDate({ year: 1990, month: 1, day: 1 }, invalid),
+    ).toBeNull();
+  });
+
+  it("preserves legitimate dates including fallback days and leap months", () => {
+    const birthday = { calendar_type: "lunar", year: 2000, month: 3, day: 5 };
+    const now = dayjs("2026-03-05");
+    expect(computeImportantDateAge(birthday, now)).toBe(26);
+    expect(
+      computeImportantDateAge(
+        {
+          ...birthday,
+          original_year: 2000,
+          original_month: 1,
+          original_day: 30,
+        },
+        now,
+      ),
+    ).toBe(26);
+    expect(
+      computeImportantDateAge(
+        {
+          calendar_type: "lunar",
+          year: 2025,
+          month: 8,
+          day: 8,
+          original_year: 2025,
+          original_month: -6,
+          original_day: 15,
+        },
+        now,
+      ),
+    ).toBe(0);
+  });
+});

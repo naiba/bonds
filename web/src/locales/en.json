@@ -1708,6 +1708,7 @@
     "month": "Month",
     "day": "Day",
     "today": "Today",
+    "invalid_lunar_day": "Select a valid lunar month and day.",
     "year_required": "Select a year for the full date.",
     "no_year": "Not set",
     "date_precision": {

@@ -4,6 +4,7 @@ import type {
   UpdateContactRequest,
 } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
+import { hasValidLunarSelection } from "@/components/calendarDatePickerValue";
 import { buildImportantDateRequest } from "@/utils/importantDatePrecision";
 import { buildImportantDatePickerValue } from "./modules/importantDatesModuleHelpers";
 
@@ -48,7 +49,7 @@ export function importantDatesToDrafts(
 function hasValidCalendarDate(
   value: CalendarDatePickerValue | undefined,
 ): value is CalendarDatePickerValue {
-  if (!value) return false;
+  if (!value || !hasValidLunarSelection(value)) return false;
   switch (value.datePrecision ?? "full") {
     case "full":
       return value.year != null && value.month != null && value.day != null;
@@ -63,8 +64,11 @@ function hasValidCalendarDate(
 
 export function areImportantDateDraftsValid(
   drafts: readonly ContactImportantDateDraft[] | undefined,
+  originalDates?: readonly ImportantDate[],
 ): boolean {
-  return (drafts ?? []).every(
+  // A legacy lunar year may be impossible to recover. Only validate
+  // dates that will actually be written with the profile.
+  return changedImportantDateDrafts(originalDates ?? [], drafts ?? []).every(
     (draft) =>
       draft.label.trim() !== "" && hasValidCalendarDate(draft.calendarDate),
   );
@@ -114,17 +118,29 @@ function importantDateMatchesDraft(
   );
 }
 
+function changedImportantDateDrafts(
+  originals: readonly ImportantDate[],
+  drafts: readonly ContactImportantDateDraft[],
+) {
+  if (originals.length === 0) return drafts;
+  const originalByID = new Map(
+    originals.flatMap((date) =>
+      date.id === undefined ? [] : ([[date.id, date]] as const),
+    ),
+  );
+  return drafts.filter((draft) => {
+    if (draft.id === undefined) return true;
+    const original = originalByID.get(draft.id);
+    return !original || !importantDateMatchesDraft(original, draft);
+  });
+}
+
 export function buildImportantDateChanges(
   originalDates: readonly ImportantDate[] | undefined,
   drafts: readonly ContactImportantDateDraft[] | undefined,
 ): ImportantDateChanges {
   const originals = originalDates ?? [];
   const currentDrafts = drafts ?? [];
-  const originalByID = new Map(
-    originals.flatMap((date) =>
-      date.id === undefined ? [] : ([[date.id, date]] as const),
-    ),
-  );
   const retainedIDs = new Set(
     currentDrafts.flatMap((draft) =>
       draft.id === undefined ? [] : [draft.id],
@@ -133,13 +149,10 @@ export function buildImportantDateChanges(
 
   const create: CreateImportantDateRequest[] = [];
   const update: ImportantDateChanges["update"] = [];
-  for (const draft of currentDrafts) {
+  for (const draft of changedImportantDateDrafts(originals, currentDrafts)) {
     if (draft.id === undefined) {
       create.push(draftToRequest(draft));
-      continue;
-    }
-    const original = originalByID.get(draft.id);
-    if (!original || !importantDateMatchesDraft(original, draft)) {
+    } else {
       update.push({ id: draft.id, important_date: draftToRequest(draft) });
     }
   }

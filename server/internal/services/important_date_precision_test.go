@@ -626,3 +626,111 @@ func TestImportantDateAgeRequiresValidBirthday(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyLunarBirthdaySource(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	var kind models.ContactImportantDateType
+	if err := ctx.db.Where("vault_id = ? AND internal_type = ?", ctx.vaultID, "birthdate").First(&kind).Error; err != nil {
+		t.Fatal(err)
+	}
+	contacts := NewContactService(ctx.db)
+	for _, tc := range []struct {
+		name       string
+		sourceYear *int
+	}{
+		{"reference_year", nil},
+		{"known_year", new(2000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Older converters clamped lunar day 31 to the end of the month.
+			d := models.ContactImportantDate{
+				ContactID: ctx.contactID, Label: "Birthday", ContactImportantDateTypeID: &kind.ID,
+				CalendarType: "lunar", DatePrecision: "full", OriginalYear: tc.sourceYear,
+				OriginalMonth: new(1), OriginalDay: new(31), Year: new(2000), Month: new(3), Day: new(5),
+			}
+			if err := ctx.db.Create(&d).Error; err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := ctx.db.Unscoped().Delete(&d).Error; err != nil {
+					t.Error(err)
+				}
+			})
+			detail, err := contacts.GetContact(ctx.contactID, ctx.userID, ctx.vaultID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			list, _, err := contacts.ListContacts(ctx.vaultID, ctx.userID, 1, 20, "", "first_name", "")
+			if err != nil || len(list) != 1 {
+				t.Fatalf("contacts: %+v %v", list, err)
+			}
+			for view, c := range map[string]*dto.ContactResponse{"detail": detail, "list": &list[0]} {
+				if c.Age != nil {
+					t.Errorf("%s computed age %d from invalid lunar source", view, *c.Age)
+				}
+				if c.Birthdate == nil || c.Birthdate.ID != d.ID {
+					t.Fatalf("%s lost the birthday", view)
+				}
+				b := c.Birthdate
+				assertOptionalInt(t, view+" source day", b.OriginalDay, d.OriginalDay)
+				assertOptionalInt(t, view+" source month", b.OriginalMonth, d.OriginalMonth)
+				assertOptionalInt(t, view+" source year", b.OriginalYear, tc.sourceYear)
+				if tc.sourceYear == nil && (b.Year != nil || b.DatePrecision != "month_day") {
+					t.Errorf("%s inferred a year from an invalid yearless source: %+v", view, b)
+				}
+			}
+			dimension, err := NewReportService(ctx.db).ageDimension([]string{ctx.contactID}, 1)
+			if err != nil || dimension.Known != 0 || dimension.Unset != 1 || len(dimension.Buckets) != 0 {
+				t.Errorf("unexpected age band: %+v %v", dimension, err)
+			}
+			edit := dto.UpdateImportantDateRequest{
+				Label: d.Label, ContactImportantDateTypeID: &kind.ID, CalendarType: "lunar",
+				DatePrecision: "month_day", OriginalMonth: d.OriginalMonth, OriginalDay: d.OriginalDay,
+			}
+			if _, err := ctx.svc.Update(d.ID, ctx.contactID, ctx.vaultID, edit); !errors.Is(err, ErrImportantDateInvalidPrecision) {
+				t.Fatalf("invalid source accepted: %v", err)
+			}
+			edit.OriginalDay = new(30)
+			saved, err := ctx.svc.Update(d.ID, ctx.contactID, ctx.vaultID, edit)
+			if err != nil || saved.Year != nil || saved.DatePrecision != "month_day" {
+				t.Fatalf("correction: %+v %v", saved, err)
+			}
+			assertOptionalInt(t, "corrected lunar day", saved.OriginalDay, new(30))
+		})
+	}
+}
+
+func TestUpdateContactKeepsUnconvertibleLunarBirthday(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	var kind models.ContactImportantDateType
+	if err := ctx.db.Where("vault_id = ? AND internal_type = ?", ctx.vaultID, "birthdate").First(&kind).Error; err != nil {
+		t.Fatal(err)
+	}
+	d := models.ContactImportantDate{
+		ContactID: ctx.contactID, Label: "Birthday", ContactImportantDateTypeID: &kind.ID,
+		CalendarType: "lunar", DatePrecision: "full", OriginalMonth: new(9), OriginalDay: new(14),
+		Year: new(1582), Month: new(10), Day: new(10),
+	}
+	if err := ctx.db.Create(&d).Error; err != nil {
+		t.Fatal(err)
+	}
+	contacts := NewContactService(ctx.db)
+	if _, err := contacts.UpdateContact(ctx.contactID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{
+		FirstName: "Renamed", ImportantDateChanges: &dto.ImportantDateChangesRequest{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := contacts.GetContact(ctx.contactID, ctx.userID, ctx.vaultID)
+	if err != nil || reloaded.FirstName != "Renamed" || len(reloaded.ImportantDates) != 1 {
+		t.Fatalf("reloaded contact: %+v %v", reloaded, err)
+	}
+	b := reloaded.Birthdate
+	if b == nil || b.ID != d.ID || b.CalendarType != "lunar" || b.DatePrecision != "full" || b.OriginalYear != nil {
+		t.Fatalf("unexpected birthday: %+v", b)
+	}
+	assertOptionalInt(t, "year", b.Year, d.Year)
+	assertOptionalInt(t, "month", b.Month, d.Month)
+	assertOptionalInt(t, "day", b.Day, d.Day)
+	assertOptionalInt(t, "lunar month", b.OriginalMonth, d.OriginalMonth)
+	assertOptionalInt(t, "lunar day", b.OriginalDay, d.OriginalDay)
+}

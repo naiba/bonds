@@ -101,7 +101,9 @@ func calendarSourceYear(year, month, day *int, kind string, originalYear, origin
 	if *year == calendarProjectionReferenceYear {
 		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
 		reference, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Month: *originalMonth, Day: *originalDay}, calendarProjectionReferenceYear)
-		if err == nil && reference.Year == *year && reference.Month == *month && reference.Day == *day {
+		// Legacy converters could clamp an impossible lunar day (e.g. 31).
+		// A failed projection cannot establish a real year from that cache.
+		if err != nil || reference.Year == *year && reference.Month == *month && reference.Day == *day {
 			return nil
 		}
 	}

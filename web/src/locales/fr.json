@@ -1708,6 +1708,7 @@
     "month": "Mois",
     "day": "Jour",
     "today": "Aujourd’hui",
+    "invalid_lunar_day": "Sélectionnez un mois et un jour valides du calendrier lunaire.",
     "year_required": "Sélectionnez une année pour compléter la date.",
     "no_year": "Non défini",
     "date_precision": {

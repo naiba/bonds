@@ -2055,7 +2055,7 @@ export default function ContactDetail() {
             rules={[
               {
                 validator: (_, drafts) =>
-                  areImportantDateDraftsValid(drafts)
+                  areImportantDateDraftsValid(drafts, contact.important_dates)
                     ? Promise.resolve()
                     : Promise.reject(
                         new Error(

@@ -406,3 +406,97 @@ test('upcoming lunar reminders show the actual day while the list keeps the orig
   await expect(page.getByRole('row').filter({ hasText: 'Leap month' })).toContainText('闰六月十五');
   expect(errors).toEqual([]);
 });
+
+for (const sample of [
+  { year: 1582, month: 10, day: 10, original_month: 9, original_day: 14 },
+  { year: 2000, month: 3, day: 5, original_month: 1, original_day: 31 },
+]) {
+  test(`profile edit preserves a legacy lunar birthday from ${sample.year}`, async ({ page }) => {
+    const errors: Error[] = [];
+    page.on('pageerror', error => errors.push(error));
+    await setupContactPage(page);
+    const path = '/api' + new URL(page.url()).pathname;
+    const headers = { Authorization: 'Bearer ' + await page.evaluate(() => localStorage.getItem('token')) };
+    const types = await page.request.get(path.split('/contacts/')[0] + '/settings/dateTypes', { headers });
+    expect(types.status()).toBe(200);
+    const birthday = (await types.json()).data.find((type: { internal_type: string }) => type.internal_type === 'birthdate');
+    const created = await page.request.post(path + '/dates', {
+      headers,
+      data: {
+        label: 'Birthday', contact_important_date_type_id: birthday.id,
+        year: sample.year, month: sample.month, day: sample.day, date_precision: 'full',
+      },
+    });
+    expect(created.status()).toBe(201);
+    const saved = (await created.json()).data;
+    // Simulate only the old GET response. Profile and correction requests
+    // must reach the server, which no longer creates these legacy rows.
+    const legacy = { ...saved, ...sample, calendar_type: 'lunar', original_year: null };
+    await page.route(path, async route => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const response = await route.fetch();
+      const json = await response.json();
+      json.data.important_dates = [legacy];
+      json.data.birthdate = legacy;
+      return route.fulfill({ response, json });
+    });
+    await page.route(path + '/dates', route =>
+      route.request().method() === 'GET'
+        ? route.fulfill({ json: { success: true, data: [legacy] } })
+        : route.continue(),
+    );
+    await page.reload();
+    await navigateToContactTab(page, 'Profile and contact');
+    const dates = page.locator('.ant-card').filter({ hasText: 'Important Dates' });
+    await expect(dates.getByRole('heading', { name: /^Birthday/ })).toBeVisible();
+    if (sample.original_day === 31) {
+      await expect(dates).not.toContainText(/\d+ years? old/);
+      await expect(dates).not.toContainText('2000');
+    }
+
+    await page.getByRole('button', { name: 'Edit' }).first().click();
+    const modal = page.locator('.ant-modal:visible');
+    await expect(modal.getByText('Edit Contact')).toBeVisible();
+    await modal.locator('#first_name').fill('Renamed');
+    const [response] = await Promise.all([
+      page.waitForResponse(response =>
+        response.url().endsWith(path) && response.request().method() === 'PUT',
+      ),
+      modal.getByRole('button', { name: 'Save' }).click(),
+      expect(modal).toBeHidden(),
+    ]);
+    expect(response.status()).toBe(200);
+    expect(response.request().postDataJSON().important_date_changes).toEqual({ create: [], update: [], delete: [] });
+    await page.reload();
+    await expect(page.getByText('Renamed Test', { exact: true }).first()).toBeVisible();
+    const reloaded = await page.request.get(path + '/dates', { headers });
+    expect((await reloaded.json()).data).toEqual([saved]);
+
+    await navigateToContactTab(page, 'Profile and contact');
+    await dates.getByRole('button', { name: /edit/i }).click();
+    const fields = modal.locator('.ant-space-compact .ant-select');
+    if (sample.original_day === 31) {
+      await expect(fields).toHaveText(['正月', '31']);
+      await modal.getByRole('button', { name: /ok/i }).click();
+      await expect(modal.getByText('Select a valid lunar month and day.')).toBeVisible();
+      await pickCalendarOption(page, fields.last(), /^30$/);
+      await page.unroute(path);
+      await page.unroute(path + '/dates');
+      const corrected = page.waitForResponse(response =>
+        response.url().endsWith(path + '/dates/' + saved.id) && response.request().method() === 'PUT',
+      );
+      await modal.getByRole('button', { name: /ok/i }).click();
+      const result = await corrected;
+      expect(result.status()).toBe(200);
+      expect((await result.json()).data).toMatchObject({
+        id: saved.id, date_precision: 'month_day', original_month: 1, original_day: 30, year: null,
+      });
+      await expect(dates.getByText('正月三十', { exact: true })).toBeVisible();
+    } else {
+      await expect(fields.last()).toHaveText('14');
+      await modal.getByRole('button', { name: /ok/i }).click();
+      await expect(modal.getByText('Select a year for the full date.')).toBeVisible();
+    }
+    expect(errors).toEqual([]);
+  });
+}

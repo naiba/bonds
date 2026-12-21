@@ -6,7 +6,7 @@ import { api } from "@/api";
 import type { Reminder, UserPreferences } from "@/api";
 import { useTranslation } from "react-i18next";
 import CalendarDatePicker from "@/components/CalendarDatePicker";
-import { fullDateYearRule } from "@/components/calendarDatePickerValue";
+import { calendarDateRule } from "@/components/calendarDatePickerValue";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import { hasLunarMonthDay } from "@/utils/importantDatePrecision";
 import { buildImportantDatePickerValue } from "./importantDatesModuleHelpers";
@@ -191,7 +191,7 @@ export default function RemindersModule({
             label={t("modules.reminders.date")}
             rules={[
               { required: !editing || !!reminderPickerDate(editing) },
-              fullDateYearRule(t("calendar.year_required")),
+              calendarDateRule(t("calendar.year_required"), t("calendar.invalid_lunar_day")),
             ]}
           >
             <CalendarDatePicker

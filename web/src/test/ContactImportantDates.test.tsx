@@ -283,3 +283,104 @@ describe("contact important-date aggregate helpers", () => {
     expect(creates[1]?.year).toBeUndefined();
   });
 });
+
+describe("historical lunar birthdays in the profile editor", () => {
+  const legacy = {
+    ...birthdate,
+    calendar_type: "lunar",
+    year: 1582,
+    month: 10,
+    day: 10,
+    original_month: 9,
+    original_day: 14,
+  };
+
+  it("retains an unchanged date when the source year cannot be recovered", () => {
+    const [draft] = importantDatesToDrafts([legacy]);
+    expect(draft.calendarDate).toEqual({
+      calendarType: "lunar",
+      datePrecision: "full",
+      year: null,
+      month: 9,
+      day: 14,
+    });
+    expect(areImportantDateDraftsValid([draft], [legacy])).toBe(true);
+    expect(buildImportantDateChanges([legacy], [draft])).toEqual({
+      create: [],
+      update: [],
+      delete: [],
+    });
+    expect(areImportantDateDraftsValid([draft])).toBe(false);
+    for (const edit of [
+      { id: undefined },
+      { id: anniversary.id },
+      { label: "Other" },
+      { remind_me: false },
+      { contact_important_date_type_id: undefined },
+      { calendarDate: { ...draft.calendarDate!, day: 15 } },
+      { calendarDate: undefined },
+    ]) {
+      expect(
+        areImportantDateDraftsValid([{ ...draft, ...edit }], [legacy]),
+      ).toBe(false);
+    }
+    expect(
+      areImportantDateDraftsValid(
+        [draft, createEmptyImportantDateDraft()],
+        [legacy],
+      ),
+    ).toBe(false);
+    const corrected = {
+      ...draft,
+      calendarDate: { ...draft.calendarDate!, year: 2025 },
+    };
+    expect(areImportantDateDraftsValid([corrected], [legacy])).toBe(true);
+    expect(
+      buildImportantDateChanges([legacy], [corrected]).update,
+    ).toMatchObject([
+      {
+        id: legacy.id,
+        important_date: {
+          original_year: 2025,
+          original_month: 9,
+          original_day: 14,
+        },
+      },
+    ]);
+  });
+
+  it("requires an invalid lunar day to be corrected before writing it", () => {
+    const invalid = {
+      ...legacy,
+      year: 2000,
+      month: 3,
+      day: 5,
+      original_month: 1,
+      original_day: 31,
+    };
+    const [draft] = importantDatesToDrafts([invalid]);
+    expect(draft.calendarDate).toMatchObject({
+      year: null,
+      month: 1,
+      day: 31,
+      datePrecision: "month_day",
+    });
+    expect(areImportantDateDraftsValid([draft], [invalid])).toBe(true);
+    expect(
+      areImportantDateDraftsValid([{ ...draft, remind_me: false }], [invalid]),
+    ).toBe(false);
+    const corrected = {
+      ...draft,
+      calendarDate: { ...draft.calendarDate!, day: 30 },
+    };
+    expect(areImportantDateDraftsValid([corrected], [invalid])).toBe(true);
+    expect(
+      buildImportantDateChanges([invalid], [corrected]).update,
+    ).toMatchObject([
+      {
+        id: invalid.id,
+        important_date: { date_precision: "month_day", original_day: 30 },
+      },
+    ]);
+  });
+});

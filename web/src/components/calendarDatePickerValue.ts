@@ -1,4 +1,4 @@
-import { supportedCalendarTypes } from "@/utils/calendar";
+import { supportedCalendarTypes, validLunarMonthDay } from "@/utils/calendar";
 import type { CalendarType } from "@/utils/calendar";
 
 export type ImportantDatePrecision = "full" | "month" | "year" | "month_day";
@@ -18,13 +18,23 @@ export interface CalendarDatePickerValue {
   datePrecision?: ImportantDatePrecision;
 }
 
+// Legacy values may lie outside the picker's options. Keep them editable,
+// but reject them before the request builder attempts a conversion.
+export function hasValidLunarSelection(value: CalendarDatePickerValue) {
+  return value.calendarType !== "lunar" ||
+    (value.month != null && value.day != null && validLunarMonthDay(value.month, value.day));
+}
+
 // A full date can be waiting for a year. A month/day anniversary is complete
 // without one, and an undated imported reminder may have no value at all.
-export function fullDateYearRule(message: string) {
+export function calendarDateRule(yearRequired: string, invalidLunarDay: string) {
   return {
     async validator(_: unknown, value?: CalendarDatePickerValue | null) {
       if (value?.datePrecision === "full" && value.year == null) {
-        throw new Error(message);
+        throw new Error(yearRequired);
+      }
+      if (value && !hasValidLunarSelection(value)) {
+        throw new Error(invalidLunarDay);
       }
     },
   };

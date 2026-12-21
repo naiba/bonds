@@ -973,6 +973,11 @@ func calculateAgeFromDate(d *models.ContactImportantDate) *int {
 // A missing month or day can still give a useful age band. Invalid parts
 // from older imports (including a known year zero) cannot establish an age.
 func ageFromPartialBirthdate(date *models.ContactImportantDate, now time.Time) *int {
+	// A plausible Gregorian projection does not validate the lunar source,
+	// even when the original year is known.
+	if !validCalendarSource(date.CalendarType, date.OriginalMonth, date.OriginalDay) {
+		return nil
+	}
 	year := importantDateYear(date)
 	if year == nil || !validCalendarParts(year, date.Month, date.Day) {
 		return nil

@@ -34,10 +34,10 @@ export function hasLunarMonthDay(
 function isLunarReferenceDate(
   date: ImportantDate & { original_month: number; original_day: number },
 ): boolean {
-  if (
-    date.year !== 2000 ||
-    !validLunarMonthDay(date.original_month, date.original_day)
-  ) return false;
+  if (date.year !== 2000) return false;
+  // Old converters clamped invalid days. Without a source year, their
+  // cached reference year must not become a year in the editor.
+  if (!validLunarMonthDay(date.original_month, date.original_day)) return true;
   const lunar = getCalendarSystem("lunar");
   const { year } = lunar.fromGregorian({ year: date.year, month: 1, day: 1 });
   const source = { year, month: date.original_month, day: date.original_day };
