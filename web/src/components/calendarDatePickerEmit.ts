@@ -50,33 +50,17 @@ export function emitCalendarDatePickerValue({
     return;
   }
 
-  if (precision === "month_day") {
-    const safeMonth = nextMonth ?? selectedMonth;
-    const maxDay = getCalendarSystem(nextCalendarType).getDaysInMonth(
-      null,
-      safeMonth,
-    );
-    onChange?.({
-      calendarType: nextCalendarType,
-      year: null,
-      month: safeMonth,
-      day: Math.min(nextDay ?? selectedDay, maxDay),
-      datePrecision: precision,
-    });
-    return;
-  }
-
-  const safeYear = nextYear ?? selectedYear;
+  const year = precision === "month_day" ? null : nextYear;
   const safeMonth = nextMonth ?? selectedMonth;
   const maxDay = getCalendarSystem(nextCalendarType).getDaysInMonth(
-    safeYear,
+    year,
     safeMonth,
   );
   onChange?.({
     calendarType: nextCalendarType,
-    year: safeYear,
+    year,
     month: safeMonth,
     day: Math.min(nextDay ?? selectedDay, maxDay),
-    datePrecision: "full",
+    datePrecision: precision,
   });
 }

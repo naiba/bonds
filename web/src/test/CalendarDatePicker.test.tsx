@@ -1,3 +1,5 @@
+import { useState } from "react";
+import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import { describe, it, expect, beforeAll, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App as AntApp, Button, ConfigProvider, Form } from "antd";
@@ -77,7 +79,125 @@ describe("CalendarDatePicker", () => {
     });
   });
 
-  it("can edit a yearless leap month even in a year without that month", async ({
+  function YearlessPicker({
+    initial,
+    onChange,
+    maxDate,
+  }: {
+    initial: CalendarDatePickerValue;
+    onChange: (value: CalendarDatePickerValue | null) => void;
+    maxDate?: dayjs.Dayjs;
+  }) {
+    const [value, setValue] = useState<CalendarDatePickerValue | null>(initial);
+    return (
+      <CalendarDatePicker
+        enableAlternativeCalendar
+        enableDatePrecision
+        maxDate={maxDate}
+        value={value}
+        onChange={(next) => {
+          setValue(next);
+          onChange(next);
+        }}
+      />
+    );
+  }
+
+  it.for([
+    ["lunar", -6, 30, "闰六月"],
+    ["lunar", 7, 30, "七月"],
+    ["gregorian", 2, 29, "February"],
+  ] as const)(
+    "preserves %s month %i day %i when the default year cannot represent it",
+    async ([calendarType, month, day, name], { onTestFinished }) => {
+      vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      const initial = { calendarType, year: null, month, day };
+      render(<YearlessPicker initial={initial} onChange={onChange} />);
+      await user.click(screen.getByText("Full date"));
+      expect(onChange).toHaveBeenLastCalledWith({
+        ...initial,
+        datePrecision: "full",
+      });
+      expect(screen.getByText(name)).toBeVisible();
+      expect(screen.getByText(String(day))).toBeVisible();
+      expect(screen.getByText("Year")).toBeVisible();
+      await user.click(screen.getByText("Month & day"));
+      expect(onChange).toHaveBeenLastCalledWith({
+        ...initial,
+        datePrecision: "month_day",
+      });
+    },
+  );
+
+  it("uses the default year only if the maximum date permits the original month and day", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    for (const day of [10, 11]) {
+      const initial = {
+        calendarType: "gregorian",
+        year: null,
+        month: 5,
+        day,
+      } as const;
+      const { unmount } = render(
+        <YearlessPicker
+          initial={initial}
+          onChange={onChange}
+          maxDate={dayjs("2025-05-10")}
+        />,
+      );
+      await user.click(screen.getByText("Full date"));
+      expect(onChange).toHaveBeenLastCalledWith({
+        ...initial,
+        datePrecision: "full",
+        year: day === 10 ? 2025 : null,
+      });
+      unmount();
+    }
+  });
+
+  it("applies leap-month and day limits only after choosing the year", async ({
+    onTestFinished,
+  }) => {
+    vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const user = userEvent.setup();
+    for (const year of [2025, 2026]) {
+      const onChange = vi.fn();
+      const initial = {
+        calendarType: "lunar",
+        year: null,
+        month: -6,
+        day: 30,
+      } as const;
+      const { unmount } = render(
+        <YearlessPicker initial={initial} onChange={onChange} />,
+      );
+      await user.click(screen.getByText("Full date"));
+      await user.click(document.querySelectorAll(".ant-select")[0]);
+      fireEvent.change(screen.getAllByRole("combobox")[0], {
+        target: { value: String(year) },
+      });
+      await user.click(await screen.findByTitle(String(year)));
+      expect(onChange).toHaveBeenLastCalledWith({
+        calendarType: "lunar",
+        year,
+        month: year === 2025 ? -6 : 6,
+        day: year === 2025 ? 29 : 30,
+        datePrecision: "full",
+      });
+      unmount();
+    }
+  });
+
+  it("keeps an explicit regular month when returning to month and day", async ({
     onTestFinished,
   }) => {
     vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
@@ -86,20 +206,54 @@ describe("CalendarDatePicker", () => {
     });
     const user = userEvent.setup();
     const onChange = vi.fn();
+    const initial = {
+      calendarType: "lunar",
+      year: null,
+      month: -6,
+      day: 15,
+    } as const;
+    render(
+      <ConfigProvider virtual={false}>
+        <YearlessPicker initial={initial} onChange={onChange} />
+      </ConfigProvider>,
+    );
+    await user.click(screen.getByText("Full date"));
+    const month = document.querySelectorAll(".ant-select")[1];
+    await user.click(month);
+    await user.click(await screen.findByTitle("六月"));
+    expect(month).toHaveTextContent(/^六月$/);
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...initial,
+      month: 6,
+      datePrecision: "full",
+    });
+    await user.click(screen.getByText("Month & day"));
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...initial,
+      month: 6,
+      datePrecision: "month_day",
+    });
+  });
+
+  it("adds a year directly from Not set in the layout without a precision switch", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
     renderPicker({
+      enableNoYear: true,
       enableAlternativeCalendar: true,
-      enableDatePrecision: true,
-      value: { calendarType: "lunar", year: null, month: -6, day: 30 },
+      value: { calendarType: "lunar", year: null, month: -6, day: 15 },
       onChange,
     });
-    expect(screen.getByText("闰六月")).toBeVisible();
-    expect(screen.getByText("30")).toBeVisible();
-    await user.click(screen.getByText("Full date"));
+    await user.click(screen.getByText("Not set"));
+    fireEvent.change(screen.getAllByRole("combobox")[0], {
+      target: { value: "2025" },
+    });
+    await user.click(await screen.findByTitle("2025"));
     expect(onChange).toHaveBeenCalledWith({
       calendarType: "lunar",
-      year: 2026,
-      month: 6,
-      day: 30,
+      year: 2025,
+      month: -6,
+      day: 15,
       datePrecision: "full",
     });
   });

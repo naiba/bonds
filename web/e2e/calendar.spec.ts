@@ -183,6 +183,84 @@ test.describe('Calendar System', () => {
 test.describe('Yearless lunar birthdays', () => {
   test.use({ timezoneId: 'America/Los_Angeles' });
 
+  for (const precision of ['full', 'month_day']) {
+    test(`leap month survives a birthday precision change to ${precision} and reload`, async ({ page }) => {
+      const errors: Error[] = [];
+      page.on('pageerror', error => errors.push(error));
+      await setupContactPage(page);
+      await page.clock.setFixedTime(new Date('2026-06-01T12:00:00Z'));
+      const contact = '/api' + new URL(page.url()).pathname;
+      const lunar = { calendar_type: 'lunar', original_month: -6, original_day: 15 };
+      const created = await page.evaluate(async ({ contact, lunar }) => {
+        const response = await fetch(contact + '/dates', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...lunar, label: 'Lunar birthday', date_precision: 'month_day', remind_me: true }),
+        });
+        return { status: response.status, date: (await response.json()).data };
+      }, { contact, lunar });
+      expect(created.status).toBe(201);
+      expect(created.date).toMatchObject({ ...lunar, original_year: null, year: null, remind_me: true });
+
+      await page.reload();
+      await navigateToContactTab(page, 'Profile and contact');
+      const dates = page.locator('.ant-card').filter({ hasText: 'Important Dates' });
+      const modal = page.locator('.ant-modal:visible');
+      const fields = modal.locator('.ant-space-compact .ant-select');
+      await dates.getByRole('button', { name: /edit/i }).click();
+      await expect(fields).toHaveText(['闰六月', '15']);
+      await modal.getByText('Full date', { exact: true }).click();
+      if (precision === 'full') {
+        await modal.getByRole('button', { name: /ok/i }).click();
+        await expect(modal.getByText('Select a year for the full date.')).toBeVisible();
+        await fields.first().click();
+        await fields.first().getByRole('combobox').fill('2025');
+        await page.locator('.ant-select-dropdown:visible .ant-select-item-option').filter({ hasText: /^2025$/ }).click();
+        await expect(fields.first()).toHaveText('2025');
+      } else {
+        await modal.getByText('Month & day', { exact: true }).click();
+      }
+      const saving = page.waitForResponse(r =>
+        r.url().endsWith(contact + '/dates/' + created.date.id) && r.request().method() === 'PUT',
+      );
+      await modal.getByRole('button', { name: /ok/i }).click();
+      const saved = await saving;
+      expect(saved.status()).toBe(200);
+      const expected = precision === 'full'
+        ? { ...lunar, original_year: 2025, year: 2025, month: 8, day: 8 }
+        : { ...lunar, original_year: null, year: null, month: created.date.month, day: created.date.day };
+      const expectedDate = { ...expected, id: created.date.id, date_precision: precision, remind_me: true };
+      expect((await saved.json()).data).toMatchObject(expectedDate);
+      await expect(modal).toHaveCount(0);
+
+      const reloaded = page.waitForResponse(r => r.url().endsWith(contact + '/dates') && r.request().method() === 'GET');
+      await page.reload();
+      await navigateToContactTab(page, 'Profile and contact');
+      expect((await (await reloaded).json()).data).toMatchObject([expectedDate]);
+      await expect(dates.getByText(/闰六月十五/)).toBeVisible();
+      await dates.getByRole('button', { name: /edit/i }).click();
+      const selection = precision === 'full' ? ['2025', '闰六月', '15'] : ['闰六月', '15'];
+      await expect(fields).toHaveText(selection);
+      await modal.getByRole('button', { name: /cancel/i }).click();
+
+      const linked = page.waitForResponse(r => r.url().endsWith(contact + '/reminders') && r.request().method() === 'GET');
+      await navigateToContactTab(page, 'Notes and records', true);
+      expect((await (await linked).json()).data).toMatchObject([{ ...expected, type: 'recurring_year' }]);
+      const reminders = page.locator('.ant-card').filter({ hasText: 'Reminders' });
+      await expect(reminders.getByText(/闰六月十五/)).toBeVisible();
+      await reminders.getByRole('button', { name: /edit/i }).click();
+      await expect(fields).toHaveText(selection);
+      if (precision === 'month_day') {
+        await modal.getByText('Full date', { exact: true }).click();
+        await modal.getByRole('button', { name: /ok/i }).click();
+        await expect(modal.getByText('Select a year for the full date.')).toBeVisible();
+        await modal.getByText('Month & day', { exact: true }).click();
+        await expect(fields).toHaveText(selection);
+      }
+      expect(errors).toEqual([]);
+    });
+  }
+
   for (const birthday of [
     { today: '2025-10-06', month: 8, name: '八月' },
     { today: '2025-08-08', month: -6, name: '闰六月' },

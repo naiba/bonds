@@ -1708,6 +1708,7 @@
     "month": "Mês",
     "day": "Dia",
     "today": "Hoje",
+    "year_required": "Selecione um ano para completar a data.",
     "no_year": "Não definido",
     "date_precision": {
       "full": "Data completa",

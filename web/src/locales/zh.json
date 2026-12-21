@@ -1708,6 +1708,7 @@
     "month": "月",
     "day": "日",
     "today": "今天",
+    "year_required": "请选择年份以补全日期。",
     "no_year": "未设置",
     "date_precision": {
       "full": "完整日期",

@@ -18,6 +18,18 @@ export interface CalendarDatePickerValue {
   datePrecision?: ImportantDatePrecision;
 }
 
+// A full date can be waiting for a year. A month/day anniversary is complete
+// without one, and an undated imported reminder may have no value at all.
+export function fullDateYearRule(message: string) {
+  return {
+    async validator(_: unknown, value?: CalendarDatePickerValue | null) {
+      if (value?.datePrecision === "full" && value.year == null) {
+        throw new Error(message);
+      }
+    },
+  };
+}
+
 export function isCalendarType(value: string | number): value is CalendarType {
   return typeof value === "string"
     && supportedCalendarTypes.some((supportedType) => supportedType === value);

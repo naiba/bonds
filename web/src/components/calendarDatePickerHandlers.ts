@@ -51,8 +51,7 @@ export function createCalendarDatePickerHandlers({
     });
   }
 
-  // As in the server's lunar recurrence rules, use the regular month if
-  // the year being added or changed to has no corresponding leap month.
+  // Only an explicit year selection can replace a missing leap month.
   function monthInYear(year: number): number {
     if (selectedMonth >= 0) return selectedMonth;
     const months = getCalendarSystem(calendarType).getMonths(year);
@@ -95,11 +94,10 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      const month = monthInYear(selectedYear);
       if (valueToApply !== "full" && calendarType !== "gregorian") {
         const gregorianDate = tryConvertCalendarDate(calendarType, "gregorian", {
           day: selectedDay,
-          month,
+          month: selectedMonth,
           year: selectedYear,
         });
         if (!gregorianDate) return;
@@ -113,7 +111,7 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      emit(calendarType, displayYear, month, selectedDay, valueToApply);
+      emit(calendarType, displayYear, selectedMonth, selectedDay, valueToApply);
     },
 
     handleYearChange(nextYear: number) {
@@ -122,7 +120,13 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      emit(calendarType, nextYear, monthInYear(nextYear), selectedDay);
+      emit(
+        calendarType,
+        nextYear,
+        monthInYear(nextYear),
+        selectedDay,
+        datePrecision === "month_day" ? "full" : datePrecision,
+      );
     },
 
     handleMonthChange(nextMonth: number) {

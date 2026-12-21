@@ -1,6 +1,8 @@
 import { Form, Input, Select, Switch } from "antd";
+import { useTranslation } from "react-i18next";
 import type { FormInstance } from "antd/es/form";
 import CalendarDatePicker from "@/components/CalendarDatePicker";
+import { fullDateYearRule } from "@/components/calendarDatePickerValue";
 import type { ImportantDateTypeResponse } from "@/api";
 import { canScheduleImportantDateReminder } from "@/utils/importantDatePrecision";
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
@@ -30,6 +32,7 @@ export default function ImportantDatesModuleForm({
   labels,
   onSubmit,
 }: ImportantDatesModuleFormProps) {
+  const { t } = useTranslation();
   return (
     <Form
       form={form}
@@ -78,7 +81,11 @@ export default function ImportantDatesModuleForm({
       >
         <Input />
       </Form.Item>
-      <Form.Item name="calendarDate" label={labels.date} rules={[{ required: true }]}> 
+      <Form.Item
+        name="calendarDate"
+        label={labels.date}
+        rules={[{ required: true }, fullDateYearRule(t("calendar.year_required"))]}
+      >
         <CalendarDatePicker
           enableAlternativeCalendar={altCalendar}
           enableNoYear

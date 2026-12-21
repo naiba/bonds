@@ -2,6 +2,7 @@ import { DatePicker, Segmented, Typography } from "antd";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
+import type { CalendarDate } from "@/utils/calendar";
 import { getCalendarSystem, supportedCalendarTypes } from "@/utils/calendar";
 import CalendarDatePickerControls from "./CalendarDatePickerControls";
 import { createCalendarDatePickerHandlers } from "./calendarDatePickerHandlers";
@@ -65,21 +66,19 @@ function optionsThroughValue(
   return maximumIndex < 0 ? options : options.slice(0, maximumIndex + 1);
 }
 
-function clampValueToMaximum(
+function exceedsMaximum(
   value: CalendarDatePickerValue | null,
-  maximum: CalendarDatePickerValue | null,
-): CalendarDatePickerValue | null {
+  maximum: CalendarDate | null,
+): boolean {
   if (
     value == null ||
     maximum == null ||
     value.year == null ||
     value.datePrecision === "month_day"
   ) {
-    return value;
+    return false;
   }
-  const maximumYear = maximum.year!;
-  const maximumMonth = maximum.month!;
-  const maximumDay = maximum.day!;
+  const { year: maximumYear, month: maximumMonth, day: maximumDay } = maximum;
   let afterMaximum = value.year > maximumYear;
   if (!afterMaximum && value.year === maximumYear && value.month != null) {
     const months = getCalendarSystem(value.calendarType).getMonths(value.year);
@@ -98,9 +97,15 @@ function clampValueToMaximum(
       afterMaximum = value.day > maximumDay;
     }
   }
-  if (!afterMaximum) {
-    return value;
-  }
+  return afterMaximum;
+}
+
+function clampValueToMaximum(
+  value: CalendarDatePickerValue | null,
+  maximum: CalendarDate | null,
+): CalendarDatePickerValue | null {
+  if (!value || !maximum || !exceedsMaximum(value, maximum)) return value;
+  const { year: maximumYear, month: maximumMonth, day: maximumDay } = maximum;
   if (value.datePrecision === "year") {
     return { ...value, year: maximumYear, month: null, day: null };
   }
@@ -140,7 +145,9 @@ export default function CalendarDatePicker({
   const selectedYear = value?.year ?? effectiveDefaultDate.year();
   const selectedMonth = value?.month ?? effectiveDefaultDate.month() + 1;
   const selectedDay = value?.day ?? effectiveDefaultDate.date();
-  const displayYear = datePrecision === "month_day" ? null : selectedYear;
+  const awaitingYear = datePrecision === "full" && value?.year === null;
+  const displayYear =
+    datePrecision === "month_day" || awaitingYear ? null : selectedYear;
   const controlYear =
     value == null
       ? undefined
@@ -202,15 +209,30 @@ export default function CalendarDatePicker({
     return options;
   })();
 
-  const constrainedOnChange = (nextValue: CalendarDatePickerValue | null) =>
-    onChange?.(
-      clampValueToMaximum(
-        nextValue,
-        maximumCalendarDate
-          ? { calendarType, ...maximumCalendarDate, datePrecision: "full" }
-          : null,
-      ),
-    );
+  const constrainedOnChange = (nextValue: CalendarDatePickerValue | null) => {
+    // Switching precision does not confirm a year. Only prefill it if the
+    // controlled field can keep the exact month and day, including leap months.
+    if (
+      datePrecision === "month_day" &&
+      nextValue?.datePrecision === "full" &&
+      nextValue.year == null
+    ) {
+      const candidate = { ...nextValue, year: selectedYear };
+      const hasMonth = calendarSystem
+        .getMonths(selectedYear)
+        .some(({ value }) => value === selectedMonth);
+      if (
+        hasMonth &&
+        selectedDay <=
+          calendarSystem.getDaysInMonth(selectedYear, selectedMonth) &&
+        !exceedsMaximum(candidate, maximumCalendarDate)
+      ) {
+        onChange?.(candidate);
+        return;
+      }
+    }
+    onChange?.(clampValueToMaximum(nextValue, maximumCalendarDate));
+  };
 
   const handlers = createCalendarDatePickerHandlers({
     calendarType,
@@ -323,6 +345,7 @@ export default function CalendarDatePicker({
         onChange={handlers.handleTypeChange}
         style={{ marginBottom: 8 }}
         disabled={
+          awaitingYear ||
           (usesPrecisionLayout && datePrecision !== "full") ||
           (hasCompleteSelection && !previewText)
         }

@@ -1708,6 +1708,7 @@
     "month": "Month",
     "day": "Day",
     "today": "Today",
+    "year_required": "Select a year for the full date.",
     "no_year": "Not set",
     "date_precision": {
       "full": "Full date",
