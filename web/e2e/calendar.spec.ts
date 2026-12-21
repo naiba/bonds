@@ -301,3 +301,30 @@ test('upcoming reminders use the projected day of a leap birthday', async ({ pag
   await expect(widget.getByText('Feb 28', { exact: true })).toBeVisible();
   await expect(widget.getByText('Feb 29', { exact: true })).toHaveCount(0);
 });
+
+test('upcoming lunar reminders show the actual day while the list keeps the original anniversary', async ({ page }) => {
+  const errors: Error[] = [];
+  page.on('pageerror', error => errors.push(error));
+  await setupContactPage(page);
+  const vault = new URL(page.url()).pathname.split('/contacts/')[0];
+  // In 2027 the third lunar month has 29 days and there is no leap sixth month.
+  const lunar = { type: 'recurring_year', calendar_type: 'lunar' };
+  await page.route('**/api' + vault + '/reminders', route => route.fulfill({
+    json: {
+      success: true,
+      data: [
+        { ...lunar, id: 1, label: 'Short month', original_month: 3, original_day: 30, next_occurrence: '2027-05-05' },
+        { ...lunar, id: 2, label: 'Leap month', original_month: -6, original_day: 15, next_occurrence: '2027-07-18' },
+      ],
+    },
+  }));
+  await page.goto(vault);
+  const widget = page.getByText('Upcoming Reminders', { exact: true }).locator('xpath=ancestor::div[2]');
+  await expect(widget.getByText('Leap month')).toBeVisible();
+  await expect.soft(widget.getByText('Short month').locator('..')).toContainText('May 5 (三月廿九)');
+  await expect.soft(widget.getByText('Leap month').locator('..')).toContainText('Jul 18 (六月十五)');
+  await page.goto(vault + '/reminders');
+  await expect(page.getByRole('row').filter({ hasText: 'Short month' })).toContainText('三月三十');
+  await expect(page.getByRole('row').filter({ hasText: 'Leap month' })).toContainText('闰六月十五');
+  expect(errors).toEqual([]);
+});

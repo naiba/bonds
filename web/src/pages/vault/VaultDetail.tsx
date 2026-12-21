@@ -8,7 +8,7 @@ import {
 } from "react-router-dom";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
 import { useDateFormat, formatShortDate } from "@/utils/dateFormat";
-import { formatImportantMonthDay } from "@/utils/importantDateDisplay";
+import { formatUpcomingReminderDate } from "@/utils/importantDateDisplay";
 import { formatShortDateOnly } from "@/utils/dateOnlyInput";
 import {
   Typography,
@@ -1635,14 +1635,7 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
                   type="secondary"
                   style={{ fontSize: 12, flexShrink: 0, marginLeft: 8 }}
                 >
-                  {/* The projected day can differ from the saved birthday,
-                      e.g. February 28 in a non-leap year. */}
-                  {formatShortDateOnly(r.next_occurrence, dateFormats)}
-                  {r.calendar_type === "lunar" &&
-                    (r.type === "recurring_year" || r.type === "one_time") &&
-                    r.original_month != null &&
-                    r.original_day != null &&
-                    ` (${formatImportantMonthDay(r, dateFormats)})`}
+                  {formatUpcomingReminderDate(r, dateFormats)}
                 </Text>
               </div>
             );

@@ -6,6 +6,7 @@ import {
   formatImportantDateDisplay,
   formatImportantMonthDay,
   formatReminderDate,
+  formatUpcomingReminderDate,
 } from "@/utils/importantDateDisplay";
 
 const formats = {
@@ -175,5 +176,69 @@ describe("Gregorian calendar bounds", () => {
     expect(formatImportantDateDisplay({ year: 1, month: 1 }, formats)).toBe("0001-01");
     expect(formatImportantDateDisplay({ year: 9999 }, formats)).toBe("9999");
     expect(formatImportantDateDisplay({ month: 2, day: 29 }, formats)).toBe("02-29");
+  });
+});
+
+describe("upcoming reminder dates", () => {
+  const birthday = {
+    type: "recurring_year",
+    calendar_type: "lunar",
+    original_month: -6,
+    original_day: 15,
+  };
+
+  it.each([
+    ["2025-08-08", "08-08 (闰六月十五)"],
+    ["2027-07-18", "07-18 (六月十五)"],
+    ["1582-10-10", "10-10"],
+  ])("annotates only the occurrence on %s", (next_occurrence, expected) => {
+    const reminder = { ...birthday, next_occurrence };
+    expect(formatUpcomingReminderDate(reminder, formats)).toBe(expected);
+    expect(formatReminderDate(reminder, formats)).toBe("闰六月十五");
+  });
+
+  it("keeps the original day 30 separate from the shorter occurrence", () => {
+    const reminder = {
+      ...birthday,
+      type: "one_time",
+      original_month: 3,
+      original_day: 30,
+      next_occurrence: "2027-05-05",
+    };
+    expect(formatUpcomingReminderDate(reminder, formats)).toBe(
+      "05-05 (三月廿九)",
+    );
+    expect(formatReminderDate(reminder, formats)).toBe("三月三十");
+  });
+
+  it.each([undefined, "0000-01-01", "10000-01-01", "2027-02-29", "2027-0"])(
+    "does not roll an unusable occurrence %s into another day",
+    (next_occurrence) => {
+      expect(
+        formatUpcomingReminderDate({ ...birthday, next_occurrence }, formats),
+      ).toBe("");
+    },
+  );
+
+  it("retains the compact Gregorian display for interval reminders and leap birthdays", () => {
+    for (const type of ["recurring_month", "recurring_week"]) {
+      expect(
+        formatUpcomingReminderDate(
+          { ...birthday, type, next_occurrence: "2011-12-30" },
+          formats,
+        ),
+      ).toBe("12-30");
+    }
+    expect(
+      formatUpcomingReminderDate(
+        {
+          type: "recurring_year",
+          month: 2,
+          day: 29,
+          next_occurrence: "2027-02-28",
+        },
+        formats,
+      ),
+    ).toBe("02-28");
   });
 });

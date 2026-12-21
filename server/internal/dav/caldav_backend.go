@@ -123,14 +123,12 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 		if err := b.verifyVaultAccess(userID, importantDate.Contact.VaultID); err != nil {
 			return nil, err
 		}
-		if !services.ImportantDateHasCalendarDay(&importantDate) {
-			return nil, calendarObjectError(services.ErrImportantDateNotFound)
-		}
 		viewer, err := services.GetCalendarViewer(b.db, userID)
 		if err != nil {
 			return nil, err
 		}
-		return importantDateToCalendarObject(&importantDate, viewer)
+		obj, err := importantDateToCalendarObject(&importantDate, viewer)
+		return obj, calendarObjectError(err)
 	}
 
 	// Try tasks
@@ -186,17 +184,22 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 		}
 
 		for i := range dates {
-			if !services.ImportantDateHasCalendarDay(&dates[i]) {
-				continue
-			}
-			if dates[i].UUID == nil || *dates[i].UUID == "" {
-				uid := uuid.New().String()
-				dates[i].UUID = &uid
-				b.db.Model(&dates[i]).Update("uuid", uid)
+			needsUID := dates[i].UUID == nil || *dates[i].UUID == ""
+			if needsUID {
+				dates[i].UUID = new(uuid.NewString())
 			}
 			object, err := importantDateToCalendarObject(&dates[i], viewer)
+			if errors.Is(err, services.ErrImportantDateNotFound) {
+				continue
+			}
 			if err != nil {
 				return nil, err
+			}
+			if needsUID {
+				// Persist only exported UIDs, without changing the DTSTAMP just hashed.
+				if err := b.db.Model(&dates[i]).UpdateColumn("uuid", *dates[i].UUID).Error; err != nil {
+					return nil, err
+				}
 			}
 			objects = append(objects, *object)
 		}
@@ -517,7 +520,7 @@ func (b *CalDAVBackend) verifyVaultWriteAccess(userID, vaultID string) error {
 func calendarObjectForWrite(d *models.ContactImportantDate, path string, viewer *services.CalendarViewer) (*caldav.CalendarObject, error) {
 	obj, err := importantDateToCalendarObject(d, viewer)
 	if err != nil {
-		return nil, err
+		return nil, calendarObjectError(err)
 	}
 	obj.Path = path
 	return obj, nil
@@ -536,9 +539,15 @@ func importantDateToCalendarObject(d *models.ContactImportantDate, viewer *servi
 		uid = *d.UUID
 	}
 
-	summary := importantDateSummaryPrefix(&d.Contact, viewer.User.NameOrder) + d.Label
-
-	cal := buildCalendarFromImportantDate(d, summary, viewer.Now.Year())
+	name := utils.FormatContactName(viewer.User.NameOrder, &d.Contact, "")
+	event := services.ImportantDateEvent(d, name, viewer.Now.Year(), 10)
+	if event == nil {
+		return nil, services.ErrImportantDateNotFound
+	}
+	cal := ical.NewCalendar()
+	cal.Props.SetText(ical.PropProductID, "-//Bonds//EN")
+	cal.Props.SetText(ical.PropVersion, "2.0")
+	cal.Children = append(cal.Children, event)
 	// Both the rolling lunar RDATE window and a yearless DTSTART can
 	// change without a database write. Hash the same bytes DAV serves.
 	hash := sha256.New()
@@ -569,31 +578,6 @@ func taskToCalendarObject(t *models.ContactTask, userID string) *caldav.Calendar
 		ETag:    fmt.Sprintf("%d", t.UpdatedAt.Unix()),
 		Data:    cal,
 	}
-}
-
-// buildCalendarFromImportantDate creates an iCal VEVENT from a ContactImportantDate.
-func buildCalendarFromImportantDate(d *models.ContactImportantDate, summary string, localYear int) *ical.Calendar {
-	cal := ical.NewCalendar()
-	cal.Props.SetText(ical.PropProductID, "-//Bonds//EN")
-	cal.Props.SetText(ical.PropVersion, "2.0")
-
-	event := ical.NewComponent(ical.CompEvent)
-
-	uid := ""
-	if d.UUID != nil {
-		uid = *d.UUID
-	}
-	if summary == "" {
-		summary = d.Label
-	}
-	event.Props.SetText(ical.PropUID, uid)
-	event.Props.SetText(ical.PropSummary, summary)
-	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt.UTC())
-
-	services.SetImportantDateRecurrence(event, d, localYear, 10)
-
-	cal.Children = append(cal.Children, event)
-	return cal
 }
 
 // buildCalendarFromTask creates an iCal VTODO from a ContactTask.

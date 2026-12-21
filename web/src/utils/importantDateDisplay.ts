@@ -1,10 +1,11 @@
 import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
-import type { ImportantDate, Reminder } from "@/api";
-import { formatLunarMonthDay } from "@/utils/calendar";
+import type { ImportantDate, Reminder, VaultReminderItem } from "@/api";
+import { formatLunarMonthDay, tryConvertCalendarDate } from "@/utils/calendar";
 import {
   calendarDateFromParts,
   formatCalendarDay,
+  timestampToDateInput,
   validCalendarYear,
 } from "@/utils/dateOnlyInput";
 import type { DateFormatVariants } from "@/utils/dateFormat";
@@ -100,6 +101,35 @@ export function formatReminderDate(
     return "";
   }
   return formatImportantDateDisplay(reminder, formats);
+}
+
+export function formatUpcomingReminderDate(
+  reminder: VaultReminderItem,
+  formats: DateFormatVariants,
+): string {
+  // Both labels describe the same occurrence. The saved anniversary can
+  // fall on day 29 or in a regular month when its leap month is absent.
+  const value = reminder.next_occurrence;
+  if (!value || timestampToDateInput(value) !== value) return "";
+  const [year, month, day] = value.split("-").map(Number);
+  const date = calendarDateFromParts(year, month, day);
+  if (!date) return "";
+
+  const short = date.format(formats.short);
+  if (
+    (reminder.type !== "recurring_year" && reminder.type !== "one_time") ||
+    !hasLunarMonthDay(reminder)
+  ) {
+    return short;
+  }
+  const lunar = tryConvertCalendarDate("gregorian", "lunar", {
+    year,
+    month,
+    day,
+  });
+  return lunar
+    ? `${short} (${formatLunarMonthDay(lunar.month, lunar.day)})`
+    : short;
 }
 
 function reminderSortDate(reminder: Reminder) {

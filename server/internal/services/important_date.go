@@ -391,13 +391,7 @@ func loadCalendarDateForWrite(tx *gorm.DB, id uint, contactID, vaultID string, d
 	if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 		return err
 	}
-	if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(date).Error; err != nil {
-		return err
-	}
-	if !ImportantDateHasCalendarDay(date) {
-		return ErrImportantDateNotFound
-	}
-	return nil
+	return tx.Where("id = ? AND contact_id = ?", id, contactID).First(date).Error
 }
 
 func (s *ImportantDateService) DeleteCalendarEvent(id uint, contactID, vaultID string) error {
@@ -405,6 +399,10 @@ func (s *ImportantDateService) DeleteCalendarEvent(id uint, contactID, vaultID s
 		var date models.ContactImportantDate
 		if err := loadCalendarDateForWrite(tx, id, contactID, vaultID, &date); err != nil {
 			return err
+		}
+		// A cached UID must not delete a record no longer exposed by DAV.
+		if _, ok := importantDateStart(&date, calendarProjectionReferenceYear); !ok {
+			return ErrImportantDateNotFound
 		}
 		return NewImportantDateService(tx).delete(id, contactID, vaultID)
 	})
@@ -426,7 +424,10 @@ func (s *ImportantDateService) UpdateCalendarFields(id uint, contactID, vaultID,
 			return ErrCalendarProjectionEdit
 		}
 		previous := date
-		start := importantDateStart(&date, *year)
+		start, ok := importantDateStart(&date, *year)
+		if !ok {
+			return ErrImportantDateNotFound
+		}
 		columns := []string{"label"}
 		if *year != start.Year() || *month != int(start.Month()) || *day != start.Day() {
 			// DTSTART cannot express a change to source precision or lunar fields.

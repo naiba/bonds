@@ -2,6 +2,7 @@ package dav
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -861,4 +862,121 @@ func TestLegacyLunarCalendarConversionGap(t *testing.T) {
 		t.Fatalf("got %s, %v", feed, err)
 	}
 	check("ICS", cal.Children[0].Props)
+}
+
+func TestLegacyLunarStartOutsideCalendarRange(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sourceYear *int
+		year       int
+	}{
+		{"late_lunar_month", new(9999), 10000},
+		{"missing_source_year", nil, 10000},
+		{"stale_cached_year", new(9999), 9999},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Winter", "Calendar")
+			path := "/dav/calendars/" + user + "/" + vault + "/"
+			// Older writes allowed lunar 9999-12-29, which converts to 10000-01-27.
+			legacy := models.ContactImportantDate{
+				UUID: new(uuid.NewString()), ContactID: c.ID, Label: "Anniversary", CalendarType: "lunar", DatePrecision: "full",
+				OriginalYear: tc.sourceYear, OriginalMonth: new(12), OriginalDay: new(29),
+				Year: &tc.year, Month: new(1), Day: new(27), RemindMe: true,
+			}
+			other := models.ContactImportantDate{
+				UUID: new(uuid.NewString()), ContactID: c.ID, Label: "Archive", Year: new(1), Month: new(1), Day: new(1),
+			}
+			if err := db.Create(&legacy).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Create(&other).Error; err != nil {
+				t.Fatal(err)
+			}
+			linked := models.ContactReminder{
+				ContactID: c.ID, ImportantDateID: &legacy.ID, Type: "recurring_year", Label: legacy.Label, CalendarType: "lunar",
+				OriginalYear: legacy.OriginalYear, OriginalMonth: legacy.OriginalMonth, OriginalDay: legacy.OriginalDay,
+				Year: legacy.Year, Month: legacy.Month, Day: legacy.Day,
+			}
+			if err := db.Create(&linked).Error; err != nil {
+				t.Fatal(err)
+			}
+			check := func(source string, props ical.Props, want string) {
+				t.Helper()
+				start := props.Get(ical.PropDateTimeStart)
+				if start == nil || start.ValueType() != ical.ValueDate {
+					t.Fatalf("%s missing DATE start: %v", source, start)
+				}
+				if _, err := start.DateTime(time.UTC); err != nil || start.Value != want {
+					t.Errorf("%s DTSTART %q, want %q: %v", source, start.Value, want, err)
+				}
+			}
+			checkFeed := func(corrected bool) {
+				t.Helper()
+				feed, err := services.NewCalendarICSService(db).ExportVault(vault, user)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cal, err := ical.NewDecoder(bytes.NewReader(feed)).Decode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				expected := map[string]string{*other.UUID: "00010101"}
+				if corrected {
+					expected[*legacy.UUID] = "99991230"
+					expected[fmt.Sprintf("bonds-reminder-%d", linked.ID)] = "99991230"
+				}
+				for _, event := range cal.Children {
+					uid, _ := event.Props.Text(ical.PropUID)
+					check("ICS "+uid, event.Props, expected[uid])
+					delete(expected, uid)
+				}
+				if len(expected) != 0 {
+					t.Errorf("missing ICS events %v", expected)
+				}
+			}
+			checkFeed(false)
+			list, err := b.ListCalendarObjects(ctx, path, nil)
+			if err != nil || len(list) != 1 || list[0].Path != path+*other.UUID+".ics" {
+				t.Errorf("CalDAV should only list the valid event, got %d, %v", len(list), err)
+			}
+			for _, obj := range list {
+				check("CalDAV list", obj.Data.Children[0].Props, "00010101")
+			}
+			url := path + *legacy.UUID + ".ics"
+			notFound := webdav.NewHTTPError(404, services.ErrImportantDateNotFound).Error()
+			if obj, err := b.GetCalendarObject(ctx, url, nil); obj != nil || err == nil || err.Error() != notFound {
+				t.Errorf("expected missing calendar object, got %v, %v", obj, err)
+			}
+
+			// Cached DAV clients must not change a hidden source record.
+			if _, err := b.PutCalendarObject(ctx, url, calendarOwnershipPayload(*legacy.UUID, ical.CompEvent), nil); err == nil || err.Error() != notFound {
+				t.Errorf("expected missing calendar object on update, got %v", err)
+			}
+			if err := b.DeleteCalendarObject(ctx, url); err == nil || err.Error() != notFound {
+				t.Fatalf("expected missing calendar object on delete, got %v", err)
+			}
+
+			svc := services.NewImportantDateService(db)
+			dates, err := svc.List(c.ID, vault)
+			if err != nil || len(dates) != 2 {
+				t.Fatalf("both source records should still be editable: %v, %v", dates, err)
+			}
+			if _, err := svc.Update(legacy.ID, c.ID, vault, dto.UpdateImportantDateRequest{
+				Label: legacy.Label, CalendarType: "lunar", OriginalYear: new(9999), OriginalMonth: new(12), OriginalDay: new(1),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			obj, err := b.GetCalendarObject(ctx, url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check("corrected CalDAV", obj.Data.Children[0].Props, "99991230")
+			objects, err := b.QueryCalendarObjects(ctx, path, nil)
+			if err != nil || len(objects) != 2 {
+				t.Fatalf("expected both dates after correction: %d, %v", len(objects), err)
+			}
+			checkFeed(true)
+		})
+	}
 }
