@@ -102,6 +102,38 @@ export function formatReminderDate(
   return formatImportantDateDisplay(reminder, formats);
 }
 
+function reminderSortDate(reminder: Reminder) {
+  const { year, month, day } = reminder;
+  if (hasLunarMonthDay(reminder)) {
+    // A yearless projection is hidden in the table and can even fall in
+    // January for a late lunar month. Sort by the displayed source instead.
+    const full = inferImportantDatePrecision(reminder) === "full";
+    if (!full || year == null || month == null || day == null) {
+      return {
+        year: full ? reminder.original_year : undefined,
+        month: reminder.original_month,
+        day: reminder.original_day,
+      };
+    }
+  }
+  if (month == null || day == null) return null;
+  return { year, month, day };
+}
+
+export function compareReminderDates(a: Reminder, b: Reminder): number {
+  const left = reminderSortDate(a);
+  const right = reminderSortDate(b);
+  if (!left) return right ? -1 : 0;
+  if (!right) return 1;
+  return (
+    (left.year ?? 0) - (right.year ?? 0) ||
+    Math.abs(left.month) - Math.abs(right.month) ||
+    // A negative month denotes the leap month following its regular month.
+    Number(left.month < 0) - Number(right.month < 0) ||
+    left.day - right.day
+  );
+}
+
 export function computeAgeAtImportantDate(
   subjectDate: ImportantDate | undefined,
   referenceDate: ImportantDate | undefined,
