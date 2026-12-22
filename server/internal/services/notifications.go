@@ -157,7 +157,9 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 		// for channels that do not require address verification.
 		if targetChanged {
 			ch.Fails = 0
-			fields = append(fields, "fails")
+			ch.FailureResetAt = new(time.Now().UTC())
+			ch.DisabledByFailures = false
+			fields = append(fields, "fails", "failure_reset_at", "disabled_by_failures")
 		}
 		if verifyEmail {
 			ch.VerificationToken = new(uuid.New().String())
@@ -204,8 +206,10 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 		}
 		// 手动重新启用后，不能让下一次失败立刻再次停用渠道。
 		ch.Fails = 0
+		ch.FailureResetAt = new(time.Now().UTC())
+		ch.DisabledByFailures = false
 		ch.Active = true
-		return saveChannel(tx, ch, true, "active", "verified_at", "fails")
+		return saveChannel(tx, ch, true, "active", "verified_at", "fails", "failure_reset_at", "disabled_by_failures")
 	})
 	if errors.Is(err, ErrNotificationChannelNotVerified) {
 		s.resendChannelVerification(ch, userID)
@@ -307,7 +311,7 @@ func (s *NotificationService) SendTest(id uint, userID string) error {
 		}
 	}
 
-	now := time.Now()
+	now := time.Now().UTC()
 	sent := models.UserNotificationSent{
 		UserNotificationChannelID: ch.ID,
 		SentAt:                    now,

@@ -82,8 +82,13 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	if current.DueSince == nil {
 		current.DueSince = &current.ScheduledAt
 	}
+	// A previous sender can confirm after its lease was reaped. Never
+	// dispatch a replacement while that confirmation awaits local recovery.
+	confirmedDelivery := s.db.Model(&models.ContactReminderDeliveryClaim{}).Select("1").
+		Where("contact_reminder_id = ? AND user_notification_channel_id = ? AND receipt IS NOT NULL", reminder.ID, channel.ID)
 	attempt := pendingDelivery(s.db, current).
-		Where("EXISTS (?)", s.db.Model(&models.ContactReminderDeliveryClaim{}).Select("1").Where("id = ?", claim.id)).
+		Where("EXISTS (?)", s.db.Model(&models.ContactReminderDeliveryClaim{}).Select("1").Where("id = ? AND receipt IS NULL", claim.id)).
+		Where("NOT EXISTS (?)", confirmedDelivery).
 		Where("start_date IS NOT NULL").
 		Where("contact_reminder_id = ? AND user_notification_channel_id IN (?)", reminder.ID, eligibleChannels).
 		Update("due_since", current.DueSince)
@@ -95,8 +100,11 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		return
 	}
 	sendErr := s.sendReminder(channel, subject, htmlBody)
+	// SQLite orders timestamp text by wall time. Use the same UTC clock
+	// for success, failure, test messages and the failure reset boundary.
+	sentAt := time.Now().UTC()
 	if sendErr != nil {
-		if err := s.handleFailure(channel, subject, htmlBody, sendErr, time.Now()); err != nil {
+		if err := s.handleFailure(claim.id, channel, subject, htmlBody, sendErr, sentAt); err != nil {
 			log.Printf("[reminder-scheduler] Record failed delivery for scheduled reminder %d: %v", current.ID, err)
 		}
 		return
@@ -104,7 +112,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	// Once the provider accepts, a failed history write is never a reason
 	// to send again. Keep the claim until its receipt has committed.
 	confirmed = true
-	if err := claim.confirm(current, localDelivery, subject, htmlBody, time.Now()); err != nil {
+	if err := claim.confirm(current, localDelivery, subject, htmlBody, sentAt); err != nil {
 		log.Printf("[reminder-scheduler] Record successful delivery for scheduled reminder %d: %v", current.ID, err)
 	}
 }
@@ -121,6 +129,11 @@ func (s *ReminderSchedulerService) loadEligibleSchedule(scanned *models.ContactR
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("load schedule: %w", err)
+	}
+	// A delayed acceptance may undo an automatic pause. Keep other rows
+	// from the same scan pending until eligibility can be checked again.
+	if !scheduled.UserNotificationChannel.Active && scheduled.UserNotificationChannel.DisabledByFailures {
+		return nil, false, nil
 	}
 	if scheduled.TriggeredAt != nil || !scheduled.UserNotificationChannel.Active || scheduled.UserNotificationChannel.UserID == nil {
 		return &scheduled, false, nil
@@ -227,7 +240,7 @@ func sameDeliveryTarget(sent, current *models.UserNotificationChannel) bool {
 		sent.UserID != nil && current.UserID != nil && *sent.UserID == *current.UserID
 }
 
-func recordReminderSuccess(tx *gorm.DB, scheduled *models.ContactReminderScheduled, receipt *reminderReceipt) error {
+func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.ContactReminderScheduled, receipt *reminderReceipt, confirm bool) error {
 	day, now := receipt.Day, receipt.SentAt
 	// Editors lock the parent before replacing pending rows. Lock the
 	// reminder, then channel, before touching the schedule too. Taking
@@ -262,12 +275,16 @@ func recordReminderSuccess(tx *gorm.DB, scheduled *models.ContactReminderSchedul
 	if channel.UserID == nil || *channel.UserID != receipt.UserID {
 		return nil
 	}
-	if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: receipt.Subject, Payload: &receipt.Body}).Error; err != nil {
+	history := models.UserNotificationSent{UserNotificationChannelID: channel.ID, ReminderDeliveryID: &deliveryID,
+		SentAt: now, SubjectLine: receipt.Subject, Payload: &receipt.Body}
+	// Consuming the claim already selected one writer. A SQLite table
+	// rebuilt for foreign keys need not have the separate unique index.
+	if err := tx.Create(&history).Error; err != nil {
 		return fmt.Errorf("create success log: %w", err)
 	}
-	if channel.Fails > 0 && receipt.Target == reminderTarget(&channel) {
-		if err := tx.Model(&channel).Update("fails", 0).Error; err != nil {
-			return fmt.Errorf("reset channel failures: %w", err)
+	if confirm {
+		if err := confirmChannelSuccess(tx, &channel, receipt); err != nil {
+			return err
 		}
 	}
 	if parent.RowsAffected == 0 {
@@ -281,8 +298,7 @@ func recordReminderSuccess(tx *gorm.DB, scheduled *models.ContactReminderSchedul
 	if result.RowsAffected == 0 {
 		// Sending runs outside the transaction. A rebuild may have
 		// replaced the pending row while the mailer was in flight.
-		recorded, err := recordRebuiltDelivery(tx, scheduled, &channel, &reminder, day, now)
-		if err != nil || !recorded {
+		if err := recordRebuiltDelivery(tx, scheduled, &channel, &reminder, day, now); err != nil {
 			return err
 		}
 	}
@@ -292,10 +308,13 @@ func recordReminderSuccess(tx *gorm.DB, scheduled *models.ContactReminderSchedul
 	if reminder.Type == "one_time" || lacksLunarSourceYear(&reminder) {
 		tracking = tracking.Omit("UpdatedAt")
 	}
-	if err := tracking.Updates(map[string]any{
-		"last_triggered_at":      now,
-		"number_times_triggered": gorm.Expr("number_times_triggered + 1"),
-	}).Error; err != nil {
+	// The parent is locked. Count every distinct provider acceptance but
+	// don't move the last success back when an earlier channel recovers.
+	updates := map[string]any{"number_times_triggered": gorm.Expr("number_times_triggered + 1")}
+	if reminder.LastTriggeredAt == nil || now.After(*reminder.LastTriggeredAt) {
+		updates["last_triggered_at"] = now
+	}
+	if err := tracking.Updates(updates).Error; err != nil {
 		return fmt.Errorf("update reminder tracking: %w", err)
 	}
 	if result.RowsAffected == 0 {
@@ -307,42 +326,42 @@ func recordReminderSuccess(tx *gorm.DB, scheduled *models.ContactReminderSchedul
 // Preserve a successful delivery without reviving deleted reminders or
 // advancing an already consumed row. A different date may be an edit or
 // the next occurrence, so only consume a replacement for the same day.
-func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder, day, now time.Time) (bool, error) {
+func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder, day, now time.Time) error {
 	history := models.ContactReminderScheduled{ID: sent.ID, UserNotificationChannelID: channel.ID, ContactReminderID: reminder.ID,
 		ScheduledAt: sent.ScheduledAt, DueSince: sent.DueSince, StartDate: new(day.Format(time.DateOnly)), TriggeredAt: &now, CreatedAt: sent.CreatedAt}
 	// A correction can reuse the ID for a different instant while the
 	// transport is sending. Keep its future row and log the original
-	// delivery separately. A previously consumed row needs no second log.
+	// delivery separately. Only one sender advances a shared occurrence.
 	var current models.ContactReminderScheduled
 	found := tx.Where("id = ?", sent.ID).Limit(1).Find(&current)
 	if found.Error != nil {
-		return false, found.Error
+		return found.Error
 	}
 	if found.RowsAffected != 0 {
 		if current.TriggeredAt != nil {
-			return false, nil
+			return nil
 		}
 		history.ID = 0
 	}
 	insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&history)
 	if insert.Error != nil || insert.RowsAffected == 0 {
-		return false, insert.Error
+		return insert.Error
 	}
 
 	// A later pending occurrence may sort before the replacement by ID.
 	// Match the sent civil day in the channel's current zone.
 	pending, err := pendingOnReminderDay(tx, reminder.ID, channel.ID, day, userLocation(channel.User))
 	if err != nil || pending == nil {
-		return true, err
+		return err
 	}
 	deleted := tx.Where("id = ? AND triggered_at IS NULL", pending.ID).Delete(&models.ContactReminderScheduled{})
 	if deleted.Error != nil || deleted.RowsAffected == 0 {
-		return true, deleted.Error
+		return deleted.Error
 	}
-	return true, rescheduleRecurringReminder(tx, pending, channel, reminder)
+	return rescheduleRecurringReminder(tx, pending, channel, reminder)
 }
 
-func (s *ReminderSchedulerService) handleFailure(channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
+func (s *ReminderSchedulerService) handleFailure(deliveryID uint, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		// Deletion may have completed while the provider was responding.
 		var current models.UserNotificationChannel
@@ -351,21 +370,29 @@ func (s *ReminderSchedulerService) handleFailure(channel *models.UserNotificatio
 			return result.Error
 		}
 		errMsg := sendErr.Error()
-		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body, Error: &errMsg}).Error; err != nil {
+		attempt := models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body, Error: &errMsg}
+		// An older rejection and a rejection at a replaced destination
+		// still belong in history, but neither extends this failure streak.
+		if sameDeliveryTarget(channel, &current) && (current.FailureResetAt == nil || !now.Before(*current.FailureResetAt)) {
+			attempt.ReminderDeliveryID = &deliveryID
+		}
+		if err := tx.Create(&attempt).Error; err != nil {
 			return fmt.Errorf("create failure log: %w", err)
 		}
-		if !sameDeliveryTarget(channel, &current) {
+		if attempt.ReminderDeliveryID == nil {
 			return nil
 		}
 		newFails := current.Fails + 1
 		updates := map[string]interface{}{"fails": newFails}
-		if newFails >= maxChannelFails {
+		disable := newFails >= maxChannelFails && current.Active
+		if disable {
 			updates["active"] = false
+			updates["disabled_by_failures"] = true
 		}
 		if err := tx.Model(&current).Updates(updates).Error; err != nil {
 			return fmt.Errorf("increment channel failures: %w", err)
 		}
-		if newFails >= maxChannelFails {
+		if disable {
 			log.Printf("[reminder-scheduler] Channel %d auto-disabled after %d failures", channel.ID, newFails)
 		}
 		return nil

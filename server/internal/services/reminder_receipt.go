@@ -9,6 +9,7 @@ import (
 
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Only keep what a local retry cannot recover from mutable or deleted
@@ -54,25 +55,84 @@ func (c *reminderDeliveryClaim) confirm(row *models.ContactReminderScheduled, da
 	}
 	// Commit confirmation separately. A rollback while writing the log,
 	// counters or successor must leave a recoverable claim on every replica.
-	confirmation := string(payload)
-	if err := c.persistReceipt(confirmation); err != nil {
-		// A transient failure may affect the confirmation write itself.
-		// Try the complete transaction under the same claim before retrying it.
-		if err := applyReminderReceipt(c.db, &owner, &receipt); err == nil {
+	owner.Receipt = new(string(payload))
+	save := func() error { return persistReminderReceipt(c.db, &owner, &receipt) }
+	if err := save(); err != nil {
+		// A write may fail even though the full accounting transaction
+		// can still commit. Only the live sender may use this fallback.
+		if err := consumeReminderReceipt(c.db, &owner, &receipt, true); err == nil {
 			return nil
 		}
-		err = c.persistReceipt(confirmation)
+		err = save()
 		if err != nil {
-			c.unsavedReceipt = confirmation
+			c.unsavedReceipt = save
 		}
 		return err
 	}
 	return applyReminderReceipt(c.db, &owner, &receipt)
 }
 
-func (c *reminderDeliveryClaim) persistReceipt(payload string) error {
-	return c.db.Model(&models.ContactReminderDeliveryClaim{}).
-		Where("id = ? AND receipt IS NULL", c.id).UpdateColumn("receipt", payload).Error
+func persistReminderReceipt(db *gorm.DB, owner *models.ContactReminderDeliveryClaim, receipt *reminderReceipt) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&models.ContactReminderDeliveryClaim{}).
+			Where("id = ? AND receipt IS NULL", owner.ID).UpdateColumn("receipt", *owner.Receipt)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			// Expiry removes the lease, not the provider acceptance. Reinsert
+			// just this confirmation, never overwrite the replacement sender.
+			copy := *owner
+			insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoNothing: true}).Create(&copy)
+			if insert.Error != nil || insert.RowsAffected == 0 {
+				return insert.Error
+			}
+			// A commit can succeed even if the sender missed its response.
+			// Check after reclaiming this ID so concurrent consumption is visible.
+			var logged int64
+			if err := tx.Model(&models.UserNotificationSent{}).Where("reminder_delivery_id = ?", owner.ID).Count(&logged).Error; err != nil {
+				return err
+			}
+			if logged > 0 {
+				return tx.Delete(&copy).Error
+			}
+		}
+		var channel models.UserNotificationChannel
+		if err := reminderWrite(tx).Where("id = ?", owner.UserNotificationChannelID).Limit(1).Find(&channel).Error; err != nil {
+			return err
+		}
+		return confirmChannelSuccess(tx, &channel, receipt)
+	})
+}
+
+// Update the streak in the confirmation transaction. History may remain
+// unavailable across later attempts, and replay must never reset them.
+func confirmChannelSuccess(tx *gorm.DB, channel *models.UserNotificationChannel, receipt *reminderReceipt) error {
+	if channel.UserID == nil || *channel.UserID != receipt.UserID || reminderTarget(channel) != receipt.Target {
+		return nil
+	}
+	at := receipt.SentAt.UTC()
+	if channel.FailureResetAt != nil && at.Before(*channel.FailureResetAt) {
+		return nil
+	}
+	// Storage may have been down even for the confirmation itself. Only
+	// reminder failures after this acceptance belong to the current streak.
+	var later int64
+	if channel.Fails == 0 && !channel.DisabledByFailures {
+		// Recording an ordinary success is not a channel preference edit.
+		return tx.Model(channel).UpdateColumn("failure_reset_at", at).Error
+	}
+	if err := tx.Model(&models.UserNotificationSent{}).
+		Where("user_notification_channel_id = ? AND reminder_delivery_id IS NOT NULL", channel.ID).
+		Where("error IS NOT NULL AND sent_at > ?", at).Count(&later).Error; err != nil {
+		return err
+	}
+	updates := map[string]any{"failure_reset_at": at, "fails": later}
+	if channel.DisabledByFailures && later < maxChannelFails {
+		updates["active"] = true
+		updates["disabled_by_failures"] = false
+	}
+	return tx.Model(channel).Updates(updates).Error
 }
 
 func recoverReminderReceipts(db *gorm.DB) error {
@@ -94,20 +154,33 @@ func recoverReminderReceipts(db *gorm.DB) error {
 }
 
 func applyReminderReceipt(db *gorm.DB, claim *models.ContactReminderDeliveryClaim, receipt *reminderReceipt) error {
+	return consumeReminderReceipt(db, claim, receipt, false)
+}
+
+func consumeReminderReceipt(db *gorm.DB, claim *models.ContactReminderDeliveryClaim, receipt *reminderReceipt, confirm bool) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		// This delete selects a single writer even if multiple replicas read
 		// the same receipt. On rollback both the receipt and its lock survive.
-		result := tx.Delete(&models.ContactReminderDeliveryClaim{}, claim.ID)
+		scope := tx.Where("receipt IS NOT NULL")
+		if confirm {
+			scope = tx.Where("receipt IS NULL")
+		}
+		result := scope.Delete(&models.ContactReminderDeliveryClaim{}, claim.ID)
 		if result.Error != nil {
 			return fmt.Errorf("consume delivery claim: %w", result.Error)
 		}
 		if result.RowsAffected == 0 {
+			if confirm {
+				// We have no durable receipt yet. Retry the confirmation
+				// even if the original lease disappeared during the outage.
+				return fmt.Errorf("unconfirmed claim %d unavailable", claim.ID)
+			}
 			return nil
 		}
 		row := models.ContactReminderScheduled{
 			ID: receipt.ScheduleID, ContactReminderID: claim.ContactReminderID, UserNotificationChannelID: claim.UserNotificationChannelID,
 			ScheduledAt: receipt.ScheduledAt, CreatedAt: receipt.CreatedAt, DueSince: receipt.DueSince, StartDate: new(receipt.Day.Format(time.DateOnly)),
 		}
-		return recordReminderSuccess(tx, &row, receipt)
+		return recordReminderSuccess(tx, claim.ID, &row, receipt, confirm)
 	})
 }

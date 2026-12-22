@@ -212,7 +212,7 @@ func (s *CredentialActionService) ConfirmEmailChange(raw string) error {
 		}
 		if err := tx.Model(&models.UserNotificationChannel{}).
 			Where("user_id = ? AND type = ? AND LOWER(content) = LOWER(?)", action.UserID, "email", user.Email).
-			Updates(map[string]any{"content": action.TargetEmail, "fails": 0}).Error; err != nil {
+			Updates(map[string]any{"content": action.TargetEmail, "fails": 0, "failure_reset_at": now.UTC(), "disabled_by_failures": false}).Error; err != nil {
 			return err
 		}
 		return tx.Where("user_id = ?", action.UserID).Delete(&models.PersonalAccessToken{}).Error

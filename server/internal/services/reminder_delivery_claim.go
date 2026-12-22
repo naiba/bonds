@@ -27,7 +27,7 @@ type reminderDeliveryClaim struct {
 
 	// Set only if even the confirmation could not be stored. Closing
 	// stop transfers this payload to the worker before its next heartbeat.
-	unsavedReceipt string
+	unsavedReceipt func() error
 }
 
 // A short, unique insert leaves the connection and business rows free
@@ -51,20 +51,20 @@ func (c *reminderDeliveryClaim) renew() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	stop := c.stop
-	var receipt string
+	var saveReceipt func() error
 	for {
 		select {
 		case <-stop:
-			receipt = c.unsavedReceipt
-			if receipt == "" {
+			saveReceipt = c.unsavedReceipt
+			if saveReceipt == nil {
 				return
 			}
 			stop = nil
 		case <-ticker.C:
 			// A short storage outage can outlast all synchronous writes.
 			// Keep the live claim until any replica can recover the receipt.
-			if receipt != "" {
-				if err := c.persistReceipt(receipt); err == nil {
+			if saveReceipt != nil {
+				if err := saveReceipt(); err == nil {
 					return
 				} else {
 					log.Printf("[reminder-scheduler] Persist confirmation %d: %v", c.id, err)
@@ -74,17 +74,16 @@ func (c *reminderDeliveryClaim) renew() {
 				UpdateColumn("heartbeat_at", gorm.Expr("CURRENT_TIMESTAMP"))
 			if result.Error != nil {
 				log.Printf("[reminder-scheduler] Renew delivery claim %d: %v", c.id, result.Error)
-			} else if result.RowsAffected == 0 {
-				log.Printf("[reminder-scheduler] Lost delivery claim %d", c.id)
-				return
 			}
+			// Even if the lease is gone, wait for the provider's result.
+			// The sender can still hand off an unsaved confirmation.
 		}
 	}
 }
 
 func (c *reminderDeliveryClaim) finishAttempt() {
 	close(c.stop)
-	if c.unsavedReceipt == "" {
+	if c.unsavedReceipt == nil {
 		<-c.done
 	}
 }

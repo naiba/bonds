@@ -57,13 +57,14 @@ type ContactReminderStart struct {
 	LastDeliveredDate *string `gorm:"size:10"`
 }
 
-// A claim is transient and survives replacement of a pending schedule.
+// Only in-flight sends compete for the lease. A late confirmation can
+// coexist with a replacement sender without taking over its claim.
 // A provider confirmation is consumed atomically with local history.
 // It must survive even if the original schedule or reminder disappears.
 type ContactReminderDeliveryClaim struct {
 	ID                        uint      `gorm:"primaryKey;autoIncrement"`
-	ContactReminderID         uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim"`
-	UserNotificationChannelID uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim"`
+	ContactReminderID         uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim,where:receipt IS NULL"`
+	UserNotificationChannelID uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim,where:receipt IS NULL"`
 	HeartbeatAt               time.Time `gorm:"not null;default:CURRENT_TIMESTAMP;index"`
 	Receipt                   *string   `json:"-" gorm:"type:text"`
 }

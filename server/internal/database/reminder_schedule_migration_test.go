@@ -49,3 +49,48 @@ func TestAutoMigrateLegacyReminderScheduleDates(t *testing.T) {
 		}
 	}
 }
+
+// Existing messages lack an attempt identity. Upgrading must preserve their
+// history and leave user-paused channels under the user's control.
+func TestAutoMigrateLegacyNotificationHistory(t *testing.T) {
+	db := openMigrationTestDB(t)
+	m := db.Migrator()
+	channel := models.UserNotificationChannel{Content: "history@example.test", Type: "email", Fails: 9}
+	var history models.UserNotificationSent
+	if err := m.CreateTable(&models.Account{}, &channel, &history); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&channel).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, subject := range []string{"Birthday", "Visit"} {
+		if err := db.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SubjectLine: subject, SentAt: time.Now()}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DropIndex(&history, "ReminderDeliveryID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DropColumn(&history, "ReminderDeliveryID"); err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"FailureResetAt", "DisabledByFailures"} {
+		if err := m.DropColumn(&channel, column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := AutoMigrate(db); err != nil {
+			t.Fatal(err)
+		}
+		var current models.UserNotificationChannel
+		if err := db.First(&current, channel.ID).Error; err != nil || current.Active || current.Fails != 9 || current.DisabledByFailures || current.FailureResetAt != nil {
+			t.Fatalf("legacy channel changed on upgrade: %+v %v", current, err)
+		}
+		var logs []models.UserNotificationSent
+		if err := db.Order("id").Find(&logs, "user_notification_channel_id = ?", channel.ID).Error; err != nil || len(logs) != 2 ||
+			logs[0].SubjectLine != "Birthday" || logs[1].SubjectLine != "Visit" || logs[0].ReminderDeliveryID != nil || logs[1].ReminderDeliveryID != nil {
+			t.Fatalf("legacy logs changed on upgrade: %+v %v", logs, err)
+		}
+	}
+}
