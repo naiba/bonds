@@ -1447,6 +1447,41 @@ describe("ContactDetail", () => {
     expect(mockMutate).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { id: "1", contactId: "3" },
+    { id: "3", contactId: "2" },
+  ])(
+    "drops the open draft on navigation to $id/$contactId even after returning",
+    async (params) => {
+      mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
+      const view = renderContactDetail();
+      fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+      const dialog = await screen.findByRole("dialog", {
+        name: "Edit Contact",
+      });
+      fireEvent.change(within(dialog).getByDisplayValue("John"), {
+        target: { value: "Unsubmitted" },
+      });
+
+      mockRouteParams = params;
+      view.rerender(contactDetailView());
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Edit Contact" }),
+        ).toBeNull(),
+      );
+      mockRouteParams = { id: "1", contactId: "2" };
+      view.rerender(contactDetailView());
+      expect(screen.queryByRole("dialog", { name: "Edit Contact" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+      const reopened = await screen.findByRole("dialog", {
+        name: "Edit Contact",
+      });
+      expect(within(reopened).getByDisplayValue("John")).toBeInTheDocument();
+      expect(mockMutate).not.toHaveBeenCalled();
+    },
+  );
+
   it("freezes update identity and awaits all contact projections", async () => {
     const updateRequest =
       createDeferred<Awaited<ReturnType<typeof api.contacts.contactsUpdate>>>();
@@ -1489,6 +1524,16 @@ describe("ContactDetail", () => {
         `/vaults/${SOURCE_VAULT_ID}/contacts/${SOURCE_CONTACT_ID}`,
       ),
     );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Edit Contact" })).toBeNull(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+    const currentDialog = await screen.findByRole("dialog", {
+      name: "Edit Contact",
+    });
+    fireEvent.change(within(currentDialog).getByDisplayValue("John"), {
+      target: { value: "Unsubmitted" },
+    });
     updateRequest.resolve({ data: mockContact });
     await waitFor(() => expect(mockInvalidateQueries).toHaveBeenCalledTimes(9));
 
@@ -1539,6 +1584,12 @@ describe("ContactDetail", () => {
     await waitFor(() =>
       expect(appMessageMock.success).toHaveBeenCalledWith("Contact updated"),
     );
+    expect(screen.getByRole("dialog", { name: "Edit Contact" })).toBe(
+      currentDialog,
+    );
+    expect(
+      within(currentDialog).getByDisplayValue("Unsubmitted"),
+    ).toBeInTheDocument();
   });
 
   it("freezes promote identity and refreshes Contact, Contacts, Feed, and Most Consulted", async () => {

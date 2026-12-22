@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Card, Button, Modal, Form, Input, Select, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
@@ -18,6 +17,7 @@ import {
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import { useSourceRecordReveal } from "../contactSourceRecord";
+import { useContactEditSession } from "../useContactEditSession";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ReminderList from "./ReminderList";
 import {
@@ -46,8 +46,6 @@ export default function RemindersModule({
   contactId: string | number;
   target?: Extract<NormalizedFeedSource, { readonly module: "reminders" }>;
 }) {
-  const [open, setOpen] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
   const [form] = Form.useForm<ReminderSaveFormValues>();
   const { t } = useTranslation();
   const { token } = theme.useToken();
@@ -56,6 +54,12 @@ export default function RemindersModule({
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
+  const editor = useContactEditSession<number | null>(
+    scope,
+    form.resetFields,
+  );
+  const { session } = editor;
+  const editingId = session?.value ?? null;
   const affectedScopes = {
     vaultIds: [scope.vaultId],
     contacts: [scope],
@@ -97,23 +101,22 @@ export default function RemindersModule({
   const editing = reminders.find((item) => item.id === editingId);
 
   function openEdit(r: Reminder) {
-    setEditingId(r.id ?? null);
+    form.resetFields();
+    editor.open(r.id ?? null);
     form.setFieldsValue({
       label: r.label,
       calendarDate: reminderPickerDate(r),
       frequency: r.type,
     });
-    setOpen(true);
   }
 
-  function closeModal() {
-    setOpen(false);
-    setEditingId(null);
+  function openAdd() {
     form.resetFields();
+    editor.open(null);
   }
 
   const { saveMutation, deleteMutation } = useReminderMutations({
-    closeSaveForm: closeModal,
+    closeSaveForm: editor.closeSaved,
   });
 
   return (
@@ -129,7 +132,7 @@ export default function RemindersModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
-          onClick={() => setOpen(true)}
+          onClick={openAdd}
           style={{ color: token.colorPrimary }}
         >
           {t("modules.reminders.add")}
@@ -155,25 +158,30 @@ export default function RemindersModule({
       />
 
       <Modal
+        key={editor.modalKey}
         title={
           editingId
             ? t("modules.reminders.modal_edit")
             : t("modules.reminders.modal_add")
         }
-        open={open}
-        onCancel={closeModal}
+        open={session !== undefined}
+        onCancel={editor.close}
         onOk={() => form.submit()}
-        confirmLoading={saveMutation.isPending}
+        confirmLoading={
+          saveMutation.isPending &&
+          saveMutation.variables?.source === session?.contact
+        }
       >
         <Form
           form={form}
           layout="vertical"
           onFinish={(values) => {
+            if (!session || !editor.isCurrent(session.contact)) return;
             // The interval is not editable here. Sending the original
             // value would overwrite another client's newer interval.
             saveMutation.mutate({
               ...createContactSaveMutationOperation(editingId, values),
-              source: scope,
+              source: session.contact,
               listQueryKey: qk,
               affectedScopes,
             });

@@ -98,6 +98,7 @@ import { refreshMostConsultedProjections } from "@/utils/mostConsultedProjection
 import { sortLabelsByName } from "@/utils/labelSort";
 import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManager";
 
+import { useContactEditSession } from "./useContactEditSession";
 import NotesModule from "./modules/NotesModule";
 import RemindersModule from "./modules/RemindersModule";
 import ImportantDatesModule from "./modules/ImportantDatesModule";
@@ -757,18 +758,11 @@ export default function ContactDetail() {
   const detailScreens = Grid.useBreakpoint();
   const nameOrder = useNameOrder();
   const dateFormats = useDateFormat();
-  const [editSession, setEditSession] = useState<{
-    contact: ContactQueryScope;
-    dates: NonNullable<Contact["important_dates"]>;
-  }>();
-  const isEditModalOpen = editSession !== undefined;
-  const editRequest = useRef<ContactQueryScope | undefined>(undefined);
-  useEffect(() => {
-    // Discard late loads after navigation without interrupting a pending save.
-    return () => {
-      editRequest.current = undefined;
-    };
-  }, [vaultId, cId]);
+  const editor = useContactEditSession<NonNullable<Contact["important_dates"]>>({
+    vaultId,
+    contactId: cId,
+  });
+  const editSession = editor.session;
   const [isMoveModalOpen, setIsMoveModalOpen] = useState(false);
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
   const [isLayoutDrawerOpen, setIsLayoutDrawerOpen] = useState(false);
@@ -853,7 +847,7 @@ export default function ContactDetail() {
       });
       return res.data ?? [];
     },
-    enabled: isEditModalOpen,
+    enabled: editSession !== undefined,
   });
 
   const updateContactMutation = useMutation({
@@ -929,7 +923,7 @@ export default function ContactDetail() {
         ]),
       ]);
       message.success(t("contact.detail.edit_success"));
-      setEditSession(undefined);
+      editor.closeSaved(operation.contact);
     },
     onError: (err: APIError) => {
       message.error(err.message || t("common.error"));
@@ -1244,8 +1238,7 @@ export default function ContactDetail() {
   if (!contact) return null;
 
   async function openEditContactModal(): Promise<void> {
-    const source = createContactQueryScope(vaultId, cId);
-    editRequest.current = source;
+    const source = editor.begin();
     let assignedLabels: ContactLabel[];
     let dates: NonNullable<Contact["important_dates"]>;
     try {
@@ -1265,7 +1258,7 @@ export default function ContactDetail() {
         queryClient.fetchQuery(contactImportantDatesQuery(source)),
       ]);
     } catch (error) {
-      if (source !== editRequest.current) return;
+      if (!editor.isCurrent(source)) return;
       message.error(
         error instanceof Error && error.message
           ? error.message
@@ -1274,7 +1267,7 @@ export default function ContactDetail() {
       return;
     }
 
-    if (source !== editRequest.current) return;
+    if (!editor.isCurrent(source)) return;
     editForm.setFieldsValue({
       prefix: contact.prefix,
       first_name: contact.first_name,
@@ -1295,7 +1288,7 @@ export default function ContactDetail() {
         label.label_id === undefined ? [] : [label.label_id],
       ),
     });
-    setEditSession({ contact: source, dates });
+    editor.open(dates, source);
   }
 
   const initials = formatContactInitials(nameOrder, contact);
@@ -1934,9 +1927,10 @@ export default function ContactDetail() {
       />
 
       <Modal
+        key={editor.modalKey}
         title={t("contact.detail.edit_title")}
-        open={isEditModalOpen}
-        onCancel={() => setEditSession(undefined)}
+        open={editSession !== undefined}
+        onCancel={editor.close}
         footer={null}
         destroyOnClose
       >
@@ -1944,12 +1938,14 @@ export default function ContactDetail() {
           form={editForm}
           layout="vertical"
           onFinish={(values: ContactEditFormValues) => {
-            if (!editSession) return;
+            if (!editSession || !editor.isCurrent(editSession.contact)) {
+              return;
+            }
             updateContactMutation.mutate(
               Object.freeze({
                 contact: editSession.contact,
                 request: Object.freeze(
-                  buildUpdateContactRequest(values, editSession.dates),
+                  buildUpdateContactRequest(values, editSession.value),
                 ),
                 labelIds: values.label_ids,
               } satisfies UpdateContactMutationOperation),
@@ -2078,7 +2074,7 @@ export default function ContactDetail() {
             rules={[
               {
                 validator: (_, drafts) =>
-                  areImportantDateDraftsValid(drafts, editSession?.dates)
+                  areImportantDateDraftsValid(drafts, editSession?.value)
                     ? Promise.resolve()
                     : Promise.reject(
                         new Error(
@@ -2183,13 +2179,14 @@ export default function ContactDetail() {
             </div>
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <Button onClick={() => setEditSession(undefined)}>
-              {t("common.cancel")}
-            </Button>
+            <Button onClick={editor.close}>{t("common.cancel")}</Button>
             <Button
               type="primary"
               htmlType="submit"
-              loading={updateContactMutation.isPending}
+              loading={
+                updateContactMutation.isPending &&
+                updateContactMutation.variables?.contact === editSession?.contact
+              }
             >
               {t("common.save")}
             </Button>

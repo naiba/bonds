@@ -35,7 +35,7 @@ export type ImportantDateDeleteMutationOperation =
   };
 
 type ImportantDateMutationConfig = {
-  readonly closeSaveForm: () => void;
+  readonly closeSaveForm: (source: ContactQueryScope) => void;
 };
 
 export function useImportantDateMutations({
@@ -71,7 +71,7 @@ export function useImportantDateMutations({
         queryClient.invalidateQueries({ queryKey: operation.listQueryKey }),
         invalidateReminderQueries(queryClient, operation.affectedScopes),
       ]);
-      closeSaveForm();
+      closeSaveForm(operation.source);
       message.success(
         operation.kind === "update"
           ? t("modules.important_dates.updated")

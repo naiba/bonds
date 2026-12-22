@@ -213,6 +213,26 @@ describe("RemindersModule save mutations", () => {
     expectInvalidatedKeys(reminderCreateKeys);
   });
 
+  it("discards an unsaved draft when the contact changes", async () => {
+    const user = userEvent.setup();
+    const { rerenderModule } = renderRemindersModule({
+      vaultId: 101,
+      contactId: 202,
+    });
+    await user.click(screen.getByText("Add"));
+    await user.type(
+      await screen.findByRole("textbox", { name: /label/i }),
+      "Previous contact",
+    );
+    rerenderModule({ vaultId: 101, contactId: 303 });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(screen.getByText("Add"));
+    expect(
+      await screen.findByRole("textbox", { name: /label/i }),
+    ).toHaveValue("");
+    expect(apiMock.reminders.contactsRemindersCreate).not.toHaveBeenCalled();
+  });
+
   it("keeps an update operation after cancellation rerenders pending save options", async () => {
     const user = userEvent.setup();
     let resolveUpdate: (() => void) | undefined;
@@ -232,11 +252,18 @@ describe("RemindersModule save mutations", () => {
     );
     await user.click(screen.getByRole("button", { name: /cancel/i }));
 
+    await user.click(screen.getByText("Add"));
+    await user.type(
+      await screen.findByRole("textbox", { name: /label/i }),
+      "Reopened draft",
+    );
+
     if (resolveUpdate === undefined) {
       throw new Error("expected the reminder update request to be pending");
     }
     resolveUpdate();
     await completePendingSave();
+    expect(screen.getByDisplayValue("Reopened draft")).toBeInTheDocument();
 
     expectInvalidatedKeys(reminderAndCalendarKeys);
     expect(appMessageMock.success).toHaveBeenCalledWith("Reminder updated");

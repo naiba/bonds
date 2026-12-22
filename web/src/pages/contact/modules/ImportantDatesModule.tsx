@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Card, Button, Modal, Form, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
@@ -27,6 +26,7 @@ import type {
   ContactQueryScope,
   QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
+import { useContactEditSession } from "../useContactEditSession";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ImportantDateList from "./ImportantDateList";
 import { useImportantDateMutations } from "./useImportantDateMutations";
@@ -39,8 +39,6 @@ export default function ImportantDatesModule({
   vaultId: string | number;
   contactId: string | number;
 }) {
-  const [open, setOpen] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
   const [form] = Form.useForm<ImportantDateFormValues>();
   const { t } = useTranslation();
   const { token } = theme.useToken();
@@ -49,6 +47,12 @@ export default function ImportantDatesModule({
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
+  const editor = useContactEditSession<number | null>(
+    scope,
+    form.resetFields,
+  );
+  const { session } = editor;
+  const editingId = session?.value ?? null;
   const affectedScopes = {
     vaultIds: [scope.vaultId],
     contacts: [scope],
@@ -102,7 +106,8 @@ export default function ImportantDatesModule({
   });
 
   function openEdit(d: ImportantDate) {
-    setEditingId(d.id ?? null);
+    form.resetFields();
+    editor.open(d.id ?? null);
     const pickerVal = buildImportantDatePickerValue(d);
     form.setFieldsValue({
       label: d.label,
@@ -110,26 +115,20 @@ export default function ImportantDatesModule({
       contact_important_date_type_id: d.contact_important_date_type_id,
       remind_me: d.remind_me ?? false,
     });
-    setOpen(true);
   }
 
   function openAdd() {
+    form.resetFields();
+    editor.open(null);
     const defaultCalendarDate = buildDefaultImportantDatePickerValue(dayjs());
     form.setFieldsValue({
       calendarDate: defaultCalendarDate,
       remind_me: false,
     });
-    setOpen(true);
-  }
-
-  function closeModal() {
-    setOpen(false);
-    setEditingId(null);
-    form.resetFields();
   }
 
   const { saveMutation, deleteMutation } = useImportantDateMutations({
-    closeSaveForm: closeModal,
+    closeSaveForm: editor.closeSaved,
   });
 
   return (
@@ -173,15 +172,19 @@ export default function ImportantDatesModule({
       />
 
       <Modal
+        key={editor.modalKey}
         title={
           editingId
             ? t("modules.important_dates.modal_edit")
             : t("modules.important_dates.modal_add")
         }
-        open={open}
-        onCancel={closeModal}
+        open={session !== undefined}
+        onCancel={editor.close}
         onOk={() => form.submit()}
-        confirmLoading={saveMutation.isPending}
+        confirmLoading={
+          saveMutation.isPending &&
+          saveMutation.variables?.source === session?.contact
+        }
       >
         <ImportantDatesModuleForm
           form={form}
@@ -197,13 +200,14 @@ export default function ImportantDatesModule({
             remindMe: t("modules.important_dates.remind_me"),
           }}
           onSubmit={(values) => {
+            if (!session || !editor.isCurrent(session.contact)) return;
             const matchedType = dateTypes.find(
               (dateType) =>
                 dateType.id === values.contact_important_date_type_id,
             );
             saveMutation.mutate({
               ...createContactSaveMutationOperation(editingId, values),
-              source: scope,
+              source: session.contact,
               listQueryKey: datesQuery.queryKey,
               affectedScopes,
               request: buildImportantDateRequest(

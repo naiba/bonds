@@ -1,0 +1,65 @@
+import { useLayoutEffect, useRef, useState } from "react";
+import type { ContactQueryScope } from "@/utils/queryInvalidation";
+
+export function useContactEditSession<T>(
+  scope: ContactQueryScope,
+  resetFields?: () => void,
+) {
+  const { vaultId, contactId } = scope;
+  const [session, setSession] = useState<{
+    contact: ContactQueryScope;
+    value: T;
+  }>();
+  const current = useRef<ContactQueryScope | undefined>(undefined);
+
+  // Hiding the draft would revive it on Back. Discard it before rendering
+  // the new contact and remount the modal to avoid a stale exit animation.
+  if (
+    session &&
+    (session.contact.vaultId !== vaultId ||
+      session.contact.contactId !== contactId)
+  ) {
+    setSession(undefined);
+  }
+  useLayoutEffect(() => {
+    return () => {
+      current.current = undefined;
+    };
+  }, [vaultId, contactId]);
+
+  function begin() {
+    // Each opening owns a distinct scope, even when reopening the same contact.
+    const source = Object.freeze({ vaultId, contactId });
+    current.current = source;
+    return source;
+  }
+
+  function isCurrent(source: ContactQueryScope) {
+    return current.current === source;
+  }
+
+  function open(value: T, source = begin()) {
+    if (isCurrent(source)) setSession({ contact: source, value });
+  }
+
+  function close() {
+    current.current = undefined;
+    setSession(undefined);
+    resetFields?.();
+  }
+
+  function closeSaved(source: ContactQueryScope) {
+    // Original writes and cache refreshes still finish after cancel or navigation.
+    if (isCurrent(source)) close();
+  }
+
+  return {
+    session,
+    modalKey: `${vaultId}/${contactId}`,
+    begin,
+    isCurrent,
+    open,
+    close,
+    closeSaved,
+  };
+}

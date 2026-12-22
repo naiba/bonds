@@ -40,7 +40,7 @@ export type ReminderDeleteMutationOperation = ReminderMutationContext & {
 };
 
 type ReminderMutationConfig = {
-  readonly closeSaveForm: () => void;
+  readonly closeSaveForm: (source: ContactQueryScope) => void;
 };
 
 function buildReminderRequest(
@@ -105,7 +105,7 @@ export function useReminderMutations({
         );
       }
       await Promise.all(invalidations);
-      closeSaveForm();
+      closeSaveForm(operation.source);
       message.success(
         operation.kind === "update"
           ? t("modules.reminders.updated")

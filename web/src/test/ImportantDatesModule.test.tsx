@@ -115,6 +115,26 @@ describe("ImportantDatesModule targeted invalidation", () => {
     expectImportantDateInvalidatedKeys();
   });
 
+  it("discards an unsaved draft when the contact changes", async () => {
+    const user = userEvent.setup();
+    const { rerenderModule } = renderImportantDatesModule({
+      vaultId: 101,
+      contactId: 202,
+    });
+    await user.click(screen.getByText("Add"));
+    await user.type(
+      await screen.findByRole("textbox", { name: /label/i }),
+      "Previous contact",
+    );
+    rerenderModule({ vaultId: 101, contactId: 303 });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(screen.getByText("Add"));
+    expect(
+      await screen.findByRole("textbox", { name: /label/i }),
+    ).toHaveValue("");
+    expect(apiMock.contactsDatesCreate).not.toHaveBeenCalled();
+  });
+
   it("keeps update success feedback tied to the submitted operation after cancellation", async () => {
     const user = userEvent.setup();
     let resolveUpdate: (() => void) | undefined;
@@ -135,6 +155,12 @@ describe("ImportantDatesModule targeted invalidation", () => {
     await waitFor(() => expect(apiMock.contactsDatesUpdate).toHaveBeenCalled());
     await user.click(screen.getByRole("button", { name: /cancel/i }));
 
+    await user.click(screen.getByText("Add"));
+    await user.type(
+      await screen.findByRole("textbox", { name: /label/i }),
+      "Reopened draft",
+    );
+
     if (resolveUpdate === undefined) {
       throw new Error(
         "expected the important date update request to be pending",
@@ -142,6 +168,7 @@ describe("ImportantDatesModule targeted invalidation", () => {
     }
     resolveUpdate();
     await completePendingSave();
+    expect(screen.getByDisplayValue("Reopened draft")).toBeInTheDocument();
 
     expectImportantDateInvalidatedKeys();
     expect(appMessageMock.success).toHaveBeenCalledWith("Date updated");
