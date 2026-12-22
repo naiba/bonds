@@ -292,7 +292,7 @@ func TestReminderDeleteDuringStartBackfill(t *testing.T) {
 	}
 	deleted := false
 	if err := ctx.db.Callback().Query().After("gorm:after_query").Register("test:delete_before_start", func(q *gorm.DB) {
-		if _, ok := q.Statement.Dest.(*models.ContactReminderStart); ok && !deleted {
+		if _, ok := q.Statement.Dest.(*[]models.ContactReminderStart); ok && !deleted {
 			deleted = true
 			if err := NewReminderService(ctx.db).Delete(r.ID, ctx.contactID, ctx.vaultID); err != nil {
 				t.Fatal(err)

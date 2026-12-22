@@ -19,10 +19,11 @@ const expiredOneTimeReminderGrace = 48 * time.Hour
 // BackfillImportantDateReminderSchedules reconciles existing notification dates
 // before filling missing schedules on linked reminders.
 func BackfillImportantDateReminderSchedules(db *gorm.DB) {
+	startedAt := time.Now().UTC()
 	if err := backfillReminderStarts(db); err != nil {
 		log.Printf("[reminder-backfill] recipient starts: %v", err)
 	}
-	if err := reconcileReminderSchedules(db); err != nil {
+	if err := reconcileReminderSchedules(db, startedAt); err != nil {
 		log.Printf("[reminder-backfill] reconcile schedules: %v", err)
 	}
 	var ids []uint
@@ -85,40 +86,50 @@ func backfillReminderStarts(db *gorm.DB) error {
 		if last.ContactReminderID != 0 {
 			query = query.Where("(r.id, v.user_id) > (?, ?)", last.ContactReminderID, last.UserID)
 		}
-		var missing models.ContactReminderStart
-		result := query.Order("r.id, v.user_id").Limit(1).Find(&missing)
-		if result.Error != nil || result.RowsAffected == 0 {
-			return result.Error
-		}
-		last = missing
-		// Discovery is optimistic. A deletion, move or edit can commit
-		// before insertion. Re-read parent then recipient under the same
-		// locks as deletion, in one transaction even on SQLite.
-		if err := db.Transaction(func(tx *gorm.DB) error {
-			var r models.ContactReminder
-			parent := reminderWrite(tx).Where("id = ?", missing.ContactReminderID).Limit(1).Find(&r)
-			if parent.Error != nil || parent.RowsAffected == 0 || reminderSeriesYear(&r) != nil {
-				return parent.Error
-			}
-			var user models.User
-			members := reminderRecipients(tx).Select("v.user_id").Where("r.id = ?", r.ID)
-			recipient := reminderWrite(tx).Select("id", "timezone").Where("id = ? AND id IN (?)", missing.UserID, members).Limit(1).Find(&user)
-			if recipient.Error != nil || recipient.RowsAffected == 0 {
-				return recipient.Error
-			}
-			_, err := ensureReminderStart(tx, &r, &user, time.Now().In(userLocation(&user)))
-			return err
-		}); err != nil {
+		// Seek a full page at a time. Rediscovering and sorting the remaining
+		// pairs after every insert made the first upgrade quadratic.
+		var page []models.ContactReminderStart
+		if err := query.Order("r.id, v.user_id").Limit(reminderQueryBatchSize).Find(&page).Error; err != nil {
 			return err
 		}
+		for _, missing := range page {
+			if err := backfillReminderStart(db, missing); err != nil {
+				return err
+			}
+		}
+		if len(page) < reminderQueryBatchSize {
+			return nil
+		}
+		last = page[len(page)-1]
 	}
+}
+
+func backfillReminderStart(db *gorm.DB, missing models.ContactReminderStart) error {
+	// Discovery is optimistic. A deletion, move or edit can commit
+	// before insertion. Re-read parent then recipient under the same
+	// locks as deletion, in one transaction even on SQLite.
+	return db.Transaction(func(tx *gorm.DB) error {
+		var r models.ContactReminder
+		parent := reminderWrite(tx).Where("id = ?", missing.ContactReminderID).Limit(1).Find(&r)
+		if parent.Error != nil || parent.RowsAffected == 0 || reminderSeriesYear(&r) != nil {
+			return parent.Error
+		}
+		var user models.User
+		members := reminderRecipients(tx).Select("v.user_id").Where("r.id = ?", r.ID)
+		recipient := reminderWrite(tx).Select("id", "timezone").Where("id = ? AND id IN (?)", missing.UserID, members).Limit(1).Find(&user)
+		if recipient.Error != nil || recipient.RowsAffected == 0 {
+			return recipient.Error
+		}
+		_, err := ensureReminderStart(tx, &r, &user, time.Now().In(userLocation(&user)))
+		return err
+	})
 }
 
 // Earlier schedulers could pick the next calendar year regardless of
 // interval. Correct off-series deliveries in place before cron can advance
 // from them. Preserve valid late deliveries, their IDs and all history.
-func reconcileReminderSchedules(db *gorm.DB) error {
-	return reconcileLegacySchedules(db, db.Model(&models.ContactReminderScheduled{}))
+func reconcileReminderSchedules(db *gorm.DB, startedAt time.Time) error {
+	return reconcileLegacySchedules(db, db.Model(&models.ContactReminderScheduled{}), startedAt)
 }
 
 // A timestamp left by an interrupted upgrade is not evidence of an overdue
@@ -127,16 +138,40 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 func reconcilePendingForChannels(db, channelIDs *gorm.DB) error {
 	pending := db.Model(&models.ContactReminderScheduled{}).
 		Where("triggered_at IS NULL AND user_notification_channel_id IN (?)", channelIDs)
-	return reconcileLegacySchedules(db, pending)
+	return reconcileLegacySchedules(db, pending, time.Now().UTC())
 }
 
-func reconcileLegacySchedules(db, schedules *gorm.DB) error {
+// Save one boundary for the entire upgrade outside the per-reminder
+// transactions. Using the retry clock skips deliveries that became due
+// while a failed write was being retried, even across a restart.
+func reminderUpgradeStart(db *gorm.DB, startedAt time.Time) (time.Time, error) {
+	marker := models.DataMigration{Name: "reminder_local_days_started", CreatedAt: startedAt}
+	result := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&marker)
+	if result.Error != nil {
+		return time.Time{}, result.Error
+	}
+	if result.RowsAffected == 0 {
+		if err := db.First(&marker).Error; err != nil {
+			return time.Time{}, err
+		}
+	}
+	return marker.CreatedAt, nil
+}
+
+func reconcileLegacySchedules(db, schedules *gorm.DB, startedAt time.Time) error {
 	// Batch by parent, not schedule. Old concurrent editors could leave
 	// several rows for one occurrence on opposite sides of a batch boundary.
 	var reminders []models.ContactReminder
 	legacy := schedules.Select("contact_reminder_id").Where("start_date IS NULL")
 	var firstFailure error
-	err := db.Select("id").Where("id IN (?)", legacy).FindInBatches(&reminders, 100, func(batch *gorm.DB, _ int) error {
+	err := db.Select("id").Where("id IN (?)", legacy).FindInBatches(&reminders, 100, func(batch *gorm.DB, page int) error {
+		if page == 1 {
+			boundary, err := reminderUpgradeStart(batch, startedAt)
+			if err != nil {
+				return err
+			}
+			startedAt = boundary
+		}
 		for _, reminder := range reminders {
 			if err := batch.Transaction(func(tx *gorm.DB) error {
 				var current models.ContactReminder
@@ -147,7 +182,7 @@ func reconcileLegacySchedules(db, schedules *gorm.DB) error {
 				if err := lockReminderRecipients(tx, current.ID); err != nil {
 					return err
 				}
-				return reconcileReminderDeliveries(tx, &current)
+				return reconcileReminderDeliveries(tx, &current, startedAt)
 			}); err != nil && firstFailure == nil {
 				// Another parent can be repaired independently of this rollback.
 				firstFailure = fmt.Errorf("reminder %d: %w", reminder.ID, err)
@@ -161,7 +196,7 @@ func reconcileLegacySchedules(db, schedules *gorm.DB) error {
 	return firstFailure
 }
 
-func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
+func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, startedAt time.Time) error {
 	// Older imports could materialize a pending January 1 from a missing
 	// initial date. Keep the editable reminder and any delivery history.
 	if !hasReminderDate(r) {
@@ -208,13 +243,17 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 				}
 				update = update.Where("triggered_at IS NULL AND scheduled_at = ?", row.ScheduledAt)
 				midnight := atLocalReminderTime(local, 0, 0, loc)
-				now := time.Now().In(loc)
+				// Rows created by a later legacy writer cannot have been due
+				// before they existed. Keep valid on-day and overdue retries.
+				asOf := startedAt.In(loc)
+				if row.CreatedAt.After(asOf) {
+					asOf = row.CreatedAt.In(loc)
+				}
 				candidate := local
 				// A legacy label edit could skip months while still landing on
-				// the series. Seek from now for future days and off-series rows,
-				// but keep today's deliveries and overdue retries on their day.
-				if now.Before(midnight) || !civilDay(scheduleFromStart(r, ch.PreferredTime, midnight, start)).Equal(civilDay(local)) {
-					candidate = scheduleFromStart(r, ch.PreferredTime, now, start)
+				// the series. Seek from the original upgrade boundary.
+				if asOf.Before(midnight) || !civilDay(scheduleFromStart(r, ch.PreferredTime, midnight, start)).Equal(civilDay(local)) {
+					candidate = scheduleFromStart(r, ch.PreferredTime, asOf, start)
 				}
 				// An old preference edit can leave another delivery on an already
 				// consumed birthday. Check the corrected day for this channel too.
@@ -238,7 +277,7 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {
 						pending = nil
 					}
 				}
-				if pending == nil || (!candidate.Equal(local) && expiredOneTimeReminder(r, candidate, now)) {
+				if pending == nil || (!candidate.Equal(local) && expiredOneTimeReminder(r, candidate, asOf)) {
 					if err := update.Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 						return err
 					}

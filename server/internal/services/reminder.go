@@ -168,6 +168,12 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			if err := lockReminderRecipients(tx, reminder.ID); err != nil {
 				return err
 			}
+			// Resolve the old series before an interval or audience change
+			// can discard a due delivery as a future projection.
+			schedules := tx.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ?", reminder.ID)
+			if err := reconcileLegacySchedules(tx, schedules, time.Now().UTC()); err != nil {
+				return err
+			}
 			// The old selection is still available until the update below.
 			if audienceChanged && previous.Audience == models.ReminderAudienceSelectedUsers {
 				if err := discardIneligiblePendingReminders(tx, reminder.ID, reminderRecipients(tx)); err != nil {

@@ -9,7 +9,7 @@ import (
 // Labels are user text, not stable date types. Preserve the birthday previously
 // exported by the label fallback once, then rely solely on the explicit type.
 // Running this backfill on every startup would promote an ordinary/merged date
-// after the primary birthday was removed. The journal stores only this key.
+// after the primary birthday was removed.
 func migrateLegacyBirthdateTypes(db *gorm.DB) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.DataMigration{Name: "explicit_birthdate_types"})

@@ -152,7 +152,7 @@ func TestReminderReconciliationRollsBackOnConflictDeletionFailure(t *testing.T) 
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := reconcileReminderSchedules(ctx.db); !errors.Is(err, failure) {
+		if err := reconcileReminderSchedules(ctx.db, time.Now().UTC()); !errors.Is(err, failure) {
 			t.Errorf("expected conflict failure, got %v", err)
 		}
 		var after []models.ContactReminderScheduled
@@ -193,11 +193,11 @@ func TestReminderUpgradeConcurrentReconciliation(t *testing.T) {
 		if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
 			return err
 		}
-		if err := reconcileReminderSchedules(tx); err != nil {
+		if err := reconcileReminderSchedules(tx, time.Now().UTC()); err != nil {
 			return err
 		}
 		done = make(chan error, 1)
-		go func() { done <- reconcileReminderSchedules(ctx.db) }()
+		go func() { done <- reconcileReminderSchedules(ctx.db, time.Now().UTC()) }()
 		return waitForReminderLockConflict(ctx.db, pid)
 	})
 	if done != nil {

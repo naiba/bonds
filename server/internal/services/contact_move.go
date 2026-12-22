@@ -445,13 +445,18 @@ func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVau
 	if err := lockRecipientsForReminders(tx, tx.Where("contact_id IN ?", contactIDs), sourceVaultID); err != nil {
 		return err
 	}
-	// Rebuild projections and uncorrected legacy rows. Recheck membership
-	// on both sides of the move before retaining any retries.
+	// A legacy row can be a continuing member's only overdue delivery.
+	// Resolve its day before clearing future projections, or roll back
+	// the move with the original schedules intact.
+	ids := tx.Model(&models.ContactReminder{}).Select("id").Where("contact_id IN ?", contactIDs)
+	schedules := tx.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id IN (?)", ids)
+	if err := reconcileLegacySchedules(tx, schedules, time.Now().UTC()); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	for i := range reminders {
 		r := &reminders[i]
-		stale := tx.Where(futureReminderProjections(tx, now).Or("start_date IS NULL AND due_since IS NULL"))
-		if err := deletePendingReminders(stale, "contact_reminder_id = ?", r.ID); err != nil {
+		if err := deletePendingReminders(futureReminderProjections(tx, now), "contact_reminder_id = ?", r.ID); err != nil {
 			return err
 		}
 		continuing := reminderRecipients(tx).
