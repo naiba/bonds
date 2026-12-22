@@ -36,6 +36,10 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	}
 	defer s.processing.Unlock()
 
+	// Confirmed sends are local work even after channel or reminder deletion.
+	if err := recoverReminderReceipts(s.db); err != nil {
+		log.Printf("[reminder-scheduler] Read confirmed deliveries: %v", err)
+	}
 	if err := releaseAbandonedDeliveries(s.db); err != nil {
 		log.Printf("[reminder-scheduler] Recover abandoned deliveries: %v", err)
 	}

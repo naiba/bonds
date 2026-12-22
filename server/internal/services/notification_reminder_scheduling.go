@@ -13,7 +13,7 @@ func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) err
 }
 
 type retimedDelivery struct {
-	instant  time.Time
+	reminderOccurrence
 	dueSince *time.Time
 }
 
@@ -32,10 +32,7 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 		FindInBatches(&rows, reminderQueryBatchSize, func(tx *gorm.DB, _ int) error {
 			var changed []uint
 			for _, row := range rows {
-				day, parseErr := time.Parse(time.DateOnly, ptrToStr(row.StartDate))
-				if parseErr != nil {
-					day = civilDay(row.ScheduledAt.In(previous))
-				}
+				day := scheduledReminderDay(&row, previous)
 				// Compare the resolved wall time, including midnight gaps.
 				retimed := atLocalReminderTime(day, hour, minute, next)
 				if row.ScheduledAt.Equal(retimed) {
@@ -62,7 +59,7 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 				}
 				if row.DueSince != nil || !retimed.After(local) {
 					id := row.ContactReminderID
-					deliveries[id] = append(deliveries[id], retimedDelivery{retimed, row.DueSince})
+					deliveries[id] = append(deliveries[id], retimedDelivery{reminderOccurrence{day, retimed}, row.DueSince})
 				}
 			}
 			if len(changed) > 0 {
@@ -169,7 +166,7 @@ func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder
 	// A due day may no longer be on the current interval. Restore
 	// it only after checking the current audience and delivery history.
 	for _, delivery := range retimed {
-		previous, err := undeliveredReminderOccurrence(db, reminder, channel, delivery.instant)
+		previous, err := undeliveredReminderOccurrence(db, reminder, channel, delivery.reminderOccurrence)
 		if err != nil {
 			return err
 		}
@@ -189,7 +186,7 @@ func ensurePendingReminderSchedule(db *gorm.DB, reminder *models.ContactReminder
 }
 
 func createPendingReminderOnce(db *gorm.DB, pending *models.ContactReminderScheduled, loc *time.Location) error {
-	day := civilDay(pending.ScheduledAt.In(loc))
+	day := scheduledReminderDay(pending, loc)
 	existing, err := pendingOnReminderDay(db, pending.ContactReminderID, pending.UserNotificationChannelID, day, loc)
 	if err != nil {
 		return fmt.Errorf("pending schedule load: %w", err)

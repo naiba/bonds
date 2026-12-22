@@ -259,17 +259,19 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 				// during a repeated midnight even today's 00:30 can be
 				// earlier than the instant returned for local midnight.
 				day := civilDay(local)
-				candidate := time.Time{}
+				candidate := reminderOccurrence{}
 				if row.DueSince != nil || !day.After(civilDay(asOf)) {
 					midnight := atLocalReminderTime(local, 0, 0, loc)
 					candidate = scheduleFromStart(r, ch.PreferredTime, midnight, start)
 				}
-				if candidate.IsZero() || !civilDay(candidate).Equal(day) {
+				// A shifted occurrence from the previous day may be the
+				// exact due instant. Recomputing from now would skip the retry.
+				if candidate.instant.IsZero() || (!candidate.day.Equal(day) && !candidate.instant.Equal(local)) {
 					candidate = scheduleFromStart(r, ch.PreferredTime, asOf, start)
 				} else if row.DueSince != nil || !local.After(asOf) {
 					// Only due deliveries and retries keep their old instant.
 					// A paused channel may have changed its preferred hour.
-					candidate = local
+					candidate.instant = local
 				}
 				// An old preference edit can leave another delivery on an already
 				// consumed birthday. Check the corrected day for this channel too.
@@ -278,7 +280,7 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 					return err
 				}
 				if pending != nil {
-					first, err := pendingOnReminderDay(tx, r.ID, ch.ID, civilDay(pending.ScheduledAt.In(loc)), loc)
+					first, err := pendingOnReminderDay(tx, r.ID, ch.ID, scheduledReminderDay(pending, loc), loc)
 					if err != nil {
 						return err
 					}
@@ -286,7 +288,7 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 						pending = nil
 					}
 				}
-				if pending == nil || (!candidate.Equal(local) && expiredOneTimeReminder(r, candidate, asOf)) {
+				if pending == nil || (!candidate.instant.Equal(local) && expiredOneTimeReminder(r, candidate.instant, asOf)) {
 					if err := update.Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 						return err
 					}
@@ -301,7 +303,7 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 }
 
 // Call under the reminder and recipient or channel locks. Midnight can
-// occur twice or be skipped. Check the actual local day of each instant
+// occur twice or be skipped. Prefer the stored occurrence day
 // in delivery order. A corrected row can move behind an unconverted
 // duplicate when retimed. Prefer it, then an observed retry, before
 // comparing clocks so a second pass cannot keep both.
@@ -318,7 +320,7 @@ func pendingOnReminderDay(db *gorm.DB, reminderID, channelID uint, day time.Time
 		if err := db.ScanRows(rows, &pending); err != nil {
 			return nil, err
 		}
-		if civilDay(pending.ScheduledAt.In(loc)).Equal(day) {
+		if scheduledReminderDay(&pending, loc).Equal(day) {
 			return &pending, nil
 		}
 	}
@@ -453,7 +455,7 @@ func legacyRecurringStart(db *gorm.DB, r *models.ContactReminder, userID string,
 	}
 	defer rows.Close()
 	onSeries := func(start, day time.Time) bool {
-		return civilDay(scheduleFromStart(r, nil, day, start)).Equal(day)
+		return scheduleFromStart(r, nil, day, start).day.Equal(day)
 	}
 	var pending *time.Time
 	var created time.Time
@@ -669,32 +671,33 @@ func pendingReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.
 	if !hasReminderDate(r) {
 		return nil, nil
 	}
-	instant := scheduleFromStart(r, ch.PreferredTime, local, start)
-	return undeliveredReminderSchedule(db, r, ch, instant, start)
+	occurrence := scheduleFromStart(r, ch.PreferredTime, local, start)
+	return undeliveredReminderSchedule(db, r, ch, occurrence, start)
 }
 
-func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant, start time.Time) (*models.ContactReminderScheduled, error) {
-	for !instant.IsZero() {
-		pending, err := undeliveredReminderOccurrence(db, r, ch, instant)
+func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, occurrence reminderOccurrence, start time.Time) (*models.ContactReminderScheduled, error) {
+	for !occurrence.instant.IsZero() {
+		pending, err := undeliveredReminderOccurrence(db, r, ch, occurrence)
 		if err != nil || pending != nil {
 			return pending, err
 		}
-		next, ok := nextScheduleFromStart(r, ch.PreferredTime, instant, instant.Location(), start)
-		if !ok || !next.After(instant) {
+		next := nextScheduleFromStart(r, ch.PreferredTime, occurrence.day, occurrence.instant.Location(), start)
+		if next.instant.IsZero() || !next.instant.After(occurrence.instant) {
 			return nil, nil
 		}
-		instant = next
+		occurrence = next
 	}
 	return nil, nil
 }
 
 // Check just this occurrence. Advancing a retry from an old interval
 // would create a successor out of phase with the current series.
-func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, instant time.Time) (*models.ContactReminderScheduled, error) {
-	if !ValidCalendarYear(instant.Year()) || !ValidCalendarYear(instant.UTC().Year()) {
+func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, occurrence reminderOccurrence) (*models.ContactReminderScheduled, error) {
+	instant := occurrence.instant
+	if !ValidCalendarYear(occurrence.day.Year()) || !ValidCalendarYear(instant.Year()) || !ValidCalendarYear(instant.UTC().Year()) {
 		return nil, nil
 	}
-	delivered, err := occurrenceAlreadyDelivered(db, r, ch, civilDay(instant), instant.Location())
+	delivered, err := occurrenceAlreadyDelivered(db, r, ch, occurrence.day, instant.Location())
 	if err != nil || delivered {
 		return nil, err
 	}
@@ -702,7 +705,7 @@ func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *m
 	// normal pending row looks like an unprocessed legacy schedule.
 	row := models.ContactReminderScheduled{
 		ContactReminderID: r.ID, UserNotificationChannelID: ch.ID,
-		ScheduledAt: instant.UTC(), StartDate: new(instant.Format(time.DateOnly)),
+		ScheduledAt: instant.UTC(), StartDate: new(occurrence.day.Format(time.DateOnly)),
 	}
 	return &row, nil
 }
@@ -736,7 +739,7 @@ func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.U
 			edited := *r
 			edited.DateChangedAt = &row.CreatedAt
 			target := reminderSeriesStart(&edited, row.CreatedAt.In(loc))
-			if civilDay(row.ScheduledAt.In(loc)).Equal(target) {
+			if scheduledReminderDay(row, loc).Equal(target) {
 				return new(target.Format(time.DateOnly)), nil
 			}
 		}
@@ -775,7 +778,7 @@ func occurrenceAlreadyDelivered(db *gorm.DB, r *models.ContactReminder, ch *mode
 
 func calcInitialScheduleAt(r *models.ContactReminder, preferredTime *string, location *time.Location, now time.Time) time.Time {
 	now = now.In(location)
-	return scheduleFromStart(r, preferredTime, now, reminderSeriesStart(r, now))
+	return scheduleFromStart(r, preferredTime, now, reminderSeriesStart(r, now)).instant
 }
 
 // Some time zones skip midnight. Go can resolve a missing wall time to
@@ -795,14 +798,14 @@ func atLocalReminderTime(day time.Time, hour, minute int, loc *time.Location) ti
 	return local
 }
 
-func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, start time.Time) time.Time {
+func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, start time.Time) reminderOccurrence {
 	if !ValidCalendarYear(start.Year()) || !ValidCalendarYear(now.Year()) {
-		return time.Time{}
+		return reminderOccurrence{}
 	}
 	location := now.Location()
 	hour, minute := parsePreferredNotificationTime(preferredTime)
-	atPreferredTime := func(day time.Time) time.Time {
-		return atLocalReminderTime(day, hour, minute, location)
+	atPreferredTime := func(day time.Time) reminderOccurrence {
+		return reminderOccurrence{day, atLocalReminderTime(day, hour, minute, location)}
 	}
 	if r.Type == "one_time" {
 		return atPreferredTime(start)
@@ -811,7 +814,13 @@ func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, st
 	// Jump by whole intervals from the same start used by the calendar
 	// and ICS. Using the current year here silently resets the phase.
 	interval := reminderInterval(r)
-	today := gregorianDay(now.Year(), now.Month(), now.Day())
+	today := civilDay(now)
+	// Shortly after midnight the previous day's preferred time can still
+	// be ahead of us, including at the start of a new month or year.
+	yesterday := today.AddDate(0, 0, -1)
+	if !atPreferredTime(yesterday).instant.Before(now) {
+		today = yesterday
+	}
 	candidate := start
 	if today.After(start) {
 		switch r.Type {
@@ -837,10 +846,9 @@ func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, st
 		}
 	}
 	scheduled := atPreferredTime(candidate)
-	if scheduled.Before(now) {
+	if scheduled.instant.Before(now) {
 		// Never fall back to an already consumed occurrence at the date limit.
-		next, _ := nextScheduleFromStart(r, preferredTime, scheduled, location, start)
-		return next
+		return nextScheduleFromStart(r, preferredTime, candidate, location, start)
 	}
 	return scheduled
 }

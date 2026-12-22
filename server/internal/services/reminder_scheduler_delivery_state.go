@@ -45,9 +45,8 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		log.Printf("[reminder-scheduler] Format contact name for reminder %d: %v", reminder.ID, err)
 		return
 	}
-	// ScheduledAt is stored in UTC. Both calendar labels must describe
-	// the recipient's local day, including deliveries across New Year.
-	localDelivery := current.ScheduledAt.In(userLocation(channel.User))
+	// A gap can push the send past midnight without moving the event.
+	localDelivery := scheduledReminderDay(current, userLocation(channel.User))
 	subject, htmlBody := reminderDeliveryContent(reminder, localDelivery, locale, enableAltCalendar, contactName)
 
 	// due_since records when retries became due. Updating it succeeds on
@@ -61,7 +60,14 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	if claim == nil {
 		return
 	}
-	defer claim.release()
+	confirmed := false
+	defer func() {
+		if confirmed {
+			claim.finishAttempt()
+		} else {
+			claim.release()
+		}
+	}()
 
 	// Loading recipients and formatting can overlap an in-place correction.
 	// Commit the attempt against this exact instant as the last step before
@@ -95,7 +101,10 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		}
 		return
 	}
-	if err := s.handleSuccess(current, civilDay(localDelivery), subject, htmlBody, time.Now()); err != nil {
+	// Once the provider accepts, a failed history write is never a reason
+	// to send again. Keep the claim until its receipt has committed.
+	confirmed = true
+	if err := claim.confirm(current, localDelivery, subject, htmlBody, time.Now()); err != nil {
 		log.Printf("[reminder-scheduler] Record successful delivery for scheduled reminder %d: %v", current.ID, err)
 	}
 }
@@ -218,77 +227,81 @@ func sameDeliveryTarget(sent, current *models.UserNotificationChannel) bool {
 		sent.UserID != nil && current.UserID != nil && *sent.UserID == *current.UserID
 }
 
-func (s *ReminderSchedulerService) handleSuccess(scheduled *models.ContactReminderScheduled, day time.Time, subject, body string, now time.Time) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		// Editors lock the parent before replacing pending rows. Lock the
-		// reminder, then channel, before touching the schedule too. Taking
-		// the schedule first can deadlock after the message has gone out.
-		var reminder models.ContactReminder
-		if err := reminderWrite(tx).First(&reminder, scheduled.ContactReminderID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
+func recordReminderSuccess(tx *gorm.DB, scheduled *models.ContactReminderScheduled, receipt *reminderReceipt) error {
+	day, now := receipt.Day, receipt.SentAt
+	// Editors lock the parent before replacing pending rows. Lock the
+	// reminder, then channel, before touching the schedule too. Taking
+	// the schedule first can deadlock after the message has gone out.
+	var reminder models.ContactReminder
+	parent := reminderWrite(tx).Where("id = ?", scheduled.ContactReminderID).Limit(1).Find(&reminder)
+	if parent.Error != nil {
+		return parent.Error
+	}
+	var channel models.UserNotificationChannel
+	if err := reminderWrite(tx).Preload("User").First(&channel, scheduled.UserNotificationChannelID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// The channel was removed while the provider was sending.
+			// Keep the original local day without recreating its logs or
+			// schedules. A deleted user or replaced series cannot inherit it.
+			if parent.RowsAffected == 0 || reminderDateChanged(&reminder, receipt.originalSeries()) || !hasReminderDate(&reminder) {
 				return nil
 			}
-			return err
-		}
-		var channel models.UserNotificationChannel
-		if err := reminderWrite(tx).Preload("User").First(&channel, scheduled.UserNotificationChannelID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				// The channel was removed while the provider was sending.
-				// Keep the original local day without recreating its logs or
-				// schedules. A deleted user or replaced series cannot inherit it.
-				owner := scheduled.UserNotificationChannel.UserID
-				if owner == nil || reminderDateChanged(&reminder, &scheduled.ContactReminder) || !hasReminderDate(&reminder) {
-					return nil
-				}
-				viewer, err := GetCalendarViewer(reminderWrite(tx), *owner)
-				if errors.Is(err, ErrUserNotFound) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				return retainDeliveredReminderDay(tx, &reminder, viewer, day)
+			viewer, err := GetCalendarViewer(reminderWrite(tx), receipt.UserID)
+			if errors.Is(err, ErrUserNotFound) {
+				return nil
 			}
-			return err
-		}
-		result := pendingDelivery(tx, scheduled).
-			Updates(map[string]any{"triggered_at": now, "start_date": day.Format(time.DateOnly)})
-		if result.Error != nil {
-			return fmt.Errorf("mark schedule triggered: %w", result.Error)
-		}
-		if result.RowsAffected == 0 {
-			// Sending runs outside the transaction. A rebuild may have
-			// replaced the pending row while the mailer was in flight.
-			recorded, err := recordRebuiltDelivery(tx, scheduled, &channel, &reminder, day, now)
-			if err != nil || !recorded {
+			if err != nil {
 				return err
 			}
+			return retainDeliveredReminderDay(tx, &reminder, viewer, day)
 		}
-		if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body}).Error; err != nil {
-			return fmt.Errorf("create success log: %w", err)
+		return err
+	}
+	// The channel owns its delivery history and failure count. Disabling
+	// the annual reminder while sending must not erase that outcome.
+	if channel.UserID == nil || *channel.UserID != receipt.UserID {
+		return nil
+	}
+	if err := tx.Create(&models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: receipt.Subject, Payload: &receipt.Body}).Error; err != nil {
+		return fmt.Errorf("create success log: %w", err)
+	}
+	if channel.Fails > 0 && receipt.Target == reminderTarget(&channel) {
+		if err := tx.Model(&channel).Update("fails", 0).Error; err != nil {
+			return fmt.Errorf("reset channel failures: %w", err)
 		}
-		if channel.Fails > 0 && sameDeliveryTarget(&scheduled.UserNotificationChannel, &channel) {
-			if err := tx.Model(&channel).Update("fails", 0).Error; err != nil {
-				return fmt.Errorf("reset channel failures: %w", err)
-			}
+	}
+	if parent.RowsAffected == 0 {
+		return nil
+	}
+	result := pendingDelivery(tx, scheduled).
+		Updates(map[string]any{"triggered_at": now, "start_date": day.Format(time.DateOnly)})
+	if result.Error != nil {
+		return fmt.Errorf("mark schedule triggered: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		// Sending runs outside the transaction. A rebuild may have
+		// replaced the pending row while the mailer was in flight.
+		recorded, err := recordRebuiltDelivery(tx, scheduled, &channel, &reminder, day, now)
+		if err != nil || !recorded {
+			return err
 		}
-		tracking := tx.Model(&reminder)
-		// A delivery must not look like an edit when checking one-time
-		// consumption or recovering an imported lunar series start.
-		if reminder.Type == "one_time" || lacksLunarSourceYear(&reminder) {
-			tracking = tracking.Omit("UpdatedAt")
-		}
-		if err := tracking.Updates(map[string]any{
-			"last_triggered_at":      now,
-			"number_times_triggered": gorm.Expr("number_times_triggered + 1"),
-		}).Error; err != nil {
-			return fmt.Errorf("update reminder tracking: %w", err)
-		}
-		if result.RowsAffected == 0 {
-			return nil // The replacement, if any, owns the next delivery.
-		}
-		return rescheduleRecurringReminder(tx, scheduled, &channel, &reminder)
-	})
+	}
+	tracking := tx.Model(&reminder)
+	// A delivery must not look like an edit when checking one-time
+	// consumption or recovering an imported lunar series start.
+	if reminder.Type == "one_time" || lacksLunarSourceYear(&reminder) {
+		tracking = tracking.Omit("UpdatedAt")
+	}
+	if err := tracking.Updates(map[string]any{
+		"last_triggered_at":      now,
+		"number_times_triggered": gorm.Expr("number_times_triggered + 1"),
+	}).Error; err != nil {
+		return fmt.Errorf("update reminder tracking: %w", err)
+	}
+	if result.RowsAffected == 0 {
+		return nil // The replacement, if any, owns the next delivery.
+	}
+	return rescheduleRecurringReminder(tx, scheduled, &channel, &reminder)
 }
 
 // Preserve a successful delivery without reviving deleted reminders or
@@ -369,15 +382,16 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 	if err != nil {
 		return err
 	}
-	var nextSchedule time.Time
+	day := scheduledReminderDay(scheduled, location)
+	var nextSchedule reminderOccurrence
 	// A retained due attempt can be off the newly edited interval. Seek
 	// from the series start after this day, just like calendar expansion.
 	// 0001-01-01 UTC is both a valid series start and Go's zero time.
 	if reminderInterval(reminder) > 1 && hasReminderDate(reminder) {
-		tomorrow := atLocalReminderTime(civilDay(base).AddDate(0, 0, 1), 0, 0, location)
+		tomorrow := atLocalReminderTime(day.AddDate(0, 0, 1), 0, 0, location)
 		nextSchedule = scheduleFromStart(reminder, channel.PreferredTime, tomorrow, start)
 	} else {
-		nextSchedule, _ = nextScheduleFromStart(reminder, channel.PreferredTime, base, location, start)
+		nextSchedule = nextScheduleFromStart(reminder, channel.PreferredTime, day, location, start)
 	}
 	next, err := undeliveredReminderSchedule(db, reminder, channel, nextSchedule, start)
 	if err != nil || next == nil {
@@ -388,16 +402,16 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 }
 
 func nextRecurringSchedule(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location) (time.Time, bool) {
-	return nextScheduleFromStart(reminder, preferredTime, base, location, reminderSeriesStart(reminder, base))
+	next := nextScheduleFromStart(reminder, preferredTime, civilDay(base.In(location)), location, reminderSeriesStart(reminder, base))
+	return next.instant, !next.instant.IsZero()
 }
 
-func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location, start time.Time) (time.Time, bool) {
+func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location, start time.Time) reminderOccurrence {
 	// 频率小于 1 时“下一次”会等于（甚至早于）本次，调度器每一轮都会重发同一条提醒。
 	// 接口层已拒绝这种取值，这里兜底的是历史数据和导入数据（Monica 导出里可能是 0）。
 	frequency := reminderInterval(reminder)
 	// Advance calendar days before attaching the preferred time. AddDate
 	// in the recipient's zone can itself land in a skipped hour.
-	base = civilDay(base.In(location))
 	// An unrepresentable successor must not roll back a successful
 	// delivery. Bound intervals before multiplication, including old rows.
 	remainingYears := lastCalendarYear - base.Year()
@@ -405,12 +419,12 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 	switch reminder.Type {
 	case "recurring_week":
 		if frequency > (remainingYears+1)*53 {
-			return time.Time{}, false
+			return reminderOccurrence{}
 		}
 		next = base.AddDate(0, 0, frequency*7)
 	case "recurring_month":
 		if frequency > remainingYears*12+int(time.December-base.Month()) {
-			return time.Time{}, false
+			return reminderOccurrence{}
 		}
 		// A legacy delivery can predate the stored series date. Use
 		// its local day, never day 1 from Go's zero time.
@@ -422,7 +436,7 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 	case "recurring_year":
 		// A lunar year can begin in the preceding Gregorian year.
 		if frequency > remainingYears+1 {
-			return time.Time{}, false
+			return reminderOccurrence{}
 		}
 		if yearly, ok := calcNextYearlySchedule(reminder, base, time.UTC); ok {
 			next = yearly
@@ -430,13 +444,13 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 			next = addMonthsOnAnchorDay(base, 12*frequency, reminder.Day)
 		}
 	default:
-		return time.Time{}, false
+		return reminderOccurrence{}
 	}
 	if !ValidCalendarYear(next.Year()) {
-		return time.Time{}, false
+		return reminderOccurrence{}
 	}
 	hour, minute := parsePreferredNotificationTime(preferredTime)
-	return atLocalReminderTime(next, hour, minute, location), true
+	return reminderOccurrence{next, atLocalReminderTime(next, hour, minute, location)}
 }
 
 func calcNextYearlySchedule(reminder *models.ContactReminder, now time.Time, location *time.Location) (time.Time, bool) {

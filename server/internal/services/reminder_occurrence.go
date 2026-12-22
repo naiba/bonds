@@ -9,8 +9,33 @@ import (
 	"gorm.io/gorm"
 )
 
+// A missing wall time can resolve to the next civil day. Keep the
+// occurrence for calendar math and the instant for ordering and dispatch.
+type reminderOccurrence struct {
+	day     time.Time
+	instant time.Time
+}
+
+func scheduledReminderDay(row *models.ContactReminderScheduled, loc *time.Location) time.Time {
+	local := civilDay(row.ScheduledAt.In(loc))
+	if row.StartDate == nil {
+		return local
+	}
+	day, err := time.Parse(time.DateOnly, *row.StartDate)
+	if err != nil {
+		return local
+	}
+	// A legacy writer may have moved only the pending instant. A different
+	// day is credible only within the gap at the end of that occurrence.
+	// A delivered date remains authoritative across later timezone changes.
+	if row.TriggeredAt != nil || day.Equal(local) || (day.Before(local) && !row.ScheduledAt.After(atLocalReminderTime(day, 23, 59, loc))) {
+		return day
+	}
+	return local
+}
+
 type reminderSchedule struct {
-	date      time.Time
+	reminderOccurrence
 	start     time.Time
 	delivered bool
 }
@@ -101,12 +126,12 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			delivered[occurrence{r.ID, day}] = true
 		}
 	}
-	project := func(r *models.ContactReminder, preferredTime *string, start time.Time) time.Time {
+	project := func(r *models.ContactReminder, preferredTime *string, start time.Time) reminderOccurrence {
 		next := scheduleFromStart(r, preferredTime, now, start)
-		for !next.IsZero() && delivered[occurrence{r.ID, civilDay(next)}] {
-			later, ok := nextScheduleFromStart(r, preferredTime, next, loc, start)
-			if !ok || !later.After(next) {
-				return time.Time{}
+		for !next.instant.IsZero() && delivered[occurrence{r.ID, next.day}] {
+			later := nextScheduleFromStart(r, preferredTime, next.day, loc, start)
+			if !later.instant.After(next.instant) {
+				return reminderOccurrence{}
 			}
 			next = later
 		}
@@ -124,7 +149,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		// Pending rows are ordered by send time. A failed
 		// morning attempt stays pending but cannot hide a later delivery.
 		if prev, ok := dates[row.ContactReminderID]; ok {
-			if !prev.date.Before(now) || row.TriggeredAt != nil || row.ScheduledAt.Before(now) {
+			if !prev.instant.Before(now) || row.TriggeredAt != nil || row.ScheduledAt.Before(now) {
 				continue
 			}
 		}
@@ -136,16 +161,17 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			start := storedSeriesStart(r, starts[r.ID], local)
 			next := project(r, row.UserNotificationChannel.PreferredTime, start)
 			// A zero date means the series has reached its last year.
-			if prev, ok := projected[r.ID]; !ok || prev.date.IsZero() || (!next.IsZero() && next.Before(prev.date)) {
-				projected[r.ID] = reminderSchedule{date: next, start: start}
+			if prev, ok := projected[r.ID]; !ok || prev.instant.IsZero() || (!next.instant.IsZero() && next.instant.Before(prev.instant)) {
+				projected[r.ID] = reminderSchedule{reminderOccurrence: next, start: start}
 			}
 			continue
 		}
+		day := scheduledReminderDay(&row, loc)
 		var start time.Time
 		if r.Type == "one_time" {
 			// A past delivery is history only for its own definition. In
 			// particular, turning off a channel must not hide a date edit.
-			start = civilDay(local)
+			start = day
 			if row.TriggeredAt != nil {
 				var matches bool
 				row.UserNotificationChannel.User = user
@@ -159,7 +185,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		} else {
 			start = storedSeriesStart(r, starts[r.ID], local)
 		}
-		dates[row.ContactReminderID] = reminderSchedule{date: local, start: start, delivered: row.TriggeredAt != nil}
+		dates[row.ContactReminderID] = reminderSchedule{reminderOccurrence: reminderOccurrence{day, local}, start: start, delivered: row.TriggeredAt != nil}
 	}
 	for i := range reminders {
 		r := &reminders[i]
@@ -175,7 +201,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		start := storedSeriesStart(r, starts[r.ID], now)
 		date := project(r, nil, start)
 		// A missing channel does not turn a one-time date into an anniversary.
-		dates[r.ID] = reminderSchedule{date: date, start: start}
+		dates[r.ID] = reminderSchedule{reminderOccurrence: date, start: start}
 	}
 	return nil
 }
@@ -376,7 +402,7 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 		// A birthday's year is the start of its series. Check the actual
 		// occurrence, including intervals, instead of requiring that year.
 		start := reminderSeriesStart(r, local)
-		return civilDay(scheduleFromStart(r, nil, candidate, start)).Equal(candidate)
+		return scheduleFromStart(r, nil, candidate, start).day.Equal(candidate)
 	}
 	if row.StartDate != nil {
 		if stored, err := time.Parse(time.DateOnly, *row.StartDate); err == nil {
@@ -387,6 +413,12 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 	// civil day if the saved date actually falls within the UTC-12..UTC+14
 	// range of this instant. A recorded local day always wins over inference.
 	if !matches(day) {
+		// A shifted delivery can be explained exactly even without start_date.
+		previous := day.AddDate(0, 0, -1)
+		hour, minute := parsePreferredNotificationTime(row.UserNotificationChannel.PreferredTime)
+		if atLocalReminderTime(previous, hour, minute, loc).Equal(local) && matches(previous) {
+			return previous, true
+		}
 		// Profile writes (including locale) cannot establish a timezone
 		// change. Do not move history onto a newly edited date based
 		// solely on the range of possible UTC offsets.

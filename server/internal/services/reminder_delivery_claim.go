@@ -16,7 +16,7 @@ func releaseAbandonedDeliveries(db *gorm.DB) error {
 	if db.Dialector.Name() == "postgres" {
 		cutoff = "CURRENT_TIMESTAMP - INTERVAL '3 minutes'"
 	}
-	return db.Where("heartbeat_at <= " + cutoff).Delete(&models.ContactReminderDeliveryClaim{}).Error
+	return db.Where("receipt IS NULL AND heartbeat_at <= " + cutoff).Delete(&models.ContactReminderDeliveryClaim{}).Error
 }
 
 type reminderDeliveryClaim struct {
@@ -24,6 +24,10 @@ type reminderDeliveryClaim struct {
 	id   uint
 	stop chan struct{}
 	done chan struct{}
+
+	// Set only if even the confirmation could not be stored. Closing
+	// stop transfers this payload to the worker before its next heartbeat.
+	unsavedReceipt string
 }
 
 // A short, unique insert leaves the connection and business rows free
@@ -46,11 +50,26 @@ func (c *reminderDeliveryClaim) renew() {
 	defer close(c.done)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	stop := c.stop
+	var receipt string
 	for {
 		select {
-		case <-c.stop:
-			return
+		case <-stop:
+			receipt = c.unsavedReceipt
+			if receipt == "" {
+				return
+			}
+			stop = nil
 		case <-ticker.C:
+			// A short storage outage can outlast all synchronous writes.
+			// Keep the live claim until any replica can recover the receipt.
+			if receipt != "" {
+				if err := c.persistReceipt(receipt); err == nil {
+					return
+				} else {
+					log.Printf("[reminder-scheduler] Persist confirmation %d: %v", c.id, err)
+				}
+			}
 			result := c.db.Model(&models.ContactReminderDeliveryClaim{}).Where("id = ?", c.id).
 				UpdateColumn("heartbeat_at", gorm.Expr("CURRENT_TIMESTAMP"))
 			if result.Error != nil {
@@ -63,10 +82,16 @@ func (c *reminderDeliveryClaim) renew() {
 	}
 }
 
-func (c *reminderDeliveryClaim) release() {
+func (c *reminderDeliveryClaim) finishAttempt() {
 	close(c.stop)
-	<-c.done
-	if err := c.db.Delete(&models.ContactReminderDeliveryClaim{}, c.id).Error; err != nil {
+	if c.unsavedReceipt == "" {
+		<-c.done
+	}
+}
+
+func (c *reminderDeliveryClaim) release() {
+	c.finishAttempt()
+	if err := c.db.Where("receipt IS NULL").Delete(&models.ContactReminderDeliveryClaim{}, c.id).Error; err != nil {
 		log.Printf("[reminder-scheduler] Release delivery claim %d: %v", c.id, err)
 	}
 }

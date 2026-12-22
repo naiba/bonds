@@ -58,12 +58,14 @@ type ContactReminderStart struct {
 }
 
 // A claim is transient and survives replacement of a pending schedule.
-// Only its owner ID may renew or release it.
+// A provider confirmation is consumed atomically with local history.
+// It must survive even if the original schedule or reminder disappears.
 type ContactReminderDeliveryClaim struct {
 	ID                        uint      `gorm:"primaryKey;autoIncrement"`
 	ContactReminderID         uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim"`
 	UserNotificationChannelID uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim"`
 	HeartbeatAt               time.Time `gorm:"not null;default:CURRENT_TIMESTAMP;index"`
+	Receipt                   *string   `json:"-" gorm:"type:text"`
 }
 
 type ContactReminderScheduled struct {
