@@ -383,23 +383,33 @@ describe("CalendarDatePicker", () => {
 
   it("removes future year, month, and day options at a maximum date", async () => {
     const user = userEvent.setup();
+    const onChange = vi.fn();
     renderPicker({
       enableDatePrecision: true,
       allowedDatePrecisions: ["full", "month", "year"],
       maxDate: dayjs("2025-05-10"),
+      onChange,
     });
     const selects = document.querySelectorAll(".ant-select");
 
-    await user.click(selects[0]);
-    expect(screen.queryByText("2026")).not.toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    await user.click(selects[1]);
-    expect(screen.queryByText("June")).not.toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    await user.click(selects[2]);
-    expect(screen.queryByText("11")).not.toBeInTheDocument();
+    for (const [select, boundary, future] of [
+      [selects[0], "2025", "2026"],
+      [selects[1], "May", "June"],
+      [selects[2], "10", "11"],
+    ] as const) {
+      await user.click(select);
+      const option = screen.getByRole("option", { name: boundary });
+      expect(screen.queryByText(future)).not.toBeInTheDocument();
+      await user.click(option);
+      expect(onChange).toHaveBeenCalledExactlyOnceWith({
+        calendarType: "gregorian",
+        datePrecision: "full",
+        year: 2025,
+        month: 5,
+        day: 10,
+      });
+      onChange.mockClear();
+    }
   });
 
   it("clears the value when the clear button is clicked", async () => {

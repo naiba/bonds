@@ -82,9 +82,12 @@ export default function CalendarDatePickerControls({
         />
       )}
 
+      {/* These lists are bounded. Measuring new virtual rows during rapid
+          arrow navigation can interrupt the active option update. */}
       <Space.Compact style={{ width: "100%" }}>
         {(!usesPrecisionLayout || datePrecision !== "month_day") && (
           <Select
+            virtual={false}
             showSearch
             value={displayYear === null ? noYearValue : displayYear}
             onChange={onYearChange}
@@ -95,6 +98,7 @@ export default function CalendarDatePickerControls({
         )}
         {(!usesPrecisionLayout || datePrecision !== "year") && (
           <Select
+            virtual={false}
             value={selectedMonth}
             onChange={onMonthChange}
             options={monthOptions}
@@ -106,6 +110,7 @@ export default function CalendarDatePickerControls({
           datePrecision === "full" ||
           datePrecision === "month_day") && (
           <Select
+            virtual={false}
             value={selectedDay}
             onChange={onDayChange}
             options={dayOptions}

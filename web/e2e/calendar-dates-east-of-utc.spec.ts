@@ -180,7 +180,6 @@ test("a saved important date matches its editor and linked reminder across New Y
   await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
   const fields = modal.locator(".ant-space-compact .ant-select");
   await expect(fields).toHaveText(["2025", "January", "2"]);
-  // The virtual list can still be scrolling the selected day into view.
   // Move from the selected day by keyboard and verify the target before saving.
   await fields.nth(2).click();
   const activeDay = page.locator(
@@ -223,12 +222,21 @@ test("a saved important date matches its editor and linked reminder across New Y
 });
 
 for (const example of [
-  { year: 1582, month: 10, day: 10, display: "Oct 10, 1582" },
-  { year: 1999, month: 4, day: 31, display: "Apr 30, 1999" },
+  { year: 1582, month: 10, day: 10, savedDay: 10, display: "Oct 10, 1582" },
+  { year: 1999, month: 4, day: 31, savedDay: 30, display: "Apr 30, 1999" },
+  {
+    year: 1999,
+    month: 4,
+    day: 1,
+    savedDay: 30,
+    display: "Apr 30, 1999",
+    keyboard: true,
+  },
 ]) {
-  test(`an important date without a lunar preview stays editable (${example.year})`, async ({
-    page,
-  }) => {
+  const title = example.keyboard
+    ? "an important date follows consecutive arrow keys through the end of April"
+    : `an important date without a lunar preview stays editable (${example.year})`;
+  test(title, async ({ page }) => {
     const errors: Error[] = [];
     page.on("pageerror", (error) => errors.push(error));
     const vaultURL = await setupVault(page, "historical-calendar-day");
@@ -294,7 +302,33 @@ for (const example of [
     await expect(
       modal.getByText("Chinese Lunar", { exact: true }),
     ).toBeVisible();
-    await expect(modal.getByText(/Chinese Lunar:/)).toHaveCount(0);
+    const preview = modal.getByText(/Chinese Lunar:/);
+    if (example.keyboard) {
+      await expect(preview).toBeVisible();
+      const dropdown = page.locator(".ant-select-dropdown:visible");
+      const active = dropdown.locator(".ant-select-item-option-active");
+      // A held arrow must not lose a step while the list scrolls. Cancel
+      // the year change and commit the day through the real date editor.
+      for (const { field, start, end, key } of [
+        { field: fields.first(), start: "1999", end: "2028", key: "Escape" },
+        { field: fields.last(), start: "1", end: "30", key: "Enter" },
+      ]) {
+        await field.click();
+        await expect(active).toHaveText(start);
+        await expect(dropdown).toHaveCSS("transform", "none");
+        for (let step = 0; step < 29; step++) {
+          await page.keyboard.press("ArrowDown");
+        }
+        expect(errors).toEqual([]);
+        await expect(active).toHaveText(end);
+        await expect(active).toBeInViewport();
+        await page.keyboard.press(key);
+        await expect(dropdown).toBeHidden();
+      }
+      await expect(fields).toHaveText(["1999", "April", "30"]);
+    } else {
+      await expect(preview).toHaveCount(0);
+    }
     if (invalid) {
       await page.unroute(path);
       await pickCalendarOption(page, fields.nth(2), /^30$/);
@@ -308,10 +342,15 @@ for (const example of [
     await modal.getByRole("button", { name: /ok/i }).click();
     const response = await updated;
     expect(response.status()).toBe(200);
-    const expected = { ...data, day: invalid ? 30 : day };
+    const expected = { ...data, day: example.savedDay };
     expect(response.request().postDataJSON()).toMatchObject(expected);
     expect((await response.json()).data).toMatchObject(expected);
     await expect(dates.getByText(display, { exact: true })).toBeVisible();
+    const reloaded = await page.request.get(path, { headers });
+    expect(reloaded.status()).toBe(200);
+    expect((await reloaded.json()).data).toMatchObject([
+      { ...expected, id: record.id },
+    ]);
     expect(errors).toEqual([]);
   });
 }

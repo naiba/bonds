@@ -1183,21 +1183,8 @@ test.describe("Vault Reports - Overview Counts", () => {
       .filter({ hasText: "Date" })
       .last();
     const dateSelects = dateFormItem.locator(".ant-select");
-    await dateSelects.nth(1).click();
-    // AntD keeps hidden portal dropdowns and virtualizes day options; use the latest portal and any rendered day.
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .nth(5)
-      .click();
-    await dateSelects.nth(2).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, dateSelects.nth(1), /^June$/);
+    await pickCalendarOption(page, dateSelects.nth(2), /^1$/);
     await dateModal.locator(".ant-modal-header").click();
 
     const dateResp = page.waitForResponse(
@@ -1206,7 +1193,8 @@ test.describe("Vault Reports - Overview Counts", () => {
     );
     await dateModal.getByRole("button", { name: /ok/i }).click();
     const dateRespResult = await dateResp;
-    expect(dateRespResult.status()).toBeLessThan(400);
+    expect(dateRespResult.status()).toBe(201);
+    expect((await dateRespResult.json()).data).toMatchObject({ month: 6, day: 1 });
 
     // Navigate to the reports page
     await page.goto(vaultUrl + "/reports");

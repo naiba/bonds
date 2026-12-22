@@ -1094,20 +1094,8 @@ test.describe("Contact Modules - Important Dates", () => {
       .filter({ hasText: "Date" })
       .last();
     const dateSelects = dateFormItem.locator(".ant-select");
-    await dateSelects.nth(1).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .nth(5)
-      .click();
-    await dateSelects.nth(2).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, dateSelects.nth(1), /^June$/);
+    await pickCalendarOption(page, dateSelects.nth(2), /^1$/);
     await modal.locator(".ant-modal-header").click();
 
     const createResp = page.waitForResponse(
@@ -1115,7 +1103,9 @@ test.describe("Contact Modules - Important Dates", () => {
         resp.url().includes("/dates") && resp.request().method() === "POST",
     );
     await modal.getByRole("button", { name: /ok/i }).click();
-    await createResp;
+    const created = await createResp;
+    expect(created.status()).toBe(201);
+    expect((await created.json()).data).toMatchObject({ month: 6, day: 1 });
 
     await expect(datesCard.getByText("Graduation Day")).toBeVisible({
       timeout: 10000,
@@ -1173,20 +1163,8 @@ test.describe("Contact Modules - Important Date Auto-fill", () => {
       .filter({ hasText: "Date" })
       .last();
     const dateSelects2 = dateFormItem2.locator(".ant-select");
-    await dateSelects2.nth(1).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .nth(5)
-      .click();
-    await dateSelects2.nth(2).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, dateSelects2.nth(1), /^June$/);
+    await pickCalendarOption(page, dateSelects2.nth(2), /^1$/);
     await modal.locator(".ant-modal-header").click();
 
     const responsePromise = page.waitForResponse(
@@ -1195,7 +1173,8 @@ test.describe("Contact Modules - Important Date Auto-fill", () => {
     );
     await modal.getByRole("button", { name: /ok/i }).click();
     const resp = await responsePromise;
-    expect(resp.status()).toBeLessThan(400);
+    expect(resp.status()).toBe(201);
+    expect((await resp.json()).data).toMatchObject({ month: 6, day: 1 });
 
     await expect(datesCard.getByText("Birthdate").first()).toBeVisible({
       timeout: 10000,
