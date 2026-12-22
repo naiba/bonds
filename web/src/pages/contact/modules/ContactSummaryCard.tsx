@@ -23,7 +23,7 @@ import {
   formatContactFirstMetDisplay,
   hasContactFirstMetValue,
 } from "@/utils/contactFirstMet";
-import { queryKeyPrefixes } from "@/utils/queryInvalidation";
+import { contactImportantDatesQuery } from "../contactImportantDatesQuery";
 
 const { Text } = Typography;
 
@@ -195,16 +195,9 @@ export default function ContactSummaryCard({
     },
   });
 
-  const { data: importantDates = [] } = useQuery<ImportantDate[]>({
-    queryKey: queryKeyPrefixes.calendar.contact({ vaultId, contactId }),
-    queryFn: async () => {
-      const res = await api.importantDates.contactsDatesList(
-        String(vaultId),
-        String(contactId),
-      );
-      return res.data ?? [];
-    },
-  });
+  const { data: importantDates = [] } = useQuery(
+    contactImportantDatesQuery({ vaultId, contactId }),
+  );
 
   // --- Derived data ---
 

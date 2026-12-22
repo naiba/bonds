@@ -354,3 +354,134 @@ for (const example of [
     expect(errors).toEqual([]);
   });
 }
+
+for (const reload of [true, false]) {
+  const mode = reload ? "after a reload" : "without a reload";
+  test(`turning off the yearly reminder keeps a just-edited birthday ${mode}`, async ({
+    page,
+  }) => {
+    const errors: Error[] = [];
+    page.on("pageerror", (error) => errors.push(error));
+    const vaultURL = await setupVault(page, "birthday-reminder");
+    await createContact(page, vaultURL, "Birthday");
+    const headers = {
+      Authorization:
+        "Bearer " + (await page.evaluate(() => localStorage.getItem("token"))),
+    };
+    const path = "/api" + new URL(page.url()).pathname;
+    const read = async (url: string) => {
+      const response = await page.request.get(url, { headers });
+      expect(response.status()).toBe(200);
+      return (await response.json()).data;
+    };
+    const preferences = await page.request.put("/api/settings/preferences", {
+      headers,
+      data: { timezone: "Asia/Shanghai" },
+    });
+    expect((await preferences.json()).data.timezone).toBe("Asia/Shanghai");
+    const types = await read(
+      "/api" + new URL(vaultURL).pathname + "/settings/dateTypes",
+    );
+    const birthdate = types.find(
+      (type: { internal_type: string }) => type.internal_type === "birthdate",
+    );
+    const original = { year: 2025, month: 1, day: 1, remind_me: true };
+    const created = await page.request.post(path + "/dates", {
+      headers,
+      data: {
+        ...original,
+        label: "Birthdate",
+        calendar_type: "gregorian",
+        date_precision: "full",
+        contact_important_date_type_id: birthdate.id,
+      },
+    });
+    expect(created.status()).toBe(201);
+    const { id } = (await created.json()).data;
+    const profile = page
+      .getByRole("navigation", { name: "Contact sections" })
+      .getByRole("button", { name: "Profile and contact" });
+    const dates = page
+      .locator(".ant-card")
+      .filter({ hasText: "Important Dates" });
+    const modal = page.locator(".ant-modal:visible");
+    await page.reload();
+    await profile.click();
+    await expect(dates.getByText("Jan 1, 2025", { exact: true })).toBeVisible();
+    await dates.getByRole("button", { name: /edit/i }).click();
+    const fields = modal.locator(".ant-space-compact .ant-select");
+    await expect(fields).toHaveText(["2025", "January", "1"]);
+    await pickCalendarOption(page, fields.nth(2), /^2$/);
+    const put = (url: string) =>
+      page.waitForResponse(
+        (r) => r.url().endsWith(url) && r.request().method() === "PUT",
+      );
+    const dateSave = put(path + "/dates/" + id);
+    await modal.getByRole("button", { name: /ok/i }).click();
+    const saved = await dateSave;
+    const edited = { ...original, day: 2 };
+    expect(saved.status()).toBe(200);
+    expect(saved.request().postDataJSON()).toMatchObject(edited);
+    await expect(modal).toBeHidden();
+    const newDay = dates.getByText("Jan 2, 2025", { exact: true });
+    await expect(newDay).toBeVisible();
+    expect(await read(path + "/dates")).toMatchObject([{ id, ...edited }]);
+    expect(await read(path + "/reminders")).toHaveLength(1);
+    if (reload) {
+      await page.reload();
+      await profile.click();
+      await expect(newDay).toBeVisible();
+    }
+
+    await page
+      .getByRole("button", { name: "edit Edit", exact: true })
+      .first()
+      .click();
+    const birthday = modal
+      .locator(".ant-form-item")
+      .filter({
+        has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+      })
+      .last();
+    const selectors = birthday.locator(".ant-space-compact .ant-select");
+    await expect(selectors).toHaveCount(3);
+    expect
+      .soft(await selectors.allTextContents())
+      .toEqual(["2025", "January", "2"]);
+    const toggle = modal
+      .locator(".ant-space")
+      .filter({ hasText: "Remind me yearly" })
+      .getByRole("switch")
+      .first();
+    await expect(toggle).toBeChecked();
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    const profileSave = put(path);
+    await modal.getByRole("button", { name: "Save" }).click();
+    const result = await profileSave;
+    expect(result.status()).toBe(200);
+    const expected = { ...edited, remind_me: false };
+    expect
+      .soft(result.request().postDataJSON().important_date_changes)
+      .toMatchObject({
+        create: [],
+        update: [{ id, important_date: expected }],
+        delete: [],
+      });
+    await expect(modal).toBeHidden();
+    await page.reload();
+    await profile.click();
+    await expect(
+      dates.getByRole("heading", { name: /Birthdate/ }),
+    ).toBeVisible();
+    expect
+      .soft(await read(path + "/dates"))
+      .toMatchObject([{ id, ...expected }]);
+    expect
+      .soft((await read(path)).important_dates)
+      .toMatchObject([{ id, ...expected }]);
+    expect.soft(await read(path + "/reminders")).toEqual([]);
+    await expect(newDay).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+}

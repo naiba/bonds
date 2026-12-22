@@ -9562,3 +9562,73 @@ func TestContactFirstMetCalendarBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestContactFirstMetLegacyRoundTrip(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "historical-meeting@example.com")
+	vault := ts.createTestVault(t, token, "Family")
+	for _, year := range []int{0, 10000} {
+		for _, precision := range []string{"year", "month"} {
+			t.Run(fmt.Sprintf("%s/%d", precision, year), func(t *testing.T) {
+				request := ts.calendarRequest(t, token)
+				contact := ts.createTestContact(t, token, vault.ID, "Original")
+				path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID
+				var month *int
+				if precision == "month" {
+					month = new(12)
+				}
+				// Older versions accepted years outside the current calendar range.
+				if err := ts.db.Model(&models.Contact{}).Where("id = ?", contact.ID).Updates(map[string]any{
+					"first_met_date_precision": precision, "first_met_year": year, "first_met_month": month,
+				}).Error; err != nil {
+					t.Fatal(err)
+				}
+				read := func(name, wantPrecision string, wantYear, wantMonth *int) dto.ContactResponse {
+					t.Helper()
+					var got dto.ContactResponse
+					request(http.MethodGet, path, nil, &got)
+					if got.FirstName != name || got.FirstMetDatePrecision != wantPrecision ||
+						!reflect.DeepEqual(got.FirstMetYear, wantYear) || !reflect.DeepEqual(got.FirstMetMonth, wantMonth) ||
+						got.FirstMetDay != nil || got.FirstMetAt != nil {
+						t.Fatalf("unexpected contact after read: %+v", got)
+					}
+					return got
+				}
+				old := read("Original", precision, &year, month)
+				form := dto.UpdateContactRequest{FirstName: "Renamed", FirstMetDatePrecision: &old.FirstMetDatePrecision,
+					FirstMetYear: old.FirstMetYear, FirstMetMonth: old.FirstMetMonth}
+				var updated dto.ContactResponse
+				request(http.MethodPut, path, form, &updated)
+				read("Renamed", precision, &year, month)
+
+				for _, field := range []string{"year", "month", "precision"} {
+					invalid := form
+					invalid.FirstName = "Rejected"
+					switch field {
+					case "year":
+						invalid.FirstMetYear = new(10000 - year)
+					case "month":
+						invalid.FirstMetMonth = new(11)
+					case "precision":
+						invalid.FirstMetDatePrecision = new("")
+					}
+					body, err := json.Marshal(invalid)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if rec := ts.doRequest(http.MethodPut, path, string(body), token); rec.Code != http.StatusUnprocessableEntity {
+						t.Fatalf("changed %s: got %d, want 422", field, rec.Code)
+					}
+					read("Renamed", precision, &year, month)
+				}
+				if precision == "year" {
+					form.FirstMetYear = new(2024)
+					request(http.MethodPut, path, form, &updated)
+					read("Renamed", precision, new(2024), nil)
+				}
+				request(http.MethodPut, path, dto.UpdateContactRequest{FirstName: "Cleared"}, &updated)
+				read("Cleared", "", nil, nil)
+			})
+		}
+	}
+}

@@ -22,10 +22,10 @@ import {
   buildDefaultImportantDatePickerValue,
   buildImportantDatePickerValue,
 } from "./importantDatesModuleHelpers";
-import {
-  queryKeyPrefixes,
-  type ContactQueryScope,
-  type QueryInvalidationScopes,
+import { contactImportantDatesQuery } from "../contactImportantDatesQuery";
+import type {
+  ContactQueryScope,
+  QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ImportantDateList from "./ImportantDateList";
@@ -53,7 +53,7 @@ export default function ImportantDatesModule({
     vaultIds: [scope.vaultId],
     contacts: [scope],
   } as const satisfies QueryInvalidationScopes;
-  const qk = queryKeyPrefixes.calendar.contact(scope);
+  const datesQuery = contactImportantDatesQuery(scope);
 
   const { data: prefs } = useQuery({
     queryKey: ["settings", "preferences"],
@@ -83,16 +83,7 @@ export default function ImportantDatesModule({
   const canScheduleReminder =
     canScheduleImportantDateReminder(selectedCalendarDate);
 
-  const { data: dates = [], isLoading } = useQuery<ImportantDate[]>({
-    queryKey: qk,
-    queryFn: async () => {
-      const res = await api.importantDates.contactsDatesList(
-        String(vaultId),
-        String(contactId),
-      );
-      return res.data ?? [];
-    },
-  });
+  const { data: dates = [], isLoading } = useQuery(datesQuery);
 
   const selectableDateTypes = dateTypes.filter((dateType) => {
     if (
@@ -174,7 +165,7 @@ export default function ImportantDatesModule({
           deleteMutation.mutate({
             kind: "delete",
             source: scope,
-            listQueryKey: qk,
+            listQueryKey: datesQuery.queryKey,
             affectedScopes,
             id,
           });
@@ -213,7 +204,7 @@ export default function ImportantDatesModule({
             saveMutation.mutate({
               ...createContactSaveMutationOperation(editingId, values),
               source: scope,
-              listQueryKey: qk,
+              listQueryKey: datesQuery.queryKey,
               affectedScopes,
               request: buildImportantDateRequest(
                 values,

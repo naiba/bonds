@@ -122,6 +122,7 @@ import GroupsModule from "./modules/GroupsModule";
 import ContactSummaryModule from "./modules/ContactSummaryModule";
 import RelationshipNetworkModule from "./modules/RelationshipNetworkModule";
 import { buildContactLabelSyncPlan } from "./modules/contactLabelSync";
+import { contactImportantDatesQuery } from "./contactImportantDatesQuery";
 import ContactImportantDatesEditor from "./ContactImportantDatesEditor";
 import {
   areImportantDateDraftsValid,
@@ -756,7 +757,18 @@ export default function ContactDetail() {
   const detailScreens = Grid.useBreakpoint();
   const nameOrder = useNameOrder();
   const dateFormats = useDateFormat();
-  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [editSession, setEditSession] = useState<{
+    contact: ContactQueryScope;
+    dates: NonNullable<Contact["important_dates"]>;
+  }>();
+  const isEditModalOpen = editSession !== undefined;
+  const editRequest = useRef<ContactQueryScope | undefined>(undefined);
+  useEffect(() => {
+    // Discard late loads after navigation without interrupting a pending save.
+    return () => {
+      editRequest.current = undefined;
+    };
+  }, [vaultId, cId]);
   const [isMoveModalOpen, setIsMoveModalOpen] = useState(false);
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
   const [isLayoutDrawerOpen, setIsLayoutDrawerOpen] = useState(false);
@@ -917,7 +929,7 @@ export default function ContactDetail() {
         ]),
       ]);
       message.success(t("contact.detail.edit_success"));
-      setIsEditModalOpen(false);
+      setEditSession(undefined);
     },
     onError: (err: APIError) => {
       message.error(err.message || t("common.error"));
@@ -1232,19 +1244,28 @@ export default function ContactDetail() {
   if (!contact) return null;
 
   async function openEditContactModal(): Promise<void> {
+    const source = createContactQueryScope(vaultId, cId);
+    editRequest.current = source;
     let assignedLabels: ContactLabel[];
+    let dates: NonNullable<Contact["important_dates"]>;
     try {
-      assignedLabels = await queryClient.fetchQuery({
-        queryKey: contactLabelAssignmentsQueryKey(vaultId, cId),
-        queryFn: async () => {
-          const response = await api.contactLabels.contactsLabelsList(
-            vaultId,
-            cId,
-          );
-          return response.data ?? [];
-        },
-      });
+      // Module edits refresh the dates query independently of the profile.
+      // Use one snapshot for the form, validation and the eventual diff.
+      [assignedLabels, dates] = await Promise.all([
+        queryClient.fetchQuery({
+          queryKey: contactLabelAssignmentsQueryKey(vaultId, cId),
+          queryFn: async () => {
+            const response = await api.contactLabels.contactsLabelsList(
+              vaultId,
+              cId,
+            );
+            return response.data ?? [];
+          },
+        }),
+        queryClient.fetchQuery(contactImportantDatesQuery(source)),
+      ]);
     } catch (error) {
+      if (source !== editRequest.current) return;
       message.error(
         error instanceof Error && error.message
           ? error.message
@@ -1253,6 +1274,7 @@ export default function ContactDetail() {
       return;
     }
 
+    if (source !== editRequest.current) return;
     editForm.setFieldsValue({
       prefix: contact.prefix,
       first_name: contact.first_name,
@@ -1268,12 +1290,12 @@ export default function ContactDetail() {
       last_talked_to: timestampToDateInput(contact.last_talked_to),
       stay_in_touch_frequency_days: contact.stay_in_touch_frequency_days,
       needs_verification: contact.needs_verification,
-      important_dates: importantDatesToDrafts(contact.important_dates),
+      important_dates: importantDatesToDrafts(dates),
       label_ids: assignedLabels.flatMap((label) =>
         label.label_id === undefined ? [] : [label.label_id],
       ),
     });
-    setIsEditModalOpen(true);
+    setEditSession({ contact: source, dates });
   }
 
   const initials = formatContactInitials(nameOrder, contact);
@@ -1914,24 +1936,25 @@ export default function ContactDetail() {
       <Modal
         title={t("contact.detail.edit_title")}
         open={isEditModalOpen}
-        onCancel={() => setIsEditModalOpen(false)}
+        onCancel={() => setEditSession(undefined)}
         footer={null}
         destroyOnClose
       >
         <Form
           form={editForm}
           layout="vertical"
-          onFinish={(values: ContactEditFormValues) =>
+          onFinish={(values: ContactEditFormValues) => {
+            if (!editSession) return;
             updateContactMutation.mutate(
               Object.freeze({
-                contact: createContactQueryScope(vaultId, cId),
+                contact: editSession.contact,
                 request: Object.freeze(
-                  buildUpdateContactRequest(values, contact.important_dates),
+                  buildUpdateContactRequest(values, editSession.dates),
                 ),
                 labelIds: values.label_ids,
               } satisfies UpdateContactMutationOperation),
-            )
-          }
+            );
+          }}
         >
           <div style={{ display: "flex", gap: 16 }}>
             <Form.Item
@@ -2055,7 +2078,7 @@ export default function ContactDetail() {
             rules={[
               {
                 validator: (_, drafts) =>
-                  areImportantDateDraftsValid(drafts, contact.important_dates)
+                  areImportantDateDraftsValid(drafts, editSession?.dates)
                     ? Promise.resolve()
                     : Promise.reject(
                         new Error(
@@ -2160,7 +2183,7 @@ export default function ContactDetail() {
             </div>
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <Button onClick={() => setIsEditModalOpen(false)}>
+            <Button onClick={() => setEditSession(undefined)}>
               {t("common.cancel")}
             </Button>
             <Button

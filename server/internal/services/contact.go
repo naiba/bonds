@@ -329,8 +329,13 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	contact.StayInTouchFrequencyDays = req.StayInTouchFrequencyDays
 	contact.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(req.LastTalkedTo, req.StayInTouchFrequencyDays)
 	contact.LastUpdatedAt = &now
-	if err := applyContactFirstMet(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay, &contact); err != nil {
-		return nil, err
+	// The profile form echoes historical dates, including years no longer
+	// accepted on write. An unrelated edit must leave those columns alone.
+	changeFirstMet := !matchesContactFirstMet(&contact, req)
+	if changeFirstMet {
+		if err := applyContactFirstMet(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay, &contact); err != nil {
+			return nil, err
+		}
 	}
 	if req.Listed != nil {
 		contact.Listed = *req.Listed
@@ -347,14 +352,17 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		if err := lockContactsBelongToVault(tx, owners, vaultID); err != nil {
 			return err
 		}
-		if err := updateContactProfile(tx, &contact, vaultID,
+		columns := []string{
 			"first_name", "last_name", "middle_name", "nickname",
 			"maiden_name", "prefix", "suffix", "gender_id",
 			"pronoun_id", "template_id", "last_talked_to", "first_met_through_contact_id",
-			"stay_in_touch_frequency_days", "stay_in_touch_trigger_date", "last_updated_at", "first_met_at",
-			"first_met_date_precision", "first_met_year", "first_met_month", "first_met_day",
+			"stay_in_touch_frequency_days", "stay_in_touch_trigger_date", "last_updated_at",
 			"listed", "needs_verification",
-		); err != nil {
+		}
+		if changeFirstMet {
+			columns = append(columns, "first_met_at", "first_met_date_precision", "first_met_year", "first_met_month", "first_met_day")
+		}
+		if err := updateContactProfile(tx, &contact, vaultID, columns...); err != nil {
 			return err
 		}
 		if err := applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges); err != nil {
@@ -828,7 +836,7 @@ func validateContactFirstMetRequest(firstMetAt *time.Time, precision *string, ye
 		}
 		return nil
 	}
-	if precision == nil {
+	if precision == nil || *precision == "" {
 		if year != nil || month != nil || day != nil {
 			return ErrContactInvalidFirstMetPrecision
 		}

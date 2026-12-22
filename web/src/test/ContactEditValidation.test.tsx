@@ -92,6 +92,7 @@ vi.mock("@/api", () => ({
       vaultsList: vi.fn(),
       vaultsDetail: vi.fn(),
     },
+    importantDates: { contactsDatesList: vi.fn() },
     contactLabels: {
       contactsLabelsList: vi.fn(),
       contactsLabelsCreate: vi.fn(),
@@ -149,6 +150,9 @@ describe("ContactEdit Validation", () => {
     vi.mocked(api.contacts.contactsTabsList).mockResolvedValue({
       data: { pages: [] },
     });
+    vi.mocked(api.importantDates.contactsDatesList).mockResolvedValue({
+      data: [],
+    });
     vi.mocked(api.contacts.contactsList).mockResolvedValue({ data: [] });
     vi.mocked(api.contacts.contactsUpdate).mockResolvedValue({
       data: { id: "c1" },
@@ -179,6 +183,63 @@ describe("ContactEdit Validation", () => {
       data: { id: 102, label_id: 8, name: "Friends" },
     });
     vi.mocked(api.contactLabels.contactsLabelsDelete).mockResolvedValue({});
+  });
+
+  it.each([0, 10000])(
+    "echoes first meeting year %i on rename and leaves current dates untouched",
+    async (year) => {
+      vi.mocked(api.contacts.contactsDetail).mockResolvedValue({
+        data: {
+          id: "c1",
+          first_name: "John",
+          first_met_date_precision: "year",
+          first_met_year: year,
+          important_dates: [
+            { id: 1, label: "Removed anniversary", year: 2020 },
+          ],
+        },
+      });
+      vi.mocked(api.importantDates.contactsDatesList).mockResolvedValue({
+        data: [
+          { id: 2, label: "New anniversary", year: 2024, month: 1, day: 2 },
+        ],
+      });
+      renderWithProviders();
+      await screen.findByRole("heading", { name: "John", level: 2 });
+      fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+      fireEvent.click(await screen.findByText("Other important dates (1)"));
+      await screen.findByDisplayValue("New anniversary");
+      expect(screen.queryByDisplayValue("Removed anniversary")).toBeNull();
+      fireEvent.change(await screen.findByLabelText("First name"), {
+        target: { value: "Renamed" },
+      });
+      fireEvent.click(await screen.findByRole("button", { name: /save/i }));
+      await waitFor(() =>
+        expect(api.contacts.contactsUpdate).toHaveBeenCalledWith(
+          "v1",
+          "c1",
+          expect.objectContaining({
+            first_name: "Renamed",
+            first_met_date_precision: "year",
+            first_met_year: year,
+            important_date_changes: { create: [], update: [], delete: [] },
+          }),
+        ),
+      );
+    },
+    CONTACT_EDIT_VALIDATION_TIMEOUT_MS,
+  );
+
+  it("keeps the editor closed if the current dates cannot be read", async () => {
+    vi.mocked(api.importantDates.contactsDatesList).mockRejectedValueOnce(
+      new Error("Dates unavailable"),
+    );
+    renderWithProviders();
+    await screen.findByRole("heading", { name: "John", level: 2 });
+    fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+    await screen.findByText("Dates unavailable");
+    expect(screen.queryByLabelText("First name")).toBeNull();
+    expect(api.contacts.contactsUpdate).not.toHaveBeenCalled();
   });
 
   it(

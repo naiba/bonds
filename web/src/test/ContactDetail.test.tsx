@@ -572,6 +572,7 @@ vi.mock("@/api", () => ({
 }));
 
 const mockContactQuery = vi.fn();
+const mockFetchQuery = vi.fn();
 const mockMutate = vi.fn();
 const mockInvalidateQueries =
   vi.fn<(filters?: InvalidateQueryFilters) => Promise<void>>();
@@ -641,7 +642,7 @@ vi.mock("@tanstack/react-query", async () => {
     },
     useQueryClient: () => ({
       invalidateQueries: mockInvalidateQueries,
-      fetchQuery: async () => [],
+      fetchQuery: mockFetchQuery,
       getQueryData: () => [],
       setQueriesData: mockSetQueriesData,
       setQueryData: mockSetQueryData,
@@ -945,6 +946,7 @@ describe("ContactDetail", () => {
     window.localStorage.clear();
     vi.clearAllMocks();
     mockContactQuery.mockReset();
+    mockFetchQuery.mockReset().mockResolvedValue([]);
     mockMutate.mockReset();
     mockInvalidateQueries.mockReset().mockResolvedValue(undefined);
     mockSetQueriesData.mockReset().mockReturnValue([]);
@@ -1420,6 +1422,29 @@ describe("ContactDetail", () => {
     );
 
     expect(mockInvalidateQueries).not.toHaveBeenCalled();
+  });
+
+  it("discards a pending date load when the user visits another contact", async () => {
+    const dates = createDeferred<NonNullable<Contact["important_dates"]>>();
+    mockFetchQuery.mockImplementation(({ queryKey }: { queryKey: QueryKey }) =>
+      queryKey.at(-1) === "important-dates" ? dates.promise : Promise.resolve([]),
+    );
+    mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
+    const view = renderContactDetail();
+    fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+    expect(mockFetchQuery).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queryKey: ["vaults", "1", "contacts", "2", "important-dates"],
+      }),
+    );
+    mockRouteParams = { id: "1", contactId: "3" };
+    view.rerender(contactDetailView("/vaults/1/contacts/3"));
+    await act(async () => {
+      dates.resolve([{ id: 1, label: "Previous birthday" }]);
+      await dates.promise;
+    });
+    expect(screen.queryByRole("dialog", { name: "Edit Contact" })).toBeNull();
+    expect(mockMutate).not.toHaveBeenCalled();
   });
 
   it("freezes update identity and awaits all contact projections", async () => {

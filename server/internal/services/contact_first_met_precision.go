@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 )
 
@@ -14,6 +15,19 @@ const (
 )
 
 var ErrContactInvalidFirstMetPrecision = errors.New("invalid contact first met precision")
+
+func matchesContactFirstMet(contact *models.Contact, req dto.UpdateContactRequest) bool {
+	if contact.FirstMetAt != nil || req.FirstMetAt != nil {
+		return contact.FirstMetAt != nil && req.FirstMetAt != nil && *contact.FirstMetAt == *req.FirstMetAt
+	}
+	samePart := func(a, b *int) bool {
+		return a == b || (a != nil && b != nil && *a == *b)
+	}
+	return req.FirstMetDatePrecision != nil && *req.FirstMetDatePrecision == responseContactFirstMetPrecision(contact) &&
+		samePart(req.FirstMetYear, contact.FirstMetYear) &&
+		samePart(req.FirstMetMonth, contact.FirstMetMonth) &&
+		samePart(req.FirstMetDay, contact.FirstMetDay)
+}
 
 func applyContactFirstMet(reqFirstMetAt *time.Time, reqPrecision *string, reqYear *int, reqMonth *int, reqDay *int, contact *models.Contact) error {
 	if reqFirstMetAt != nil {
