@@ -712,3 +712,51 @@ describe("dates without a lunar preview", () => {
     },
   );
 });
+
+describe("calendar changes at a maximum date", () => {
+  it.each([
+    { action: "Gregorian", precision: "full", day: 17 },
+    { action: "Month & year", precision: "month", day: null },
+  ])(
+    "keeps the converted month when choosing $action",
+    async ({ action, precision, day }) => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      renderPicker({
+        enableAlternativeCalendar: true,
+        enableDatePrecision: true,
+        value: { calendarType: "lunar", year: 2026, month: 1, day: 1 },
+        maxDate: dayjs("2026-02-17"),
+        onChange,
+      });
+      await user.click(screen.getByText(action));
+      expect(onChange).toHaveBeenCalledExactlyOnceWith({
+        calendarType: "gregorian",
+        datePrecision: precision,
+        year: 2026,
+        month: 2,
+        day,
+      });
+    },
+  );
+
+  it("clips a future Gregorian value to the lunar maximum when switching calendars", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    renderPicker({
+      enableAlternativeCalendar: true,
+      enableDatePrecision: true,
+      value: { calendarType: "gregorian", year: 2026, month: 2, day: 18 },
+      maxDate: dayjs("2026-02-17"),
+      onChange,
+    });
+    await user.click(screen.getByText("Chinese Lunar"));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({
+      calendarType: "lunar",
+      datePrecision: "full",
+      year: 2026,
+      month: 1,
+      day: 1,
+    });
+  });
+});

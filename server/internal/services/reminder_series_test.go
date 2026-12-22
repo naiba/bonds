@@ -115,7 +115,7 @@ func TestCalendarYearlessGregorianReminderKeepsSeries(t *testing.T) {
 			if err := ctx.db.First(&ch, "user_id = ?", ctx.userID).Error; err != nil {
 				t.Fatal(err)
 			}
-			row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: start}
+			row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: start, StartDate: new(start.Format(time.DateOnly))}
 			if err := ctx.db.Create(&row).Error; err != nil {
 				t.Fatal(err)
 			}
@@ -176,7 +176,7 @@ func TestReminderTimezoneRebuildKeepsDeliveredAndMonthlyOccurrences(t *testing.T
 			t.Fatal(err)
 		}
 		ids = append(ids, r.ID)
-		row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: channel.ID, ScheduledAt: first.UTC()}
+		row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: channel.ID, ScheduledAt: first.UTC(), StartDate: new(first.Format(time.DateOnly))}
 		if err := ctx.db.Create(&row).Error; err != nil {
 			t.Fatal(err)
 		}

@@ -64,6 +64,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		current.DueSince = &current.ScheduledAt
 	}
 	attempt := pendingDelivery(s.db, current).
+		Where("start_date IS NOT NULL").
 		Where("contact_reminder_id = ? AND user_notification_channel_id IN (?)", reminder.ID, eligibleChannels).
 		Update("due_since", current.DueSince)
 	if attempt.Error != nil {
@@ -91,7 +92,7 @@ func (s *ReminderSchedulerService) loadEligibleSchedule(scanned *models.ContactR
 	// Match the scanned instant at database precision (microseconds on
 	// PostgreSQL) and leave changed rows pending for the next scan.
 	err := s.db.Preload("ContactReminder.Contact").Preload("UserNotificationChannel.User").
-		Where("id = ? AND scheduled_at = ?", scanned.ID, scanned.ScheduledAt).First(&scheduled).Error
+		Where("id = ? AND scheduled_at = ? AND start_date IS NOT NULL", scanned.ID, scanned.ScheduledAt).First(&scheduled).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, false, nil
 	}

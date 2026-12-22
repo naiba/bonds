@@ -129,11 +129,20 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			}
 		}
 		local := row.ScheduledAt.In(loc)
+		// A rolled-back upgrade leaves the old send time unverified.
+		// Project from the source, just as for a retry with no successor.
+		// Confirmed pending deliveries and actual history take precedence.
+		if row.TriggeredAt == nil && (row.StartDate == nil || (r.Type != "one_time" && local.Before(now))) {
+			start := storedSeriesStart(r, starts[r.ID], local)
+			next := project(r, row.UserNotificationChannel.PreferredTime, start)
+			// A zero date means the series has reached its last year.
+			if prev, ok := projected[r.ID]; !ok || prev.date.IsZero() || (!next.IsZero() && next.Before(prev.date)) {
+				projected[r.ID] = reminderSchedule{date: next, start: start}
+			}
+			continue
+		}
 		var start time.Time
 		if r.Type == "one_time" {
-			if starts[r.ID] == nil && staleLunarOneTimeSchedule(r, &row, loc) {
-				continue
-			}
 			// A past delivery is history only for its own definition. In
 			// particular, turning off a channel must not hide a date edit.
 			start = civilDay(local)
@@ -149,14 +158,6 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			}
 		} else {
 			start = storedSeriesStart(r, starts[r.ID], local)
-			if local.Before(now) {
-				next := project(r, row.UserNotificationChannel.PreferredTime, start)
-				// A zero date means the series has reached its last year.
-				if prev, ok := projected[r.ID]; !ok || prev.date.IsZero() || (!next.IsZero() && next.Before(prev.date)) {
-					projected[r.ID] = reminderSchedule{date: next, start: start}
-				}
-				continue
-			}
 		}
 		dates[row.ContactReminderID] = reminderSchedule{date: local, start: start, delivered: row.TriggeredAt != nil}
 	}

@@ -102,6 +102,7 @@ func TestReminderBodyIncludesDateAndAlternativeCalendar(t *testing.T) {
 		UserNotificationChannelID: channel.ID,
 		ContactReminderID:         reminder.ID,
 		ScheduledAt:               due,
+		StartDate:                 new(due.UTC().Format(time.DateOnly)),
 	}).Error; err != nil {
 		t.Fatalf("scheduled: %v", err)
 	}
@@ -185,6 +186,7 @@ func TestReminderBodyGregorianShowsPlainDate(t *testing.T) {
 		UserNotificationChannelID: channel.ID,
 		ContactReminderID:         reminder.ID,
 		ScheduledAt:               due,
+		StartDate:                 new(due.UTC().Format(time.DateOnly)),
 	}).Error; err != nil {
 		t.Fatalf("scheduled: %v", err)
 	}

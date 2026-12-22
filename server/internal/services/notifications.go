@@ -137,6 +137,9 @@ func saveChannel(tx *gorm.DB, ch *models.UserNotificationChannel, rebuild bool, 
 }
 
 func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotificationChannelRequest) (*dto.NotificationChannelResponse, error) {
+	// A failed repair only blocks edits that would retime an old delivery.
+	channel := s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("id = ? AND user_id = ? AND active = ?", id, userID, true)
+	repairErr := reconcilePendingForChannels(s.db, channel)
 	var verifyEmail bool
 	ch, err := s.editChannel(id, userID, func(tx *gorm.DB, ch *models.UserNotificationChannel) error {
 		targetChanged := ch.Content != req.Content
@@ -166,6 +169,9 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 			return err
 		}
 		if ch.Active && preferredTimeChanged {
+			if repairErr != nil {
+				return repairErr
+			}
 			return scheduleChannelReminders(tx, ch.ID, userID, true, nil)
 		}
 		return nil

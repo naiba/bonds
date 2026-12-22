@@ -243,7 +243,7 @@ func TestMonthlyLunarReminderReturnsToMonthEndAfterFebruary(t *testing.T) {
 	if start.Format("20060102") != "20250131" {
 		t.Fatalf("start %s", start)
 	}
-	row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: channel.ID, ScheduledAt: start}
+	row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: channel.ID, ScheduledAt: start, StartDate: new(start.Format(time.DateOnly))}
 	if err := ctx.db.Create(&row).Error; err != nil {
 		t.Fatal(err)
 	}

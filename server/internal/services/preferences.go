@@ -283,8 +283,13 @@ func (s *PreferenceService) UpdateAll(userID string, req dto.UpdatePreferencesRe
 }
 
 func (s *PreferenceService) updatePreferences(userID string, updates map[string]any) error {
+	zone, changeZone := updates["timezone"].(string)
+	var repairErr error
+	if changeZone {
+		channels := s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("user_id = ? AND active = ?", userID, true)
+		repairErr = reconcilePendingForChannels(s.db, channels)
+	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		zone, changeZone := updates["timezone"].(string)
 		var previous *time.Location
 		if changeZone {
 			var user models.User
@@ -297,6 +302,9 @@ func (s *PreferenceService) updatePreferences(userID string, updates map[string]
 			return err
 		}
 		if changeZone && previous.String() != zone {
+			if repairErr != nil {
+				return repairErr
+			}
 			return rebuildPendingReminderSchedulesForUser(tx, userID, previous)
 		}
 		return nil

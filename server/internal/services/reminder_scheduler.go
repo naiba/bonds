@@ -36,14 +36,20 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	}
 	defer s.processing.Unlock()
 
+	// Recheck even future legacy rows: an old timestamp can also be too
+	// late. A failed transaction leaves start_date NULL for the next tick.
+	active := s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("active = ?", true)
+	if err := reconcilePendingForChannels(s.db, active); err != nil {
+		log.Printf("[reminder-scheduler] Reconcile pending reminders: %v", err)
+	}
 	now := time.Now().UTC().Truncate(time.Minute)
 
 	var scheduled []models.ContactReminderScheduled
 	// loadEligibleSchedule rechecks each row and its recipients. Preloading
 	// them here would bind every due reminder ID in one query.
 	err := s.db.Select("id", "scheduled_at").
-		Where("scheduled_at <= ? AND triggered_at IS NULL", now).
-		Where("user_notification_channel_id IN (?)", s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("active = ?", true)).
+		Where("scheduled_at <= ? AND triggered_at IS NULL AND start_date IS NOT NULL", now).
+		Where("user_notification_channel_id IN (?)", active).
 		Find(&scheduled).Error
 	if err != nil {
 		log.Printf("[reminder-scheduler] Failed to query due reminders: %v", err)

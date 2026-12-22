@@ -135,10 +135,16 @@ func (ctx *reminderSchedulerTestContext) createReminder(t *testing.T, reminderTy
 	return &reminder
 }
 
-// createScheduled creates a ContactReminderScheduled entry.
+// createScheduled represents a current delivery. Upgrade tests explicitly
+// leave the local day unset when seeding pre-migration schedules.
 func (ctx *reminderSchedulerTestContext) createScheduled(t *testing.T, reminderID, channelID uint, scheduledAt time.Time, triggeredAt *time.Time) *models.ContactReminderScheduled {
 	t.Helper()
+	var user models.User
+	if err := ctx.db.Select("timezone").First(&user, "id = ?", ctx.userID).Error; err != nil {
+		t.Fatal(err)
+	}
 	s := models.ContactReminderScheduled{
+		StartDate:                 new(scheduledAt.In(userLocation(&user)).Format(time.DateOnly)),
 		UserNotificationChannelID: channelID,
 		ContactReminderID:         reminderID,
 		ScheduledAt:               scheduledAt,

@@ -164,6 +164,8 @@ func TestReminderReconciliationRollsBackOnConflictDeletionFailure(t *testing.T) 
 				t.Errorf("partially updated row %d at %v", row.ID, row.ScheduledAt)
 			}
 		}
+		// The failed repair must not publish the old timestamps as event dates.
+		checkOnlyReminderDay(t, ctx, r.ID, "2026-06-01")
 	})
 }
 
@@ -398,13 +400,18 @@ func TestReminderReconciliationDuringDueScan(t *testing.T) {
 					if err := ctx.db.Create(&r).Error; err != nil {
 						t.Fatal(err)
 					}
-					row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: at}
+					row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: at, StartDate: new(at.Format(time.DateOnly))}
 					if err := ctx.db.Create(&row).Error; err != nil {
 						t.Fatal(err)
 					}
 					corrected := false
 					correct := func() {
 						corrected = true
+						// Begin with a dispatchable snapshot. Invalidate it only at
+						// the selected race point so the repair still overlaps delivery.
+						if err := ctx.db.Model(&row).UpdateColumn("start_date", nil).Error; err != nil {
+							t.Fatal(err)
+						}
 						BackfillImportantDateReminderSchedules(ctx.db)
 					}
 					m := &preferenceChangeMailer{change: func() {}}
@@ -556,4 +563,149 @@ func TestReminderReconciliationSkipsCurrentSchedules(t *testing.T) {
 			t.Errorf("already migrated reminders reloaded %d times", individual)
 		}
 	})
+}
+
+// A failed upgrade leaves the old timestamps visible to every scheduler.
+// Neither those timestamps nor a later retry should count as a delivery.
+func TestReminderUpgradeRecoversDuringScans(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		due     int
+		oldDays []int
+	}{
+		{"overlap", 1, []int{2, 1}},
+		{"too early", 3, []int{1, 1}},
+		{"retime", 3, []int{1, 1}},
+		{"timezone", 3, []int{1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			if err := ctx.db.Model(&ch).Update("preferred_time", "10:00").Error; err != nil {
+				t.Fatal(err)
+			}
+			useLegacyReminderSchema(t, ctx.db)
+			atReminderTime(t, "2026-06-01 08:30", func(t *testing.T) {
+				create := func(label string, due int, days ...int) uint {
+					t.Helper()
+					reminder := models.ContactReminder{ContactID: ctx.contactID, Label: label, Type: "one_time", Year: new(2026), Month: new(6), Day: &due}
+					if err := ctx.db.Omit("DateChangedAt").Create(&reminder).Error; err != nil {
+						t.Fatal(err)
+					}
+					for i, day := range days {
+						row := models.ContactReminderScheduled{ContactReminderID: reminder.ID, UserNotificationChannelID: ch.ID, ScheduledAt: time.Date(2026, 6, day, 10, i, 0, 0, time.UTC)}
+						if err := ctx.db.Omit("StartDate").Create(&row).Error; err != nil {
+							t.Fatal(err)
+						}
+					}
+					return reminder.ID
+				}
+				affected := create("Visit", tc.due, tc.oldDays...)
+				healthy := create("Call", 1, 1)
+				if err := database.AutoMigrate(ctx.db); err != nil {
+					t.Fatal(err)
+				}
+				blocked := true
+				conflicts := 0
+				if err := ctx.db.Callback().Delete().Before("gorm:delete").Register("test:unavailable_cleanup", func(tx *gorm.DB) {
+					if blocked && tx.Statement.Table == "contact_reminder_scheduled" {
+						conflicts++
+						tx.AddError(errors.New("cleanup conflict"))
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				BackfillImportantDateReminderSchedules(ctx.db)
+				if conflicts != 1 {
+					t.Fatalf("expected a conflict during startup, got %d", conflicts)
+				}
+				mailer := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mailer, nil)
+				check := func(want int) {
+					t.Helper()
+					var logs int64
+					if err := ctx.db.Model(&models.UserNotificationSent{}).Where("user_notification_channel_id = ?", ch.ID).Count(&logs).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(mailer.calls) != want+1 || logs != int64(want+1) {
+						t.Errorf("sends=%d logs=%d, want %d including independent reminder", len(mailer.calls), logs, want+1)
+					}
+					for id, n := range map[uint]int{affected: want, healthy: 1} {
+						var saved models.ContactReminder
+						if err := ctx.db.First(&saved, id).Error; err != nil {
+							t.Fatal(err)
+						}
+						var triggered int64
+						if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND triggered_at IS NOT NULL", id).Count(&triggered).Error; err != nil {
+							t.Fatal(err)
+						}
+						if int(saved.NumberTimesTriggered) != n || triggered != int64(n) {
+							t.Errorf("reminder %d counter=%d history=%d, want %d", id, saved.NumberTimesTriggered, triggered, n)
+						}
+					}
+				}
+				time.Sleep(92 * time.Minute)
+				hour := 10
+				switch tc.name {
+				case "retime":
+					service := NewNotificationService(ctx.db)
+					edit := func(preferred string) error {
+						_, err := service.Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, Label: "Home", PreferredTime: preferred})
+						return err
+					}
+					if err := edit("10:00"); err != nil {
+						t.Fatalf("unrelated label edit: %v", err)
+					}
+					if err := edit("11:00"); err == nil {
+						t.Fatal("retimed an uncorrected delivery")
+					}
+					// A preference edit can happen before the first recovery tick.
+					// It must not turn the old timestamps into real overdue retries.
+					blocked = false
+					hour = 11
+					if err := edit("11:00"); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(time.Hour)
+				case "timezone":
+					service := NewPreferenceService(ctx.db)
+					if _, err := service.UpdateAll(ctx.userID, dto.UpdatePreferencesRequest{Locale: "zh", Timezone: "UTC"}); err != nil {
+						t.Fatalf("unrelated language edit: %v", err)
+					}
+					zone := dto.UpdateTimezoneRequest{Timezone: "America/New_York"}
+					if err := service.UpdateTimezone(ctx.userID, zone); err == nil {
+						t.Fatal("changed zone with an uncorrected delivery")
+					}
+					blocked = false
+					hour = 14
+					if err := service.UpdateTimezone(ctx.userID, zone); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(4 * time.Hour)
+				}
+				scheduler.ProcessDueReminders()
+				time.Sleep(time.Minute)
+				scheduler.ProcessDueReminders()
+				check(0)
+				blocked = false
+				scheduler.ProcessDueReminders()
+				if tc.due > 1 {
+					check(0)
+					var pending []models.ContactReminderScheduled
+					if err := ctx.db.Find(&pending, "contact_reminder_id = ? AND triggered_at IS NULL", affected).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(pending) != 1 || !pending[0].ScheduledAt.Equal(time.Date(2026, 6, tc.due, hour, 0, 0, 0, time.UTC)) {
+						t.Fatalf("expected one corrected future delivery, got %+v", pending)
+					}
+					time.Sleep(48 * time.Hour)
+					scheduler.ProcessDueReminders()
+				}
+				check(1)
+				time.Sleep(24 * time.Hour)
+				scheduler.ProcessDueReminders()
+				check(1)
+			})
+		})
+	}
 }

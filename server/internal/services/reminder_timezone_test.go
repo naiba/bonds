@@ -79,11 +79,16 @@ func TestRescheduleRecurringReminderRespectsUserTimezone(t *testing.T) {
 	if err := db.Create(&channel).Error; err != nil {
 		t.Fatalf("channel: %v", err)
 	}
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatalf("load Asia/Tokyo: %v", err)
+	}
 	due := time.Now().Add(-1 * time.Minute)
 	if err := db.Create(&models.ContactReminderScheduled{
 		UserNotificationChannelID: channel.ID,
 		ContactReminderID:         reminder.ID,
 		ScheduledAt:               due,
+		StartDate:                 new(due.In(tokyo).Format(time.DateOnly)),
 	}).Error; err != nil {
 		t.Fatalf("scheduled: %v", err)
 	}
@@ -97,10 +102,6 @@ func TestRescheduleRecurringReminderRespectsUserTimezone(t *testing.T) {
 		t.Fatalf("find rescheduled row: %v", err)
 	}
 
-	tokyo, err := time.LoadLocation("Asia/Tokyo")
-	if err != nil {
-		t.Fatalf("load Asia/Tokyo: %v", err)
-	}
 	local := rescheduled.ScheduledAt.In(tokyo)
 	if local.Hour() != 16 || local.Minute() != 30 {
 		t.Errorf("rescheduled fire time = %s; expected 16:30 in Asia/Tokyo (got %02d:%02d local)",

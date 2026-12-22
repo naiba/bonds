@@ -1,6 +1,7 @@
 package services
 
 import (
+	"fmt"
 	"log"
 	"time"
 
@@ -117,11 +118,25 @@ func backfillReminderStarts(db *gorm.DB) error {
 // interval. Correct off-series deliveries in place before cron can advance
 // from them. Preserve valid late deliveries, their IDs and all history.
 func reconcileReminderSchedules(db *gorm.DB) error {
+	return reconcileLegacySchedules(db, db.Model(&models.ContactReminderScheduled{}))
+}
+
+// A timestamp left by an interrupted upgrade is not evidence of an overdue
+// attempt. Resolve it before dispatch or before retiming can carry it forward.
+// Take the parent locks before any recipient or channel edit locks.
+func reconcilePendingForChannels(db, channelIDs *gorm.DB) error {
+	pending := db.Model(&models.ContactReminderScheduled{}).
+		Where("triggered_at IS NULL AND user_notification_channel_id IN (?)", channelIDs)
+	return reconcileLegacySchedules(db, pending)
+}
+
+func reconcileLegacySchedules(db, schedules *gorm.DB) error {
 	// Batch by parent, not schedule. Old concurrent editors could leave
 	// several rows for one occurrence on opposite sides of a batch boundary.
 	var reminders []models.ContactReminder
-	legacy := db.Model(&models.ContactReminderScheduled{}).Select("contact_reminder_id").Where("start_date IS NULL")
-	return db.Select("id").Where("id IN (?)", legacy).FindInBatches(&reminders, 100, func(batch *gorm.DB, _ int) error {
+	legacy := schedules.Select("contact_reminder_id").Where("start_date IS NULL")
+	var firstFailure error
+	err := db.Select("id").Where("id IN (?)", legacy).FindInBatches(&reminders, 100, func(batch *gorm.DB, _ int) error {
 		for _, reminder := range reminders {
 			if err := batch.Transaction(func(tx *gorm.DB) error {
 				var current models.ContactReminder
@@ -133,12 +148,17 @@ func reconcileReminderSchedules(db *gorm.DB) error {
 					return err
 				}
 				return reconcileReminderDeliveries(tx, &current)
-			}); err != nil {
-				return err
+			}); err != nil && firstFailure == nil {
+				// Another parent can be repaired independently of this rollback.
+				firstFailure = fmt.Errorf("reminder %d: %w", reminder.ID, err)
 			}
 		}
 		return nil
 	}).Error
+	if err != nil {
+		return err
+	}
+	return firstFailure
 }
 
 func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder) error {

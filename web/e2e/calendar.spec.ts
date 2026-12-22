@@ -500,3 +500,57 @@ for (const sample of [
     expect(errors).toEqual([]);
   });
 }
+
+test('switching calendars preserves a birthday at the upper limit', async ({ page }) => {
+  const errors: Error[] = [];
+  page.on('pageerror', error => errors.push(error));
+  await setupContactPage(page);
+  await page.clock.setFixedTime(new Date('2026-02-17T12:00:00Z'));
+  const path = '/api' + new URL(page.url()).pathname;
+  const headers = { Authorization: 'Bearer ' + await page.evaluate(() => localStorage.getItem('token')) };
+  const types = await page.request.get(path.split('/contacts/')[0] + '/settings/dateTypes', { headers });
+  expect(types.status()).toBe(200);
+  const birthday = (await types.json()).data.find((type: { internal_type: string }) => type.internal_type === 'birthdate');
+  const created = await page.request.post(path + '/dates', {
+    headers,
+    data: {
+      label: 'Birthdate', contact_important_date_type_id: birthday.id, date_precision: 'full',
+      calendar_type: 'lunar', original_year: 2026, original_month: 1, original_day: 1,
+    },
+  });
+  expect(created.status()).toBe(201);
+  const saved = (await created.json()).data;
+  const date = { year: 2026, month: 2, day: 17 };
+  expect(saved).toMatchObject({ ...date, calendar_type: 'lunar' });
+  await page.reload();
+  await navigateToContactTab(page, 'Profile and contact');
+  await page.getByRole('button', { name: 'Edit' }).first().click();
+  const modal = page.locator('.ant-modal:visible');
+  const birthdayField = modal.locator('.ant-form-item').filter({ hasText: 'Birthdate' }).filter({ hasText: 'Gregorian' }).last();
+  await expect(birthdayField).toContainText('2026-02-17');
+  await birthdayField.getByText('Gregorian', { exact: true }).click();
+  const fields = birthdayField.locator('.ant-space-compact .ant-select');
+  await expect(fields).toHaveText(['2026', 'February', '17']);
+  for (const [index, last] of [[1, 'February'], [2, '17']] as const) {
+    await fields.nth(index).click();
+    const options = page.locator('.ant-select-dropdown:visible').getByRole('option');
+    await expect(options.last()).toHaveText(last);
+    await page.keyboard.press('Escape');
+  }
+  const [response] = await Promise.all([
+    page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === 'PUT'),
+    modal.getByRole('button', { name: 'Save' }).click(),
+    expect(modal).toBeHidden(),
+  ]);
+  expect(response.status()).toBe(200);
+  const expected = { ...date, calendar_type: 'gregorian' };
+  expect(response.request().postDataJSON().important_date_changes.update[0].important_date).toMatchObject(expected);
+  const reloaded = await page.request.get(path + '/dates', { headers });
+  expect(reloaded.status()).toBe(200);
+  expect((await reloaded.json()).data).toMatchObject([{ ...expected, id: saved.id }]);
+  await page.reload();
+  await navigateToContactTab(page, 'Profile and contact');
+  await page.getByRole('button', { name: 'Edit' }).first().click();
+  await expect(fields).toHaveText(['2026', 'February', '17']);
+  expect(errors).toEqual([]);
+});

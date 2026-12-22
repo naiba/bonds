@@ -2,8 +2,12 @@ import { DatePicker, Segmented, Typography } from "antd";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
-import type { CalendarDate } from "@/utils/calendar";
-import { getCalendarSystem, supportedCalendarTypes } from "@/utils/calendar";
+import type { CalendarDate, CalendarType } from "@/utils/calendar";
+import {
+  getCalendarSystem,
+  supportedCalendarTypes,
+  tryConvertCalendarDate,
+} from "@/utils/calendar";
 import CalendarDatePickerControls from "./CalendarDatePickerControls";
 import { createCalendarDatePickerHandlers } from "./calendarDatePickerHandlers";
 import { formatCalendarDatePickerPreview } from "./calendarDatePickerPreview";
@@ -64,6 +68,18 @@ function optionsThroughValue(
     (option) => option.value === maximumValue,
   );
   return maximumIndex < 0 ? options : options.slice(0, maximumIndex + 1);
+}
+
+function calendarMaximum(maxDate: Dayjs | undefined, type: CalendarType) {
+  if (!maxDate) return null;
+  const date = {
+    year: maxDate.year(),
+    month: maxDate.month() + 1,
+    day: maxDate.date(),
+  };
+  return type === "gregorian"
+    ? date
+    : (tryConvertCalendarDate("gregorian", type, date) ?? null);
 }
 
 function exceedsMaximum(
@@ -160,13 +176,7 @@ export default function CalendarDatePicker({
     value?.day != null && value.month != null && value.year != null;
 
   const calendarSystem = getCalendarSystem(calendarType);
-  const maximumCalendarDate = maxDate
-    ? calendarSystem.fromGregorian({
-        year: maxDate.year(),
-        month: maxDate.month() + 1,
-        day: maxDate.date(),
-      })
-    : null;
+  const maximumCalendarDate = calendarMaximum(maxDate, calendarType);
   // Unknown years must not inherit this year's leap months or day limits.
   const allSelectableMonths =
     calendarType === "gregorian"
@@ -231,7 +241,13 @@ export default function CalendarDatePicker({
         return;
       }
     }
-    onChange?.(clampValueToMaximum(nextValue, maximumCalendarDate));
+    // Type and precision changes can emit a different calendar before the
+    // controlled value re-renders. Compare both dates in the emitted calendar.
+    const maximum =
+      nextValue && nextValue.calendarType !== calendarType
+        ? calendarMaximum(maxDate, nextValue.calendarType)
+        : maximumCalendarDate;
+    onChange?.(clampValueToMaximum(nextValue, maximum));
   };
 
   const handlers = createCalendarDatePickerHandlers({
