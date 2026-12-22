@@ -1,0 +1,244 @@
+package services
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
+	"gorm.io/gorm"
+)
+
+// Reserve a separate PostgreSQL connection for the first scheduler. SQLite
+// tests share their single in-memory connection between two service instances.
+func TestReminderDeliveryAcrossReplicas(t *testing.T) {
+	for _, scenario := range []string{"slow", "failure", "second_channel", "rebuild"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			run := func(first *gorm.DB) error {
+				first = first.Session(&gorm.Session{NewDB: true})
+				if first.Dialector.Name() == "postgres" {
+					// Open both connections outside the virtual clock so pgx
+					// can also close their timers during real-time cleanup.
+					var a, b int
+					if err := first.Raw("SELECT pg_backend_pid()").Scan(&a).Error; err != nil {
+						return err
+					}
+					if err := ctx.db.Raw("SELECT pg_backend_pid()").Scan(&b).Error; err != nil {
+						return err
+					}
+					if a == b {
+						t.Fatal("schedulers share a connection")
+					}
+				}
+				atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+					checkBirthdayDeliveryAcrossReplicas(t, ctx, first, scenario)
+				})
+				return nil
+			}
+			if ctx.db.Dialector.Name() == "postgres" {
+				if err := ctx.db.Connection(run); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				run(ctx.db)
+			}
+		})
+	}
+}
+
+func checkBirthdayDeliveryAcrossReplicas(t *testing.T, ctx importantDateTestCtx, first *gorm.DB, scenario string) {
+	t.Helper()
+	ch := reminderChannelForTest(t, ctx)
+	channels := []models.UserNotificationChannel{ch}
+	if scenario == "second_channel" {
+		other := addEveningChannel(t, ctx)
+		if err := ctx.db.Model(&other).Update("preferred_time", "09:01").Error; err != nil {
+			t.Fatal(err)
+		}
+		channels = append(channels, other)
+	}
+	id := decemberBirthdayReminder(t, ctx)
+	logs := func(channelID uint) []dto.NotificationLogResponse {
+		t.Helper()
+		got, err := NewNotificationService(ctx.db).ListLogs(channelID, ctx.userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	second := &mockMailer{}
+	replica := NewReminderSchedulerService(ctx.db, second, nil)
+	slow := &preferenceChangeMailer{change: func() {
+		if scenario == "rebuild" {
+			if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{
+				Content: ch.Content, PreferredTime: "09:01",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The next cron invocation starts before the first provider returns.
+		time.Sleep(time.Minute)
+		replica.ProcessDueReminders()
+		if len(second.calls) != len(channels)-1 || (len(second.calls) == 1 && second.calls[0].To != channels[1].Content) {
+			t.Errorf("concurrent sends=%d, want only the %d other channels", len(second.calls), len(channels)-1)
+		}
+		if got := logs(ch.ID); len(got) != 0 {
+			t.Errorf("slow channel has %d premature receipts", len(got))
+		}
+	}}
+	if scenario == "failure" {
+		slow.sendErr = errors.New("provider unavailable")
+	}
+	time.Sleep(time.Hour)
+	NewReminderSchedulerService(first, slow, nil).ProcessDueReminders()
+	if len(slow.calls) != 1 || slow.calls[0].To != ch.Content || !strings.Contains(slow.calls[0].Body, "2026-12-19") {
+		t.Fatalf("expected one birthday attempt on the first channel, got %+v", slow.calls)
+	}
+	if slow.sendErr != nil {
+		got := logs(ch.ID)
+		if len(got) != 1 || got[0].Error != slow.sendErr.Error() || reminderChannelForTest(t, ctx).Fails != 1 {
+			t.Fatalf("failed attempt was not retained for retry: %+v", got)
+		}
+	}
+	for range 2 {
+		time.Sleep(time.Minute)
+		replica.ProcessDueReminders()
+	}
+	attempts := append(slow.calls, second.calls...)
+	if slow.sendErr != nil {
+		attempts = second.calls
+	}
+	if len(attempts) != len(channels) {
+		t.Errorf("successful sends=%d, want %d", len(attempts), len(channels))
+	}
+	var tracked models.ContactReminder
+	if err := ctx.db.First(&tracked, id).Error; err != nil || tracked.NumberTimesTriggered != len(channels) || tracked.LastTriggeredAt == nil {
+		t.Errorf("trigger count=%d, last=%v: %v", tracked.NumberTimesTriggered, tracked.LastTriggeredAt, err)
+	}
+	for i, channel := range channels {
+		wantLogs := 1
+		if i == 0 && slow.sendErr != nil {
+			wantLogs++
+		}
+		got := logs(channel.ID)
+		if len(got) != wantLogs || got[0].Error != "" || len(attempts) <= i || attempts[i].To != channel.Content ||
+			got[0].SubjectLine != attempts[i].Subject || got[0].Payload != attempts[i].Body {
+			t.Errorf("channel %d receipts do not match provider calls: %+v", channel.ID, got)
+		}
+		var rows []models.ContactReminderScheduled
+		if err := ctx.db.Where("contact_reminder_id = ? AND user_notification_channel_id = ?", id, channel.ID).Order("scheduled_at").Find(&rows).Error; err != nil {
+			t.Fatal(err)
+		}
+		next := "2027-12-19 09:00"
+		if scenario == "rebuild" || i == 1 {
+			next = "2027-12-19 09:01"
+		}
+		if len(rows) != 2 || rows[0].TriggeredAt == nil || ptrToStr(rows[0].StartDate) != "2026-12-19" ||
+			rows[1].TriggeredAt != nil || rows[1].ScheduledAt.UTC().Format("2006-01-02 15:04") != next {
+			t.Errorf("channel %d expected one delivered birthday and one pending at %s, got %d rows", channel.ID, next, len(rows))
+		}
+	}
+	var claims int64
+	if err := ctx.db.Model(&models.ContactReminderDeliveryClaim{}).Count(&claims).Error; err != nil || claims != 0 {
+		t.Errorf("claims after receipt=%d: %v", claims, err)
+	}
+	if reminderChannelForTest(t, ctx).Fails != 0 {
+		t.Error("successful retry did not reset failures")
+	}
+}
+
+func TestReminderDeliveryClaimRecovery(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+		id := decemberBirthdayReminder(t, ctx)
+		ch := reminderChannelForTest(t, ctx)
+		// Simulate termination between claiming the birthday and sending it.
+		owner := models.ContactReminderDeliveryClaim{ContactReminderID: id, UserNotificationChannelID: ch.ID}
+		if err := ctx.db.Create(&owner).Error; err != nil {
+			t.Fatal(err)
+		}
+		m := &mockMailer{}
+		scheduler := NewReminderSchedulerService(ctx.db, m, nil)
+		time.Sleep(time.Hour)
+		scheduler.ProcessDueReminders()
+		if len(m.calls) != 0 || onlyPendingReminder(t, ctx, id).DueSince != nil {
+			t.Fatal("a second instance started a claimed delivery")
+		}
+		// The database clock is independent of the scheduler's virtual clock.
+		if err := ctx.db.Model(&owner).Update("heartbeat_at", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Error; err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			time.Sleep(time.Minute)
+			scheduler.ProcessDueReminders()
+		}
+		logs, err := NewNotificationService(ctx.db).ListLogs(ch.ID, ctx.userID)
+		if err != nil || len(m.calls) != 1 || len(logs) != 1 || logs[0].Error != "" || logs[0].Payload != m.calls[0].Body {
+			t.Fatalf("recovered sends=%d logs=%+v: %v", len(m.calls), logs, err)
+		}
+		if next := onlyPendingReminder(t, ctx, id); ptrToStr(next.StartDate) != "2027-12-19" {
+			t.Fatal("recovery did not advance exactly once")
+		}
+		var count int64
+		if err := ctx.db.Model(&models.ContactReminderDeliveryClaim{}).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("abandoned claims=%d: %v", count, err)
+		}
+	})
+}
+
+func TestReminderDeliveryClaimRenewal(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+		id := decemberBirthdayReminder(t, ctx)
+		row := onlyPendingReminder(t, ctx, id)
+		claim, err := claimReminderDelivery(ctx.db, &row)
+		if err != nil || claim == nil {
+			t.Fatalf("claim: %v", err)
+		}
+		defer claim.release()
+		for range 4 {
+			// Force recovery to win unless the live sender refreshes its timestamp.
+			if err := ctx.db.Model(&models.ContactReminderDeliveryClaim{}).Where("id = ?", claim.id).
+				Update("heartbeat_at", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Error; err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(61 * time.Second)
+			if err := releaseAbandonedDeliveries(ctx.db); err != nil {
+				t.Fatal(err)
+			}
+			var owner models.ContactReminderDeliveryClaim
+			if err := ctx.db.First(&owner, claim.id).Error; err != nil || owner.HeartbeatAt.Year() <= 2000 {
+				t.Fatalf("live claim expired: %+v %v", owner, err)
+			}
+		}
+	})
+}
+
+func TestReminderDeliveryClaimReplacement(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	id := decemberBirthdayReminder(t, ctx)
+	row := onlyPendingReminder(t, ctx, id)
+	old, err := claimReminderDelivery(ctx.db, &row)
+	if err != nil || old == nil {
+		t.Fatalf("initial claim: %v", err)
+	}
+	// The first instance can resume after a long suspension. Its deferred
+	// release must not clear the claim acquired by the recovering instance.
+	if err := ctx.db.Delete(&models.ContactReminderDeliveryClaim{}, old.id).Error; err != nil {
+		old.release()
+		t.Fatal(err)
+	}
+	current, err := claimReminderDelivery(ctx.db, &row)
+	old.release()
+	if err != nil || current == nil {
+		t.Fatalf("replacement claim: %v", err)
+	}
+	defer current.release()
+	var owner models.ContactReminderDeliveryClaim
+	if err := ctx.db.First(&owner, current.id).Error; err != nil || owner.ContactReminderID != id || owner.UserNotificationChannelID != row.UserNotificationChannelID {
+		t.Fatalf("late release removed replacement claim: %+v %v", owner, err)
+	}
+}

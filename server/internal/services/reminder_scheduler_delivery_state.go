@@ -50,6 +50,19 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	localDelivery := current.ScheduledAt.In(userLocation(channel.User))
 	subject, htmlBody := reminderDeliveryContent(reminder, localDelivery, locale, enableAltCalendar, contactName)
 
+	// due_since records when retries became due. Updating it succeeds on
+	// every replica, even while a previous provider call is still running.
+	// Own this reminder/channel through the receipt, including any rebuild.
+	claim, err := claimReminderDelivery(s.db, current)
+	if err != nil {
+		log.Printf("[reminder-scheduler] Claim scheduled reminder %d: %v", current.ID, err)
+		return
+	}
+	if claim == nil {
+		return
+	}
+	defer claim.release()
+
 	// Loading recipients and formatting can overlap an in-place correction.
 	// Commit the attempt against this exact instant as the last step before
 	// dispatch. A conditional write serializes with both SQLite and Postgres
@@ -64,6 +77,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		current.DueSince = &current.ScheduledAt
 	}
 	attempt := pendingDelivery(s.db, current).
+		Where("EXISTS (?)", s.db.Model(&models.ContactReminderDeliveryClaim{}).Select("1").Where("id = ?", claim.id)).
 		Where("start_date IS NOT NULL").
 		Where("contact_reminder_id = ? AND user_notification_channel_id IN (?)", reminder.ID, eligibleChannels).
 		Update("due_since", current.DueSince)

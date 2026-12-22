@@ -30,6 +30,9 @@ func TestAutoMigrateLegacyReminderScheduleDates(t *testing.T) {
 		if err := AutoMigrate(db); err != nil {
 			t.Fatal(err)
 		}
+		if !db.Migrator().HasIndex(&models.ContactReminderDeliveryClaim{}, "idx_reminder_delivery_claim") {
+			t.Fatal("missing cross-instance delivery protection after upgrade")
+		}
 		var reminder models.ContactReminder
 		if err := db.Select("id, date_changed_at, month, day, year").First(&reminder, 2).Error; err != nil {
 			t.Fatal(err)

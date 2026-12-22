@@ -25,6 +25,7 @@ func AllModels() []interface{} {
 		&ContactReminderSelectedUser{},
 		&ContactReminderStart{},
 		&ContactReminderScheduled{},
+		&ContactReminderDeliveryClaim{},
 		&ContactTask{},
 		&TaskContact{},
 		&TaskStatus{},

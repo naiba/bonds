@@ -36,6 +36,10 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	}
 	defer s.processing.Unlock()
 
+	if err := releaseAbandonedDeliveries(s.db); err != nil {
+		log.Printf("[reminder-scheduler] Recover abandoned deliveries: %v", err)
+	}
+
 	// Recheck even future legacy rows: an old timestamp can also be too
 	// late. A failed transaction leaves start_date NULL for the next tick.
 	active := s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("active = ?", true)
