@@ -1,6 +1,8 @@
 package database
 
 import (
+	"time"
+
 	"github.com/naiba/bonds/internal/i18n"
 	"github.com/naiba/bonds/internal/models"
 	userTimezone "github.com/naiba/bonds/internal/timezone"
@@ -45,6 +47,15 @@ func normalizeUserRegionalPreferences(db *gorm.DB) error {
 		}
 		return nil
 	})
+}
+
+// RecordReminderUpgradeStart saves one boundary only when legacy rows
+// exist. A single statement avoids a separate discovery read and never
+// overwrites an earlier attempt, even if its commit result was lost.
+func RecordReminderUpgradeStart(db *gorm.DB, startedAt time.Time) error {
+	return db.Exec(`INSERT INTO data_migrations (name, created_at)
+		SELECT ?, ? WHERE EXISTS (SELECT 1 FROM contact_reminder_scheduled WHERE start_date IS NULL)
+		ON CONFLICT (name) DO NOTHING`, models.ReminderLocalDaysStarted, startedAt).Error
 }
 
 // normalizePendingReminderScheduleTimes converts legacy SQLite values such as

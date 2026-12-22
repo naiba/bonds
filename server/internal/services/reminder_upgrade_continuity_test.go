@@ -33,6 +33,36 @@ func interruptReminderUpgrade(t *testing.T, db *gorm.DB, failures int) {
 	}
 }
 
+func interruptReminderDiscovery(t *testing.T, db *gorm.DB, point string) {
+	t.Helper()
+	// Keep the fault active until startup finishes. Immediate retries
+	// in the same outage cannot be the only copy of the boundary.
+	failed := false
+	offline := true
+	fail := func(table string) func(*gorm.DB) {
+		return func(tx *gorm.DB) {
+			if offline && tx.Statement.Table == table {
+				failed = true
+				tx.AddError(errors.New("upgrade interrupted"))
+			}
+		}
+	}
+	var err error
+	if point == "first_read" {
+		err = db.Callback().Query().Before("gorm:query").Register("test:read_page", fail("contact_reminders"))
+	} else {
+		err = db.Callback().Create().Before("gorm:create").Register("test:save_boundary", fail("data_migrations"))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	BackfillImportantDateReminderSchedules(db)
+	offline = false
+	if !failed {
+		t.Fatal("expected upgrade interruption")
+	}
+}
+
 func TestReminderUpgradeAcrossDeliveryTime(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -43,6 +73,10 @@ func TestReminderUpgradeAcrossDeliveryTime(t *testing.T) {
 	}{
 		{"normal", "08:59", 0, false, 1},
 		{"scan", "08:59", 1, false, 1},
+		{"first_read", "08:59", 0, false, 1},
+		{"save_boundary", "08:59", 0, true, 1},
+		{"rolling_first_read", "08:59", 0, false, 1},
+		{"rolling_save_boundary", "08:59", 0, false, 1},
 		{"restart_next_day", "08:59", 1, true, 1},
 		{"first_upgrade_after_hour", "09:01", 1, false, 0},
 	} {
@@ -57,6 +91,14 @@ func TestReminderUpgradeAcrossDeliveryTime(t *testing.T) {
 				t.Fatal(err)
 			}
 			atReminderTime(t, "2026-02-28 "+tc.start, func(t *testing.T) {
+				// An old replica can write the first pending row after schema
+				// migration, before the service has scanned for legacy rows.
+				rolling := strings.HasPrefix(tc.name, "rolling_")
+				if rolling {
+					if err := database.AutoMigrate(db); err != nil {
+						t.Fatal(err)
+					}
+				}
 				created := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 				birthday := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Leap birthday", Year: new(2000), Month: new(2), Day: new(29), DatePrecision: "full", RemindMe: true, CreatedAt: created}
 				if err := db.Create(&birthday).Error; err != nil {
@@ -82,7 +124,21 @@ func TestReminderUpgradeAcrossDeliveryTime(t *testing.T) {
 				if err := db.Omit("StartDate").Create(&rows).Error; err != nil {
 					t.Fatal(err)
 				}
-				interruptReminderUpgrade(t, db, tc.failures)
+				point := strings.TrimPrefix(tc.name, "rolling_")
+				if point == "first_read" || point == "save_boundary" {
+					if !rolling {
+						if err := database.AutoMigrate(db); err != nil {
+							t.Fatal(err)
+						}
+					}
+					interruptReminderDiscovery(t, db, point)
+				} else {
+					interruptReminderUpgrade(t, db, tc.failures)
+				}
+				var boundary models.DataMigration
+				if err := db.First(&boundary, "name = ?", "reminder_local_days_started").Error; err != nil || !boundary.CreatedAt.Equal(time.Now()) {
+					t.Errorf("startup boundary %v at %v: %v", boundary.CreatedAt, time.Now(), err)
+				}
 				var previous models.DataMigration
 				if err := db.First(&previous, "name = ?", "explicit_birthdate_types").Error; err != nil || !previous.CreatedAt.IsZero() {
 					t.Fatalf("existing conversion key: %+v, %v", previous, err)
@@ -134,6 +190,97 @@ func TestReminderUpgradeAcrossDeliveryTime(t *testing.T) {
 					if next[i].UserNotificationChannelID != rows[2*i].UserNotificationChannelID || !next[i].ScheduledAt.Equal(time.Date(2027, 2, 28, hour, 0, 0, 0, time.UTC)) {
 						t.Errorf("next delivery %d at %v", next[i].UserNotificationChannelID, next[i].ScheduledAt)
 					}
+				}
+			})
+		})
+	}
+}
+
+func TestReminderUpgradePreferredTime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lead    time.Duration
+		offsets []time.Duration
+		retry   bool
+		want    time.Duration
+	}{
+		{"early", 7 * 24 * time.Hour, []time.Duration{-time.Hour}, false, 0},
+		{"late", 7 * 24 * time.Hour, []time.Duration{time.Hour}, false, 0},
+		{"matching", 7 * 24 * time.Hour, []time.Duration{0}, false, 0},
+		{"duplicates", 7 * 24 * time.Hour, []time.Duration{-time.Hour, -30 * time.Minute, 0, time.Hour}, false, 0},
+		{"today", 2 * time.Hour, []time.Duration{-time.Hour}, false, 0},
+		{"today_after_preference", -time.Minute, []time.Duration{time.Hour}, false, 0},
+		{"overdue", 30 * time.Minute, []time.Duration{-time.Hour, 0}, false, -time.Hour},
+		{"retry", 30 * time.Minute, []time.Duration{0, time.Hour}, true, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			db := ctx.db
+			ch := reminderChannelForTest(t, ctx)
+			if err := db.Model(&ch).Update("preferred_time", "10:00").Error; err != nil {
+				t.Fatal(err)
+			}
+			useLegacyReminderSchema(t, db)
+			due := time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC)
+			atReminderTime(t, due.Add(-tc.lead).Format("2006-01-02 15:04"), func(t *testing.T) {
+				created := due.AddDate(0, -1, 0)
+				birthday := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Birthday", Year: new(2000), Month: new(6), Day: new(8), DatePrecision: "full", RemindMe: true, CreatedAt: created}
+				if err := db.Create(&birthday).Error; err != nil {
+					t.Fatal(err)
+				}
+				r := models.ContactReminder{ContactID: ctx.contactID, ImportantDateID: &birthday.ID, Label: birthday.Label, Type: "recurring_year", Year: birthday.Year, Month: birthday.Month, Day: birthday.Day, CreatedAt: created, UpdatedAt: created}
+				if err := db.Omit("DateChangedAt").Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				var retryID uint
+				for _, offset := range tc.offsets {
+					row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: due.Add(offset), CreatedAt: created}
+					if tc.retry && offset == tc.want {
+						row.DueSince = new(due.Add(-time.Hour))
+					}
+					if err := db.Omit("StartDate").Create(&row).Error; err != nil {
+						t.Fatal(err)
+					}
+					if row.DueSince != nil {
+						retryID = row.ID
+					}
+				}
+				if err := database.AutoMigrate(db); err != nil {
+					t.Fatal(err)
+				}
+				want := due.Add(tc.want)
+				for range 2 {
+					BackfillImportantDateReminderSchedules(db)
+					pending := onlyPendingReminder(t, ctx, r.ID)
+					if !pending.ScheduledAt.Equal(want) || ptrToStr(pending.StartDate) != "2026-06-08" {
+						t.Errorf("pending %v on %q, want %v", pending.ScheduledAt, ptrToStr(pending.StartDate), want)
+					}
+					if tc.retry && (pending.ID != retryID || pending.DueSince == nil || !pending.DueSince.Equal(due.Add(-time.Hour))) {
+						t.Errorf("lost retry %d due since %v", pending.ID, pending.DueSince)
+					}
+				}
+				mail := &mockMailer{}
+				scan := NewReminderSchedulerService(db, mail, nil)
+				for _, instant := range []time.Time{time.Now(), due.Add(-time.Hour), due.Add(-time.Minute), due, due.Add(time.Hour), due.Add(2 * time.Hour)} {
+					if instant.Before(time.Now()) {
+						continue
+					}
+					time.Sleep(time.Until(instant))
+					scan.ProcessDueReminders()
+					count := 1
+					if instant.Before(want) {
+						count = 0
+					}
+					if len(mail.calls) != count {
+						t.Errorf("at %v: sent %d, want %d", instant, len(mail.calls), count)
+					}
+				}
+				var logs int64
+				if err := db.Model(&models.UserNotificationSent{}).Count(&logs).Error; err != nil || logs != 1 {
+					t.Errorf("logged %d, err %v", logs, err)
+				}
+				if next := onlyPendingReminder(t, ctx, r.ID); !next.ScheduledAt.Equal(due.AddDate(1, 0, 0)) || next.DueSince != nil {
+					t.Errorf("next %v due since %v", next.ScheduledAt, next.DueSince)
 				}
 			})
 		})

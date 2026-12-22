@@ -6,6 +6,7 @@ import (
 	"time"
 
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
+	"github.com/naiba/bonds/internal/database"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -141,11 +142,11 @@ func reconcilePendingForChannels(db, channelIDs *gorm.DB) error {
 	return reconcileLegacySchedules(db, pending, time.Now().UTC())
 }
 
-// Save one boundary for the entire upgrade outside the per-reminder
-// transactions. Using the retry clock skips deliveries that became due
-// while a failed write was being retried, even across a restart.
+// Reuse the schema upgrade boundary. A legacy writer can also insert
+// the first unconverted row after migration, during a rolling upgrade.
+// In that case establish the boundary outside the parent transactions.
 func reminderUpgradeStart(db *gorm.DB, startedAt time.Time) (time.Time, error) {
-	marker := models.DataMigration{Name: "reminder_local_days_started", CreatedAt: startedAt}
+	marker := models.DataMigration{Name: models.ReminderLocalDaysStarted, CreatedAt: startedAt}
 	result := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&marker)
 	if result.Error != nil {
 		return time.Time{}, result.Error
@@ -191,6 +192,12 @@ func reconcileLegacySchedules(db, schedules *gorm.DB, startedAt time.Time) error
 		return nil
 	}).Error
 	if err != nil {
+		// A rolling upgrade may have had no old rows at schema migration.
+		// If discovery or the first marker write failed, save this scan's
+		// clock independently before the next tick can skip a due birthday.
+		if saveErr := database.RecordReminderUpgradeStart(db, startedAt); saveErr != nil {
+			return fmt.Errorf("%w (record reminder upgrade start: %w)", err, saveErr)
+		}
 		return err
 	}
 	return firstFailure
@@ -242,18 +249,27 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 					return err
 				}
 				update = update.Where("triggered_at IS NULL AND scheduled_at = ?", row.ScheduledAt)
-				midnight := atLocalReminderTime(local, 0, 0, loc)
 				// Rows created by a later legacy writer cannot have been due
-				// before they existed. Keep valid on-day and overdue retries.
+				// before they existed.
 				asOf := startedAt.In(loc)
 				if row.CreatedAt.After(asOf) {
 					asOf = row.CreatedAt.In(loc)
 				}
-				candidate := local
-				// A legacy label edit could skip months while still landing on
-				// the series. Seek from the original upgrade boundary.
-				if asOf.Before(midnight) || !civilDay(scheduleFromStart(r, ch.PreferredTime, midnight, start)).Equal(civilDay(local)) {
+				// A future row can skip a whole interval. Compare civil days:
+				// during a repeated midnight even today's 00:30 can be
+				// earlier than the instant returned for local midnight.
+				day := civilDay(local)
+				candidate := time.Time{}
+				if row.DueSince != nil || !day.After(civilDay(asOf)) {
+					midnight := atLocalReminderTime(local, 0, 0, loc)
+					candidate = scheduleFromStart(r, ch.PreferredTime, midnight, start)
+				}
+				if candidate.IsZero() || !civilDay(candidate).Equal(day) {
 					candidate = scheduleFromStart(r, ch.PreferredTime, asOf, start)
+				} else if row.DueSince != nil || !local.After(asOf) {
+					// Only due deliveries and retries keep their old instant.
+					// A paused channel may have changed its preferred hour.
+					candidate = local
 				}
 				// An old preference edit can leave another delivery on an already
 				// consumed birthday. Check the corrected day for this channel too.
@@ -262,13 +278,6 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 					return err
 				}
 				if pending != nil {
-					// After skipping consumed dates the original day can still be
-					// correct. Preserve its actual delivery time in that case.
-					if *pending.StartDate == local.Format(time.DateOnly) {
-						pending.ScheduledAt = row.ScheduledAt
-					}
-					// Keep an existing on-day retry ahead of a corrected copy.
-					// Earlier corrections are visible in this same transaction.
 					first, err := pendingOnReminderDay(tx, r.ID, ch.ID, civilDay(pending.ScheduledAt.In(loc)), loc)
 					if err != nil {
 						return err
@@ -293,11 +302,13 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 
 // Call under the reminder and recipient or channel locks. Midnight can
 // occur twice or be skipped. Check the actual local day of each instant
-// in delivery order so we keep the first retry even across a clock change.
+// in delivery order. A corrected row can move behind an unconverted
+// duplicate when retimed. Prefer it, then an observed retry, before
+// comparing clocks so a second pass cannot keep both.
 func pendingOnReminderDay(db *gorm.DB, reminderID, channelID uint, day time.Time, loc *time.Location) (*models.ContactReminderScheduled, error) {
 	rows, err := db.Model(&models.ContactReminderScheduled{}).
 		Where("contact_reminder_id = ? AND user_notification_channel_id = ? AND triggered_at IS NULL", reminderID, channelID).
-		Order("scheduled_at, id").Rows()
+		Order("start_date IS NULL, due_since IS NULL, scheduled_at, id").Rows()
 	if err != nil {
 		return nil, err
 	}

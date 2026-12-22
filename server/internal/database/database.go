@@ -82,6 +82,11 @@ func AutoMigrate(db *gorm.DB) error {
 }
 
 func runPostAutoMigrateBackfills(db *gorm.DB) error {
+	// Pin the first upgrade clock before any schedule reads. Even the
+	// first page can remain unavailable past the preferred delivery hour.
+	if err := RecordReminderUpgradeStart(db, time.Now().UTC()); err != nil {
+		return fmt.Errorf("record reminder upgrade start: %w", err)
+	}
 	if err := migrateLegacyBirthdateTypes(db); err != nil {
 		return err
 	}
