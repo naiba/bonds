@@ -106,41 +106,56 @@ func (b *CalDAVBackend) CreateCalendar(_ context.Context, _ *caldav.Calendar) er
 	return webdav.NewHTTPError(http.StatusForbidden, fmt.Errorf("creating calendars is not supported"))
 }
 
+// A move preserves the UID. Resolve both the owner and its date in the
+// requested collection in one query so a stale href cannot follow a move.
+func (b *CalDAVBackend) calendarDates(vaultID string) *gorm.DB {
+	owner := b.db.Where(&models.Contact{VaultID: vaultID}).
+		Select("id", "vault_id", "first_name", "middle_name", "last_name", "nickname", "maiden_name", "prefix", "suffix")
+	return b.db.InnerJoins("Contact", owner)
+}
+
+func (b *CalDAVBackend) calendarObject(vaultID, uid string) (*models.ContactImportantDate, *models.ContactTask, error) {
+	var date models.ContactImportantDate
+	err := b.calendarDates(vaultID).First(&date, "contact_important_dates.uuid = ?", uid).Error
+	if err == nil {
+		return &date, nil, nil
+	}
+	// Only fall through to VTODO on a genuine miss, never on a failed lookup.
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil, err
+	}
+	var task models.ContactTask
+	if err := services.CalendarTasks(b.db, vaultID).First(&task, "contact_tasks.uuid = ?", uid).Error; err != nil {
+		return nil, nil, calendarObjectError(err)
+	}
+	return nil, &task, nil
+}
+
 func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *caldav.CalendarCompRequest) (*caldav.CalendarObject, error) {
 	userID := UserIDFromContext(ctx)
 	if userID == "" {
 		return nil, fmt.Errorf("no user in context")
 	}
-
-	objectID := extractObjectIDFromPath(path, ".ics")
-	if objectID == "" {
+	vaultID, uid := calendarObjectPath(path, userID, ".ics")
+	if vaultID == "" {
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
 	}
-
-	// Try important dates first
-	var importantDate models.ContactImportantDate
-	if err := b.db.Preload("Contact").First(&importantDate, "uuid = ?", objectID).Error; err == nil {
-		if err := b.verifyVaultAccess(userID, importantDate.Contact.VaultID); err != nil {
-			return nil, err
-		}
-		viewer, err := services.GetCalendarViewer(b.db, userID)
-		if err != nil {
-			return nil, err
-		}
-		obj, err := importantDateToCalendarObject(&importantDate, viewer)
-		return obj, calendarObjectError(err)
+	if err := b.verifyVaultAccess(userID, vaultID); err != nil {
+		return nil, err
 	}
-
-	// Try tasks
-	var task models.ContactTask
-	if err := b.db.First(&task, "uuid = ?", objectID).Error; err == nil {
-		if err := b.verifyVaultAccess(userID, task.VaultID); err != nil {
-			return nil, err
-		}
-		return taskToCalendarObject(&task, userID), nil
+	date, task, err := b.calendarObject(vaultID, uid)
+	if err != nil {
+		return nil, err
 	}
-
-	return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
+	if task != nil {
+		return taskToCalendarObject(task, userID), nil
+	}
+	viewer, err := services.GetCalendarViewer(b.db, userID)
+	if err != nil {
+		return nil, err
+	}
+	obj, err := importantDateToCalendarObject(date, viewer)
+	return obj, calendarObjectError(err)
 }
 
 func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ *caldav.CalendarCompRequest) ([]caldav.CalendarObject, error) {
@@ -162,94 +177,58 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 		return nil, err
 	}
 
-	// Get contacts in this vault
-	var contacts []models.Contact
-	if err := b.db.Where("vault_id = ?", vaultID).
-		Select("id, first_name, middle_name, last_name, nickname, maiden_name, prefix, suffix").
-		Find(&contacts).Error; err != nil {
+	var objects []caldav.CalendarObject
+	var dates []models.ContactImportantDate
+	if err := b.calendarDates(vaultID).Find(&dates).Error; err != nil {
 		return nil, err
 	}
-
-	contactIDs := make([]string, len(contacts))
-	for i, c := range contacts {
-		contactIDs[i] = c.ID
-	}
-
-	var objects []caldav.CalendarObject
-
-	if len(contactIDs) > 0 {
-		var dates []models.ContactImportantDate
-		if err := b.db.Preload("Contact").Where("contact_id IN ?", contactIDs).Find(&dates).Error; err != nil {
+	for i := range dates {
+		needsUID := dates[i].UUID == nil || *dates[i].UUID == ""
+		if needsUID {
+			dates[i].UUID = new(uuid.NewString())
+		}
+		object, err := importantDateToCalendarObject(&dates[i], viewer)
+		if errors.Is(err, services.ErrImportantDateNotFound) {
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
-
-		for i := range dates {
-			needsUID := dates[i].UUID == nil || *dates[i].UUID == ""
-			if needsUID {
-				dates[i].UUID = new(uuid.NewString())
+		if needsUID {
+			// Persist only exported UIDs, without changing the DTSTAMP just hashed.
+			// A move may have committed since the list query.
+			owners := b.db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
+			result := b.db.Model(&dates[i]).Where("contact_id IN (?)", owners).UpdateColumn("uuid", *dates[i].UUID)
+			if result.Error != nil {
+				return nil, result.Error
 			}
-			object, err := importantDateToCalendarObject(&dates[i], viewer)
-			if errors.Is(err, services.ErrImportantDateNotFound) {
+			if result.RowsAffected == 0 {
 				continue
 			}
-			if err != nil {
-				return nil, err
-			}
-			if needsUID {
-				// Persist only exported UIDs, without changing the DTSTAMP just hashed.
-				if err := b.db.Model(&dates[i]).UpdateColumn("uuid", *dates[i].UUID).Error; err != nil {
-					return nil, err
-				}
-			}
-			objects = append(objects, *object)
 		}
+		objects = append(objects, *object)
 	}
 
-	// Tasks are vault-scoped and may have zero assignees (standalone), so
-	// list them independently of whether the vault has any contacts.
-	tasks, err := b.listVaultTasksForCalendar(vaultID, contactIDs)
-	if err != nil {
+	var tasks []models.ContactTask
+	if err := services.CalendarTasks(b.db, vaultID).Find(&tasks).Error; err != nil {
 		return nil, err
 	}
 	for i := range tasks {
 		if tasks[i].UUID == nil || *tasks[i].UUID == "" {
 			uid := uuid.New().String()
 			tasks[i].UUID = &uid
-			b.db.Model(&tasks[i]).Update("uuid", uid)
+			result := b.db.Model(&tasks[i]).Where("vault_id = ?", vaultID).Update("uuid", uid)
+			if result.Error != nil {
+				return nil, result.Error
+			}
+			if result.RowsAffected == 0 {
+				continue
+			}
 		}
 		objects = append(objects, *taskToCalendarObject(&tasks[i], userID))
 	}
 
 	return objects, nil
-}
-
-// listVaultTasksForCalendar returns every task in the vault that the
-// requesting user can see in their calendar feed: any task assigned to one
-// of the vault's contacts, plus every standalone (zero-assignee) task. The
-// LEFT JOIN with NOT EXISTS keeps standalone tasks regardless of whether
-// the contactIDs slice is empty.
-func (b *CalDAVBackend) listVaultTasksForCalendar(vaultID string, contactIDs []string) ([]models.ContactTask, error) {
-	var tasks []models.ContactTask
-	q := b.db.Model(&models.ContactTask{}).
-		Distinct().
-		Where("contact_tasks.vault_id = ?", vaultID)
-
-	standalone := `NOT EXISTS (
-		SELECT 1 FROM task_contacts tc WHERE tc.contact_task_id = contact_tasks.id
-	)`
-	if len(contactIDs) == 0 {
-		q = q.Where(standalone)
-	} else {
-		assigned := `EXISTS (
-			SELECT 1 FROM task_contacts tc
-			WHERE tc.contact_task_id = contact_tasks.id AND tc.contact_id IN ?
-		)`
-		q = q.Where("("+assigned+") OR ("+standalone+")", contactIDs)
-	}
-	if err := q.Find(&tasks).Error; err != nil {
-		return nil, err
-	}
-	return tasks, nil
 }
 
 func (b *CalDAVBackend) QueryCalendarObjects(ctx context.Context, path string, _ *caldav.CalendarQuery) ([]caldav.CalendarObject, error) {
@@ -263,7 +242,8 @@ func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, cale
 		return nil, fmt.Errorf("no user in context")
 	}
 
-	vaultID := extractVaultIDFromCalendarObjectPath(path, userID)
+	// PUT may use a client-chosen filename, independent of the component UID.
+	vaultID, _ := calendarObjectPath(path, userID, "")
 	if vaultID == "" {
 		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("invalid path"))
 	}
@@ -283,6 +263,19 @@ func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, cale
 	}
 
 	return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no VEVENT or VTODO component found"))
+}
+
+// A collection-local miss may be a cached PUT after a move. Keep the
+// existing cross-vault UID guard before treating that request as a create.
+func (b *CalDAVBackend) checkNewCalendarUID(model any, uid string) error {
+	var count int64
+	if err := b.db.Model(model).Where("uuid = ?", uid).Count(&count).Error; err != nil {
+		return err
+	}
+	if count != 0 {
+		return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
+	}
+	return nil
 }
 
 func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Component, vaultID, userID string) (*caldav.CalendarObject, error) {
@@ -309,14 +302,9 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 	}
 	day, month, year := new(dt.Day()), new(int(dt.Month())), new(dt.Year())
 
-	// Try to find existing
 	var existing models.ContactImportantDate
-	err = b.db.Preload("Contact").Where("uuid = ?", uid).First(&existing).Error
+	err = b.calendarDates(vaultID).First(&existing, "contact_important_dates.uuid = ?", uid).Error
 	if err == nil {
-		// A globally unique event UID still has to belong to the requested DAV collection vault.
-		if existing.Contact.VaultID != vaultID {
-			return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
-		}
 		viewer, err := services.GetCalendarViewer(b.db, userID)
 		if err != nil {
 			return nil, err
@@ -333,6 +321,9 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 	}
 
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	if err := b.checkNewCalendarUID(&existing, uid); err != nil {
 		return nil, err
 	}
 
@@ -382,14 +373,9 @@ func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Compo
 
 	now := time.Now()
 
-	// Try to find existing
 	var existing models.ContactTask
-	err := b.db.Where("uuid = ?", uid).First(&existing).Error
+	err := services.CalendarTasks(b.db, vaultID).First(&existing, "contact_tasks.uuid = ?", uid).Error
 	if err == nil {
-		// A globally unique todo UID still has to belong to the requested DAV collection vault.
-		if existing.VaultID != vaultID {
-			return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
-		}
 		// Update
 		existing.Label = summary
 		if description != "" {
@@ -414,6 +400,9 @@ func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Compo
 	}
 
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	if err := b.checkNewCalendarUID(&existing, uid); err != nil {
 		return nil, err
 	}
 	var contact models.Contact
@@ -468,35 +457,38 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 		return fmt.Errorf("no user in context")
 	}
 
-	objectID := extractObjectIDFromPath(path, ".ics")
-	if objectID == "" {
+	vaultID, uid := calendarObjectPath(path, userID, ".ics")
+	if vaultID == "" {
 		return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
 	}
-
-	// Try important date
-	var importantDate models.ContactImportantDate
-	if err := b.db.Preload("Contact").First(&importantDate, "uuid = ?", objectID).Error; err == nil {
-		if err := b.verifyVaultWriteAccess(userID, importantDate.Contact.VaultID); err != nil {
-			return err
-		}
-		err := services.NewImportantDateService(b.db).DeleteCalendarEvent(importantDate.ID, importantDate.ContactID, importantDate.Contact.VaultID)
+	if err := b.verifyVaultWriteAccess(userID, vaultID); err != nil {
+		return err
+	}
+	date, task, err := b.calendarObject(vaultID, uid)
+	if err != nil {
+		return err
+	}
+	if date != nil {
+		// Recheck the requested vault under the contact lock before cascading.
+		err := services.NewImportantDateService(b.db).DeleteCalendarEvent(date.ID, date.ContactID, vaultID)
 		return calendarObjectError(err)
 	}
 
-	var task models.ContactTask
-	if err := b.db.First(&task, "uuid = ?", objectID).Error; err == nil {
-		if err := b.verifyVaultWriteAccess(userID, task.VaultID); err != nil {
+	return b.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("contact_task_id = ?", task.ID).Delete(&models.TaskContact{}).Error; err != nil {
 			return err
 		}
-		return b.db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("contact_task_id = ?", task.ID).Delete(&models.TaskContact{}).Error; err != nil {
-				return err
-			}
-			return tx.Delete(&task).Error
-		})
-	}
-
-	return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
+		// A fully assigned task can move after lookup. Roll back the pivot
+		// deletion too if the task no longer belongs to this calendar.
+		result := tx.Where("vault_id = ?", vaultID).Delete(task)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return webdav.NewHTTPError(http.StatusNotFound, services.ErrTaskNotFound)
+		}
+		return nil
+	})
 }
 
 func (b *CalDAVBackend) verifyVaultAccess(userID, vaultID string) error {
@@ -624,19 +616,21 @@ func buildCalendarFromTask(t *models.ContactTask) *ical.Calendar {
 	return cal
 }
 
-// extractVaultIDFromCalendarObjectPath extracts vault ID from a full object path
-// like /dav/calendars/{userID}/{vaultID}/{objectID}.ics
-func extractVaultIDFromCalendarObjectPath(path, userID string) string {
-	return extractVaultIDFromAddressObjectPath(
-		// Reuse the same logic but swap "addressbooks" for "calendars"
-		replacePathSegment(path, "calendars", "addressbooks"),
-		userID,
-	)
-}
-
-func replacePathSegment(path, old, replacement string) string {
-	// Replace /dav/calendars/ with /dav/addressbooks/ for path parsing reuse
-	return "/dav/" + replacement + "/" + path[len("/dav/"+old+"/"):]
+// Only a direct child of the authenticated user's calendar is an object.
+func calendarObjectPath(path, userID, suffix string) (string, string) {
+	rest, ok := strings.CutPrefix(strings.TrimSuffix(path, "/"), "/dav/calendars/"+userID+"/")
+	if !ok {
+		return "", ""
+	}
+	vaultID, name, ok := strings.Cut(rest, "/")
+	if !ok || vaultID == "" || strings.Contains(name, "/") {
+		return "", ""
+	}
+	uid, ok := strings.CutSuffix(name, suffix)
+	if !ok || uid == "" {
+		return "", ""
+	}
+	return vaultID, uid
 }
 
 func calendarObjectError(err error) error {

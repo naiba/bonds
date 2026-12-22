@@ -77,8 +77,8 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 		}
 	}
 
-	tasks, err := s.listVaultTasks(vaultID, contactIDs)
-	if err != nil {
+	var tasks []models.ContactTask
+	if err := CalendarTasks(s.db, vaultID).Find(&tasks).Error; err != nil {
 		return nil, err
 	}
 	for i := range tasks {
@@ -106,9 +106,10 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 	return buf.Bytes(), nil
 }
 
-func (s *CalendarICSService) listVaultTasks(vaultID string, contactIDs *gorm.DB) ([]models.ContactTask, error) {
-	var tasks []models.ContactTask
-	q := s.db.Model(&models.ContactTask{}).
+// CalendarTasks scopes ICS and CalDAV to standalone tasks and tasks with
+// at least one active contact in the same vault.
+func CalendarTasks(db *gorm.DB, vaultID string) *gorm.DB {
+	q := db.Model(&models.ContactTask{}).
 		Distinct().
 		Where("contact_tasks.vault_id = ?", vaultID)
 
@@ -119,11 +120,7 @@ func (s *CalendarICSService) listVaultTasks(vaultID string, contactIDs *gorm.DB)
 		SELECT 1 FROM task_contacts tc
 		WHERE tc.contact_task_id = contact_tasks.id AND tc.contact_id IN (?)
 	)`
-	q = q.Where("("+assigned+") OR ("+standalone+")", contactIDs)
-	if err := q.Find(&tasks).Error; err != nil {
-		return nil, err
-	}
-	return tasks, nil
+	return q.Where("("+assigned+") OR ("+standalone+")", calendarContactIDs(db, vaultID))
 }
 
 func (s *CalendarICSService) listVaultActivities(vaultID string) ([]models.Activity, error) {
