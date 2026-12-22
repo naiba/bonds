@@ -128,6 +128,8 @@ func confirmChannelSuccess(tx *gorm.DB, channel *models.UserNotificationChannel,
 		return err
 	}
 	updates := map[string]any{"failure_reset_at": at, "fails": later}
+	// Auto-paused channels keep their schedules through edits. Resume
+	// those rows in place, including attempts already due before recovery.
 	if channel.DisabledByFailures && later < maxChannelFails {
 		updates["active"] = true
 		updates["disabled_by_failures"] = false

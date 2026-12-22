@@ -2,13 +2,35 @@ package services
 
 import (
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 )
+
+func interruptReminderConfirmation(t *testing.T, ctx importantDateTestCtx) *atomic.Bool {
+	t.Helper()
+	var outage atomic.Bool
+	block := func(tx *gorm.DB) {
+		if outage.Load() {
+			tx.AddError(errors.New("database unavailable"))
+		}
+	}
+	const hook = "test:confirmation_outage"
+	if err := ctx.db.Callback().Update().Before("gorm:update").Register(hook, block); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ctx.db.Callback().Update().Remove(hook) })
+	if err := ctx.db.Callback().Delete().Before("gorm:delete").Register(hook, block); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ctx.db.Callback().Delete().Remove(hook) })
+	return &outage
+}
 
 // The success itself can reach storage after the next delivery. A test
 // notification in between must not contribute to reminder failure counts.
@@ -35,21 +57,7 @@ func TestReminderDelayedConfirmationAfterFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		third := onlyPendingReminder(t, ctx, thirdReminder.ID)
-		var outage atomic.Bool
-		block := func(tx *gorm.DB) {
-			if outage.Load() {
-				tx.AddError(errors.New("database unavailable"))
-			}
-		}
-		const hook = "test:confirmation_outage"
-		if err := ctx.db.Callback().Update().Before("gorm:update").Register(hook, block); err != nil {
-			t.Fatal(err)
-		}
-		defer ctx.db.Callback().Update().Remove(hook)
-		if err := ctx.db.Callback().Delete().Before("gorm:delete").Register(hook, block); err != nil {
-			t.Fatal(err)
-		}
-		defer ctx.db.Callback().Delete().Remove(hook)
+		outage := interruptReminderConfirmation(t, ctx)
 		mail := &preferenceChangeMailer{change: func() { outage.Store(true) }}
 		time.Sleep(time.Hour)
 		service := NewReminderSchedulerService(ctx.db, mail, nil)
@@ -87,6 +95,174 @@ func TestReminderDelayedConfirmationAfterFailure(t *testing.T) {
 			var count int64
 			if err := ctx.db.Table("contact_reminder_scheduled").Where("contact_reminder_id = ? AND triggered_at IS NOT NULL", reminder).Count(&count).Error; err != nil || count != 1 {
 				t.Errorf("reminder %d sent %d times: %v", reminder, count, err)
+			}
+		}
+	})
+}
+
+func pauseChannelWithDelayedSuccess(t *testing.T, ctx importantDateTestCtx, first, retry models.ContactReminderScheduled) (*ReminderSchedulerService, *preferenceChangeMailer) {
+	t.Helper()
+	ch := reminderChannelForTest(t, ctx)
+	if err := ctx.db.Model(&ch).Update("fails", maxChannelFails-1).Error; err != nil {
+		t.Fatal(err)
+	}
+	outage := interruptReminderConfirmation(t, ctx)
+	mail := &preferenceChangeMailer{change: func() { outage.Store(true) }}
+	service := NewReminderSchedulerService(ctx.db, mail, nil)
+	time.Sleep(time.Hour)
+	service.processOne(&first)
+	outage.Store(false)
+	time.Sleep(time.Second)
+	mail.sendErr = errors.New("rejected")
+	service.processOne(&retry)
+	mail.sendErr = nil
+	if paused := reminderChannelForTest(t, ctx); paused.Active || !paused.DisabledByFailures || paused.Fails != maxChannelFails {
+		t.Fatalf("expected automatic pause at %d failures", maxChannelFails)
+	}
+	return service, mail
+}
+
+func TestReminderSchedulesAfterAutomaticRecovery(t *testing.T) {
+	for _, kind := range []string{"annual", "one_time"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				create := func(label string, day int) uint {
+					t.Helper()
+					if kind == "annual" {
+						date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{
+							Label: label, Year: new(2001), Month: new(12), Day: &day, RemindMe: new(true),
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						var linked models.ContactReminder
+						if err := ctx.db.First(&linked, "important_date_id = ?", date.ID).Error; err != nil {
+							t.Fatal(err)
+						}
+						return linked.ID
+					}
+					r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+						Label: label, Year: new(2026), Month: new(12), Day: &day, Type: "one_time",
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return r.ID
+				}
+				first := onlyPendingReminder(t, ctx, decemberBirthdayReminder(t, ctx))
+				retry := onlyPendingReminder(t, ctx, create("Visit", 19))
+				existing := create("Appointment", 22)
+				service, mail := pauseChannelWithDelayedSuccess(t, ctx, first, retry)
+				if err := NewPreferenceService(ctx.db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "Pacific/Honolulu"}); err != nil {
+					t.Fatal(err)
+				}
+				hour := 19 // 09:00 in Honolulu
+				if kind == "one_time" {
+					if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "10:00"}); err != nil {
+						t.Fatal(err)
+					}
+					hour++
+				}
+				added := create("Graduation", 23)
+				service.ProcessDueReminders()
+				if len(mail.calls) != 2 {
+					t.Fatal("delivery while paused")
+				}
+				time.Sleep(2 * time.Minute)
+				service.ProcessDueReminders()
+				if current := reminderChannelForTest(t, ctx); !current.Active || current.DisabledByFailures || current.Fails != 1 {
+					t.Fatalf("recovery active=%t automatic=%t fails=%d", current.Active, current.DisabledByFailures, current.Fails)
+				}
+				items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dashboard := map[uint]string{}
+				for _, item := range items {
+					dashboard[item.ID] = ptrToStr(item.NextOccurrence)
+				}
+				for id, day := range map[uint]int{existing: 22, added: 23} {
+					want := time.Date(2026, 12, day, hour, 0, 0, 0, time.UTC)
+					if dashboard[id] != want.Format(time.DateOnly) {
+						t.Errorf("dashboard for %d: %s, want %s", id, dashboard[id], want.Format(time.DateOnly))
+					}
+					row := onlyPendingReminder(t, ctx, id)
+					if !row.ScheduledAt.Equal(want) || ptrToStr(row.StartDate) != want.Format(time.DateOnly) {
+						t.Errorf("reminder %d scheduled at %v for %s, want %v", id, row.ScheduledAt, ptrToStr(row.StartDate), want)
+					}
+				}
+				for i, delivery := range []struct {
+					day   int
+					label string
+				}{{19, "Visit"}, {22, "Appointment"}, {23, "Graduation"}} {
+					want := time.Date(2026, 12, delivery.day, hour, 0, 0, 0, time.UTC)
+					time.Sleep(want.Add(-time.Minute).Sub(time.Now()))
+					service.ProcessDueReminders()
+					if len(mail.calls) != i+2 {
+						t.Fatalf("early or duplicate delivery before %v: %+v", want, mail.calls)
+					}
+					time.Sleep(time.Minute)
+					service.ProcessDueReminders()
+					service.ProcessDueReminders()
+					if len(mail.calls) != i+3 || mail.calls[i+2].To != ch.Content ||
+						!strings.Contains(mail.calls[i+2].Body, delivery.label) || !strings.Contains(mail.calls[i+2].Body, want.Format(time.DateOnly)) {
+						t.Fatalf("expected only %s at %v: %+v", delivery.label, want, mail.calls)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestReminderAudienceDuringAutomaticPause(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+		ch := reminderChannelForTest(t, ctx)
+		reminders := NewReminderService(ctx.db)
+		create := func(label string) uint {
+			t.Helper()
+			r, err := reminders.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+				Label: label, Year: new(2026), Month: new(12), Day: new(19), Type: "one_time",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.ID
+		}
+		first := onlyPendingReminder(t, ctx, decemberBirthdayReminder(t, ctx))
+		retry := onlyPendingReminder(t, ctx, create("Visit"))
+		excluded := create("Excluded")
+		service, mail := pauseChannelWithDelayedSuccess(t, ctx, first, retry)
+		for id, selected := range map[uint][]string{retry.ContactReminderID: {ctx.userID}, excluded: {}} {
+			if _, err := reminders.Update(id, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+				Label: "Updated", Year: new(2026), Month: new(12), Day: new(19), Type: "one_time",
+				Audience: new(models.ReminderAudienceSelectedUsers), SelectedUserIDs: &selected,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "09:01"}); err != nil {
+			t.Fatal(err)
+		}
+		// This date crosses the preferred hour before the next scan can
+		// finish recording the first success. It must still be delivered.
+		added := create("Call")
+		service.ProcessDueReminders()
+		if len(mail.calls) != 2 || reminderChannelForTest(t, ctx).Active {
+			t.Fatal("expected pause before retry")
+		}
+		time.Sleep(2 * time.Minute)
+		service.ProcessDueReminders()
+		service.ProcessDueReminders()
+		if len(mail.calls) != 4 {
+			t.Errorf("expected retry and new reminder once each: %+v", mail.calls)
+		}
+		for id, want := range map[uint]int64{retry.ContactReminderID: 1, added: 1, excluded: 0, first.ContactReminderID: 1} {
+			var delivered int64
+			if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ? AND triggered_at IS NOT NULL", id).Count(&delivered).Error; err != nil || delivered != want {
+				t.Errorf("reminder %d delivered %d times, want %d: %v", id, delivered, want, err)
 			}
 		}
 	})

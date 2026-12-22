@@ -8,6 +8,18 @@ import (
 	"gorm.io/gorm"
 )
 
+// A delayed success can undo an automatic pause. Keep the schedule
+// current while edits still know the previous timezone, audience and due
+// boundary. Rebuilding only future rows on recovery would lose retries
+// and dates that became due during the pause. Dispatch still requires active.
+func channelsForReminderScheduling(db *gorm.DB) *gorm.DB {
+	return db.Where("active = ? OR disabled_by_failures = ?", true, true)
+}
+
+func maintainsReminderSchedules(ch *models.UserNotificationChannel) bool {
+	return ch.Active || ch.DisabledByFailures
+}
+
 func scheduleAllContactReminders(db *gorm.DB, channelID uint, userID string) error {
 	return scheduleChannelReminders(db, channelID, userID, false, nil)
 }
@@ -77,7 +89,7 @@ func scheduleChannelReminders(db *gorm.DB, channelID uint, userID string, retime
 	if err := db.Preload("User").Where("id = ? AND user_id = ?", channelID, userID).First(&channel).Error; err != nil {
 		return fmt.Errorf("channel load: %w", err)
 	}
-	if !channel.Active {
+	if !maintainsReminderSchedules(&channel) {
 		return nil
 	}
 
@@ -121,7 +133,7 @@ func scheduleAllVaultUserRemindersForNewMember(db *gorm.DB, vaultID, userID stri
 		return err
 	}
 	var user models.User
-	if err := reminderWrite(db).Select("id", "timezone").Preload("NotificationChannels", "active = ?", true).First(&user, "id = ?", userID).Error; err != nil {
+	if err := reminderWrite(db).Select("id", "timezone").Preload("NotificationChannels", channelsForReminderScheduling).First(&user, "id = ?", userID).Error; err != nil {
 		return fmt.Errorf("load new member: %w", err)
 	}
 	eligible := reminderRecipients(db).Select("r.id").Where("v.vault_id = ? AND v.user_id = ?", vaultID, userID)

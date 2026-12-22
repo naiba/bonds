@@ -582,9 +582,9 @@ func createScheduledReminder(tx *gorm.DB, vaultID string, r *models.ContactRemin
 // Check both sides of a membership change in SQL. Expanding the entire
 // previous selection as bind parameters fails for large vaults.
 func discardIneligiblePendingReminders(tx *gorm.DB, id uint, recipients *gorm.DB) error {
-	channels := recipients.Select("ch.id").
-		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
-		Where("r.id = ? AND ch.active = ?", id, true)
+	users := recipients.Select("v.user_id").Where("r.id = ?", id)
+	channels := channelsForReminderScheduling(tx.Model(&models.UserNotificationChannel{})).
+		Select("id").Where("user_id IN (?)", users)
 	return deletePendingReminders(tx.Where("user_notification_channel_id NOT IN (?)", channels), "contact_reminder_id = ?", id)
 }
 
@@ -616,7 +616,7 @@ func scheduleReminderRecipients(db *gorm.DB, reminder *models.ContactReminder, n
 	// GORM preloads channels with an IN list for this batch of users.
 	// Keep the primary-key lock order across batches.
 	return reminderWrite(db).Select("id", "timezone").
-		Preload("NotificationChannels", "active = ?", true).Where("id IN (?)", userIDs).
+		Preload("NotificationChannels", channelsForReminderScheduling).Where("id IN (?)", userIDs).
 		FindInBatches(&users, reminderQueryBatchSize, func(tx *gorm.DB, _ int) error {
 			for i := range users {
 				futureOnly := allowGrace == nil || !allowGrace(users[i].ID)
