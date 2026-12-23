@@ -47,12 +47,12 @@ export default function ImportantDatesModule({
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
-  const editor = useContactEditSession<number | null>(
+  const editor = useContactEditSession<ImportantDate | null>(
     scope,
     form.resetFields,
   );
   const { session } = editor;
-  const editingId = session?.value ?? null;
+  const editingId = session?.value?.id ?? null;
   const affectedScopes = {
     vaultIds: [scope.vaultId],
     contacts: [scope],
@@ -107,7 +107,7 @@ export default function ImportantDatesModule({
 
   function openEdit(d: ImportantDate) {
     form.resetFields();
-    editor.open(d.id ?? null);
+    editor.open(d);
     const pickerVal = buildImportantDatePickerValue(d);
     form.setFieldsValue({
       label: d.label,
@@ -213,6 +213,7 @@ export default function ImportantDatesModule({
               request: buildImportantDateRequest(
                 values,
                 matchedType?.label ?? "",
+                session.value,
               ),
             });
           }}

@@ -9,6 +9,7 @@ const (
 
 type ContactReminder struct {
 	ID                   uint       `json:"id" gorm:"primaryKey;autoIncrement"`
+	UUID                 *string    `json:"-" gorm:"type:text;index"` // Only set when the default subscription UID was already taken.
 	ContactID            string     `json:"contact_id" gorm:"type:text;not null;index"`
 	Label                string     `json:"label" gorm:"not null"`
 	Day                  *int       `json:"day"`

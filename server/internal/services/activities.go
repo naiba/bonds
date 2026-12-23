@@ -106,7 +106,7 @@ func (s *ActivityService) CreateForUser(vaultID, userID string, req dto.Activity
 		event.SubjectUserID = &userID
 		event.SubjectUserName = &subjectName
 	}
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
+	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		live, err := lockContentContacts(tx, vaultID, contactIDs, req.Description, event.DescriptionFormat)
 		if err != nil {
 			return err
@@ -114,7 +114,7 @@ func (s *ActivityService) CreateForUser(vaultID, userID string, req dto.Activity
 		if err := validateContentMentions(req.Description, event.DescriptionFormat, "", "", live); err != nil {
 			return err
 		}
-		if err := tx.Create(&event).Error; err != nil {
+		if err := createCalendarRecord(tx, vaultID, &event); err != nil {
 			return err
 		}
 		if err := syncContentFileReferences(tx, vaultID, models.ContentOwnerActivity, event.ID, req.Description, event.DescriptionFormat); err != nil {
@@ -205,6 +205,7 @@ func (s *ActivityService) UpdateForUser(vaultID, userID string, id uint, req dto
 		if err := validateContentMentions(req.Description, replacement.DescriptionFormat, ptrToStr(stored.Description), stored.DescriptionFormat, live); err != nil {
 			return err
 		}
+		replacement.UUID = stored.UUID
 		if err := tx.Save(&replacement).Error; err != nil {
 			return err
 		}

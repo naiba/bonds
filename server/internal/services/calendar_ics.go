@@ -201,7 +201,7 @@ func icsImportantDateSummary(d *models.ContactImportantDate, contactName string)
 
 func icsReminderEvent(r *models.ContactReminder, dtStart time.Time, localYear int) *ical.Component {
 	event := ical.NewComponent(ical.CompEvent)
-	event.Props.SetText(ical.PropUID, CalendarUID(nil, "reminder", r.ID))
+	event.Props.SetText(ical.PropUID, CalendarUID(r.UUID, "reminder", r.ID))
 	event.Props.SetText(ical.PropSummary, r.Label)
 	event.Props.SetDateTime(ical.PropDateTimeStamp, r.UpdatedAt)
 
@@ -271,7 +271,7 @@ func icsTaskToDo(t *models.ContactTask) *ical.Component {
 
 func icsActivityEvent(e *models.Activity) *ical.Component {
 	event := ical.NewComponent(ical.CompEvent)
-	event.Props.SetText(ical.PropUID, CalendarUID(nil, "activity", e.ID))
+	event.Props.SetText(ical.PropUID, CalendarUID(e.UUID, "activity", e.ID))
 
 	summary := "Activity"
 	if e.Title != "" {

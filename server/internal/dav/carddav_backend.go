@@ -247,7 +247,7 @@ func omitUnrequestedCardDAVPhoto(object *carddav.AddressObject, request *carddav
 
 func (b *CardDAVBackend) PutAddressObject(ctx context.Context, path string, card vcard.Card, options *carddav.PutAddressObjectOptions) (*carddav.AddressObject, error) {
 	var result *carddav.AddressObject
-	err := b.db.Transaction(func(tx *gorm.DB) error {
+	err := services.CalendarWriteTransaction(b.db, func(tx *gorm.DB) error {
 		backend := *b
 		backend.db = tx
 		var err error

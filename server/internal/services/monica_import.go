@@ -672,11 +672,11 @@ func (s *MonicaImportService) importTasks(
 				task.CompletedAt = &t
 			}
 		}
-		if err := tx.Transaction(func(itx *gorm.DB) error {
+		if err := CalendarWriteTransaction(tx, func(itx *gorm.DB) error {
 			if err := lockContactsBelongToVault(itx, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := itx.Create(&task).Error; err != nil {
+			if err := createCalendarRecord(itx, vaultID, &task); err != nil {
 				return err
 			}
 			return itx.Create(&models.TaskContact{ContactTaskID: task.ID, ContactID: contactID}).Error
@@ -742,7 +742,7 @@ func (s *MonicaImportService) importReminders(
 		// Keep a reminder, its description and its first schedules inside the
 		// owner lock. A merge between insert and scheduling would leave a
 		// successfully imported reminder that never sends a notification.
-		if err := tx.Transaction(func(itx *gorm.DB) error {
+		if err := CalendarWriteTransaction(tx, func(itx *gorm.DB) error {
 			if err := lockContactsBelongToVault(itx, []string{contactID}, vaultID); err != nil {
 				return err
 			}
@@ -1018,11 +1018,11 @@ func (s *MonicaImportService) importLegacyActivities(
 		if t, ok := parseMonicaTimestamp(ml.UpdatedAt); ok {
 			le.UpdatedAt = t
 		}
-		if err := tx.Transaction(func(inner *gorm.DB) error {
+		if err := CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
 			if err := lockContactsBelongToVault(inner, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := inner.Create(&le).Error; err != nil {
+			if err := createCalendarRecord(inner, vaultID, &le); err != nil {
 				return err
 			}
 			return inner.Create(&models.ActivityParticipant{ActivityID: le.ID, ContactID: contactID}).Error
@@ -1198,11 +1198,11 @@ func (s *MonicaImportService) importActivities(tx *gorm.DB, accountData []Monica
 		if parsed, ok := parseMonicaTimestamp(activity.UpdatedAt); ok {
 			event.UpdatedAt = parsed
 		}
-		if err := tx.Transaction(func(inner *gorm.DB) error {
+		if err := CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
 			if err := lockContactsBelongToVault(inner, participants[activity.UUID], vaultID); err != nil {
 				return err
 			}
-			if err := inner.Create(&event).Error; err != nil {
+			if err := createCalendarRecord(inner, vaultID, &event); err != nil {
 				return err
 			}
 			return replaceActivityParticipants(inner, event.ID, participants[activity.UUID])

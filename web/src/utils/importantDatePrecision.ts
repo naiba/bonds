@@ -80,7 +80,11 @@ export function inferImportantDatePrecision(date: ImportantDate): ImportantDateP
   return "month_day";
 }
 
-export function buildImportantDateRequest(values: ImportantDateFormValues, fallbackLabel: string): CreateImportantDateRequest {
+export function buildImportantDateRequest(
+  values: ImportantDateFormValues,
+  fallbackLabel: string,
+  original?: ImportantDate | null,
+): CreateImportantDateRequest {
   const calendarDate = values.calendarDate;
   const precision = calendarDate.datePrecision ?? "full";
   const data: CreateImportantDateRequest = {
@@ -92,6 +96,16 @@ export function buildImportantDateRequest(values: ImportantDateFormValues, fallb
       ? values.remind_me ?? false
       : false,
   };
+
+  // A reminder can be deleted in another tab while this form is open.
+  // Send only deliberate switch changes. Partial dates always disable it.
+  if (
+    original &&
+    canScheduleImportantDateReminder(calendarDate) &&
+    data.remind_me === (original.remind_me ?? false)
+  ) {
+    data.remind_me = undefined;
+  }
 
   if (precision === "year") {
     data.year = calendarDate.year ?? undefined;

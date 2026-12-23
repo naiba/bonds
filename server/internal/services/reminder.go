@@ -80,7 +80,7 @@ func (s *ReminderService) Create(contactID, vaultID string, req dto.CreateRemind
 		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {
 		return nil, err
 	}
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
+	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
@@ -109,7 +109,7 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 	}
 	var reminder models.ContactReminder
 	var selectedUserIDs []string
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
+	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		// As on creation, serialize selection with membership changes. An
 		// uncommitted removal can otherwise pass validation and leave a
 		// deleted user in the audience after the recipient lock is released.
@@ -223,13 +223,20 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 }
 
 func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		// A move can change vaults before deletion starts. Keep the contact
 		// locked through both dependent cleanup and the scoped parent delete.
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
 		reminder := tx.Where("id = ? AND contact_id = ?", id, contactID).Session(&gorm.Session{})
+		var target models.ContactReminder
+		if err := reminder.Select("important_date_id").Take(&target).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReminderNotFound
+			}
+			return err
+		}
 		if err := deleteReminderDependents(tx, reminder); err != nil {
 			return err
 		}
@@ -240,7 +247,16 @@ func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
 		if result.RowsAffected != 1 {
 			return ErrReminderNotFound
 		}
-		return nil
+		if target.ImportantDateID == nil {
+			return nil
+		}
+		// A later label edit repairs missing reminders when the switch is on.
+		// Turn it off atomically only when the last linked reminder is gone.
+		remaining := tx.Model(&models.ContactReminder{}).Select("1").
+			Where("contact_id = ? AND important_date_id = ?", contactID, *target.ImportantDateID)
+		return tx.Model(&models.ContactImportantDate{}).
+			Where("id = ? AND contact_id = ? AND remind_me = ?", *target.ImportantDateID, contactID, true).
+			Where("NOT EXISTS (?)", remaining).Update("remind_me", false).Error
 	})
 }
 

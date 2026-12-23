@@ -568,7 +568,7 @@ func createScheduledReminder(tx *gorm.DB, vaultID string, r *models.ContactRemin
 	if err := validateReminderAudienceUsers(tx, vaultID, r.Audience, selected); err != nil {
 		return err
 	}
-	if err := tx.Create(r).Error; err != nil {
+	if err := createCalendarRecord(tx, vaultID, r); err != nil {
 		return err
 	}
 	if len(selected) != 0 {

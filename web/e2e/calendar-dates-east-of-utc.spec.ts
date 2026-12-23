@@ -421,7 +421,13 @@ for (const reload of [true, false]) {
     const saved = await dateSave;
     const edited = { ...original, day: 2 };
     expect(saved.status()).toBe(200);
-    expect(saved.request().postDataJSON()).toMatchObject(edited);
+    expect(saved.request().postDataJSON()).toMatchObject({
+      year: 2025,
+      month: 1,
+      day: 2,
+    });
+    expect(saved.request().postDataJSON()).not.toHaveProperty("remind_me");
+    expect((await saved.json()).data).toMatchObject(edited);
     await expect(modal).toBeHidden();
     const newDay = dates.getByText("Jan 2, 2025", { exact: true });
     await expect(newDay).toBeVisible();

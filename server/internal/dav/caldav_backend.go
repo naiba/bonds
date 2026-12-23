@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -117,27 +116,10 @@ func (b *CalDAVBackend) calendarDates(vaultID string) *gorm.DB {
 	return b.db.InnerJoins("Contact", owner)
 }
 
-// The subscription may already have published a UID before the first REPORT.
-// Include its row by primary key without scanning or assigning every missing UID.
-func calendarUIDQuery(db *gorm.DB, kind, uid string) *gorm.DB {
-	table := "contact_tasks"
-	if kind == "important-date" {
-		table = "contact_important_dates"
-	}
-	query := db.Session(&gorm.Session{NewDB: true}).Where(table+".uuid = ?", uid)
-	if suffix, ok := strings.CutPrefix(uid, "bonds-"+kind+"-"); ok {
-		id, err := strconv.ParseUint(suffix, 10, 63)
-		if err == nil && id > 0 && services.CalendarUID(nil, kind, uint(id)) == uid {
-			query = query.Or(table+".id = ? AND ("+table+".uuid IS NULL OR "+table+".uuid = '')", id)
-		}
-	}
-	return query
-}
-
 func calendarNameQuery(db *gorm.DB, kind, name string) *gorm.DB {
 	query := db.Session(&gorm.Session{NewDB: true}).Where("calendar_name = ?", name)
 	if uid := services.CalendarFileUID(name); uid != "" {
-		query = query.Or(db.Session(&gorm.Session{NewDB: true}).Where("calendar_name IS NULL").Where(calendarUIDQuery(db, kind, uid)))
+		query = query.Or(db.Session(&gorm.Session{NewDB: true}).Where("calendar_name IS NULL").Where(services.CalendarUIDQuery(db, kind, uid)))
 	}
 	return query
 }
@@ -305,6 +287,10 @@ func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, cale
 		return nil, fmt.Errorf("no user in context")
 	}
 
+	if conditions, ok := ctx.Value(calendarWriteConditions{}).(*caldav.PutCalendarObjectOptions); ok {
+		options = conditions
+	}
+
 	// PUT may use a client-chosen filename, independent of the component UID.
 	vaultID, name := calendarObjectPath(path, userID)
 	if vaultID == "" {
@@ -336,6 +322,45 @@ func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, cale
 	return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no VEVENT or VTODO component found"))
 }
 
+// RFC 9110 section 13.1: If-Match needs a strong tag, If-None-Match
+// also matches weak tags. A comma inside an opaque tag is ordinary data.
+// Validate the entire list even after a match so malformed conditions fail closed.
+func calendarTagMatch(field, current string, strong bool) (matched, valid bool) {
+	field = strings.Trim(field, " \t")
+	if field == "*" {
+		return current != "", true
+	}
+	for field != "" {
+		field = strings.TrimLeft(field, " \t,")
+		if field == "" {
+			break
+		}
+		tag, weak := strings.CutPrefix(field, "W/")
+		tag, ok := strings.CutPrefix(tag, `"`)
+		if !ok {
+			return false, false
+		}
+		tag, rest, ok := strings.Cut(tag, `"`)
+		if !ok {
+			return false, false
+		}
+		for i := range len(tag) {
+			if tag[i] < 0x21 || tag[i] == 0x7f {
+				return false, false
+			}
+		}
+		valid = true
+		if current != "" && current == tag && (!strong || !weak) {
+			matched = true
+		}
+		field = strings.TrimLeft(rest, " \t")
+		if field != "" && field[0] != ',' {
+			return false, false
+		}
+	}
+	return matched, valid
+}
+
 // Evaluate the same representation that GET serves. An empty ETag means
 // the resource does not exist, so even If-Match: * must prevent creation.
 func checkCalendarPreconditions(options *caldav.PutCalendarObjectOptions, etag string) error {
@@ -343,14 +368,14 @@ func checkCalendarPreconditions(options *caldav.PutCalendarObjectOptions, etag s
 		return nil
 	}
 	if options.IfMatch.IsSet() {
-		match, err := options.IfMatch.MatchETag(etag)
-		if err != nil || !match {
+		match, valid := calendarTagMatch(string(options.IfMatch), etag, true)
+		if !valid || !match {
 			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("calendar object changed"))
 		}
 	}
 	if options.IfNoneMatch.IsSet() {
-		match, err := options.IfNoneMatch.MatchETag(etag)
-		if err != nil || match {
+		match, valid := calendarTagMatch(string(options.IfNoneMatch), etag, false)
+		if !valid || match {
 			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("calendar object exists"))
 		}
 	}
@@ -368,10 +393,26 @@ func customCalendarName(uid, name string) *string {
 
 // A UID in the body can identify an edit through a free alias, but must
 // never redirect a request away from an occupied address.
-func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid string, existingID uint, options *caldav.PutCalendarObjectOptions, write func(*gorm.DB) error) error {
+func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid string, existingID uint, owner *models.Contact, options *caldav.PutCalendarObjectOptions, write func(*gorm.DB) error) error {
 	return b.db.Transaction(func(tx *gorm.DB) error {
 		if err := services.LockCalendarCollection(tx, vaultID); err != nil {
 			return err
+		}
+		if existingID == 0 {
+			// Lock the owner before the publication lock, in the same order
+			// as non-DAV inserts. Re-read the name after a concurrent rename.
+			if owner != nil && owner.ID != "" {
+				if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+					First(owner, "id = ? AND vault_id = ?", owner.ID, vaultID).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return services.ErrContactNotFound
+					}
+					return err
+				}
+			}
+			if err := services.LockCalendarPublication(tx, vaultID); err != nil {
+				return err
+			}
 		}
 		writer := NewCalDAVBackend(tx)
 		date, task, err := writer.calendarObject(vaultID, name, calendarNameQuery)
@@ -380,7 +421,7 @@ func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid 
 		}
 		if existingID != 0 && errors.Is(err, gorm.ErrRecordNotFound) {
 			// An unused alias is safe only when the UID has exactly one owner.
-			date, task, err = writer.calendarObject(vaultID, uid, calendarUIDQuery)
+			date, task, err = writer.calendarObject(vaultID, uid, services.CalendarUIDQuery)
 			if err != nil {
 				return err
 			}
@@ -409,13 +450,17 @@ func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid 
 // independently of the requested name in both component types.
 func (b *CalDAVBackend) checkNewCalendarUID(kind, vaultID, uid string, options *caldav.PutCalendarObjectOptions) error {
 	var dates, tasks int64
-	if err := b.calendarDates(vaultID).Model(&models.ContactImportantDate{}).Where(calendarUIDQuery(b.db, "important-date", uid)).Count(&dates).Error; err != nil {
+	if err := b.calendarDates(vaultID).Model(&models.ContactImportantDate{}).Where(services.CalendarUIDQuery(b.db, "important-date", uid)).Count(&dates).Error; err != nil {
 		return err
 	}
-	if err := services.CalendarTasks(b.db, vaultID).Where(calendarUIDQuery(b.db, "task", uid)).Count(&tasks).Error; err != nil {
+	if err := services.CalendarTasks(b.db, vaultID).Where(services.CalendarUIDQuery(b.db, "task", uid)).Count(&tasks).Error; err != nil {
 		return err
 	}
-	if dates+tasks > 0 {
+	subscribed, err := services.SubscriptionUIDInUse(b.db, vaultID, uid)
+	if err != nil {
+		return err
+	}
+	if dates+tasks > 0 || subscribed {
 		if options != nil && options.IfNoneMatch.IsWildcard() {
 			return webdav.NewHTTPError(http.StatusPreconditionFailed, services.ErrCalendarResourceConflict)
 		}
@@ -434,7 +479,7 @@ func (b *CalDAVBackend) checkNewCalendarUID(kind, vaultID, uid string, options *
 		model = b.db.Model(&models.ContactImportantDate{})
 	}
 	var count int64
-	if err := model.Where(calendarUIDQuery(b.db, kind, uid)).Count(&count).Error; err != nil {
+	if err := model.Where(services.CalendarUIDQuery(b.db, kind, uid)).Count(&count).Error; err != nil {
 		return err
 	}
 	if count != 0 {
@@ -452,7 +497,7 @@ func (b *CalDAVBackend) lockedEvent(existing *models.ContactImportantDate, vault
 	var current models.ContactImportantDate
 	err := b.calendarDates(vaultID).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 		Where("contact_important_dates.id = ? AND contact_id = ?", existing.ID, existing.ContactID).
-		Where(calendarUIDQuery(b.db, "important-date", services.CalendarUID(existing.UUID, "important-date", existing.ID))).First(&current).Error
+		Where(services.CalendarUIDQuery(b.db, "important-date", services.CalendarUID(existing.UUID, "important-date", existing.ID))).First(&current).Error
 	if err != nil {
 		return nil, nil, err
 	}
@@ -470,7 +515,7 @@ func (b *CalDAVBackend) lockedEvent(existing *models.ContactImportantDate, vault
 func (b *CalDAVBackend) lockedTask(existing *models.ContactTask, vaultID, userID string, options *caldav.PutCalendarObjectOptions) (*models.ContactTask, *caldav.CalendarObject, error) {
 	var current models.ContactTask
 	err := services.CalendarTasks(b.db, vaultID).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
-		Where(calendarUIDQuery(b.db, "task", services.CalendarUID(existing.UUID, "task", existing.ID))).First(&current, existing.ID).Error
+		Where(services.CalendarUIDQuery(b.db, "task", services.CalendarUID(existing.UUID, "task", existing.ID))).First(&current, existing.ID).Error
 	if err != nil {
 		return nil, nil, err
 	}
@@ -506,10 +551,10 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 	day, month, year := new(dt.Day()), new(int(dt.Month())), new(dt.Year())
 
 	var existing models.ContactImportantDate
-	err = b.calendarDates(vaultID).Where(calendarUIDQuery(b.db, "important-date", uid)).First(&existing).Error
+	err = b.calendarDates(vaultID).Where(services.CalendarUIDQuery(b.db, "important-date", uid)).First(&existing).Error
 	if err == nil {
 		var object *caldav.CalendarObject
-		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, options, func(tx *gorm.DB) error {
+		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, options, func(tx *gorm.DB) error {
 			current, viewer, err := NewCalDAVBackend(tx).lockedEvent(&existing, vaultID, userID, options)
 			if err != nil {
 				return err
@@ -548,21 +593,14 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 		UpdatedAt:    now,
 	}
 	var object *caldav.CalendarObject
-	err = b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, options, func(tx *gorm.DB) error {
+	err = b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, &contact, options, func(tx *gorm.DB) error {
 		if err := NewCalDAVBackend(tx).checkNewCalendarUID("important-date", vaultID, uid, options); err != nil {
 			return err
 		}
 		if contactErr != nil {
 			return webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no contacts in vault"))
 		}
-		// Re-read the name after a possible rename, rejecting a merged or moved owner.
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
-			First(&importantDate.Contact, "id = ? AND vault_id = ?", contact.ID, vaultID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return services.ErrContactNotFound
-			}
-			return err
-		}
+		importantDate.Contact = contact
 		if err := tx.Omit(clause.Associations).Create(&importantDate).Error; err != nil {
 			return err
 		}
@@ -591,10 +629,10 @@ func (b *CalDAVBackend) putTodo(name string, comp *ical.Component, vaultID, user
 	now := time.Now()
 
 	var existing models.ContactTask
-	err := services.CalendarTasks(b.db, vaultID).Where(calendarUIDQuery(b.db, "task", uid)).First(&existing).Error
+	err := services.CalendarTasks(b.db, vaultID).Where(services.CalendarUIDQuery(b.db, "task", uid)).First(&existing).Error
 	if err == nil {
 		var object *caldav.CalendarObject
-		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, options, func(tx *gorm.DB) error {
+		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, options, func(tx *gorm.DB) error {
 			current, representation, err := NewCalDAVBackend(tx).lockedTask(&existing, vaultID, userID, options)
 			if err != nil {
 				return err
@@ -648,16 +686,9 @@ func (b *CalDAVBackend) putTodo(name string, comp *ical.Component, vaultID, user
 	if description != "" {
 		task.Description = &description
 	}
-	if err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, options, func(tx *gorm.DB) error {
+	if err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, &contact, options, func(tx *gorm.DB) error {
 		if err := NewCalDAVBackend(tx).checkNewCalendarUID("task", vaultID, uid, options); err != nil {
 			return err
-		}
-		// Keep both the task and its assignment behind the contact lock. A
-		// rejected stale owner must not leave an accidental standalone task.
-		if hasContact {
-			if err := services.LockContactForWrite(tx, contact.ID, vaultID); err != nil {
-				return err
-			}
 		}
 		if err := tx.Create(&task).Error; err != nil {
 			return err
@@ -694,7 +725,7 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 	if err != nil {
 		return calendarObjectError(err)
 	}
-	options, _ := ctx.Value(calendarDeleteConditions{}).(*caldav.PutCalendarObjectOptions)
+	options, _ := ctx.Value(calendarWriteConditions{}).(*caldav.PutCalendarObjectOptions)
 	err = b.db.Transaction(func(tx *gorm.DB) error {
 		if err := services.LockCalendarCollection(tx, vaultID); err != nil {
 			return err

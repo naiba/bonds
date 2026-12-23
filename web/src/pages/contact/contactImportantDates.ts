@@ -69,13 +69,14 @@ export function areImportantDateDraftsValid(
   // A legacy lunar year may be impossible to recover. Only validate
   // dates that will actually be written with the profile.
   return changedImportantDateDrafts(originalDates ?? [], drafts ?? []).every(
-    (draft) =>
+    ({ draft }) =>
       draft.label.trim() !== "" && hasValidCalendarDate(draft.calendarDate),
   );
 }
 
 function draftToRequest(
   draft: ContactImportantDateDraft,
+  original?: ImportantDate,
 ): CreateImportantDateRequest {
   if (!draft.calendarDate) {
     throw new Error("important date draft is missing its date");
@@ -88,13 +89,14 @@ function draftToRequest(
       remind_me: draft.remind_me,
     },
     draft.label.trim(),
+    original,
   );
 }
 
 export function buildImportantDateCreates(
   drafts: readonly ContactImportantDateDraft[] | undefined,
 ): CreateImportantDateRequest[] {
-  return (drafts ?? []).map(draftToRequest);
+  return (drafts ?? []).map((draft) => draftToRequest(draft));
 }
 
 function importantDateMatchesDraft(
@@ -122,16 +124,17 @@ function changedImportantDateDrafts(
   originals: readonly ImportantDate[],
   drafts: readonly ContactImportantDateDraft[],
 ) {
-  if (originals.length === 0) return drafts;
   const originalByID = new Map(
     originals.flatMap((date) =>
       date.id === undefined ? [] : ([[date.id, date]] as const),
     ),
   );
-  return drafts.filter((draft) => {
-    if (draft.id === undefined) return true;
-    const original = originalByID.get(draft.id);
-    return !original || !importantDateMatchesDraft(original, draft);
+  return drafts.flatMap((draft) => {
+    const original =
+      draft.id === undefined ? undefined : originalByID.get(draft.id);
+    return original && importantDateMatchesDraft(original, draft)
+      ? []
+      : [{ draft, original }];
   });
 }
 
@@ -149,11 +152,17 @@ export function buildImportantDateChanges(
 
   const create: CreateImportantDateRequest[] = [];
   const update: ImportantDateChanges["update"] = [];
-  for (const draft of changedImportantDateDrafts(originals, currentDrafts)) {
+  for (const { draft, original } of changedImportantDateDrafts(
+    originals,
+    currentDrafts,
+  )) {
     if (draft.id === undefined) {
       create.push(draftToRequest(draft));
     } else {
-      update.push({ id: draft.id, important_date: draftToRequest(draft) });
+      update.push({
+        id: draft.id,
+        important_date: draftToRequest(draft, original),
+      });
     }
   }
 

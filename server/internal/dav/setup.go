@@ -58,19 +58,30 @@ func SetupDAVRoutes(e *echo.Echo, db *gorm.DB, uploadDir string, authOptions ...
 	})
 }
 
-type calendarDeleteConditions struct{}
+type calendarWriteConditions struct{}
 
 func newCalDAVHandler(backend *CalDAVBackend) http.Handler {
 	handler := &caldav.Handler{Backend: backend, Prefix: "/dav"}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// go-webdav passes the request context but no options to DELETE.
-		// Carry the conditions to the same locked check used by PUT.
-		if r.Method == http.MethodDelete {
-			conditions := &caldav.PutCalendarObjectOptions{
-				IfMatch:     webdav.ConditionalMatch(r.Header.Get("If-Match")),
-				IfNoneMatch: webdav.ConditionalMatch(r.Header.Get("If-None-Match")),
+		// go-webdav reads only the first header line for PUT and passes
+		// no conditions for DELETE. Preserve all field lines until the write.
+		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			condition := func(key string) webdav.ConditionalMatch {
+				lines := r.Header.Values(key)
+				if len(lines) == 0 {
+					return ""
+				}
+				value := strings.Trim(strings.Join(lines, ","), " \t")
+				if value == "" {
+					return " " // Present but empty must not become unconditional.
+				}
+				return webdav.ConditionalMatch(value)
 			}
-			r = r.WithContext(context.WithValue(r.Context(), calendarDeleteConditions{}, conditions))
+			conditions := &caldav.PutCalendarObjectOptions{
+				IfMatch:     condition("If-Match"),
+				IfNoneMatch: condition("If-None-Match"),
+			}
+			r = r.WithContext(context.WithValue(r.Context(), calendarWriteConditions{}, conditions))
 		}
 		handler.ServeHTTP(w, r)
 	})

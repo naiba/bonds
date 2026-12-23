@@ -266,6 +266,7 @@ describe("ImportantDatesModule payloads", () => {
     await waitFor(() =>
       expect(apiMock.contactsDatesUpdate.mock.calls.at(-1)?.[3]).toMatchObject({
         ...date,
+        remind_me: undefined,
         label: "Celebration",
         original_year: 2026,
       }),

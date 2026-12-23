@@ -186,7 +186,7 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 		contact.NeedsVerification = *req.NeedsVerification
 	}
 
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		if contact.FirstMetThroughContactID != nil {
 			if err := lockContactsBelongToVault(tx, []string{*contact.FirstMetThroughContactID}, vaultID); err != nil {
 				return err
@@ -344,7 +344,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		contact.NeedsVerification = *req.NeedsVerification
 	}
 
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
+	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		owners := []string{contactID}
 		if contact.FirstMetThroughContactID != nil {
 			owners = append(owners, *contact.FirstMetThroughContactID)

@@ -34,6 +34,28 @@ const anniversary: ImportantDate = {
 };
 
 describe("contact important-date aggregate helpers", () => {
+  it.each([birthdate, anniversary])(
+    "only sends an explicit change to the original reminder switch for $label",
+    (date) => {
+      const [draft] = importantDatesToDrafts([date]);
+      const renamed = { ...draft, label: "Revised" };
+      const change = (remind_me: boolean) => {
+        const { update } = buildImportantDateChanges(
+          [date],
+          [{ ...renamed, remind_me }],
+        );
+        expect(update).toHaveLength(1);
+        const payload = update?.[0].important_date;
+        if (!payload) throw new Error("Missing renamed important date");
+        return payload;
+      };
+      expect(
+        JSON.parse(JSON.stringify(change(!!date.remind_me))),
+      ).not.toHaveProperty("remind_me");
+      expect(change(!date.remind_me).remind_me).toBe(!date.remind_me);
+    },
+  );
+
   it.each([
     { month: 9, day: 25, lunarMonth: 8, lunarDay: 15, lunarYear: 2026 },
     { month: 2, day: 2, lunarMonth: 12, lunarDay: 15, lunarYear: 2025 },
@@ -74,7 +96,7 @@ describe("contact important-date aggregate helpers", () => {
             year: 2026,
             month,
             day,
-            remind_me: true,
+            remind_me: undefined,
           }),
         },
       ]);
@@ -162,7 +184,7 @@ describe("contact important-date aggregate helpers", () => {
             original_year: 2026,
             original_month: 8,
             original_day: 15,
-            remind_me: true,
+            remind_me: undefined,
           }),
         },
       ]);

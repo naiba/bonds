@@ -80,7 +80,7 @@ async function setupEditor(page: Page) {
     await expect(yearly).toBeChecked();
   }
   const save = modal.getByRole("button", { name: "Save", exact: true });
-  return { api, createContact, modal, firstName, yearly, open, save };
+  return { api, contacts, createContact, modal, firstName, yearly, open, save };
 }
 
 test("history navigation discards each contact's unsaved birthday draft", async ({
@@ -185,3 +185,105 @@ for (const stage of ["PUT", "GET"]) {
     ]);
   });
 }
+
+test("deleting the last linked reminder stays effective through reload and rename", async ({
+  page,
+}, testInfo) => {
+  const { api, contacts } = await setupEditor(page);
+  const { id } = await api(contacts, { first_name: "Orchid" });
+  const path = contacts + "/" + id;
+  const date = await api(path + "/dates", {
+    label: "Anniversary",
+    day: 15,
+    month: 8,
+    year: 2025,
+    calendar_type: "gregorian",
+    date_precision: "full",
+    remind_me: true,
+  });
+  const before = await api(path + "/reminders");
+  expect(before).toHaveLength(1);
+  const nav = page.getByRole("navigation", { name: "Contact sections" });
+  const profile = nav.getByRole("button", { name: "Profile and contact" });
+  const dates = page
+    .locator(".ant-card")
+    .filter({ hasText: "Important Dates" });
+  const modal = page.locator(".ant-modal:visible");
+  const toggle = modal.getByRole("switch");
+  async function edit(label: string) {
+    await expect(dates.getByText(label, { exact: true })).toBeVisible();
+    await dates.getByRole("button", { name: /edit/i }).click();
+    await expect(toggle).toBeVisible();
+  }
+  async function save(enabled: boolean) {
+    const saved = page.waitForResponse(
+      (r) =>
+        r.request().method() === "PUT" &&
+        r.url().endsWith(path + "/dates/" + date.id),
+    );
+    await modal.getByRole("button", { name: /ok/i }).click();
+    const response = await saved;
+    expect(response.status()).toBe(200);
+    expect((await response.json()).data).toMatchObject({
+      id: date.id,
+      label: "Renamed anniversary",
+      remind_me: enabled,
+    });
+    await expect(modal).toBeHidden();
+    return response.request().postDataJSON();
+  }
+
+  await page.goto(path);
+  // Populate the date cache before deleting through the other section.
+  await profile.click();
+  await edit("Anniversary");
+  await expect(toggle).toBeChecked();
+  await modal.getByRole("button", { name: "Cancel" }).click();
+  await expect(modal).toBeHidden();
+  await nav
+    .getByRole("button", { name: "Notes and records", exact: true })
+    .click();
+  const reminders = page.locator(".ant-card").filter({ hasText: "Reminders" });
+  await expect(
+    reminders.getByText("Anniversary", { exact: true }),
+  ).toBeVisible();
+  await reminders.locator('[aria-label="delete"]').click();
+  const deleted = page.waitForResponse(
+    (r) =>
+      r.request().method() === "DELETE" &&
+      r.url().endsWith(path + "/reminders/" + before[0].id),
+  );
+  await page
+    .locator(".ant-popconfirm")
+    .getByRole("button", { name: /ok|yes/i })
+    .click();
+  expect((await deleted).status()).toBe(204);
+  await expect(
+    reminders.getByText("Anniversary", { exact: true }),
+  ).toBeHidden();
+  await profile.click();
+  await edit("Anniversary");
+  await expect(toggle).not.toBeChecked();
+  await page.reload();
+  await profile.click();
+  await edit("Anniversary");
+  await expect(toggle).not.toBeChecked();
+  const label = modal.locator("input#label");
+  // Wait for the opening animation to settle before capturing the switch.
+  await label.click();
+  await expect(label).toHaveValue("Anniversary");
+  await modal.screenshot({
+    path: testInfo.outputPath("removed-reminder.png"),
+    animations: "disabled",
+  });
+  await label.fill("Renamed anniversary");
+  expect(await save(false)).not.toHaveProperty("remind_me");
+  expect(await api(path + "/reminders")).toEqual([]);
+  await edit("Renamed anniversary");
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  expect(await save(true)).toHaveProperty("remind_me", true);
+  const restored = await api(path + "/reminders");
+  expect(restored).toMatchObject([{ label: "Renamed anniversary" }]);
+  expect(restored[0].id).not.toBe(before[0].id);
+});

@@ -66,14 +66,14 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 	var responses []dto.ContactResponse
 	var reindexedContacts []models.Contact
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := validateMoveVaultsAndTargetAccess(tx, currentVaultID, targetVaultID, userID); err != nil {
-			return err
-		}
 		if currentVaultID != targetVaultID {
 			// Serialize arrivals with CalDAV creations before locking contacts.
 			if err := LockCalendarCollection(tx, targetVaultID); err != nil {
 				return err
 			}
+		}
+		if err := validateMoveVaultsAndTargetAccess(tx, currentVaultID, targetVaultID, userID); err != nil {
+			return err
 		}
 		contacts, err := loadMovableContacts(tx, uniqueContactIDs, currentVaultID)
 		if err != nil {

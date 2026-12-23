@@ -103,7 +103,7 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 	var skippedCount int
 	var importErrors []string
 
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err = CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var vault models.Vault
 		if err := tx.First(&vault, "id = ?", vaultID).Error; err != nil {
 			return fmt.Errorf("vault not found: %w", err)
@@ -290,7 +290,7 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 				cid.Year = &year
 				cid.DatePrecision = importantDatePrecisionFull
 			}
-			if err := tx.Create(&cid).Error; err != nil {
+			if err := createCalendarRecord(tx, vaultID, &cid); err != nil {
 				return err
 			}
 		}

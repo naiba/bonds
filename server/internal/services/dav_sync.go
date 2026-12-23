@@ -439,7 +439,7 @@ func (s *DavSyncService) upsertFromObject(
 	var contactID string
 	var action string
 
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var state models.ContactSubscriptionState
 		stateErr := tx.Where("address_book_subscription_id = ? AND distant_uri = ?", subID, obj.Path).First(&state).Error
 		if stateErr != nil && !errors.Is(stateErr, gorm.ErrRecordNotFound) {
