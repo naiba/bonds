@@ -265,6 +265,9 @@ func TestReminderDeliveryClaimRecovery(t *testing.T) {
 
 func TestReminderDeliveryClaimRenewal(t *testing.T) {
 	ctx := setupImportantDateTest(t)
+	// Register callbacks before the renewal goroutine can read them.
+	// Only the atomic outage flag changes while the claim is live.
+	outage := interruptReminderConfirmation(t, ctx)
 	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
 		id := decemberBirthdayReminder(t, ctx)
 		row := onlyPendingReminder(t, ctx, id)
@@ -291,6 +294,29 @@ func TestReminderDeliveryClaimRenewal(t *testing.T) {
 			if err := ctx.db.First(&owner, claim.id).Error; err != nil || owner.HeartbeatAt.Year() <= 2000 || owner.UnresponsiveSince != nil {
 				t.Fatalf("live claim expired: %+v %v", owner, err)
 			}
+		}
+		// A provider can still be working when storage goes down. Once the
+		// writes recover, its heartbeat must preempt an ongoing takeover.
+		outage.Store(true)
+		time.Sleep(238 * time.Second)
+		outage.Store(false)
+		if err := ctx.db.Model(&models.ContactReminderDeliveryClaim{}).Where("id = ?", claim.id).
+			UpdateColumn("heartbeat_at", time.Unix(0, 0)).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := releaseAbandonedDeliveries(ctx.db); err != nil {
+			t.Fatal(err)
+		}
+		outage.Store(true)
+		time.Sleep(120 * time.Second)
+		outage.Store(false)
+		ageReminderObservation(t, ctx.db, id, 120)
+		if err := releaseAbandonedDeliveries(ctx.db); err != nil {
+			t.Fatal(err)
+		}
+		var owner models.ContactReminderDeliveryClaim
+		if err := ctx.db.First(&owner, claim.id).Error; err != nil || owner.HeartbeatAt.Year() <= 2000 || owner.UnresponsiveSince != nil || owner.Receipt != nil {
+			t.Fatalf("lost live sender during interrupted renewal: %+v %v", owner, err)
 		}
 	})
 }
@@ -319,4 +345,33 @@ func TestReminderDeliveryClaimReplacement(t *testing.T) {
 	if err := ctx.db.First(&owner, current.id).Error; err != nil || owner.ContactReminderID != id || owner.UserNotificationChannelID != row.UserNotificationChannelID {
 		t.Fatalf("late release removed replacement claim: %+v %v", owner, err)
 	}
+}
+
+// A database can fail again even during the final check. An interrupted
+// observation must retain the claim, without blocking the next healthy scan.
+func TestReminderDeliveryClaimInterruptedProbe(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+		id := decemberBirthdayReminder(t, ctx)
+		ch := reminderChannelForTest(t, ctx)
+		owner := models.ContactReminderDeliveryClaim{
+			ContactReminderID: id, UserNotificationChannelID: ch.ID,
+			HeartbeatAt: time.Unix(0, 0), UnresponsiveSince: new(time.Unix(120, 0)),
+		}
+		if err := ctx.db.Create(&owner).Error; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		outage := interruptReminderConfirmation(t, ctx)
+		time.AfterFunc(time.Second, func() { outage.Store(true) })
+		err := releaseAbandonedDeliveries(ctx.db)
+		if err == nil || !outage.Load() {
+			t.Fatalf("missing write interruption: %v", err)
+		}
+		assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "id", owner.ID, 1)
+		outage.Store(false)
+		mail := &mockMailer{}
+		NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+		checkBirthdayRecovery(t, ctx, id, ch, mail, time.Now())
+	})
 }

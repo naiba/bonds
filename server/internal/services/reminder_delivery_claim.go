@@ -9,28 +9,52 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Heartbeats and confirmations can both be blocked by a database outage.
-// An old heartbeat alone would let the first scanner to regain write access
-// resend a success before its live owner retries. Share the observation across
-// replicas and leave more than a full one-minute retry tick on either side.
+// Only accelerate a sender whose database writes have failed. A healthy
+// sender still heartbeats once a minute, including during a slow delivery.
+const deliveryWriteRetry = 5 * time.Second
+
 func releaseAbandonedDeliveries(db *gorm.DB) error {
 	missedTick, expired := "datetime('now', '-90 seconds')", "datetime('now', '-3 minutes')"
 	if db.Dialector.Name() == "postgres" {
 		missedTick, expired = "CURRENT_TIMESTAMP - INTERVAL '90 seconds'", "CURRENT_TIMESTAMP - INTERVAL '3 minutes'"
 	}
 
-	// A second outage can interrupt observation itself. Start over if
-	// the observation is already a full lease old when scanning resumes.
+	// Keep the first observation even if a slow scan skips several cron
+	// ticks. An upper bound here would strand a crashed sender indefinitely.
 	err := db.Model(&models.ContactReminderDeliveryClaim{}).
-		Where("receipt IS NULL AND heartbeat_at <= "+missedTick).
-		Where("unresponsive_since IS NULL OR unresponsive_since <= "+expired).
+		Where("receipt IS NULL AND heartbeat_at <= "+missedTick+" AND unresponsive_since IS NULL").
 		UpdateColumn("unresponsive_since", gorm.Expr("CURRENT_TIMESTAMP")).Error
 	if err != nil {
 		return err
 	}
-	return db.Where("receipt IS NULL AND heartbeat_at <= " + expired).
-		Where("unresponsive_since <= " + missedTick + " AND unresponsive_since > " + expired).
-		Delete(&models.ContactReminderDeliveryClaim{}).Error
+
+	// Two successful scans do not imply that storage was writable between
+	// them. Give blocked senders two retry periods after this scan starts.
+	// Check the whole batch together, never hold a transaction while waiting,
+	// and never include a claim that only became stale during the wait.
+	stale := db.Model(&models.ContactReminderDeliveryClaim{}).
+		Where("receipt IS NULL AND heartbeat_at <= " + expired + " AND unresponsive_since <= " + missedTick).
+		Session(&gorm.Session{})
+	var ids []uint
+	if err := stale.Order("id").Limit(reminderQueryBatchSize).Pluck("id", &ids).Error; err != nil || len(ids) == 0 {
+		return err
+	}
+
+	// A read-only database also suppresses heartbeats and receipts. Test
+	// writability twice per retry period without advancing the observation.
+	// An interruption or a stalled probe defers recovery to the next scan.
+	batch := stale.Where("id IN ?", ids).Session(&gorm.Session{})
+	for range 4 {
+		start := time.Now()
+		time.Sleep(deliveryWriteRetry / 2)
+		probe := batch.UpdateColumn("unresponsive_since", gorm.Expr("unresponsive_since"))
+		if probe.Error != nil || probe.RowsAffected == 0 || time.Since(start) >= deliveryWriteRetry {
+			return probe.Error
+		}
+	}
+	// A renewal clears the observation and a confirmation sets receipt.
+	// Recheck both in the delete so either can win even after the last probe.
+	return batch.Delete(&models.ContactReminderDeliveryClaim{}).Error
 }
 
 type reminderDeliveryClaim struct {
@@ -74,6 +98,7 @@ func (c *reminderDeliveryClaim) renew() {
 				return
 			}
 			stop = nil
+			ticker.Reset(deliveryWriteRetry)
 		case <-ticker.C:
 			// A short storage outage can outlast all synchronous writes.
 			// Keep the live claim until any replica can recover the receipt.
@@ -90,7 +115,10 @@ func (c *reminderDeliveryClaim) renew() {
 					"unresponsive_since": nil,
 				})
 			if result.Error != nil {
+				ticker.Reset(deliveryWriteRetry)
 				log.Printf("[reminder-scheduler] Renew delivery claim %d: %v", c.id, result.Error)
+			} else {
+				ticker.Reset(time.Minute)
 			}
 			// Even if the lease is gone, wait for the provider's result.
 			// The sender can still hand off an unsaved confirmation.

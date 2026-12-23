@@ -271,14 +271,32 @@ func TestReminderAudienceDuringAutomaticPause(t *testing.T) {
 // The provider has accepted the birthday, but no confirmation or heartbeat
 // can commit. A cron tick can beat the live sender's first successful retry.
 func TestBirthdayConfirmationRecoveryOrder(t *testing.T) {
-	for _, order := range []string{"sender_first", "replica_first", "receipt_first", "interrupted_recovery"} {
-		t.Run(order, func(t *testing.T) {
+	for _, test := range []struct {
+		name                               string
+		gap                                int
+		sameSender, receiptFirst, readOnly bool
+	}{
+		{name: "sender_first", sameSender: true},
+		{name: "replica_first"},
+		{name: "receipt_first", receiptFirst: true},
+		{name: "interrupted_recovery", gap: 240, sameSender: true},
+		{name: "before_observation_threshold", gap: 89},
+		{name: "at_observation_threshold", gap: 90},
+		{name: "sender_after_second_outage", gap: 120, sameSender: true},
+		{name: "replica_after_second_outage", gap: 120},
+		{name: "receipt_after_second_outage", gap: 120, receiptFirst: true},
+		{name: "before_lease_boundary", gap: 179},
+		{name: "at_lease_boundary", gap: 180},
+		{name: "read_only_connection", gap: 120, readOnly: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
 			withBirthdaySchedulers(t, ctx, func(t *testing.T, first *gorm.DB) {
 				id := decemberBirthdayReminder(t, ctx)
 				ch := reminderChannelForTest(t, ctx)
-				outage := interruptReminderConfirmation(t, ctx)
-				mail := &preferenceChangeMailer{change: func() { outage.Store(true) }}
+				setOutage := blockBirthdayWrites(t, ctx, first, test.readOnly)
+				defer setOutage(false)
+				mail := &preferenceChangeMailer{change: func() { setOutage(true) }}
 				sender := NewReminderSchedulerService(first, mail, nil)
 				time.Sleep(time.Hour + 2*time.Second)
 				sentAt := time.Now()
@@ -287,7 +305,7 @@ func TestBirthdayConfirmationRecoveryOrder(t *testing.T) {
 					t.Fatalf("missing provider acceptance: %+v", mail.calls)
 				}
 				time.Sleep(238 * time.Second)
-				outage.Store(false)
+				setOutage(false)
 				// Only Go's clock advances in synctest. Align the last database
 				// heartbeat with the outage, leaving the receipt and schedule intact.
 				heartbeat := "datetime('now', '-238 seconds')"
@@ -302,41 +320,107 @@ func TestBirthdayConfirmationRecoveryOrder(t *testing.T) {
 				}
 
 				replica := NewReminderSchedulerService(ctx.db, mail, nil)
-				if order == "receipt_first" {
+				scanner := replica
+				if test.sameSender {
+					scanner = sender
+				}
+				if test.gap != 0 {
+					scanner.ProcessDueReminders()
+					if len(mail.calls) != 1 {
+						t.Fatal("duplicate on first recovery")
+					}
+					// Storage fails again after the observation, before the
+					// sender can store a receipt or renew its heartbeat.
+					setOutage(true)
+					time.Sleep(time.Duration(test.gap) * time.Second)
+					setOutage(false)
+					ageReminderObservation(t, ctx.db, id, test.gap)
+				}
+				if test.receiptFirst {
 					time.Sleep(3 * time.Second)
+					assertRecipientCount(t, ctx.db.Where("receipt IS NOT NULL"), &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 1)
 				}
-				if order == "sender_first" {
-					sender.ProcessDueReminders()
-				}
-				replica.ProcessDueReminders()
-				if order == "interrupted_recovery" {
-					// A brief recovery allowed the scanner to observe the claim
-					// but storage failed again before the next sender tick.
-					outage.Store(true)
-					time.Sleep(4 * time.Minute)
-					outage.Store(false)
-					ageReminderObservation(t, ctx.db, id, 240)
-					sender.ProcessDueReminders()
-				}
+				scanner.ProcessDueReminders()
 				time.Sleep(5 * time.Second)
 				replica.ProcessDueReminders()
 				sender.ProcessDueReminders()
 
-				logs, err := NewNotificationService(ctx.db).ListLogs(ch.ID, ctx.userID)
-				if err != nil || len(mail.calls) != 1 || len(logs) != 1 || logs[0].Error != "" ||
-					!logs[0].SentAt.Equal(sentAt) || logs[0].Payload != mail.calls[0].Body {
-					t.Errorf("expected one confirmed birthday at %v: sends=%d logs=%d err=%v", sentAt, len(mail.calls), len(logs), err)
-				}
-				var r models.ContactReminder
-				if err := ctx.db.First(&r, id).Error; err != nil || r.NumberTimesTriggered != 1 ||
-					r.LastTriggeredAt == nil || !r.LastTriggeredAt.Equal(sentAt) {
-					t.Errorf("trigger count=%d last=%v err=%v", r.NumberTimesTriggered, r.LastTriggeredAt, err)
-				}
-				if next := onlyPendingReminder(t, ctx, id); ptrToStr(next.StartDate) != "2027-12-19" || !next.ScheduledAt.Equal(sentAt.AddDate(1, 0, 0).Truncate(time.Minute)) {
-					t.Errorf("expected one successor on the next birthday: %+v", next)
-				}
-				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 0)
+				checkBirthdayRecovery(t, ctx, id, ch, &mail.mockMailer, sentAt)
 			})
 		})
 	}
+}
+
+// Exercise connection-level read-only mode as well as transient write errors.
+// PostgreSQL reserves a sender connection, SQLite shares a single connection.
+func blockBirthdayWrites(t *testing.T, ctx importantDateTestCtx, first *gorm.DB, readOnly bool) func(bool) {
+	t.Helper()
+	if !readOnly {
+		return interruptReminderConfirmation(t, ctx).Store
+	}
+	return func(enabled bool) {
+		t.Helper()
+		mode := "off"
+		if enabled {
+			mode = "on"
+		}
+		query := "PRAGMA query_only = " + mode
+		if first.Dialector.Name() == "postgres" {
+			query = "SET default_transaction_read_only = " + mode
+		}
+		if err := first.Exec(query).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func checkBirthdayRecovery(t *testing.T, ctx importantDateTestCtx, id uint, ch models.UserNotificationChannel, mail *mockMailer, sentAt time.Time) {
+	t.Helper()
+	logs, err := NewNotificationService(ctx.db).ListLogs(ch.ID, ctx.userID)
+	if err != nil || len(mail.calls) != 1 || len(logs) != 1 || logs[0].Error != "" ||
+		!logs[0].SentAt.Equal(sentAt) || logs[0].Payload != mail.calls[0].Body ||
+		logs[0].SubjectLine != mail.calls[0].Subject || mail.calls[0].To != ch.Content || !strings.Contains(mail.calls[0].Body, "2026-12-19") {
+		t.Errorf("expected one confirmed birthday at %v: sends=%d logs=%d err=%v", sentAt, len(mail.calls), len(logs), err)
+	}
+	var r models.ContactReminder
+	if err := ctx.db.First(&r, id).Error; err != nil || r.NumberTimesTriggered != 1 ||
+		r.LastTriggeredAt == nil || !r.LastTriggeredAt.Equal(sentAt) {
+		t.Errorf("trigger count=%d last=%v err=%v", r.NumberTimesTriggered, r.LastTriggeredAt, err)
+	}
+	next := onlyPendingReminder(t, ctx, id)
+	if ptrToStr(next.StartDate) != "2027-12-19" || !next.ScheduledAt.Equal(time.Date(2027, 12, 19, 9, 0, 0, 0, time.UTC)) {
+		t.Errorf("expected one successor on the next birthday: %+v", next)
+	}
+	assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 0)
+}
+
+// A long scan can skip several cron ticks. The next observation must still
+// permit takeover if the process died before reaching the provider.
+func TestBirthdayDeliveryAfterMissedScans(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+		id := decemberBirthdayReminder(t, ctx)
+		ch := reminderChannelForTest(t, ctx)
+		time.Sleep(time.Hour)
+		owner := models.ContactReminderDeliveryClaim{ContactReminderID: id, UserNotificationChannelID: ch.ID, HeartbeatAt: time.Unix(0, 0)}
+		if err := ctx.db.Create(&owner).Error; err != nil {
+			t.Fatal(err)
+		}
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+		time.Sleep(4 * time.Minute)
+		scheduler.ProcessDueReminders()
+		if len(mail.calls) != 0 {
+			t.Fatal("reclaimed before observing the missing sender")
+		}
+		time.Sleep(4 * time.Minute)
+		ageReminderObservation(t, ctx.db, id, 240)
+		scheduler.ProcessDueReminders()
+		sentAt := time.Now()
+		if len(mail.calls) != 1 {
+			t.Fatalf("second scan sent %d birthdays, want one", len(mail.calls))
+		}
+		scheduler.ProcessDueReminders()
+		checkBirthdayRecovery(t, ctx, id, ch, mail, sentAt)
+	})
 }
