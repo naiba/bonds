@@ -44,7 +44,8 @@ func BackfillMonicaActivityNotes(db *gorm.DB) error {
 				}
 				sourceType, sourceUUID := "monica_activity", valueOf(first.SourceUUID)
 				event = Activity{VaultID: first.VaultID, ActivityTypeID: &eventType.ID, Title: title, Description: optionalString(description), StartDate: first.HappenedAt, StartPrecision: "day", EndStatus: "none", CalendarType: "gregorian", SourceType: &sourceType, SourceUUID: &sourceUUID, CreatedAt: first.CreatedAt, UpdatedAt: first.UpdatedAt}
-				if err := tx.Create(&event).Error; err != nil {
+				// A pre-existing DAV item may already own this activity's feed UID.
+				if err := CreateCalendarRecord(tx, first.VaultID, &event); err != nil {
 					return err
 				}
 			}

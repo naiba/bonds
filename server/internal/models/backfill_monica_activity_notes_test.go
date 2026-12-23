@@ -17,7 +17,7 @@ func TestBackfillMonicaActivityNotesGroupsParticipantsAndIsIdempotent(t *testing
 	if err := db.Exec(`CREATE TABLE activity_participants (id integer primary key autoincrement, contact_id text not null, activity_id integer not null, created_at datetime, updated_at datetime, UNIQUE(contact_id, activity_id))`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&Note{}, &ActivityCategory{}, &ActivityType{}, &Activity{}); err != nil {
+	if err := db.AutoMigrate(&Note{}, &ActivityCategory{}, &ActivityType{}, &Activity{}, &Contact{}, &ContactImportantDate{}, &ContactTask{}); err != nil {
 		t.Fatal(err)
 	}
 	sourceType, sourceUUID := "monica_activity", "activity-1"

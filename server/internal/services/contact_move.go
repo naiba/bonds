@@ -105,13 +105,16 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 				return err
 			}
 			quickFactFilesToDelete = filesToDelete
-			if err := rescheduleMovedContactReminders(tx, uniqueContactIDs, currentVaultID); err != nil {
-				return err
-			}
+			// Publish before locking recipients, as birthday creation does.
+			// Otherwise a creator holding the shared publication lock can
+			// wait for a user row while this move waits for the exclusive lock.
 			if err := moveFullyOwnedTasks(tx, uniqueContactIDs, targetVaultID); err != nil {
 				return err
 			}
 			if err := checkMovedCalendarIdentities(tx, uniqueContactIDs, targetVaultID); err != nil {
+				return err
+			}
+			if err := rescheduleMovedContactReminders(tx, uniqueContactIDs, currentVaultID); err != nil {
 				return err
 			}
 			if err := moveFullyOwnedLoans(tx, uniqueContactIDs, targetVaultID); err != nil {

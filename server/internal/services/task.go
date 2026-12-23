@@ -89,7 +89,7 @@ func (s *TaskService) Create(contactID, vaultID, authorID string, req dto.Create
 		if err := lockContactsBelongToVault(tx, extras, vaultID); err != nil {
 			return err
 		}
-		if err := createCalendarRecord(tx, vaultID, &task); err != nil {
+		if err := models.CreateCalendarRecord(tx, vaultID, &task); err != nil {
 			return err
 		}
 		if err := replaceTaskAssigneesLocked(tx, task.ID, extras); err != nil {

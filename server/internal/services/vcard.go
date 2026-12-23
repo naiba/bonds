@@ -290,7 +290,7 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 				cid.Year = &year
 				cid.DatePrecision = importantDatePrecisionFull
 			}
-			if err := createCalendarRecord(tx, vaultID, &cid); err != nil {
+			if err := models.CreateCalendarRecord(tx, vaultID, &cid); err != nil {
 				return err
 			}
 		}

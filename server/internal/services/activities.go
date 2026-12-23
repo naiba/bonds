@@ -114,7 +114,7 @@ func (s *ActivityService) CreateForUser(vaultID, userID string, req dto.Activity
 		if err := validateContentMentions(req.Description, event.DescriptionFormat, "", "", live); err != nil {
 			return err
 		}
-		if err := createCalendarRecord(tx, vaultID, &event); err != nil {
+		if err := models.CreateCalendarRecord(tx, vaultID, &event); err != nil {
 			return err
 		}
 		if err := syncContentFileReferences(tx, vaultID, models.ContentOwnerActivity, event.ID, req.Description, event.DescriptionFormat); err != nil {

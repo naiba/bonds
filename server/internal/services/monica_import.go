@@ -676,7 +676,7 @@ func (s *MonicaImportService) importTasks(
 			if err := lockContactsBelongToVault(itx, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := createCalendarRecord(itx, vaultID, &task); err != nil {
+			if err := models.CreateCalendarRecord(itx, vaultID, &task); err != nil {
 				return err
 			}
 			return itx.Create(&models.TaskContact{ContactTaskID: task.ID, ContactID: contactID}).Error
@@ -1022,7 +1022,7 @@ func (s *MonicaImportService) importLegacyActivities(
 			if err := lockContactsBelongToVault(inner, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := createCalendarRecord(inner, vaultID, &le); err != nil {
+			if err := models.CreateCalendarRecord(inner, vaultID, &le); err != nil {
 				return err
 			}
 			return inner.Create(&models.ActivityParticipant{ActivityID: le.ID, ContactID: contactID}).Error
@@ -1202,7 +1202,7 @@ func (s *MonicaImportService) importActivities(tx *gorm.DB, accountData []Monica
 			if err := lockContactsBelongToVault(inner, participants[activity.UUID], vaultID); err != nil {
 				return err
 			}
-			if err := createCalendarRecord(inner, vaultID, &event); err != nil {
+			if err := models.CreateCalendarRecord(inner, vaultID, &event); err != nil {
 				return err
 			}
 			return replaceActivityParticipants(inner, event.ID, participants[activity.UUID])

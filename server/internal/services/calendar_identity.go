@@ -3,10 +3,8 @@ package services
 import (
 	"encoding/base64"
 	"errors"
-	"strconv"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 )
@@ -89,64 +87,10 @@ func CalendarUIDQuery(db *gorm.DB, kind, uid string) *gorm.DB {
 		table = "contact_important_dates"
 	}
 	query := db.Session(&gorm.Session{NewDB: true}).Where(table+".uuid = ?", uid)
-	if suffix, ok := strings.CutPrefix(uid, "bonds-"+kind+"-"); ok {
-		id, err := strconv.ParseUint(suffix, 10, 63)
-		if err == nil && id > 0 && CalendarUID(nil, kind, uint(id)) == uid {
-			query = query.Or(table+".id = ? AND ("+table+".uuid IS NULL OR "+table+".uuid = '')", id)
-		}
+	if id, ok := models.DerivedCalendarID(kind, uid); ok {
+		query = query.Or(table+".id = ? AND ("+table+".uuid IS NULL OR "+table+".uuid = '')", id)
 	}
 	return query
-}
-
-// Ordinary inserts have disjoint auto-increment IDs and may run together.
-// DAV clients can choose a future ID or its filename. Serialize those choices
-// and moves with inserts after locking owners, before checking the namespace.
-// SQLite already holds its writer lock at this point.
-func LockCalendarPublication(tx *gorm.DB, vaultID string) error {
-	if tx.Dialector.Name() != "postgres" {
-		return nil
-	}
-	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "bonds:calendar:publication:"+vaultID).Error
-}
-
-// createCalendarRecord runs inside the caller's transaction. An ordinary
-// identity cannot collide with another derived identity. Only a previously
-// assigned UID or custom DAV path can displace it. Never rename the incumbent.
-func createCalendarRecord(tx *gorm.DB, vaultID string, row any) error {
-	if err := tx.Create(row).Error; err != nil {
-		return err
-	}
-	var kind string
-	var id uint
-	switch r := row.(type) {
-	case *models.ContactImportantDate:
-		kind, id = "important-date", r.ID
-	case *models.ContactTask:
-		kind, id = "task", r.ID
-	case *models.ContactReminder:
-		kind, id = "reminder", r.ID
-	case *models.Activity:
-		kind, id = "activity", r.ID
-	default:
-		return errors.New("unsupported calendar record")
-	}
-	if tx.Dialector.Name() == "postgres" {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))", "bonds:calendar:publication:"+vaultID).Error; err != nil {
-			return err
-		}
-	}
-	uid := CalendarUID(nil, kind, id)
-	conflict := tx.Where("uuid = ?", uid)
-	if kind == "important-date" || kind == "task" {
-		conflict = conflict.Or("calendar_name = ?", CalendarFileName(uid, nil))
-	}
-	dates := tx.Model(&models.ContactImportantDate{}).Select("1").Where("contact_id IN (?)", calendarContactIDs(tx, vaultID)).Where(conflict)
-	tasks := tx.Model(&models.ContactTask{}).Select("1").Where("vault_id = ?", vaultID).Where(conflict)
-	var taken bool
-	if err := tx.Raw("SELECT EXISTS (?) OR EXISTS (?)", dates, tasks).Scan(&taken).Error; err != nil || !taken {
-		return err
-	}
-	return tx.Model(row).UpdateColumn("uuid", uuid.NewString()).Error
 }
 
 // Activities and reminders appear only in the subscription, but their UIDs
@@ -164,7 +108,7 @@ func SubscriptionUIDInUse(tx *gorm.DB, vaultID, uid string) (bool, error) {
 // Check after task assignments have been split. Shared tasks that stay behind
 // must not block a move. Unrelated legacy duplicates are not part of the move.
 func checkMovedCalendarIdentities(tx *gorm.DB, contacts []string, vaultID string) error {
-	if err := LockCalendarPublication(tx, vaultID); err != nil {
+	if err := models.LockCalendarPublication(tx, vaultID); err != nil {
 		return err
 	}
 	type identity struct {

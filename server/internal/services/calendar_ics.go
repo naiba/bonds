@@ -399,5 +399,5 @@ func CalendarUID(uuid *string, kind string, id uint) string {
 	if uuid != nil && *uuid != "" {
 		return *uuid
 	}
-	return fmt.Sprintf("bonds-%s-%d", kind, id)
+	return models.DerivedCalendarUID(kind, id)
 }

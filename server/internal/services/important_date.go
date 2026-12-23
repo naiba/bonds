@@ -109,7 +109,7 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 		return nil, err
 	}
 	date.RemindMe = req.RemindMe != nil && *req.RemindMe && ImportantDateHasCalendarDay(&date)
-	if err := createCalendarRecord(s.db, vaultID, &date); err != nil {
+	if err := models.CreateCalendarRecord(s.db, vaultID, &date); err != nil {
 		return nil, err
 	}
 

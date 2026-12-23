@@ -28,6 +28,7 @@ import (
 	"github.com/markbates/goth"
 	"github.com/markbates/goth/gothic"
 	"github.com/naiba/bonds/internal/config"
+	"github.com/naiba/bonds/internal/database"
 	"github.com/naiba/bonds/internal/dav"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/handlers"
@@ -9721,4 +9722,126 @@ func TestContactMoveCalendarConflict(t *testing.T) {
 	if err := ts.db.First(&models.ContactTask{}, "id = ? AND vault_id = ?", task.ID, target.ID).Error; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestImportantDateReminderUpgrade(t *testing.T) {
+	ts := setupTestServer(t)
+	dav.SetupDAVRoutes(ts.e, ts.db, t.TempDir())
+	const email = "reminder-upgrade@example.com"
+	token, auth := ts.registerTestUser(t, email)
+	vault := ts.createTestVault(t, token, "Family")
+	contact := ts.createTestContact(t, token, vault.ID, "Calendar")
+	root := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID + "/dates"
+	request := ts.calendarRequest(t, token)
+	db := ts.db
+	var disabled, active dto.ImportantDateResponse
+	edit := dto.UpdateImportantDateRequest{Label: "Birthday", Month: new(8), Day: new(15), DatePrecision: "month_day", RemindMe: new(true)}
+	request("POST", root, edit, &disabled)
+	edit.Label = "Anniversary"
+	request("POST", root, edit, &active)
+	var removed, retained models.ContactReminder
+	for id, link := range map[uint]*models.ContactReminder{disabled.ID: &removed, active.ID: &retained} {
+		if err := db.First(link, "important_date_id = ?", id).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var prior models.ContactReminderScheduled
+	if err := db.First(&prior, "contact_reminder_id = ?", removed.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	history := models.UserNotificationSent{UserNotificationChannelID: prior.UserNotificationChannelID, SubjectLine: "Past birthday", SentAt: time.Now()}
+	independent := models.ContactReminder{ContactID: contact.ID, Type: "one_time", Label: "Call"}
+	if err := db.Create(&history).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&independent).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := services.NewReminderService(db).Delete(removed.ID, contact.ID, vault.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce the legacy deletion and an unrelated missing schedule. Only the
+	// latter should acquire a pending notification when the server starts.
+	if err := db.Model(&models.ContactImportantDate{}).Where("id = ?", disabled.ID).UpdateColumn("remind_me", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("contact_reminder_id = ?", retained.ID).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("name = ?", "calendar_publication_and_reminders").Delete(&models.DataMigration{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(label string, on bool) {
+		t.Helper()
+		var dates []dto.ImportantDateResponse
+		request("GET", root, nil, &dates)
+		byID := map[uint]dto.ImportantDateResponse{}
+		for _, d := range dates {
+			byID[d.ID] = d
+		}
+		if len(dates) != 2 || byID[disabled.ID].Label != label || byID[disabled.ID].RemindMe != on || !byID[active.ID].RemindMe {
+			t.Fatalf("date switches: %+v", dates)
+		}
+		var links []models.ContactReminder
+		var pending []models.ContactReminderScheduled
+		if err := db.Order("id").Find(&links).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Find(&pending).Error; err != nil {
+			t.Fatal(err)
+		}
+		expected := 1
+		if on {
+			expected++
+		}
+		if len(links) != expected+1 || len(pending) != expected || links[0].ID != retained.ID || links[1].ID != independent.ID || links[1].ImportantDateID != nil || links[1].Label != "Call" {
+			t.Fatalf("links: %+v, pending: %+v", links, pending)
+		}
+		counts := map[uint]int{}
+		for _, p := range pending {
+			if p.TriggeredAt == nil {
+				counts[p.ContactReminderID]++
+			}
+		}
+		if counts[retained.ID] != 1 || (on && (links[2].ImportantDateID == nil || *links[2].ImportantDateID != disabled.ID || counts[links[2].ID] != 1)) {
+			t.Fatal("lost or duplicated pending reminder")
+		}
+		var saved models.UserNotificationSent
+		if err := db.First(&saved, history.ID).Error; err != nil || saved.SubjectLine != history.SubjectLine {
+			t.Fatal("lost history")
+		}
+	}
+	for range 2 {
+		if err := database.AutoMigrate(db); err != nil {
+			t.Fatal(err)
+		}
+		services.BackfillImportantDateReminderSchedules(db)
+		check("Birthday", false)
+	}
+	edit.Label, edit.RemindMe = "Celebration", nil
+	path := fmt.Sprintf("%s/%d", root, disabled.ID)
+	var updated dto.ImportantDateResponse
+	request("PUT", path, edit, &updated)
+	check("Celebration", false)
+	calendarPath := fmt.Sprintf("/dav/calendars/%s/%s/bonds-important-date-%d.ics", auth.User.ID, vault.ID, disabled.ID)
+	get := httptest.NewRequest("GET", calendarPath, nil)
+	get.SetBasicAuth(email, "password123")
+	event := httptest.NewRecorder()
+	ts.e.ServeHTTP(event, get)
+	if event.Code != 200 || event.Header().Get("ETag") == "" {
+		t.Fatal("missing event for conditional edit")
+	}
+	put := httptest.NewRequest("PUT", calendarPath, strings.NewReader(strings.Replace(event.Body.String(), "Celebration", "Party", 1)))
+	put.SetBasicAuth(email, "password123")
+	put.Header.Set("Content-Type", "text/calendar")
+	put.Header.Set("If-Match", event.Header().Get("ETag"))
+	rec := httptest.NewRecorder()
+	ts.e.ServeHTTP(rec, put)
+	if rec.Code != 201 {
+		t.Fatalf("calendar rename: %d %s", rec.Code, rec.Body)
+	}
+	check("Party", false)
+	edit.Label, edit.RemindMe = "Party", new(true)
+	request("PUT", path, edit, &updated)
+	check("Party", true)
 }

@@ -27,7 +27,7 @@ func createContactRecord(db *gorm.DB, record any, contactID, vaultID string) err
 			}
 		}
 		if calendarDate {
-			return createCalendarRecord(tx, vaultID, date)
+			return models.CreateCalendarRecord(tx, vaultID, date)
 		}
 		return tx.Create(record).Error
 	})

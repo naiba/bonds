@@ -410,7 +410,7 @@ func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid 
 					return err
 				}
 			}
-			if err := services.LockCalendarPublication(tx, vaultID); err != nil {
+			if err := models.LockCalendarPublication(tx, vaultID); err != nil {
 				return err
 			}
 		}
