@@ -16,13 +16,20 @@ import (
 	"gorm.io/gorm"
 )
 
-func calendarRequest(t *testing.T, backend *CalDAVBackend, ctx context.Context, method, path, body string, want int) *httptest.ResponseRecorder {
+func calendarRequest(t *testing.T, backend *CalDAVBackend, ctx context.Context, method, path, body string, want int, headers ...http.Header) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
 	if method == http.MethodPut {
 		req.Header.Set("Content-Type", "text/calendar")
 	} else if method == "REPORT" {
 		req.Header.Set("Content-Type", "application/xml")
+	}
+	for _, fields := range headers {
+		for name, values := range fields {
+			for _, value := range values {
+				req.Header.Add(name, value)
+			}
+		}
 	}
 	rec := httptest.NewRecorder()
 	handler := caldav.Handler{Backend: backend, Prefix: "/dav"}
@@ -31,6 +38,26 @@ func calendarRequest(t *testing.T, backend *CalDAVBackend, ctx context.Context, 
 		t.Errorf("%s %s returned %d, want %d", method, path, rec.Code, want)
 	}
 	return rec
+}
+
+type calendarRecords struct {
+	Dates       []models.ContactImportantDate
+	Reminders   []models.ContactReminder
+	Schedules   []models.ContactReminderScheduled
+	Starts      []models.ContactReminderStart
+	Tasks       []models.ContactTask
+	Assignments []models.TaskContact
+}
+
+func calendarSnapshot(t *testing.T, db *gorm.DB) calendarRecords {
+	t.Helper()
+	var state calendarRecords
+	for _, rows := range []any{&state.Dates, &state.Reminders, &state.Schedules, &state.Starts, &state.Tasks, &state.Assignments} {
+		if err := db.Find(rows).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return state
 }
 
 func TestCalDAVMovedCalendarObjects(t *testing.T) {
@@ -105,25 +132,7 @@ func TestCalDAVMovedCalendarObjects(t *testing.T) {
 
 			list(source, 0)
 			current := list(target.ID, 2)
-			type records struct {
-				Dates       []models.ContactImportantDate
-				Reminders   []models.ContactReminder
-				Schedules   []models.ContactReminderScheduled
-				Starts      []models.ContactReminderStart
-				Tasks       []models.ContactTask
-				Assignments []models.TaskContact
-			}
-			snapshot := func() records {
-				t.Helper()
-				var state records
-				for _, rows := range []any{&state.Dates, &state.Reminders, &state.Schedules, &state.Starts, &state.Tasks, &state.Assignments} {
-					if err := db.Find(rows).Error; err != nil {
-						t.Fatal(err)
-					}
-				}
-				return state
-			}
-			before := snapshot()
+			before := calendarSnapshot(t, db)
 			if len(before.Dates) != 1 || len(before.Reminders) != 1 || len(before.Schedules) != 1 || len(before.Starts) != 1 ||
 				len(before.Tasks) != 1 || len(before.Assignments) != 1 || before.Tasks[0].VaultID != target.ID {
 				t.Fatal("move must preserve date, reminder, pending delivery, personal start and assigned task")
@@ -151,7 +160,7 @@ func TestCalDAVMovedCalendarObjects(t *testing.T) {
 					t.Error("stale request changed the destination object")
 				}
 			}
-			if !reflect.DeepEqual(before, snapshot()) {
+			if !reflect.DeepEqual(before, calendarSnapshot(t, db)) {
 				t.Fatal("stale calendar requests changed stored data or dependencies")
 			}
 			for _, object := range current {
@@ -159,7 +168,7 @@ func TestCalDAVMovedCalendarObjects(t *testing.T) {
 				calendarRequest(t, b, ctx, http.MethodGet, object.Path, "", 404)
 			}
 			list(target.ID, 0)
-			after := snapshot()
+			after := calendarSnapshot(t, db)
 			if len(after.Dates)+len(after.Reminders)+len(after.Schedules)+len(after.Starts)+len(after.Tasks)+len(after.Assignments) != 0 {
 				t.Fatal("destination deletion left calendar records or dependents")
 			}

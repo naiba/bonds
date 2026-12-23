@@ -19,6 +19,7 @@ import (
 	"github.com/naiba/bonds/internal/services"
 	"github.com/naiba/bonds/internal/utils"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // CalDAVBackend implements the caldav.Backend interface.
@@ -148,7 +149,7 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 		return nil, err
 	}
 	if task != nil {
-		return taskToCalendarObject(task, userID), nil
+		return taskToCalendarObject(task, userID)
 	}
 	viewer, err := services.GetCalendarViewer(b.db, userID)
 	if err != nil {
@@ -156,6 +157,12 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 	}
 	obj, err := importantDateToCalendarObject(date, viewer)
 	return obj, calendarObjectError(err)
+}
+
+// Two first syncs can see the same unassigned row. Only the winner can
+// publish its proposed UID. Preserve DTSTAMP during this bookkeeping write.
+func assignCalendarUID(scope *gorm.DB, uid string) *gorm.DB {
+	return scope.Where("uuid IS NULL OR uuid = ''").UpdateColumn("uuid", uid)
 }
 
 func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ *caldav.CalendarCompRequest) ([]caldav.CalendarObject, error) {
@@ -195,15 +202,28 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 			return nil, err
 		}
 		if needsUID {
-			// Persist only exported UIDs, without changing the DTSTAMP just hashed.
-			// A move may have committed since the list query.
 			owners := b.db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
-			result := b.db.Model(&dates[i]).Where("contact_id IN (?)", owners).UpdateColumn("uuid", *dates[i].UUID)
+			result := assignCalendarUID(b.db.Model(&dates[i]).Where("contact_id IN (?)", owners), *dates[i].UUID)
 			if result.Error != nil {
 				return nil, result.Error
 			}
 			if result.RowsAffected == 0 {
-				continue
+				// Distinguish a competing assignment from a move or deletion.
+				var current models.ContactImportantDate
+				err = b.calendarDates(vaultID).First(&current, "contact_important_dates.id = ?", dates[i].ID).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				object, err = importantDateToCalendarObject(&current, viewer)
+				if errors.Is(err, services.ErrImportantDateNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		objects = append(objects, *object)
@@ -215,17 +235,26 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 	}
 	for i := range tasks {
 		if tasks[i].UUID == nil || *tasks[i].UUID == "" {
-			uid := uuid.New().String()
-			tasks[i].UUID = &uid
-			result := b.db.Model(&tasks[i]).Where("vault_id = ?", vaultID).Update("uuid", uid)
+			tasks[i].UUID = new(uuid.NewString())
+			result := assignCalendarUID(services.CalendarTasks(b.db, vaultID).Where("id = ?", tasks[i].ID), *tasks[i].UUID)
 			if result.Error != nil {
 				return nil, result.Error
 			}
 			if result.RowsAffected == 0 {
-				continue
+				err := services.CalendarTasks(b.db, vaultID).First(&tasks[i], tasks[i].ID).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
-		objects = append(objects, *taskToCalendarObject(&tasks[i], userID))
+		object, err := taskToCalendarObject(&tasks[i], userID)
+		if err != nil {
+			return nil, err
+		}
+		objects = append(objects, *object)
 	}
 
 	return objects, nil
@@ -236,7 +265,7 @@ func (b *CalDAVBackend) QueryCalendarObjects(ctx context.Context, path string, _
 	return b.ListCalendarObjects(ctx, path, nil)
 }
 
-func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, calendar *ical.Calendar, _ *caldav.PutCalendarObjectOptions) (*caldav.CalendarObject, error) {
+func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, calendar *ical.Calendar, options *caldav.PutCalendarObjectOptions) (*caldav.CalendarObject, error) {
 	userID := UserIDFromContext(ctx)
 	if userID == "" {
 		return nil, fmt.Errorf("no user in context")
@@ -256,18 +285,57 @@ func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, cale
 	for _, child := range calendar.Children {
 		switch child.Name {
 		case ical.CompEvent:
-			return b.putEvent(ctx, path, child, vaultID, userID)
+			return b.putEvent(path, child, vaultID, userID, options)
 		case ical.CompToDo:
-			return b.putTodo(ctx, path, child, vaultID, userID)
+			return b.putTodo(path, child, vaultID, userID, options)
 		}
 	}
 
 	return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no VEVENT or VTODO component found"))
 }
 
-// A collection-local miss may be a cached PUT after a move. Keep the
-// existing cross-vault UID guard before treating that request as a create.
-func (b *CalDAVBackend) checkNewCalendarUID(model any, uid string) error {
+// Evaluate the same representation that GET serves. An empty ETag means
+// the resource does not exist, so even If-Match: * must prevent creation.
+func checkCalendarPreconditions(options *caldav.PutCalendarObjectOptions, etag string) error {
+	if options == nil {
+		return nil
+	}
+	if options.IfMatch.IsSet() {
+		match, err := options.IfMatch.MatchETag(etag)
+		if err != nil || !match {
+			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("calendar object changed"))
+		}
+	}
+	if options.IfNoneMatch.IsSet() {
+		match, err := options.IfNoneMatch.MatchETag(etag)
+		if err != nil || match {
+			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("calendar object exists"))
+		}
+	}
+	return nil
+}
+
+// No child row exists to lock during creation. Serialize competing PUTs
+// for this UID until commit, including standalone tasks without an owner.
+func (b *CalDAVBackend) lockNewCalendarUID(model any, vaultID, uid string, options *caldav.PutCalendarObjectOptions) error {
+	if b.db.Dialector.Name() == "postgres" {
+		if err := b.db.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "bonds:caldav:"+uid).Error; err != nil {
+			return err
+		}
+	}
+	// VEVENT and VTODO share a collection namespace. The UID may have
+	// appeared while this request was discovering the first contact.
+	_, _, err := b.calendarObject(vaultID, uid)
+	if err == nil {
+		if options != nil && options.IfNoneMatch.IsWildcard() {
+			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("calendar object exists"))
+		}
+		return webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("calendar UID already in use"))
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	// A cached PUT after a move must not recreate the object in its old vault.
 	var count int64
 	if err := b.db.Model(model).Where("uuid = ?", uid).Count(&count).Error; err != nil {
 		return err
@@ -275,10 +343,25 @@ func (b *CalDAVBackend) checkNewCalendarUID(model any, uid string) error {
 	if count != 0 {
 		return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
 	}
-	return nil
+	return checkCalendarPreconditions(options, "")
 }
 
-func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Component, vaultID, userID string) (*caldav.CalendarObject, error) {
+// SQLite ignores FOR UPDATE. Reserve the writer before the first read,
+// otherwise a commit on another connection can leave PUT checking an old
+// WAL snapshot and failing with SQLITE_BUSY_SNAPSHOT instead of HTTP 412.
+func (b *CalDAVBackend) calendarPutTransaction(write func(*gorm.DB) error) error {
+	return b.db.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "sqlite" {
+			// An empty update takes the write lock without modifying any row.
+			if err := tx.Exec("UPDATE vaults SET updated_at = updated_at WHERE 0").Error; err != nil {
+				return err
+			}
+		}
+		return write(tx)
+	})
+}
+
+func (b *CalDAVBackend) putEvent(path string, comp *ical.Component, vaultID, userID string, options *caldav.PutCalendarObjectOptions) (*caldav.CalendarObject, error) {
 	uid, _ := comp.Props.Text(ical.PropUID)
 	summary, _ := comp.Props.Text(ical.PropSummary)
 
@@ -305,37 +388,52 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 	var existing models.ContactImportantDate
 	err = b.calendarDates(vaultID).First(&existing, "contact_important_dates.uuid = ?", uid).Error
 	if err == nil {
-		viewer, err := services.GetCalendarViewer(b.db, userID)
-		if err != nil {
-			return nil, err
-		}
-		// Clients can edit just the label in the displayed SUMMARY.
-		// Remove exactly one contact prefix, even when the suffix changed.
-		summary = strings.TrimPrefix(summary, importantDateSummaryPrefix(&existing.Contact, viewer.User.NameOrder))
-		updated, err := services.NewImportantDateService(b.db).UpdateCalendarFields(existing.ID, existing.ContactID, vaultID, summary, day, month, year)
+		var object *caldav.CalendarObject
+		err := b.calendarPutTransaction(func(tx *gorm.DB) error {
+			if err := services.LockContactForWrite(tx, existing.ContactID, vaultID); err != nil {
+				return err
+			}
+			// Discovery may precede a rename or a birthday edit. Read both
+			// again under the lock before trusting the client's SUMMARY.
+			var current models.ContactImportantDate
+			err := NewCalDAVBackend(tx).calendarDates(vaultID).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+				Where("contact_important_dates.id = ? AND contact_id = ? AND contact_important_dates.uuid = ?", existing.ID, existing.ContactID, uid).
+				First(&current).Error
+			if err != nil {
+				return err
+			}
+			viewer, err := services.GetCalendarViewer(tx, userID)
+			if err != nil {
+				return err
+			}
+			object, err = calendarObjectForWrite(&current, path, viewer)
+			if err != nil {
+				return err
+			}
+			if err := checkCalendarPreconditions(options, object.ETag); err != nil {
+				return err
+			}
+			label := strings.TrimPrefix(summary, importantDateSummaryPrefix(&current.Contact, viewer.User.NameOrder))
+			if err := services.NewImportantDateService(tx).UpdateCalendarFields(&current, vaultID, label, dt); err != nil {
+				return err
+			}
+			object, err = calendarObjectForWrite(&current, path, viewer)
+			return err
+		})
 		if err != nil {
 			return nil, calendarObjectError(err)
 		}
-		updated.Contact = existing.Contact
-		return calendarObjectForWrite(updated, path, viewer)
+		return object, nil
 	}
 
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
 	}
-	if err := b.checkNewCalendarUID(&existing, uid); err != nil {
-		return nil, err
-	}
 
-	// Need a contact - find first in vault
 	var contact models.Contact
-	if err := b.db.Where("vault_id = ?", vaultID).First(&contact).Error; err != nil {
-		return nil, webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no contacts in vault"))
-	}
-
-	viewer, err := services.GetCalendarViewer(b.db, userID)
-	if err != nil {
-		return nil, err
+	contactErr := b.db.Where("vault_id = ?", vaultID).First(&contact).Error
+	if contactErr != nil && !errors.Is(contactErr, gorm.ErrRecordNotFound) {
+		return nil, contactErr
 	}
 	importantDate := models.ContactImportantDate{
 		ContactID: contact.ID,
@@ -347,22 +445,39 @@ func (b *CalDAVBackend) putEvent(_ context.Context, path string, comp *ical.Comp
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := b.db.Transaction(func(tx *gorm.DB) error {
-		// Lock the owner before inserting its date; merge may have deleted the
-		// discovered contact while this request was parsing the calendar.
-		if err := services.LockContactForWrite(tx, contact.ID, vaultID); err != nil {
+	var object *caldav.CalendarObject
+	err = b.calendarPutTransaction(func(tx *gorm.DB) error {
+		if err := NewCalDAVBackend(tx).lockNewCalendarUID(&existing, vaultID, uid, options); err != nil {
 			return err
 		}
-		return tx.Create(&importantDate).Error
-	}); err != nil {
+		if contactErr != nil {
+			return webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no contacts in vault"))
+		}
+		// Re-read the name after a possible rename, rejecting a merged or moved owner.
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			First(&importantDate.Contact, "id = ? AND vault_id = ?", contact.ID, vaultID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return services.ErrContactNotFound
+			}
+			return err
+		}
+		if err := tx.Omit(clause.Associations).Create(&importantDate).Error; err != nil {
+			return err
+		}
+		viewer, err := services.GetCalendarViewer(tx, userID)
+		if err != nil {
+			return err
+		}
+		object, err = calendarObjectForWrite(&importantDate, path, viewer)
+		return err
+	})
+	if err != nil {
 		return nil, calendarObjectError(err)
 	}
-
-	importantDate.Contact = contact
-	return calendarObjectForWrite(&importantDate, path, viewer)
+	return object, nil
 }
 
-func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Component, vaultID, userID string) (*caldav.CalendarObject, error) {
+func (b *CalDAVBackend) putTodo(path string, comp *ical.Component, vaultID, userID string, options *caldav.PutCalendarObjectOptions) (*caldav.CalendarObject, error) {
 	uid, _ := comp.Props.Text(ical.PropUID)
 	summary, _ := comp.Props.Text(ical.PropSummary)
 	description, _ := comp.Props.Text(ical.PropDescription)
@@ -376,33 +491,48 @@ func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Compo
 	var existing models.ContactTask
 	err := services.CalendarTasks(b.db, vaultID).First(&existing, "contact_tasks.uuid = ?", uid).Error
 	if err == nil {
-		// Update
-		existing.Label = summary
-		if description != "" {
-			existing.Description = &description
+		var object *caldav.CalendarObject
+		err := b.calendarPutTransaction(func(tx *gorm.DB) error {
+			var current models.ContactTask
+			err := services.CalendarTasks(tx, vaultID).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+				First(&current, "id = ? AND uuid = ?", existing.ID, uid).Error
+			if err != nil {
+				return err
+			}
+			object, err = taskToCalendarObject(&current, userID)
+			if err != nil {
+				return err
+			}
+			if err := checkCalendarPreconditions(options, object.ETag); err != nil {
+				return err
+			}
+			if current.Label == summary && (description == "" || description == ptrToStr(current.Description)) {
+				return nil
+			}
+			// Write only the requested fields, never restore stale status or ownership.
+			current.Label = summary
+			if description != "" {
+				current.Description = &description
+			}
+			result := tx.Model(&current).Where("vault_id = ?", vaultID).
+				Select("label", "description", "updated_at").Updates(&current)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return gorm.ErrRecordNotFound
+			}
+			object, err = taskToCalendarObject(&current, userID)
+			return err
+		})
+		if err != nil {
+			return nil, calendarObjectError(err)
 		}
-		// A task belongs to its vault, independently of its current assignees.
-		// Never restore stale vault/parent/status fields or upsert a deleted task.
-		result := b.db.Model(&existing).Where("vault_id = ?", vaultID).
-			Select("label", "description", "updated_at").Updates(&existing)
-		if result.Error != nil {
-			return nil, result.Error
-		}
-		if result.RowsAffected != 1 {
-			return nil, webdav.NewHTTPError(http.StatusNotFound, services.ErrTaskNotFound)
-		}
-		return &caldav.CalendarObject{
-			Path:    path,
-			ModTime: existing.UpdatedAt,
-			ETag:    fmt.Sprintf("%d", existing.UpdatedAt.Unix()),
-			Data:    buildCalendarFromTask(&existing),
-		}, nil
+		object.Path = path
+		return object, nil
 	}
 
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, err
-	}
-	if err := b.checkNewCalendarUID(&existing, uid); err != nil {
 		return nil, err
 	}
 	var contact models.Contact
@@ -424,7 +554,10 @@ func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Compo
 	if description != "" {
 		task.Description = &description
 	}
-	if err := b.db.Transaction(func(tx *gorm.DB) error {
+	if err := b.calendarPutTransaction(func(tx *gorm.DB) error {
+		if err := NewCalDAVBackend(tx).lockNewCalendarUID(&existing, vaultID, uid, options); err != nil {
+			return err
+		}
 		// Keep both the task and its assignment behind the contact lock. A
 		// rejected stale owner must not leave an accidental standalone task.
 		if hasContact {
@@ -443,12 +576,12 @@ func (b *CalDAVBackend) putTodo(_ context.Context, path string, comp *ical.Compo
 		return nil, calendarObjectError(err)
 	}
 
-	return &caldav.CalendarObject{
-		Path:    path,
-		ModTime: task.UpdatedAt,
-		ETag:    fmt.Sprintf("%d", task.UpdatedAt.Unix()),
-		Data:    buildCalendarFromTask(&task),
-	}, nil
+	object, err := taskToCalendarObject(&task, userID)
+	if err != nil {
+		return nil, err
+	}
+	object.Path = path
+	return object, nil
 }
 
 func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) error {
@@ -512,7 +645,7 @@ func (b *CalDAVBackend) verifyVaultWriteAccess(userID, vaultID string) error {
 func calendarObjectForWrite(d *models.ContactImportantDate, path string, viewer *services.CalendarViewer) (*caldav.CalendarObject, error) {
 	obj, err := importantDateToCalendarObject(d, viewer)
 	if err != nil {
-		return nil, calendarObjectError(err)
+		return nil, err
 	}
 	obj.Path = path
 	return obj, nil
@@ -540,36 +673,28 @@ func importantDateToCalendarObject(d *models.ContactImportantDate, viewer *servi
 	cal.Props.SetText(ical.PropProductID, "-//Bonds//EN")
 	cal.Props.SetText(ical.PropVersion, "2.0")
 	cal.Children = append(cal.Children, event)
-	// Both the rolling lunar RDATE window and a yearless DTSTART can
-	// change without a database write. Hash the same bytes DAV serves.
+	path := "/dav/calendars/" + viewer.User.ID + "/" + d.Contact.VaultID + "/" + uid + ".ics"
+	return encodedCalendarObject(path, d.UpdatedAt, cal)
+}
+
+func taskToCalendarObject(t *models.ContactTask, userID string) (*caldav.CalendarObject, error) {
+	path := "/dav/calendars/" + userID + "/" + t.VaultID + "/" + ptrToStr(t.UUID) + ".ics"
+	return encodedCalendarObject(path, t.UpdatedAt, buildCalendarFromTask(t))
+}
+
+// A projection can change without a row update, and two updates can
+// share a second-level DTSTAMP. Hash the same bytes DAV serves.
+func encodedCalendarObject(path string, modified time.Time, cal *ical.Calendar) (*caldav.CalendarObject, error) {
 	hash := sha256.New()
 	if err := ical.NewEncoder(hash).Encode(cal); err != nil {
-		return nil, fmt.Errorf("encode CalDAV important date: %w", err)
+		return nil, fmt.Errorf("encode CalDAV object: %w", err)
 	}
-
 	return &caldav.CalendarObject{
-		Path:    "/dav/calendars/" + viewer.User.ID + "/" + d.Contact.VaultID + "/" + uid + ".ics",
-		ModTime: d.UpdatedAt,
+		Path:    path,
+		ModTime: modified,
 		ETag:    hex.EncodeToString(hash.Sum(nil)),
 		Data:    cal,
 	}, nil
-}
-
-// taskToCalendarObject converts a ContactTask to a CalDAV CalendarObject.
-func taskToCalendarObject(t *models.ContactTask, userID string) *caldav.CalendarObject {
-	uid := ""
-	if t.UUID != nil {
-		uid = *t.UUID
-	}
-
-	cal := buildCalendarFromTask(t)
-
-	return &caldav.CalendarObject{
-		Path:    "/dav/calendars/" + userID + "/" + t.VaultID + "/" + uid + ".ics",
-		ModTime: t.UpdatedAt,
-		ETag:    fmt.Sprintf("%d", t.UpdatedAt.Unix()),
-		Data:    cal,
-	}
 }
 
 // buildCalendarFromTask creates an iCal VTODO from a ContactTask.
@@ -586,7 +711,9 @@ func buildCalendarFromTask(t *models.ContactTask) *ical.Calendar {
 	}
 	todo.Props.SetText(ical.PropUID, uid)
 	todo.Props.SetText(ical.PropSummary, t.Label)
-	todo.Props.SetDateTime(ical.PropDateTimeStamp, t.UpdatedAt)
+	// DTSTAMP is UTC. A database round trip can change the Go Location
+	// without changing the instant, which must not invalidate the PUT ETag.
+	todo.Props.SetDateTime(ical.PropDateTimeStamp, t.UpdatedAt.UTC())
 
 	if t.Description != nil && *t.Description != "" {
 		todo.Props.SetText(ical.PropDescription, *t.Description)

@@ -109,8 +109,9 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 // CalendarTasks scopes ICS and CalDAV to standalone tasks and tasks with
 // at least one active contact in the same vault.
 func CalendarTasks(db *gorm.DB, vaultID string) *gorm.DB {
+	// EXISTS cannot duplicate tasks. DISTINCT would prevent the CalDAV
+	// writer from locking the visible task with FOR UPDATE on PostgreSQL.
 	q := db.Model(&models.ContactTask{}).
-		Distinct().
 		Where("contact_tasks.vault_id = ?", vaultID)
 
 	standalone := `NOT EXISTS (

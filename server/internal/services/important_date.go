@@ -2,6 +2,7 @@ package services
 
 import (
 	"errors"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -408,47 +409,33 @@ func (s *ImportantDateService) DeleteCalendarEvent(id uint, contactID, vaultID s
 	})
 }
 
-// UpdateCalendarFields applies the fields writable through a calendar projection.
-// Re-read under the parent lock: saving a preloaded date after a merge would
-// restore its old ContactID and detach it from its migrated reminders.
-func (s *ImportantDateService) UpdateCalendarFields(id uint, contactID, vaultID, label string, day, month, year *int) (*models.ContactImportantDate, error) {
-	var date models.ContactImportantDate
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := loadCalendarDateForWrite(tx, id, contactID, vaultID, &date); err != nil {
-			return err
-		}
-		// CalDAV requires a full DTSTART even for a yearless anniversary.
-		// Compare the exported projection under the lock before interpreting
-		// a PUT as a date edit, or a sync will write its year into both rows.
-		if year == nil || month == nil || day == nil {
+// UpdateCalendarFields applies an edit to the same locked date that the
+// CalDAV caller just validated. Its transaction includes the linked reminder.
+func (s *ImportantDateService) UpdateCalendarFields(date *models.ContactImportantDate, vaultID, label string, dt time.Time) error {
+	previous := *date
+	// A yearless anniversary also needs a full DTSTART. Do not copy
+	// the projection year back to the source or the linked reminder.
+	start, ok := importantDateStart(date, dt.Year())
+	if !ok {
+		return ErrImportantDateNotFound
+	}
+	columns := []string{"label"}
+	if dt.Year() != start.Year() || dt.Month() != start.Month() || dt.Day() != start.Day() {
+		// DTSTART cannot express a change to source precision or lunar fields.
+		if (date.CalendarType != "" && date.CalendarType != "gregorian") || responseImportantDatePrecision(date) != importantDatePrecisionFull {
 			return ErrCalendarProjectionEdit
 		}
-		previous := date
-		start, ok := importantDateStart(&date, *year)
-		if !ok {
-			return ErrImportantDateNotFound
-		}
-		columns := []string{"label"}
-		if *year != start.Year() || *month != int(start.Month()) || *day != start.Day() {
-			// DTSTART cannot express a change to source precision or lunar fields.
-			if (date.CalendarType != "" && date.CalendarType != "gregorian") || responseImportantDatePrecision(&date) != importantDatePrecisionFull {
-				return ErrCalendarProjectionEdit
-			}
-			date.Day, date.Month, date.Year = day, month, year
-			columns = append(columns, "day", "month", "year")
-		} else if date.Label == label {
-			return nil
-		}
-		// A SUMMARY edit leaves the source date intact, even when only
-		// OriginalMonth and OriginalDay exist. It must never disable reminders.
-		date.Label = label
-		if err := updateContactRecord(tx, &date, contactID, vaultID, ErrImportantDateNotFound, columns...); err != nil {
-			return err
-		}
-		if date.RemindMe {
-			return NewImportantDateService(tx).ensureReminder(vaultID, &date, &previous)
-		}
+		date.Day, date.Month, date.Year = new(dt.Day()), new(int(dt.Month())), new(dt.Year())
+		columns = append(columns, "day", "month", "year")
+	} else if date.Label == label {
 		return nil
-	})
-	return &date, err
+	}
+	date.Label = label
+	if err := updateContactRecord(s.db, date, date.ContactID, vaultID, ErrImportantDateNotFound, columns...); err != nil {
+		return err
+	}
+	if date.RemindMe {
+		return s.ensureReminder(vaultID, date, &previous)
+	}
+	return nil
 }
