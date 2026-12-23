@@ -296,67 +296,99 @@ func TestReminderChannelTimeAfterDelivery(t *testing.T) {
 }
 
 func TestReminderSeriesSurvivesMoveAndChannelPause(t *testing.T) {
-	for _, action := range []string{"move", "pause"} {
+	for _, action := range []string{"move", "pause", "move_when_due"} {
 		t.Run(action, func(t *testing.T) {
 			move, id, source, target, user := setupContactMoveTest(t)
-			ctx := importantDateTestCtx{db: move.db, vaultID: source, userID: user, contactID: id}
-			prefs := NewPreferenceService(ctx.db)
-			if err := prefs.UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "America/New_York"}); err != nil {
-				t.Fatal(err)
+			// Tuesday leaves one future row. On Wednesday the same zone
+			// change crosses Tokyo's send time before New York's.
+			instant := "2026-12-22 08:57"
+			if action == "move_when_due" {
+				instant = "2026-12-23 08:57"
 			}
-			created := time.Date(2026, 1, 1, 1, 30, 0, 0, time.UTC)
-			r := models.ContactReminder{ContactID: id, Label: "Wednesday", Type: "recurring_week", Day: new(31), Month: new(12), CreatedAt: created, UpdatedAt: created}
-			if err := ctx.db.Create(&r).Error; err != nil {
-				t.Fatal(err)
-			}
-			if err := scheduleReminderForVaultUsers(ctx.db, &r); err != nil {
-				t.Fatal(err)
-			}
-			checkStart := func() {
-				t.Helper()
-				if dt := exportedReminder(t, ctx, r.ID).Get(ical.PropDateTimeStart); dt == nil || dt.Value != "20251231" {
-					t.Errorf("lost Wednesday start %v", dt)
-				}
-			}
-			checkStart()
-			channels := NewNotificationService(ctx.db)
-			ch := reminderChannelForTest(t, ctx)
-			if action == "pause" {
-				if err := ctx.db.Model(&ch).Update("verified_at", time.Now()).Error; err != nil {
+			atReminderTime(t, instant, func(t *testing.T) {
+				ctx := importantDateTestCtx{db: move.db, vaultID: source, userID: user, contactID: id}
+				prefs := NewPreferenceService(ctx.db)
+				if err := prefs.UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "America/New_York"}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := channels.Toggle(ch.ID, user); err != nil {
+				created := time.Date(2026, 1, 1, 1, 30, 0, 0, time.UTC)
+				r := models.ContactReminder{ContactID: id, Label: "Wednesday", Type: "recurring_week", Day: new(31), Month: new(12), CreatedAt: created, UpdatedAt: created}
+				if err := ctx.db.Create(&r).Error; err != nil {
 					t.Fatal(err)
 				}
-				if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ?", r.ID).Update("scheduled_at", time.Now().Add(-time.Hour)).Error; err != nil {
+				if err := scheduleReminderForVaultUsers(ctx.db, &r); err != nil {
 					t.Fatal(err)
 				}
-				mailer := &mockMailer{}
-				NewReminderSchedulerService(ctx.db, mailer, nil).ProcessDueReminders()
-				if len(mailer.calls) != 0 {
-					t.Fatal("delivery while paused")
+				checkStart := func() {
+					t.Helper()
+					if dt := exportedReminder(t, ctx, r.ID).Get(ical.PropDateTimeStart); dt == nil || dt.Value != "20251231" {
+						t.Errorf("lost Wednesday start %v", dt)
+					}
 				}
-			}
-			if err := prefs.UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "Asia/Tokyo"}); err != nil {
-				t.Fatal(err)
-			}
-			checkStart()
-			if action == "move" {
-				if _, err := move.Move(id, source, target, user); err != nil {
+				checkStart()
+				channels := NewNotificationService(ctx.db)
+				ch := reminderChannelForTest(t, ctx)
+				if action == "pause" {
+					if err := ctx.db.Model(&ch).Update("verified_at", time.Now()).Error; err != nil {
+						t.Fatal(err)
+					}
+					if _, err := channels.Toggle(ch.ID, user); err != nil {
+						t.Fatal(err)
+					}
+					if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ?", r.ID).Update("scheduled_at", time.Now().Add(-time.Hour)).Error; err != nil {
+						t.Fatal(err)
+					}
+					mailer := &mockMailer{}
+					NewReminderSchedulerService(ctx.db, mailer, nil).ProcessDueReminders()
+					if len(mailer.calls) != 0 {
+						t.Fatal("delivery while paused")
+					}
+				}
+				if err := prefs.UpdateTimezone(user, dto.UpdateTimezoneRequest{Timezone: "Asia/Tokyo"}); err != nil {
 					t.Fatal(err)
 				}
-				ctx.vaultID = target
-			} else if _, err := channels.Toggle(ch.ID, user); err != nil {
-				t.Fatal(err)
-			}
-			checkStart()
-			tokyo, err := time.LoadLocation("Asia/Tokyo")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := onlyPendingReminder(t, ctx, r.ID).ScheduledAt.In(tokyo); got.Weekday() != time.Wednesday || got.Hour() != 9 || got.Before(time.Now()) {
-				t.Errorf("delivery %v, expected a future Wednesday at 09:00", got)
-			}
+				checkStart()
+				if action == "move_when_due" {
+					pendingRetryAndSuccessor(t, ctx, r.ID)
+				}
+				if action != "pause" {
+					if _, err := move.Move(id, source, target, user); err != nil {
+						t.Fatal(err)
+					}
+					ctx.vaultID = target
+				} else if _, err := channels.Toggle(ch.ID, user); err != nil {
+					t.Fatal(err)
+				}
+				checkStart()
+				tokyo, err := time.LoadLocation("Asia/Tokyo")
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := time.Date(2026, 12, 23, 9, 0, 0, 0, tokyo)
+				if action == "move_when_due" {
+					due, future := pendingRetryAndSuccessor(t, ctx, r.ID)
+					if !due.ScheduledAt.Equal(want) || !future.ScheduledAt.Equal(want.AddDate(0, 0, 7)) {
+						t.Fatalf("wrong weeks after move: %v and %v", due.ScheduledAt, future.ScheduledAt)
+					}
+					mail := &mockMailer{}
+					scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+					for i, day := range []string{"2026-12-23", "2026-12-30"} {
+						time.Sleep(want.Sub(time.Now()))
+						scheduler.ProcessDueReminders()
+						scheduler.ProcessDueReminders()
+						if len(mail.calls) != i+1 || mail.calls[i].To != ch.Content || !strings.Contains(mail.calls[i].Body, day) {
+							t.Fatalf("expected one delivery for %s: %+v", day, mail.calls)
+						}
+						want = want.AddDate(0, 0, 7)
+						if next := onlyPendingReminder(t, ctx, r.ID); !next.ScheduledAt.Equal(want) {
+							t.Fatalf("next delivery %v, want %v", next.ScheduledAt, want)
+						}
+					}
+				}
+				if got := onlyPendingReminder(t, ctx, r.ID).ScheduledAt.In(tokyo); !got.Equal(want) || got.Weekday() != time.Wednesday || got.Hour() != 9 || !got.After(time.Now()) {
+					t.Errorf("delivery %v, expected a future Wednesday at %v", got, want)
+				}
+			})
 		})
 	}
 }

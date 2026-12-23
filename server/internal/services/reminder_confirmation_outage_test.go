@@ -267,3 +267,76 @@ func TestReminderAudienceDuringAutomaticPause(t *testing.T) {
 		}
 	})
 }
+
+// The provider has accepted the birthday, but no confirmation or heartbeat
+// can commit. A cron tick can beat the live sender's first successful retry.
+func TestBirthdayConfirmationRecoveryOrder(t *testing.T) {
+	for _, order := range []string{"sender_first", "replica_first", "receipt_first", "interrupted_recovery"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			withBirthdaySchedulers(t, ctx, func(t *testing.T, first *gorm.DB) {
+				id := decemberBirthdayReminder(t, ctx)
+				ch := reminderChannelForTest(t, ctx)
+				outage := interruptReminderConfirmation(t, ctx)
+				mail := &preferenceChangeMailer{change: func() { outage.Store(true) }}
+				sender := NewReminderSchedulerService(first, mail, nil)
+				time.Sleep(time.Hour + 2*time.Second)
+				sentAt := time.Now()
+				sender.ProcessDueReminders()
+				if len(mail.calls) != 1 || mail.calls[0].To != ch.Content || !strings.Contains(mail.calls[0].Body, "2026-12-19") {
+					t.Fatalf("missing provider acceptance: %+v", mail.calls)
+				}
+				time.Sleep(238 * time.Second)
+				outage.Store(false)
+				// Only Go's clock advances in synctest. Align the last database
+				// heartbeat with the outage, leaving the receipt and schedule intact.
+				heartbeat := "datetime('now', '-238 seconds')"
+				if ctx.db.Dialector.Name() == "postgres" {
+					heartbeat = "CURRENT_TIMESTAMP - INTERVAL '238 seconds'"
+				}
+				aged := ctx.db.Model(&models.ContactReminderDeliveryClaim{}).
+					Where("contact_reminder_id = ? AND receipt IS NULL", id).
+					UpdateColumn("heartbeat_at", gorm.Expr(heartbeat))
+				if aged.Error != nil || aged.RowsAffected != 1 {
+					t.Fatalf("expected one unconfirmed attempt: rows=%d err=%v", aged.RowsAffected, aged.Error)
+				}
+
+				replica := NewReminderSchedulerService(ctx.db, mail, nil)
+				if order == "receipt_first" {
+					time.Sleep(3 * time.Second)
+				}
+				if order == "sender_first" {
+					sender.ProcessDueReminders()
+				}
+				replica.ProcessDueReminders()
+				if order == "interrupted_recovery" {
+					// A brief recovery allowed the scanner to observe the claim
+					// but storage failed again before the next sender tick.
+					outage.Store(true)
+					time.Sleep(4 * time.Minute)
+					outage.Store(false)
+					ageReminderObservation(t, ctx.db, id, 240)
+					sender.ProcessDueReminders()
+				}
+				time.Sleep(5 * time.Second)
+				replica.ProcessDueReminders()
+				sender.ProcessDueReminders()
+
+				logs, err := NewNotificationService(ctx.db).ListLogs(ch.ID, ctx.userID)
+				if err != nil || len(mail.calls) != 1 || len(logs) != 1 || logs[0].Error != "" ||
+					!logs[0].SentAt.Equal(sentAt) || logs[0].Payload != mail.calls[0].Body {
+					t.Errorf("expected one confirmed birthday at %v: sends=%d logs=%d err=%v", sentAt, len(mail.calls), len(logs), err)
+				}
+				var r models.ContactReminder
+				if err := ctx.db.First(&r, id).Error; err != nil || r.NumberTimesTriggered != 1 ||
+					r.LastTriggeredAt == nil || !r.LastTriggeredAt.Equal(sentAt) {
+					t.Errorf("trigger count=%d last=%v err=%v", r.NumberTimesTriggered, r.LastTriggeredAt, err)
+				}
+				if next := onlyPendingReminder(t, ctx, id); ptrToStr(next.StartDate) != "2027-12-19" || !next.ScheduledAt.Equal(sentAt.AddDate(1, 0, 0).Truncate(time.Minute)) {
+					t.Errorf("expected one successor on the next birthday: %+v", next)
+				}
+				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 0)
+			})
+		})
+	}
+}

@@ -192,39 +192,55 @@ func TestReminderUpdateKeepsInterval(t *testing.T) {
 
 func TestReminderSeriesKeepsLocalStartAfterTimezoneChange(t *testing.T) {
 	ctx := setupImportantDateTest(t)
-	prefs := NewPreferenceService(ctx.db)
-	if err := prefs.UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "America/New_York"}); err != nil {
-		t.Fatal(err)
-	}
-	// The recipient created this on Dec 31 in New York, Jan 1 in UTC.
-	created := time.Date(2026, 1, 1, 1, 30, 0, 0, time.UTC)
-	r := models.ContactReminder{ContactID: ctx.contactID, Label: "Weekly", Type: "recurring_week", Month: new(12), Day: new(31), CreatedAt: created, UpdatedAt: created}
-	if err := ctx.db.Create(&r).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := scheduleReminderForVaultUsers(ctx.db, &r); err != nil {
-		t.Fatal(err)
-	}
-	for _, zone := range []string{"Asia/Tokyo", "America/Los_Angeles"} {
-		if err := prefs.UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: zone}); err != nil {
+	// Change zones before Wednesday's delivery. A change after 09:00
+	// in Tokyo would also preserve the now-due occurrence.
+	atReminderTime(t, "2026-12-22 08:57", func(t *testing.T) {
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+		prefs := NewPreferenceService(ctx.db)
+		if err := prefs.UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "America/New_York"}); err != nil {
 			t.Fatal(err)
 		}
-		loc, err := time.LoadLocation(zone)
-		if err != nil {
+		// The recipient created this on Dec 31 in New York, Jan 1 in UTC.
+		created := time.Date(2026, 1, 1, 1, 30, 0, 0, time.UTC)
+		r := models.ContactReminder{ContactID: ctx.contactID, Label: "Weekly", Type: "recurring_week", Month: new(12), Day: new(31), CreatedAt: created, UpdatedAt: created}
+		if err := ctx.db.Create(&r).Error; err != nil {
 			t.Fatal(err)
 		}
-		row := onlyPendingReminder(t, ctx, r.ID)
-		if pending := row.ScheduledAt.In(loc); pending.Weekday() != time.Wednesday || pending.Hour() != 9 {
-			t.Errorf("%s rebuilt at %v, want Wednesday 09:00", zone, pending)
+		if err := scheduleReminderForVaultUsers(ctx.db, &r); err != nil {
+			t.Fatal(err)
 		}
-		if dt := exportedReminder(t, ctx, r.ID).Get(ical.PropDateTimeStart); dt == nil || dt.Value != "20251231" {
-			t.Errorf("%s changed the start: %v", zone, dt)
+		for i, zone := range []string{"Asia/Tokyo", "America/Los_Angeles"} {
+			if err := prefs.UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: zone}); err != nil {
+				t.Fatal(err)
+			}
+			loc, err := time.LoadLocation(zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := onlyPendingReminder(t, ctx, r.ID)
+			want := time.Date(2026, 12, 23+7*i, 9, 0, 0, 0, loc)
+			if pending := row.ScheduledAt.In(loc); !pending.Equal(want) || pending.Weekday() != time.Wednesday || pending.Hour() != 9 {
+				t.Errorf("%s rebuilt at %v, want Wednesday 09:00", zone, pending)
+			}
+			if dt := exportedReminder(t, ctx, r.ID).Get(ical.PropDateTimeStart); dt == nil || dt.Value != "20251231" {
+				t.Errorf("%s changed the start: %v", zone, dt)
+			}
+			time.Sleep(want.Add(-time.Minute).Sub(time.Now()))
+			scheduler.ProcessDueReminders()
+			if len(mail.calls) != i {
+				t.Fatalf("%s delivered early: %+v", zone, mail.calls)
+			}
+			time.Sleep(time.Minute)
+			scheduler.ProcessDueReminders()
+			if len(mail.calls) != i+1 {
+				t.Fatalf("%s deliveries: %+v", zone, mail.calls)
+			}
+			if next := onlyPendingReminder(t, ctx, r.ID).ScheduledAt.In(loc); !next.Equal(row.ScheduledAt.In(loc).AddDate(0, 0, 7)) {
+				t.Errorf("next delivery %v", next)
+			}
 		}
-		NewReminderSchedulerService(ctx.db, &mockMailer{}, nil).processOne(&row)
-		if next := onlyPendingReminder(t, ctx, r.ID).ScheduledAt.In(loc); !next.Equal(row.ScheduledAt.In(loc).AddDate(0, 0, 7)) {
-			t.Errorf("next delivery %v", next)
-		}
-	}
+	})
 }
 
 func TestReminderBackfillPreservesOverdueDelivery(t *testing.T) {

@@ -62,11 +62,12 @@ type ContactReminderStart struct {
 // A provider confirmation is consumed atomically with local history.
 // It must survive even if the original schedule or reminder disappears.
 type ContactReminderDeliveryClaim struct {
-	ID                        uint      `gorm:"primaryKey;autoIncrement"`
-	ContactReminderID         uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim,where:receipt IS NULL"`
-	UserNotificationChannelID uint      `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim,where:receipt IS NULL"`
-	HeartbeatAt               time.Time `gorm:"not null;default:CURRENT_TIMESTAMP;index"`
-	Receipt                   *string   `json:"-" gorm:"type:text"`
+	ID                        uint       `gorm:"primaryKey;autoIncrement"`
+	ContactReminderID         uint       `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim,where:receipt IS NULL"`
+	UserNotificationChannelID uint       `gorm:"not null;uniqueIndex:idx_reminder_delivery_claim,where:receipt IS NULL"`
+	HeartbeatAt               time.Time  `gorm:"not null;default:CURRENT_TIMESTAMP;index"`
+	UnresponsiveSince         *time.Time `json:"-"`
+	Receipt                   *string    `json:"-" gorm:"type:text"`
 }
 
 type ContactReminderScheduled struct {

@@ -186,6 +186,11 @@ func TestReminderSuccessAfterClaimRecovery(t *testing.T) {
 					if err := releaseAbandonedDeliveries(ctx.db); err != nil {
 						t.Fatal(err)
 					}
+					ageReminderObservation(t, ctx.db, id, 120)
+					if err := releaseAbandonedDeliveries(ctx.db); err != nil {
+						t.Fatal(err)
+					}
+					assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 0)
 					if scenario == "replacement_sent" {
 						other.ProcessDueReminders()
 						time.Sleep(time.Second)

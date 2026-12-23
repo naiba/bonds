@@ -2,49 +2,61 @@ package services
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/naiba/bonds/internal/database"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/testutil"
 	"gorm.io/gorm"
 )
 
 // Reserve a separate PostgreSQL connection for the first scheduler. SQLite
 // tests share their single in-memory connection between two service instances.
+func withBirthdaySchedulers(t *testing.T, ctx importantDateTestCtx, check func(*testing.T, *gorm.DB)) {
+	t.Helper()
+	run := func(first *gorm.DB) error {
+		first = first.Session(&gorm.Session{NewDB: true})
+		if first.Dialector.Name() == "postgres" {
+			// Open both connections outside the virtual clock so pgx
+			// can also close their timers during real-time cleanup.
+			var a, b int
+			if err := first.Raw("SELECT pg_backend_pid()").Scan(&a).Error; err != nil {
+				return err
+			}
+			if err := ctx.db.Raw("SELECT pg_backend_pid()").Scan(&b).Error; err != nil {
+				return err
+			}
+			if a == b {
+				t.Fatal("schedulers share a connection")
+			}
+		}
+		atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+			check(t, first)
+		})
+		return nil
+	}
+	if ctx.db.Dialector.Name() == "postgres" {
+		if err := ctx.db.Connection(run); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := run(ctx.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestReminderDeliveryAcrossReplicas(t *testing.T) {
 	for _, scenario := range []string{"slow", "failure", "second_channel", "rebuild"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
-			run := func(first *gorm.DB) error {
-				first = first.Session(&gorm.Session{NewDB: true})
-				if first.Dialector.Name() == "postgres" {
-					// Open both connections outside the virtual clock so pgx
-					// can also close their timers during real-time cleanup.
-					var a, b int
-					if err := first.Raw("SELECT pg_backend_pid()").Scan(&a).Error; err != nil {
-						return err
-					}
-					if err := ctx.db.Raw("SELECT pg_backend_pid()").Scan(&b).Error; err != nil {
-						return err
-					}
-					if a == b {
-						t.Fatal("schedulers share a connection")
-					}
-				}
-				atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
-					checkBirthdayDeliveryAcrossReplicas(t, ctx, first, scenario)
-				})
-				return nil
-			}
-			if ctx.db.Dialector.Name() == "postgres" {
-				if err := ctx.db.Connection(run); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				run(ctx.db)
-			}
+			withBirthdaySchedulers(t, ctx, func(t *testing.T, first *gorm.DB) {
+				checkBirthdayDeliveryAcrossReplicas(t, ctx, first, scenario)
+			})
 		})
 	}
 }
@@ -150,6 +162,54 @@ func checkBirthdayDeliveryAcrossReplicas(t *testing.T, ctx importantDateTestCtx,
 	}
 }
 
+// synctest controls the sender, not the database clock. Move only the
+// scheduler's persisted observation and require it to have actually run.
+func ageReminderObservation(t *testing.T, db *gorm.DB, reminderID uint, seconds int) {
+	t.Helper()
+	clock := fmt.Sprintf("datetime('now', '-%d seconds')", seconds)
+	if db.Dialector.Name() == "postgres" {
+		clock = fmt.Sprintf("CURRENT_TIMESTAMP - INTERVAL '%d seconds'", seconds)
+	}
+	aged := db.Model(&models.ContactReminderDeliveryClaim{}).
+		Where("contact_reminder_id = ? AND receipt IS NULL AND unresponsive_since IS NOT NULL", reminderID).
+		UpdateColumn("unresponsive_since", gorm.Expr(clock))
+	if aged.Error != nil || aged.RowsAffected != 1 {
+		t.Fatalf("expected one observed claim, got %d: %v", aged.RowsAffected, aged.Error)
+	}
+}
+
+func TestReminderDeliveryClaimUpgrade(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	// An unconfirmed send and a late receipt may share a reminder and channel.
+	claim := models.ContactReminderDeliveryClaim{ContactReminderID: 1, UserNotificationChannelID: 1}
+	confirmed := claim
+	confirmed.Receipt = new(`{"ScheduleID":1}`)
+	for _, row := range []*models.ContactReminderDeliveryClaim{&claim, &confirmed} {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Migrator().DropColumn(&claim, "UnresponsiveSince"); err != nil {
+		t.Fatal(err)
+	}
+	if db.Migrator().HasColumn(&claim, "UnresponsiveSince") {
+		t.Fatal("legacy schema still contains the observation column")
+	}
+	for range 2 {
+		if err := database.AutoMigrate(db); err != nil {
+			t.Fatal(err)
+		}
+		var rows []models.ContactReminderDeliveryClaim
+		err := db.Select("id, heartbeat_at, unresponsive_since, receipt").Order("id").Find(&rows).Error
+		if err != nil || len(rows) != 2 || !rows[0].HeartbeatAt.Equal(claim.HeartbeatAt) ||
+			rows[0].ID != claim.ID || rows[0].Receipt != nil || rows[0].UnresponsiveSince != nil ||
+			rows[1].ID != confirmed.ID || rows[1].Receipt == nil || *rows[1].Receipt != *confirmed.Receipt ||
+			rows[1].UnresponsiveSince != nil || !db.Migrator().HasIndex(&claim, "idx_reminder_delivery_claim") {
+			t.Fatalf("upgrade changed in-flight deliveries: %+v %v", rows, err)
+		}
+	}
+}
+
 func TestReminderDeliveryClaimRecovery(t *testing.T) {
 	ctx := setupImportantDateTest(t)
 	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
@@ -171,6 +231,20 @@ func TestReminderDeliveryClaimRecovery(t *testing.T) {
 		if err := ctx.db.Model(&owner).Update("heartbeat_at", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Error; err != nil {
 			t.Fatal(err)
 		}
+		scheduler.ProcessDueReminders()
+		ageReminderObservation(t, ctx.db, id, 60)
+		// Neither a second replica nor a closely spaced scan can skip
+		// the grace period or push its beginning forward.
+		var before, after models.ContactReminderDeliveryClaim
+		if err := ctx.db.First(&before, owner.ID).Error; err != nil || before.UnresponsiveSince == nil {
+			t.Fatalf("missing observation: %v", err)
+		}
+		NewReminderSchedulerService(ctx.db, m, nil).ProcessDueReminders()
+		if err := ctx.db.First(&after, owner.ID).Error; err != nil || after.UnresponsiveSince == nil ||
+			!after.UnresponsiveSince.Equal(*before.UnresponsiveSince) || len(m.calls) != 0 {
+			t.Fatalf("premature takeover or observation reset: sends=%d err=%v", len(m.calls), err)
+		}
+		ageReminderObservation(t, ctx.db, id, 90)
 		for range 2 {
 			time.Sleep(time.Minute)
 			scheduler.ProcessDueReminders()
@@ -205,12 +279,16 @@ func TestReminderDeliveryClaimRenewal(t *testing.T) {
 				Update("heartbeat_at", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).Error; err != nil {
 				t.Fatal(err)
 			}
+			if err := releaseAbandonedDeliveries(ctx.db); err != nil {
+				t.Fatal(err)
+			}
+			ageReminderObservation(t, ctx.db, id, 60)
 			time.Sleep(61 * time.Second)
 			if err := releaseAbandonedDeliveries(ctx.db); err != nil {
 				t.Fatal(err)
 			}
 			var owner models.ContactReminderDeliveryClaim
-			if err := ctx.db.First(&owner, claim.id).Error; err != nil || owner.HeartbeatAt.Year() <= 2000 {
+			if err := ctx.db.First(&owner, claim.id).Error; err != nil || owner.HeartbeatAt.Year() <= 2000 || owner.UnresponsiveSince != nil {
 				t.Fatalf("live claim expired: %+v %v", owner, err)
 			}
 		}

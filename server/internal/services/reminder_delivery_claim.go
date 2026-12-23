@@ -9,14 +9,28 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Use the database clock throughout. A crashed sender cannot release its
-// claim, but a slow provider can take arbitrarily many scheduler ticks.
+// Heartbeats and confirmations can both be blocked by a database outage.
+// An old heartbeat alone would let the first scanner to regain write access
+// resend a success before its live owner retries. Share the observation across
+// replicas and leave more than a full one-minute retry tick on either side.
 func releaseAbandonedDeliveries(db *gorm.DB) error {
-	cutoff := "datetime('now', '-3 minutes')"
+	missedTick, expired := "datetime('now', '-90 seconds')", "datetime('now', '-3 minutes')"
 	if db.Dialector.Name() == "postgres" {
-		cutoff = "CURRENT_TIMESTAMP - INTERVAL '3 minutes'"
+		missedTick, expired = "CURRENT_TIMESTAMP - INTERVAL '90 seconds'", "CURRENT_TIMESTAMP - INTERVAL '3 minutes'"
 	}
-	return db.Where("receipt IS NULL AND heartbeat_at <= " + cutoff).Delete(&models.ContactReminderDeliveryClaim{}).Error
+
+	// A second outage can interrupt observation itself. Start over if
+	// the observation is already a full lease old when scanning resumes.
+	err := db.Model(&models.ContactReminderDeliveryClaim{}).
+		Where("receipt IS NULL AND heartbeat_at <= "+missedTick).
+		Where("unresponsive_since IS NULL OR unresponsive_since <= "+expired).
+		UpdateColumn("unresponsive_since", gorm.Expr("CURRENT_TIMESTAMP")).Error
+	if err != nil {
+		return err
+	}
+	return db.Where("receipt IS NULL AND heartbeat_at <= " + expired).
+		Where("unresponsive_since <= " + missedTick + " AND unresponsive_since > " + expired).
+		Delete(&models.ContactReminderDeliveryClaim{}).Error
 }
 
 type reminderDeliveryClaim struct {
@@ -71,7 +85,10 @@ func (c *reminderDeliveryClaim) renew() {
 				}
 			}
 			result := c.db.Model(&models.ContactReminderDeliveryClaim{}).Where("id = ?", c.id).
-				UpdateColumn("heartbeat_at", gorm.Expr("CURRENT_TIMESTAMP"))
+				UpdateColumns(map[string]any{
+					"heartbeat_at":       gorm.Expr("CURRENT_TIMESTAMP"),
+					"unresponsive_since": nil,
+				})
 			if result.Error != nil {
 				log.Printf("[reminder-scheduler] Renew delivery claim %d: %v", c.id, result.Error)
 			}
