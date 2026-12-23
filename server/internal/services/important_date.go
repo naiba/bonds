@@ -386,27 +386,10 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 	}
 }
 
-// A client may still have the UID of an event whose day has since been
-// removed in Bonds. Recheck the projection under the same lock as the edit.
-func loadCalendarDateForWrite(tx *gorm.DB, id uint, contactID, vaultID string, date *models.ContactImportantDate) error {
-	if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
-		return err
-	}
-	return tx.Where("id = ? AND contact_id = ?", id, contactID).First(date).Error
-}
-
-func (s *ImportantDateService) DeleteCalendarEvent(id uint, contactID, vaultID string) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		var date models.ContactImportantDate
-		if err := loadCalendarDateForWrite(tx, id, contactID, vaultID, &date); err != nil {
-			return err
-		}
-		// A cached UID must not delete a record no longer exposed by DAV.
-		if _, ok := importantDateStart(&date, calendarProjectionReferenceYear); !ok {
-			return ErrImportantDateNotFound
-		}
-		return NewImportantDateService(tx).delete(id, contactID, vaultID)
-	})
+// DeleteCalendarEvent cascades from the same locked row whose projection
+// and version the DAV writer just validated in this transaction.
+func (s *ImportantDateService) DeleteCalendarEvent(date *models.ContactImportantDate, vaultID string) error {
+	return s.delete(date.ID, date.ContactID, vaultID)
 }
 
 // UpdateCalendarFields applies an edit to the same locked date that the

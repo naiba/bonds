@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"context"
 	"mime"
 	"net/http"
 	"strings"
@@ -21,7 +22,7 @@ func SetupDAVRoutes(e *echo.Echo, db *gorm.DB, uploadDir string, authOptions ...
 	calBackend := NewCalDAVBackend(db)
 
 	cardHandler := newCardDAVHandler(cardBackend)
-	calHandler := &caldav.Handler{Backend: calBackend, Prefix: "/dav"}
+	calHandler := newCalDAVHandler(calBackend)
 
 	authMw := BasicAuthMiddleware(db, authOptions...)
 
@@ -54,6 +55,24 @@ func SetupDAVRoutes(e *echo.Echo, db *gorm.DB, uploadDir string, authOptions ...
 	})
 	e.Any("/.well-known/caldav", func(c *echo.Context) error {
 		return c.Redirect(http.StatusMovedPermanently, "/dav/")
+	})
+}
+
+type calendarDeleteConditions struct{}
+
+func newCalDAVHandler(backend *CalDAVBackend) http.Handler {
+	handler := &caldav.Handler{Backend: backend, Prefix: "/dav"}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// go-webdav passes the request context but no options to DELETE.
+		// Carry the conditions to the same locked check used by PUT.
+		if r.Method == http.MethodDelete {
+			conditions := &caldav.PutCalendarObjectOptions{
+				IfMatch:     webdav.ConditionalMatch(r.Header.Get("If-Match")),
+				IfNoneMatch: webdav.ConditionalMatch(r.Header.Get("If-None-Match")),
+			}
+			r = r.WithContext(context.WithValue(r.Context(), calendarDeleteConditions{}, conditions))
+		}
+		handler.ServeHTTP(w, r)
 	})
 }
 

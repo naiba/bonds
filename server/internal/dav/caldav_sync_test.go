@@ -255,14 +255,10 @@ func TestCalDAVCreateIfAbsentRace(t *testing.T) {
 	}
 }
 
-// A writer on a separate connection can commit after discovery, just as
-// PUT attempts its first write. SQLite's default in-memory fixture has
-// only one connection, so use the same file-backed WAL mode as the server.
-func TestCalDAVPutWithPendingWriter(t *testing.T) {
-	b, db, ctx, vault, user := setupCalDAVTest(t)
-	c := createTestContact(t, db, vault, user, "Alice", "Calendar")
-	path := "/dav/calendars/" + user + "/" + vault + "/greeting.ics"
-	calendarRequest(t, b, ctx, "PUT", path, calendarGreeting("VEVENT"), 201)
+// The default in-memory SQLite fixture only has one connection. Exercise
+// competing requests using the same file-backed database as the server.
+func calendarWriterDB(t *testing.T, db *gorm.DB) *gorm.DB {
+	t.Helper()
 	if db.Dialector.Name() == "sqlite" {
 		file := filepath.Join(t.TempDir(), "calendar.db")
 		if err := db.Exec("VACUUM INTO ?", file).Error; err != nil {
@@ -277,9 +273,18 @@ func TestCalDAVPutWithPendingWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer pool.Close()
-		b = NewCalDAVBackend(db)
+		t.Cleanup(func() { pool.Close() })
 	}
+	return db
+}
+
+func TestCalDAVPutWithPendingWriter(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	c := createTestContact(t, db, vault, user, "Alice", "Calendar")
+	path := "/dav/calendars/" + user + "/" + vault + "/greeting.ics"
+	calendarRequest(t, b, ctx, "PUT", path, calendarGreeting("VEVENT"), 201)
+	db = calendarWriterDB(t, db)
+	b = NewCalDAVBackend(db)
 	get := calendarRequest(t, b, ctx, "GET", path, "", 200)
 	writer := db.Begin()
 	if writer.Error != nil {

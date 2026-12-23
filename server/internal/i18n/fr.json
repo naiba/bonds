@@ -463,6 +463,7 @@
   "err.failed_to_delete_geocoding_provider": "Échec de la réinitialisation du fournisseur de géocodage",
   "err.contact_merge_selection": "Sélectionnez un contact à conserver et entre 1 et 49 contacts distincts à fusionner.",
   "err.failed_to_merge_contacts": "Impossible de fusionner les contacts.",
+  "err.calendar_resource_conflict": "Le calendrier de destination contient déjà un élément avec le même UID ou le même nom de fichier.",
   "err.contact_merge_blocked": "Resolve the restrictions shown in the merge review before merging.",
   "err.contact_merge_review_changed": "The merge review has changed or a conflict choice is missing. Review again before merging.",
   "err.address_history_ambiguous": "Sélectionnez une période de résidence pour modifier ou supprimer cette adresse partagée.",

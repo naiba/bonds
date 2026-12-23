@@ -69,6 +69,12 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 		if err := validateMoveVaultsAndTargetAccess(tx, currentVaultID, targetVaultID, userID); err != nil {
 			return err
 		}
+		if currentVaultID != targetVaultID {
+			// Serialize arrivals with CalDAV creations before locking contacts.
+			if err := LockCalendarCollection(tx, targetVaultID); err != nil {
+				return err
+			}
+		}
 		contacts, err := loadMovableContacts(tx, uniqueContactIDs, currentVaultID)
 		if err != nil {
 			return err
@@ -103,6 +109,9 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 				return err
 			}
 			if err := moveFullyOwnedTasks(tx, uniqueContactIDs, targetVaultID); err != nil {
+				return err
+			}
+			if err := checkMovedCalendarIdentities(tx, uniqueContactIDs, targetVaultID); err != nil {
 				return err
 			}
 			if err := moveFullyOwnedLoans(tx, uniqueContactIDs, targetVaultID); err != nil {

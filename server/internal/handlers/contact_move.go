@@ -34,6 +34,7 @@ func NewContactMoveHandler(contactMoveService *services.ContactMoveService) *Con
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		403			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse
+//	@Failure		409			{object}	response.APIResponse
 //	@Failure		422			{object}	response.APIResponse
 //	@Failure		500			{object}	response.APIResponse
 //	@Router			/vaults/{vault_id}/contacts/move [post]
@@ -53,6 +54,9 @@ func (h *ContactMoveHandler) MoveMany(c *echo.Context) error {
 	if err != nil {
 		if errors.Is(err, services.ErrContactMoveEmpty) {
 			return response.ValidationError(c, map[string]string{"contact_ids": "contact_ids is required"})
+		}
+		if errors.Is(err, services.ErrCalendarResourceConflict) {
+			return response.Conflict(c, "err.calendar_resource_conflict")
 		}
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
@@ -88,6 +92,7 @@ func (h *ContactMoveHandler) MoveMany(c *echo.Context) error {
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		403			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse
+//	@Failure		409			{object}	response.APIResponse
 //	@Failure		422			{object}	response.APIResponse
 //	@Failure		500			{object}	response.APIResponse
 //	@Router			/vaults/{vault_id}/contacts/{contact_id}/move [post]
@@ -106,6 +111,9 @@ func (h *ContactMoveHandler) Move(c *echo.Context) error {
 
 	contact, err := h.contactMoveService.Move(contactID, vaultID, req.TargetVaultID, userID)
 	if err != nil {
+		if errors.Is(err, services.ErrCalendarResourceConflict) {
+			return response.Conflict(c, "err.calendar_resource_conflict")
+		}
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
 		}

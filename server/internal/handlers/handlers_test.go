@@ -9632,3 +9632,93 @@ func TestContactFirstMetLegacyRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestContactMoveCalendarConflict(t *testing.T) {
+	ts := setupTestServer(t)
+	dav.SetupDAVRoutes(ts.e, ts.db, t.TempDir())
+	const email = "calendar-move@example.com"
+	token, auth := ts.registerTestUser(t, email)
+	source := ts.createTestVault(t, token, "Source")
+	target := ts.createTestVault(t, token, "Destination")
+	first := ts.createTestContact(t, token, source.ID, "Traveler")
+	second := ts.createTestContact(t, token, source.ID, "Friend")
+	date, err := services.NewImportantDateService(ts.db).Create(first.ID, source.ID, dto.CreateImportantDateRequest{
+		Label: "Birthday", Month: new(8), Day: new(15), DatePrecision: "month_day", RemindMe: new(true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := fmt.Sprintf("bonds-important-date-%d", date.ID)
+	task := models.ContactTask{VaultID: target.ID, Label: "Plan visit", UUID: &uid}
+	if err := ts.db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// A name-only change invalidates the event even without touching the date.
+	// Exercise the same DELETE adapter and authentication as the mounted route.
+	request := func(method, tag string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "/dav/calendars/"+auth.User.ID+"/"+source.ID+"/"+uid+".ics", nil)
+		req.SetBasicAuth(email, "password123")
+		if tag != "" {
+			req.Header.Set("If-Match", tag)
+		}
+		rec := httptest.NewRecorder()
+		ts.e.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s: want %d got %d", method, want, rec.Code)
+		}
+		return rec.Header().Get("ETag")
+	}
+	old := request("GET", "", 200)
+	if err := ts.db.Model(&models.Contact{}).Where("id = ?", first.ID).Update("first_name", "Renamed").Error; err != nil {
+		t.Fatal(err)
+	}
+	current := request("GET", "", 200)
+	if old == "" || current == "" || current == old {
+		t.Fatal("rename must change the public version")
+	}
+	request("DELETE", old, 412)
+
+	type birthday struct {
+		Date     models.ContactImportantDate
+		Reminder models.ContactReminder
+		Start    models.ContactReminderStart
+		Schedule models.ContactReminderScheduled
+	}
+	read := func() birthday {
+		t.Helper()
+		var saved birthday
+		for _, row := range []any{&saved.Date, &saved.Reminder, &saved.Start, &saved.Schedule} {
+			if err := ts.db.First(row).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if saved.Date.ID != date.ID || saved.Reminder.ImportantDateID == nil || *saved.Reminder.ImportantDateID != date.ID ||
+			saved.Schedule.ContactReminderID != saved.Reminder.ID || saved.Start.ContactReminderID != saved.Reminder.ID || saved.Schedule.TriggeredAt != nil {
+			t.Fatal("birthday must retain its pending reminder and start")
+		}
+		return saved
+	}
+	before := read()
+	base := "/api/vaults/" + source.ID + "/contacts/"
+	for path, body := range map[string]string{
+		base + first.ID + "/move": fmt.Sprintf(`{"target_vault_id":%q}`, target.ID),
+		base + "move":             fmt.Sprintf(`{"contact_ids":[%q,%q],"target_vault_id":%q}`, second.ID, first.ID, target.ID),
+	} {
+		rec := ts.doRequest(http.MethodPost, path, body, token)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("move %s: got %d %s", path, rec.Code, rec.Body.String())
+		}
+		assertHandlerContactVault(t, ts, first.ID, source.ID)
+		assertHandlerContactVault(t, ts, second.ID, source.ID)
+		if !reflect.DeepEqual(before, read()) || request("GET", "", 200) != current {
+			t.Fatal("rejected move changed source birthday or reminder")
+		}
+	}
+	request("DELETE", current, 204)
+	request("GET", "", 404)
+	if err := ts.db.First(&models.ContactTask{}, "id = ? AND vault_id = ?", task.ID, target.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+}

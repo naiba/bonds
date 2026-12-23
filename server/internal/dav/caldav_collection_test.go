@@ -32,7 +32,7 @@ func calendarRequest(t *testing.T, backend *CalDAVBackend, ctx context.Context, 
 		}
 	}
 	rec := httptest.NewRecorder()
-	handler := caldav.Handler{Backend: backend, Prefix: "/dav"}
+	handler := newCalDAVHandler(backend)
 	handler.ServeHTTP(rec, req)
 	if rec.Code != want {
 		t.Errorf("%s %s returned %d, want %d", method, path, rec.Code, want)
@@ -109,10 +109,10 @@ func TestCalDAVMovedCalendarObjects(t *testing.T) {
 						return
 					}
 					switch row := tx.Statement.Dest.(type) {
-					case *models.ContactImportantDate:
-						moved = scenario == "move_before_event_delete" && row.ID == date.ID
-					case *models.ContactTask:
-						moved = scenario == "move_before_task_delete" && row.ID == task.ID
+					case *[]models.ContactImportantDate:
+						moved = scenario == "move_before_event_delete" && len(*row) == 1 && (*row)[0].ID == date.ID
+					case *[]models.ContactTask:
+						moved = scenario == "move_before_task_delete" && len(*row) == 1 && (*row)[0].ID == task.ID
 					}
 					if moved {
 						tx.AddError(move())
@@ -296,7 +296,7 @@ func TestCalDAVCollectionLookupFailurePreservesTask(t *testing.T) {
 	const hook = "caldav:fail_event_query"
 	failure := errors.New("event lookup unavailable")
 	if err := db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
-		if _, ok := tx.Statement.Dest.(*models.ContactImportantDate); ok {
+		if _, ok := tx.Statement.Dest.(*[]models.ContactImportantDate); ok {
 			tx.AddError(failure)
 		}
 	}); err != nil {

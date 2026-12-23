@@ -142,7 +142,7 @@ func ImportantDateEvent(d *models.ContactImportantDate, contactName string, loca
 		return nil
 	}
 	event := ical.NewComponent(ical.CompEvent)
-	event.Props.SetText(ical.PropUID, icsUID(d.UUID, "important-date", d.ID))
+	event.Props.SetText(ical.PropUID, CalendarUID(d.UUID, "important-date", d.ID))
 	event.Props.SetText(ical.PropSummary, icsImportantDateSummary(d, contactName))
 	event.Props.SetDateTime(ical.PropDateTimeStamp, d.UpdatedAt.UTC())
 
@@ -201,7 +201,7 @@ func icsImportantDateSummary(d *models.ContactImportantDate, contactName string)
 
 func icsReminderEvent(r *models.ContactReminder, dtStart time.Time, localYear int) *ical.Component {
 	event := ical.NewComponent(ical.CompEvent)
-	event.Props.SetText(ical.PropUID, icsUID(nil, "reminder", r.ID))
+	event.Props.SetText(ical.PropUID, CalendarUID(nil, "reminder", r.ID))
 	event.Props.SetText(ical.PropSummary, r.Label)
 	event.Props.SetDateTime(ical.PropDateTimeStamp, r.UpdatedAt)
 
@@ -245,7 +245,7 @@ func icsReminderEvent(r *models.ContactReminder, dtStart time.Time, localYear in
 
 func icsTaskToDo(t *models.ContactTask) *ical.Component {
 	todo := ical.NewComponent(ical.CompToDo)
-	todo.Props.SetText(ical.PropUID, icsUID(t.UUID, "task", t.ID))
+	todo.Props.SetText(ical.PropUID, CalendarUID(t.UUID, "task", t.ID))
 	todo.Props.SetText(ical.PropSummary, t.Label)
 	todo.Props.SetDateTime(ical.PropDateTimeStamp, t.UpdatedAt)
 
@@ -271,7 +271,7 @@ func icsTaskToDo(t *models.ContactTask) *ical.Component {
 
 func icsActivityEvent(e *models.Activity) *ical.Component {
 	event := ical.NewComponent(ical.CompEvent)
-	event.Props.SetText(ical.PropUID, icsUID(nil, "activity", e.ID))
+	event.Props.SetText(ical.PropUID, CalendarUID(nil, "activity", e.ID))
 
 	summary := "Activity"
 	if e.Title != "" {
@@ -393,7 +393,9 @@ func emitLunarRecurrence(c *ical.Component, converter calendarPkg.Converter, ori
 	c.Props.Set(prop)
 }
 
-func icsUID(uuid *string, kind string, id uint) string {
+// CalendarUID keeps the first identifier published by an ICS subscription
+// when a subsequent DAV sync persists a previously unassigned UID.
+func CalendarUID(uuid *string, kind string, id uint) string {
 	if uuid != nil && *uuid != "" {
 		return *uuid
 	}
