@@ -27,11 +27,21 @@ export function hasValidLunarSelection(value: CalendarDatePickerValue) {
 
 // A full date can be waiting for a year. A month/day anniversary is complete
 // without one, and an undated imported reminder may have no value at all.
-export function calendarDateRule(yearRequired: string, invalidLunarDay: string) {
+export function calendarDateRule(
+  yearRequired: string,
+  invalidLunarDay: string,
+  incompleteDate = yearRequired,
+) {
   return {
     async validator(_: unknown, value?: CalendarDatePickerValue | null) {
       if (value?.datePrecision === "full" && value.year == null) {
         throw new Error(yearRequired);
+      }
+      if (
+        (value?.datePrecision === "month" && (value.year == null || value.month == null)) ||
+        (value?.datePrecision === "year" && value.year == null)
+      ) {
+        throw new Error(incompleteDate);
       }
       if (value && !hasValidLunarSelection(value)) {
         throw new Error(invalidLunarDay);

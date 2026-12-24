@@ -86,7 +86,7 @@ export default function ImportantDatesModuleForm({
         label={labels.date}
         rules={[
           { required: true },
-          calendarDateRule(t("calendar.year_required"), t("calendar.invalid_lunar_day")),
+          calendarDateRule(t("calendar.year_required"), t("calendar.invalid_lunar_day"), t("common.required")),
         ]}
       >
         <CalendarDatePicker

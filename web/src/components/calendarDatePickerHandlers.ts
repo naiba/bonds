@@ -14,6 +14,7 @@ type CalendarDatePickerHandlersArgs = {
   readonly calendarType: CalendarType;
   readonly datePrecision: ImportantDatePrecision;
   readonly displayYear: number | null;
+  readonly displayMonth?: number | null;
   readonly selectedYear: number;
   readonly selectedMonth: number;
   readonly selectedDay: number;
@@ -25,6 +26,7 @@ export function createCalendarDatePickerHandlers({
   calendarType,
   datePrecision,
   displayYear,
+  displayMonth,
   selectedYear,
   selectedMonth,
   selectedDay,
@@ -44,7 +46,6 @@ export function createCalendarDatePickerHandlers({
       nextMonth,
       nextDay,
       precision,
-      selectedYear,
       selectedMonth,
       selectedDay,
       onChange,
@@ -95,10 +96,16 @@ export function createCalendarDatePickerHandlers({
       }
 
       if (valueToApply !== "full" && calendarType !== "gregorian") {
+        // Without a source year no Gregorian month or year is known.
+        // Leave both target fields open for explicit selection in either order.
+        if (displayYear == null) {
+          emit("gregorian", null, null, null, valueToApply);
+          return;
+        }
         const gregorianDate = tryConvertCalendarDate(calendarType, "gregorian", {
           day: selectedDay,
           month: selectedMonth,
-          year: selectedYear,
+          year: displayYear,
         });
         if (!gregorianDate) return;
         emit(
@@ -111,7 +118,17 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      emit(calendarType, displayYear, selectedMonth, selectedDay, valueToApply);
+      const year =
+        datePrecision === "month_day" && valueToApply !== "full"
+          ? selectedYear
+          : displayYear;
+      // Switching between unfinished Gregorian year and month drafts
+      // must not turn the current month into a user selection.
+      const month =
+        valueToApply === "month" && displayYear == null && displayMonth === null
+          ? null
+          : selectedMonth;
+      emit(calendarType, year, month, selectedDay, valueToApply);
     },
 
     handleYearChange(nextYear: number) {
@@ -123,7 +140,9 @@ export function createCalendarDatePickerHandlers({
       emit(
         calendarType,
         nextYear,
-        monthInYear(nextYear),
+        datePrecision === "month" && displayMonth === null
+          ? null
+          : monthInYear(nextYear),
         selectedDay,
         datePrecision === "month_day" ? "full" : datePrecision,
       );

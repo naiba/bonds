@@ -465,7 +465,8 @@ func (s *ImportantDateService) UpdateCalendarFields(date *models.ContactImportan
 			return false, err
 		}
 	}
-	// Only a changed BDAY is published, and only after the caller commits.
+	// This marker protects BDAY during pulls. The caller compares both
+	// exported dates independently when deciding whether to publish.
 	if linkedReminderDateChanged(date, &previous) {
 		return s.markBirthdayChange(date.ContactID, vaultID, date.ContactImportantDateTypeID)
 	}

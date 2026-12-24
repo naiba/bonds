@@ -183,6 +183,71 @@ test.describe('Calendar System', () => {
 test.describe('Yearless lunar birthdays', () => {
   test.use({ timezoneId: 'America/Los_Angeles' });
 
+  for (const example of [
+    { month: 12, day: 15, label: 'Month & year', precision: 'month' },
+    { month: -6, day: 30, label: 'Year only', precision: 'year' },
+  ]) {
+    test(`yearless lunar month ${example.month} needs explicit Gregorian ${example.precision} before saving`, async ({ page }) => {
+      const errors: Error[] = [];
+      page.on('pageerror', error => errors.push(error));
+      await setupContactPage(page);
+      await page.clock.setFixedTime(new Date('2026-04-10T12:00:00Z'));
+      const contact = '/api' + new URL(page.url()).pathname;
+      const date = await page.evaluate(async ({ contact, example }) => {
+        const response = await fetch(contact + '/dates', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            calendar_type: 'lunar', original_month: example.month, original_day: example.day,
+            label: 'Family reunion', date_precision: 'month_day',
+          }),
+        });
+        return (await response.json()).data;
+      }, { contact, example });
+      expect(date).toMatchObject({ original_month: example.month, original_day: example.day, year: null });
+      const edit = async () => {
+        await page.reload();
+        await navigateToContactTab(page, 'Profile and contact');
+        const dates = page.locator('.ant-card').filter({ hasText: 'Important Dates' });
+        await dates.getByRole('button', { name: /edit/i }).click();
+      };
+      await edit();
+      const modal = page.locator('.ant-modal:visible');
+      const fields = modal.locator('.ant-space-compact .ant-select');
+      const save = modal.getByRole('button', { name: /ok/i });
+      let writes = 0;
+      page.on('request', r => {
+        if (r.url().endsWith(contact + '/dates/' + date.id) && r.method() === 'PUT') writes++;
+      });
+      await modal.getByText(example.label, { exact: true }).click();
+      await save.click();
+      await expect(modal.getByText('Required', { exact: true })).toBeVisible();
+      expect(writes).toBe(0);
+      await pickCalendarOption(page, fields.first(), /^2020$/);
+      if (example.precision === 'month') {
+        await save.click();
+        await expect(modal.getByText('Required', { exact: true })).toBeVisible();
+        expect(writes).toBe(0);
+        await pickCalendarOption(page, fields.nth(1), /^March$/);
+      }
+      const saved = page.waitForResponse(r =>
+        r.url().endsWith(contact + '/dates/' + date.id) && r.request().method() === 'PUT',
+      );
+      await save.click();
+      const response = await saved;
+      expect(response.status()).toBe(200);
+      expect((await response.json()).data).toMatchObject({
+        date_precision: example.precision, year: 2020,
+        month: example.precision === 'month' ? 3 : null, day: null, original_month: null,
+      });
+      await expect(modal).toHaveCount(0);
+      await edit();
+      await expect(fields).toHaveText(example.precision === 'month' ? ['2020', 'March'] : ['2020']);
+      expect(writes).toBe(1);
+      expect(errors).toEqual([]);
+    });
+  }
+
   for (const precision of ['full', 'month_day']) {
     test(`leap month survives a birthday precision change to ${precision} and reload`, async ({ page }) => {
       const errors: Error[] = [];
@@ -428,7 +493,21 @@ for (const sample of [
       },
     });
     expect(created.status()).toBe(201);
-    const saved = (await created.json()).data;
+    const inserted = (await created.json()).data;
+    // PostgreSQL stores microseconds. Check the insert at database precision,
+    // then compare the complete stored rows verbatim across the profile edit.
+    const storedTimestamp = (value: string) => process.env.DB_DRIVER === 'postgres'
+      ? value.replace(/(\.\d{6})\d+Z$/, '$1Z').replace(/(\.\d*?)0+Z$/, '$1Z').replace(/\.Z$/, 'Z')
+      : value;
+    const beforeEdit = await page.request.get(path + '/dates', { headers });
+    expect(beforeEdit.status()).toBe(200);
+    const stored = (await beforeEdit.json()).data;
+    expect(stored).toEqual([{
+      ...inserted,
+      created_at: storedTimestamp(inserted.created_at),
+      updated_at: storedTimestamp(inserted.updated_at),
+    }]);
+    const [saved] = stored;
     // Simulate only the old GET response. Profile and correction requests
     // must reach the server, which no longer creates these legacy rows.
     const legacy = { ...saved, ...sample, calendar_type: 'lunar', original_year: null };

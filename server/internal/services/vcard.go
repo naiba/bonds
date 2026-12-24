@@ -19,7 +19,8 @@ import (
 var ErrVCardInvalidData = errors.New("invalid vcard data")
 
 type VCardService struct {
-	db *gorm.DB
+	db             *gorm.DB
+	davPushService *DavPushService
 }
 
 func NewVCardService(db *gorm.DB) *VCardService {
@@ -96,6 +97,10 @@ func preloadContactVCardRelations(db *gorm.DB) *gorm.DB {
 		Preload("File")
 }
 
+func (s *VCardService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
+}
+
 func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto.VCardImportResponse, error) {
 	dec := vcard.NewDecoder(data)
 	formatter, err := newContactNameFormatter(s.db, userID)
@@ -106,6 +111,7 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 	var imported []dto.ContactResponse
 	var skippedCount int
 	var importErrors []string
+	var publication DavPublication
 
 	err = CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var vault models.Vault
@@ -113,6 +119,9 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			return fmt.Errorf("vault not found: %w", err)
 		}
 		accountID := vault.AccountID
+		if err := publication.LockBooks(tx, s.davPushService, vaultID); err != nil {
+			return err
+		}
 
 		for {
 			card, err := dec.Decode()
@@ -166,6 +175,11 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			if err != nil {
 				return err
 			}
+			// Only local file imports originate changes. The shared field
+			// decoder is also used for incoming subscription cards.
+			if err := publication.queueChangedDates(tx, contact.ID, davCardDates{}); err != nil {
+				return err
+			}
 			imported = append(imported, resp)
 		}
 		return nil
@@ -174,6 +188,7 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 		return nil, err
 	}
 
+	publication.PublishAsync()
 	return &dto.VCardImportResponse{
 		ImportedCount: len(imported),
 		SkippedCount:  skippedCount,
@@ -576,13 +591,19 @@ func contactBirthdayImportantDate(dates []models.ContactImportantDate) *models.C
 }
 
 func contactAnniversaryVCardValue(dates []models.ContactImportantDate) string {
-	for _, date := range dates {
-		if !isAnniversaryImportantDate(&date) || date.Month == nil || date.Day == nil {
-			continue
+	// Preload order can change after an UPDATE. Keep the earliest
+	// eligible record consistent across export, sync and receipt checks.
+	var first *models.ContactImportantDate
+	for i := range dates {
+		date := &dates[i]
+		if date.Month != nil && date.Day != nil && isAnniversaryImportantDate(date) && (first == nil || date.ID < first.ID) {
+			first = date
 		}
-		return formatImportantDateVCardValue(&date)
 	}
-	return ""
+	if first == nil {
+		return ""
+	}
+	return formatImportantDateVCardValue(first)
 }
 
 func formatImportantDateVCardValue(date *models.ContactImportantDate) string {

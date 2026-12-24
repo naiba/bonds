@@ -104,15 +104,15 @@ func (s *DavPushService) publishRequestedAsync(vault string, requests []davPubli
 	}()
 }
 
-// DavPublication binds a single contact mutation to its destinations.
+// DavPublication binds a local transaction to its destinations.
 // Lock the books before the contact, queue after the final local write,
 // and wake the worker only after commit. The worker is optional: a later
 // sync can claim the very same mappings if the process exits.
 type DavPublication struct {
-	push    *DavPushService
-	vault   string
-	books   []models.AddressBookSubscription
-	request davPublicationRequest
+	push     *DavPushService
+	vault    string
+	books    []models.AddressBookSubscription
+	requests []davPublicationRequest
 }
 
 func (p *DavPublication) LockBooks(tx *gorm.DB, push *DavPushService, vault string) error {
@@ -140,13 +140,59 @@ func (p *DavPublication) Queue(tx *gorm.DB, contactID string) error {
 	if err != nil {
 		return err
 	}
-	p.request = davPublicationRequest{contactID, mappings}
+	if len(mappings) > 0 {
+		p.requests = append(p.requests, davPublicationRequest{contactID, mappings})
+	}
 	return nil
 }
 
+// Read just the date fields of the exported card under the contact lock.
+// A label edit can add or remove ANNIVERSARY, and deleting the first
+// anniversary can reveal another. Neither is a local BDAY conflict.
+type davCardDates struct {
+	birthday, anniversary string
+}
+
+func projectedCardDates(tx *gorm.DB, contactID string) (davCardDates, error) {
+	var dates []models.ContactImportantDate
+	if err := tx.Where("contact_id = ?", contactID).Preload("ContactImportantDateType").Find(&dates).Error; err != nil {
+		return davCardDates{}, err
+	}
+	return davCardDates{contactBirthdayVCardValue(dates), contactAnniversaryVCardValue(dates)}, nil
+}
+
+// WriteCalendarDate compares actual projections, including reclassification
+// without a DTSTART change. Ordinary events must not cause a remote write.
+func (p *DavPublication) WriteCalendarDate(tx *gorm.DB, contactID string, write func() error) error {
+	if len(p.books) == 0 {
+		return write()
+	}
+	before, err := projectedCardDates(tx, contactID)
+	if err != nil {
+		return err
+	}
+	if err := write(); err != nil {
+		return err
+	}
+	return p.queueChangedDates(tx, contactID, before)
+}
+
+// For a newly imported contact the previous projection is empty. Ignore
+// skipped or undated records and never enqueue an incoming subscription pull.
+func (p *DavPublication) queueChangedDates(tx *gorm.DB, contactID string, before davCardDates) error {
+	if len(p.books) == 0 {
+		return nil
+	}
+	after, err := projectedCardDates(tx, contactID)
+	if err != nil || before == after {
+		return err
+	}
+	return p.Queue(tx, contactID)
+}
+
 func (p *DavPublication) PublishAsync() {
-	if len(p.request.mappings) > 0 {
-		p.push.publishRequestedAsync(p.vault, []davPublicationRequest{p.request})
+	if len(p.requests) > 0 {
+		p.push.publishRequestedAsync(p.vault, p.requests)
 	}
 }
 

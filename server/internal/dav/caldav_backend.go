@@ -424,10 +424,17 @@ func customCalendarName(uid, name string) *string {
 
 // A UID in the body can identify an edit through a free alias, but must
 // never redirect a request away from an occupied address.
-func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid string, existingID uint, owner *models.Contact, options *caldav.PutCalendarObjectOptions, write func(*gorm.DB) error) error {
+func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid string, existingID uint, owner *models.Contact, publication *services.DavPublication, options *caldav.PutCalendarObjectOptions, write func(*gorm.DB) error) error {
 	return b.db.Transaction(func(tx *gorm.DB) error {
 		if err := services.LockCalendarCollection(tx, vaultID); err != nil {
 			return err
+		}
+		// New events lock their owner here, before the callback. Acquire
+		// the destination books first just as for an existing contact edit.
+		if publication != nil {
+			if err := publication.LockBooks(tx, b.push, vaultID); err != nil {
+				return err
+			}
 		}
 		if existingID == 0 {
 			// Lock the owner before the publication lock, in the same order
@@ -588,24 +595,19 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 	if err == nil {
 		var object *caldav.CalendarObject
 		var publication services.DavPublication
-		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, options, func(tx *gorm.DB) error {
-			if err := publication.LockBooks(tx, b.push, vaultID); err != nil {
-				return err
-			}
+		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, &publication, options, func(tx *gorm.DB) error {
 			current, viewer, err := NewCalDAVBackend(tx).lockedEvent(&existing, vaultID, userID, options)
 			if err != nil {
 				return err
 			}
 			label := strings.TrimPrefix(summary, importantDateSummaryPrefix(&current.Contact, viewer.User.NameOrder))
-			birthdayChanged, err := services.NewImportantDateService(tx).UpdateCalendarFields(current, vaultID, label, dt)
-			if err != nil {
+			return publication.WriteCalendarDate(tx, current.ContactID, func() error {
+				if _, err := services.NewImportantDateService(tx).UpdateCalendarFields(current, vaultID, label, dt); err != nil {
+					return err
+				}
+				object, err = importantDateToCalendarObject(current, viewer)
 				return err
-			}
-			object, err = importantDateToCalendarObject(current, viewer)
-			if err != nil || !birthdayChanged {
-				return err
-			}
-			return publication.Queue(tx, current.ContactID)
+			})
 		})
 		if err != nil {
 			return nil, calendarObjectError(err)
@@ -635,7 +637,8 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 		UpdatedAt:    now,
 	}
 	var object *caldav.CalendarObject
-	err = b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, &contact, options, func(tx *gorm.DB) error {
+	var publication services.DavPublication
+	err = b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, &contact, &publication, options, func(tx *gorm.DB) error {
 		if err := NewCalDAVBackend(tx).checkNewCalendarUID("important-date", vaultID, uid, options); err != nil {
 			return err
 		}
@@ -643,7 +646,7 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 			return webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no contacts in vault"))
 		}
 		importantDate.Contact = contact
-		if err := tx.Omit(clause.Associations).Create(&importantDate).Error; err != nil {
+		if err := publication.WriteCalendarDate(tx, contact.ID, func() error { return tx.Omit(clause.Associations).Create(&importantDate).Error }); err != nil {
 			return err
 		}
 		viewer, err := services.GetCalendarViewer(tx, userID)
@@ -656,6 +659,7 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 	if err != nil {
 		return nil, calendarObjectError(err)
 	}
+	publication.PublishAsync()
 	return object, nil
 }
 
@@ -674,7 +678,7 @@ func (b *CalDAVBackend) putTodo(name string, comp *ical.Component, vaultID, user
 	err := services.CalendarTasks(b.db, vaultID).Where(services.CalendarUIDQuery(b.db, "task", uid)).First(&existing).Error
 	if err == nil {
 		var object *caldav.CalendarObject
-		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, options, func(tx *gorm.DB) error {
+		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, nil, options, func(tx *gorm.DB) error {
 			current, representation, err := NewCalDAVBackend(tx).lockedTask(&existing, vaultID, userID, options)
 			if err != nil {
 				return err
@@ -728,7 +732,7 @@ func (b *CalDAVBackend) putTodo(name string, comp *ical.Component, vaultID, user
 	if description != "" {
 		task.Description = &description
 	}
-	if err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, &contact, options, func(tx *gorm.DB) error {
+	if err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, &contact, nil, options, func(tx *gorm.DB) error {
 		if err := NewCalDAVBackend(tx).checkNewCalendarUID("task", vaultID, uid, options); err != nil {
 			return err
 		}
@@ -782,11 +786,10 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 			if err != nil {
 				return err
 			}
-			birthdayChanged, err := services.NewImportantDateService(tx).DeleteCalendarEvent(current, vaultID)
-			if err != nil || !birthdayChanged {
+			return publication.WriteCalendarDate(tx, current.ContactID, func() error {
+				_, err := services.NewImportantDateService(tx).DeleteCalendarEvent(current, vaultID)
 				return err
-			}
-			return publication.Queue(tx, current.ContactID)
+			})
 		}
 		current, _, err := writer.lockedTask(task, vaultID, userID, options)
 		if err != nil {

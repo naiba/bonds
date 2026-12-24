@@ -57,10 +57,11 @@ func getCollectionByType(collections []MonicaCollection, entityType string) []js
 }
 
 type MonicaImportService struct {
-	DB           *gorm.DB
-	UploadDir    string // Storage.UploadDir — 为空时跳过文件导入
-	feedRecorder *FeedRecorder
-	searchEngine search.Engine
+	DB             *gorm.DB
+	UploadDir      string // Storage.UploadDir — 为空时跳过文件导入
+	feedRecorder   *FeedRecorder
+	searchEngine   search.Engine
+	davPushService *DavPushService
 }
 
 func NewMonicaImportService(db *gorm.DB, uploadDir string) *MonicaImportService {
@@ -73,6 +74,10 @@ func (s *MonicaImportService) SetFeedRecorder(fr *FeedRecorder) {
 
 func (s *MonicaImportService) SetSearchEngine(se search.Engine) {
 	s.searchEngine = se
+}
+
+func (s *MonicaImportService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
 }
 
 func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.MonicaImportResponse, error) {
@@ -97,6 +102,7 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 
 	contactUUIDMap := make(map[string]string)
 
+	var requests []davPublicationRequest
 	contactRaws := getCollectionByType(export.Account.Data, "contacts")
 	for _, raw := range contactRaws {
 		var mc MonicaContact
@@ -106,19 +112,54 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 			continue
 		}
 
-		contactID, imported, err := s.importContact(s.DB, &mc, vaultID, accountID, userID, genderByUUID, resp)
+		// Monica tolerates individual failures. Commit each new birthday
+		// with the address and phone fields that a recovering worker will
+		// export, without holding locks across the whole file or file I/O.
+		var publication DavPublication
+		var contactID string
+		var imported bool
+		result := *resp
+		importCard := func(tx *gorm.DB) error {
+			var err error
+			contactID, imported, err = s.importContact(tx, &mc, vaultID, accountID, userID, genderByUUID, &result)
+			if err != nil || contactID == "" {
+				return err
+			}
+			s.importAddresses(tx, &mc, contactID, vaultID, accountID, &result)
+			s.importContactFields(tx, &mc, contactID, vaultID, accountID, fieldTypeByUUID, &result)
+			if !imported {
+				return nil
+			}
+			return publication.queueChangedDates(tx, contactID, davCardDates{})
+		}
+		if s.davPushService != nil && mc.Properties.Birthdate != nil {
+			err = CalendarWriteTransaction(s.DB, func(tx *gorm.DB) error {
+				if err := publication.LockBooks(tx, s.davPushService, vaultID); err != nil {
+					return err
+				}
+				return importCard(tx)
+			})
+		} else {
+			err = importCard(s.DB)
+		}
 		if err != nil {
 			resp.Errors = append(resp.Errors, fmt.Sprintf("contact %s: could not import contact", mc.UUID))
 			resp.SkippedCount++
 			continue
 		}
 
+		*resp = result
 		if contactID == "" {
 			continue
 		}
 		contactUUIDMap[mc.UUID] = contactID
 		if imported {
 			resp.ImportedContacts++
+			requests = append(requests, publication.requests...)
+			if s.searchEngine != nil {
+				props := mc.Properties
+				s.searchEngine.IndexContact(contactID, vaultID, props.FirstName, props.LastName, props.Nickname, props.Job)
+			}
 		}
 	}
 
@@ -135,7 +176,7 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 		s.importContactReferences(s.DB, &mc, contactID, vaultID, contactUUIDMap, resp)
 		s.importContactSubResources(
 			s.DB, &mc, contactID, vaultID, accountID, userID,
-			fieldTypeByUUID, legacyActivityTypeByUUID, legacyActivityCategoryByUUID, resp,
+			legacyActivityTypeByUUID, legacyActivityCategoryByUUID, resp,
 		)
 	}
 	s.importActivities(s.DB, export.Account.Data, contactRaws, contactUUIDMap, vaultID, activityTypeByUUID, resp)
@@ -217,6 +258,7 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 		}
 	}
 
+	s.davPushService.publishRequestedAsync(vaultID, requests)
 	return resp, nil
 }
 
@@ -389,10 +431,6 @@ func (s *MonicaImportService) importContact(
 		s.importSpecialDate(tx, contact.ID, vaultID, mc.Properties.DeceasedDate, "deceased_date", "Deceased date", resp)
 	}
 
-	if s.searchEngine != nil {
-		s.searchEngine.IndexContact(contact.ID, vaultID, ptrToStr(contact.FirstName), ptrToStr(contact.LastName), ptrToStr(contact.Nickname), ptrToStr(contact.JobPosition))
-	}
-
 	return contact.ID, true, nil
 }
 
@@ -521,7 +559,6 @@ func (s *MonicaImportService) importContactSubResources(
 	tx *gorm.DB,
 	mc *MonicaContact,
 	contactID, vaultID, accountID, userID string,
-	fieldTypeByUUID map[string]MonicaContactFieldTypeRef,
 	legacyActivityTypeByUUID map[string]MonicaLegacyActivityTypeRef,
 	legacyActivityCategoryByUUID map[string]MonicaLegacyActivityCategoryRef,
 	resp *dto.MonicaImportResponse,
@@ -530,8 +567,6 @@ func (s *MonicaImportService) importContactSubResources(
 	s.importCalls(tx, mc, contactID, vaultID, userID, resp)
 	s.importTasks(tx, mc, contactID, vaultID, userID, resp)
 	s.importReminders(tx, mc, contactID, vaultID, userID, resp)
-	s.importAddresses(tx, mc, contactID, vaultID, accountID, resp)
-	s.importContactFields(tx, mc, contactID, vaultID, accountID, fieldTypeByUUID, resp)
 	s.importPets(tx, mc, contactID, vaultID, accountID, resp)
 	s.importGifts(tx, mc, contactID, vaultID, accountID, resp)
 	s.recordSkippedDebts(mc, resp)

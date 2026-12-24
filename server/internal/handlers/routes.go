@@ -209,6 +209,8 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	csvImportService.SetFeedRecorder(feedRecorder)
 	csvImportService.SetSearchService(searchService)
 	csvImportService.SetDavPushService(davPushService)
+	vcardService.SetDavPushService(davPushService)
+	monicaImportService.SetDavPushService(davPushService)
 
 	postPhotoHandler := NewPostPhotoHandler(vaultFileService, storageInfoService, systemSettingService)
 	contactPhotoHandler := NewContactPhotoHandler(vaultFileService)

@@ -161,7 +161,7 @@ export default function CalendarDatePicker({
   const selectedYear = value?.year ?? effectiveDefaultDate.year();
   const selectedMonth = value?.month ?? effectiveDefaultDate.month() + 1;
   const selectedDay = value?.day ?? effectiveDefaultDate.date();
-  const awaitingYear = datePrecision === "full" && value?.year === null;
+  const awaitingYear = datePrecision !== "month_day" && value?.year === null;
   const displayYear =
     datePrecision === "month_day" || awaitingYear ? null : selectedYear;
   const controlYear =
@@ -220,9 +220,10 @@ export default function CalendarDatePicker({
   })();
 
   const constrainedOnChange = (nextValue: CalendarDatePickerValue | null) => {
-    // Switching precision does not confirm a year. Only prefill it if the
-    // controlled field can keep the exact month and day, including leap months.
+    // An annual lunar occurrence is not a source date. Even a regular
+    // month can cross into another Gregorian year when converted.
     if (
+      calendarType === "gregorian" &&
       datePrecision === "month_day" &&
       nextValue?.datePrecision === "full" &&
       nextValue.year == null
@@ -254,6 +255,7 @@ export default function CalendarDatePicker({
     calendarType,
     datePrecision,
     displayYear,
+    displayMonth: value?.month,
     selectedYear,
     selectedMonth,
     selectedDay,

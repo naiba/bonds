@@ -1,3 +1,4 @@
+import { calendarDateRule } from "@/components/calendarDatePickerValue";
 import { useState } from "react";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import { describe, it, expect, beforeAll, vi } from "vitest";
@@ -103,12 +104,67 @@ describe("CalendarDatePicker", () => {
     );
   }
 
+  it.each([
+    { month: 12, day: 15, action: "Month & year", precision: "month" },
+    { month: -6, day: 30, action: "Month & year", precision: "month" },
+    { month: 12, day: 15, action: "Year only", precision: "year" },
+    { month: -6, day: 30, action: "Year only", precision: "year" },
+  ])(
+    "requires explicit Gregorian fields for lunar $month/$day → $action",
+    async ({ month, day, action, precision }) => {
+      const user = userEvent.setup();
+      const change = vi.fn();
+      render(
+        <YearlessPicker
+          initial={{ calendarType: "lunar", year: null, month, day }}
+          onChange={change}
+        />,
+      );
+      const read = () => change.mock.lastCall?.[0];
+      const validate = () => calendarDateRule("missing", "invalid").validator(null, read());
+      await user.click(screen.getByText(action));
+      expect(read()).toEqual({
+        calendarType: "gregorian",
+        datePrecision: precision,
+        year: null,
+        month: null,
+        day: null,
+      });
+      await expect(validate()).rejects.toThrow();
+      if (precision === "month" && month > 0) {
+        await user.click(screen.getByText("Year only"));
+        await user.click(screen.getByText("Month & year"));
+        expect(read()).toMatchObject({ year: null, month: null });
+      }
+      const choose = async (index: number, name: string) => {
+        const input = screen.getAllByRole("combobox")[index];
+        fireEvent.mouseDown(input);
+        if (!index) fireEvent.change(input, { target: { value: name } });
+        await user.click(await screen.findByTitle(name));
+      };
+      if (precision === "month" && month < 0) {
+        await choose(1, "March");
+        expect(read().year).toBeNull();
+        await expect(validate()).rejects.toThrow();
+      }
+      await choose(0, "2020");
+      if (precision === "month" && month > 0) {
+        expect(read().month).toBeNull();
+        await expect(validate()).rejects.toThrow();
+        await choose(1, "March");
+      }
+      await expect(validate()).resolves.toBeUndefined();
+      expect(read()).toMatchObject({ year: 2020, month: precision === "month" ? 3 : null });
+    },
+  );
+
   it.for([
+    ["lunar", 12, 15, "腊月"],
     ["lunar", -6, 30, "闰六月"],
     ["lunar", 7, 30, "七月"],
     ["gregorian", 2, 29, "February"],
   ] as const)(
-    "preserves %s month %i day %i when the default year cannot represent it",
+    "preserves %s month %i day %i while waiting for an explicit year",
     async ([calendarType, month, day, name], { onTestFinished }) => {
       vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
       onTestFinished(() => {

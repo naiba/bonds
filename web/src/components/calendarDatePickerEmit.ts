@@ -11,7 +11,6 @@ type EmitCalendarDatePickerValueArgs = {
   readonly nextMonth: number | null;
   readonly nextDay: number | null;
   readonly precision: ImportantDatePrecision;
-  readonly selectedYear: number;
   readonly selectedMonth: number;
   readonly selectedDay: number;
   readonly onChange?: (value: CalendarDatePickerValue) => void;
@@ -23,7 +22,6 @@ export function emitCalendarDatePickerValue({
   nextMonth,
   nextDay,
   precision,
-  selectedYear,
   selectedMonth,
   selectedDay,
   onChange,
@@ -31,7 +29,7 @@ export function emitCalendarDatePickerValue({
   if (precision === "year") {
     onChange?.({
       calendarType: nextCalendarType,
-      year: nextYear ?? selectedYear,
+      year: nextYear,
       month: null,
       day: null,
       datePrecision: precision,
@@ -42,8 +40,8 @@ export function emitCalendarDatePickerValue({
   if (precision === "month") {
     onChange?.({
       calendarType: nextCalendarType,
-      year: nextYear ?? selectedYear,
-      month: nextMonth ?? selectedMonth,
+      year: nextYear,
+      month: nextMonth,
       day: null,
       datePrecision: precision,
     });
