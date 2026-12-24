@@ -11,6 +11,7 @@ import (
 
 	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav/carddav"
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 )
 
@@ -91,13 +92,14 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	// staged PUT actually landed. A different UID alone (or a redirect)
 	// cannot confirm a replacement, and a lost receipt still requires
 	// the same-book UID and digest lookup below.
+	replaced := reused && strongDavRevision(obj.ETag) && obj.ETag != state.DistantEtag &&
+		sameDavObjectURI(sub, state.DistantURI, obj.Path)
 	if state.RetiringUID != nil {
 		if reused {
 			// A UID search may prove the staged card absent even though
 			// this GET did not supply a usable version for the occupant.
 			c.withdrawal = davPathNeedsCheck
-			if strongDavRevision(obj.ETag) && obj.ETag != state.DistantEtag &&
-				sameDavObjectURI(sub, state.DistantURI, obj.Path) {
+			if replaced {
 				c.withdrawal = davPathReused
 			}
 		}
@@ -110,16 +112,24 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 		if err != nil {
 			return err
 		}
-		if obj == nil && state.RetiringUID != nil {
-			return errDavPublicationGone
+		if obj == nil {
+			if state.RetiringUID != nil {
+				return errDavPublicationGone
+			}
+			// Only a successful, empty UID search rules out a lost
+			// server-assigned Location. Stage the latest export under
+			// the same lease, with If-None-Match even at a fresh href.
+			if state.PendingCreate && outgoing != nil && (missing || replaced) {
+				if replaced {
+					c.path = davCreatePath(sub, uuid.NewString())
+				}
+				return nil
+			}
+			return errDavRevisionIncomplete
 		}
-		if obj != nil && reused && sameDavObjectURI(sub, state.DistantURI, obj.Path) {
+		if reused && sameDavObjectURI(sub, state.DistantURI, obj.Path) {
 			return errDavObjectChanged
 		}
-	}
-	// Only a vacant filename permits another If-None-Match creation.
-	if missing && uid != "" && state.PendingCreate && obj == nil && outgoing != nil {
-		return nil
 	}
 	if err != nil {
 		// An optional lookup of a previously rejected conflict may fail. The

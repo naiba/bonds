@@ -215,7 +215,7 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 		contact.NeedsVerification = *req.NeedsVerification
 	}
 
-	err := s.davPushService.writeContact(s.db, vaultID, &contact.ID, func(tx *gorm.DB) error {
+	return s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB) error {
 		if contact.FirstMetThroughContactID != nil {
 			if err := lockContactsBelongToVault(tx, []string{*contact.FirstMetThroughContactID}, vaultID); err != nil {
 				return err
@@ -253,16 +253,22 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	return s.committedContact(contact.ID, userID, vaultID)
 }
 
-func (s *ContactService) committedContact(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
+// The editor retries POST and PUT on a failed detail read. Build the receipt
+// before committing the dates, schedules, feed and publication requests.
+// Only a successful commit may update the external search index.
+func (s *ContactService) writeProfile(contactID *string, userID, vaultID string, write func(*gorm.DB) error) (*dto.ContactResponse, error) {
 	var contact models.Contact
-	resp, err := s.contactDetail(&contact, contactID, userID, vaultID, false)
+	var resp *dto.ContactResponse
+	err := s.davPushService.writeContact(s.db, vaultID, contactID, func(tx *gorm.DB) error {
+		if err := write(tx); err != nil {
+			return err
+		}
+		var err error
+		resp, err = readContactDetail(tx, &contact, *contactID, userID, vaultID, false)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -278,29 +284,34 @@ func (s *ContactService) GetContact(contactID, userID, vaultID string) (*dto.Con
 	if err != nil {
 		return nil, err
 	}
-	return s.contactDetail(&models.Contact{}, contactID, userID, vaultID, isFav)
-}
-
-func (s *ContactService) contactDetail(contact *models.Contact, contactID, userID, vaultID string, isFav bool) (*dto.ContactResponse, error) {
-	var resp dto.ContactResponse
-	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
-		if err := tx.Preload("FirstMetThrough", "vault_id = ?", vaultID).Where("id = ? AND vault_id = ?", contactID, vaultID).First(contact).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrContactNotFound
-			}
-			return err
-		}
-		viewer, err := GetCalendarViewer(tx, userID)
-		if err != nil {
-			return err
-		}
-		resp, err = toContactResponse(contact, isFav, viewer.nameFormatter())
-		if err != nil {
-			return err
-		}
-		return enrichContactWithImportantDates(tx, &resp, viewer.Now)
+	var resp *dto.ContactResponse
+	err = ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		var err error
+		resp, err = readContactDetail(tx, &models.Contact{}, contactID, userID, vaultID, isFav)
+		return err
 	})
 	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func readContactDetail(tx *gorm.DB, contact *models.Contact, contactID, userID, vaultID string, isFav bool) (*dto.ContactResponse, error) {
+	if err := tx.Preload("FirstMetThrough", "vault_id = ?", vaultID).Where("id = ? AND vault_id = ?", contactID, vaultID).First(contact).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrContactNotFound
+		}
+		return nil, err
+	}
+	viewer, err := GetCalendarViewer(tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := toContactResponse(contact, isFav, viewer.nameFormatter())
+	if err != nil {
+		return nil, err
+	}
+	if err := enrichContactWithImportantDates(tx, &resp, viewer.Now); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -369,7 +380,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	}
 
 	var createdIDs []uint
-	if err := s.davPushService.writeContact(s.db, vaultID, &contact.ID, func(tx *gorm.DB) error {
+	detail, err := s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB) error {
 		owners := []string{contactID}
 		if contact.FirstMetThroughContactID != nil {
 			owners = append(owners, *contact.FirstMetThroughContactID)
@@ -403,10 +414,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			}
 		}
 		return nil
-	}); err != nil {
-		return nil, err
-	}
-	detail, err := s.committedContact(contactID, userID, vaultID)
+	})
 	if err != nil {
 		return nil, err
 	}

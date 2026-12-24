@@ -9929,3 +9929,135 @@ func TestProfileImportantDateReceiptsAndSchedules(t *testing.T) {
 	save(dto.ImportantDateChangesRequest{})
 	check()
 }
+
+// A profile error leaves the editor's original IDs in use. Retrying the same
+// request must be safe even when the last detail query failed after all writes.
+func TestProfileDateResponseRollback(t *testing.T) {
+	ts := setupTestServer(t)
+	token, account := ts.registerTestUser(t, "orchard@example.com")
+	vault := ts.createTestVault(t, token, "Orchard")
+	base := "/api/vaults/" + vault.ID
+	request := ts.calendarRequest(t, token)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var writes atomic.Int64
+	var lastBirthday atomic.Value
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		card, err := vcard.NewDecoder(r.Body).Decode()
+		if err != nil || r.Method != http.MethodPut || r.URL.Path != "/people/"+card.Value("UID")+".vcf" {
+			t.Errorf("unexpected publication %s %s: %v", r.Method, r.URL.Path, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		lastBirthday.Store(card.Value("BDAY"))
+		w.Header().Set("ETag", fmt.Sprintf("%q", fmt.Sprintf("edition-%d", writes.Add(1))))
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer remote.Close()
+	book, err := services.NewDavClientService(ts.db, ts.cfg.JWT.Secret).Create(vault.ID, account.User.ID, dto.CreateDavSubscriptionRequest{
+		URI: remote.URL + "/", AddressBookPath: "/people/", Username: "reader", Password: "synthetic", SyncWay: services.SyncWayPush,
+	})
+	check(err)
+	interrupt := testutil.InterruptDavPublisher(t, ts.db)
+	var fail atomic.Bool
+	check(ts.db.Callback().Query().After("gorm:query").Register("test:fail_profile_dates", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*[]models.ContactImportantDate); ok && strings.Contains(tx.Statement.SQL.String(), "created_at DESC, id DESC") && fail.Swap(false) {
+			tx.AddError(errors.New("profile dates unavailable"))
+		}
+	}))
+	type profileState struct {
+		contacts  []models.Contact
+		dates     []models.ContactImportantDate
+		reminders []models.ContactReminder
+		pending   []models.ContactReminderScheduled
+		feed      []models.ContactFeedItem
+		books     []models.ContactSubscriptionState
+	}
+	read := func() profileState {
+		t.Helper()
+		var s profileState
+		for _, rows := range []any{&s.contacts, &s.dates, &s.reminders, &s.feed, &s.books} {
+			check(ts.db.Order("id").Find(rows).Error)
+		}
+		check(ts.db.Where("triggered_at IS NULL").Order("id").Find(&s.pending).Error)
+		return s
+	}
+	var commits int64
+	path := base + "/contacts"
+	save := func(method string, body any, day int) dto.UpdateContactResponse {
+		t.Helper()
+		before := read()
+		data, err := json.Marshal(body)
+		check(err)
+		fail.Store(true)
+		rec := ts.doRequest(method, path, string(data), token)
+		if fail.Load() || rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "created_important_date_ids") {
+			t.Fatalf("expected failed detail read, got %d %s", rec.Code, rec.Body)
+		}
+		if !reflect.DeepEqual(before, read()) || writes.Load() != commits {
+			t.Fatalf("failed %s changed profile, feed, reminder or publication state", method)
+		}
+		wait := interrupt()
+		var response dto.UpdateContactResponse
+		request(method, path, body, &response)
+		wait()
+		commits++
+		for range 2 {
+			var result dto.TriggerSyncResponse
+			request(http.MethodPost, base+"/dav/subscriptions/"+book.ID+"/sync", nil, &result)
+			if result.Errors != 0 {
+				t.Fatalf("sync failed: %+v", result)
+			}
+		}
+		var detail dto.ContactResponse
+		request(http.MethodGet, base+"/contacts/"+response.ID, nil, &detail)
+		s := read()
+		if len(s.contacts) != 1 || s.contacts[0].ID != response.ID || len(s.feed) != int(commits) || len(s.books) != 1 ||
+			s.books[0].ContactID != response.ID || s.books[0].PushRequested || s.books[0].PushLeaseUntil != nil || writes.Load() != commits {
+			t.Fatalf("expected one profile and one event and publication per commit: commits=%d writes=%d feed=%d books=%+v", commits, writes.Load(), len(s.feed), s.books)
+		}
+		if !reflect.DeepEqual(detail.ImportantDates, response.ImportantDates) || len(detail.ImportantDates) != len(s.dates) {
+			t.Fatal("profile receipt disagrees with reload")
+		}
+		if day == 0 {
+			if len(s.dates)+len(s.reminders)+len(s.pending) != 0 || lastBirthday.Load() != "" {
+				t.Fatal("deleted birthday still present")
+			}
+		} else if len(s.dates) != 1 || len(s.reminders) != 1 || len(s.pending) != 1 ||
+			s.dates[0].ID != detail.ImportantDates[0].ID || *detail.ImportantDates[0].Day != day ||
+			*s.reminders[0].ImportantDateID != s.dates[0].ID || *s.reminders[0].Day != day ||
+			s.pending[0].ContactReminderID != s.reminders[0].ID || !strings.HasSuffix(*s.pending[0].StartDate, fmt.Sprintf("-04-%02d", day)) ||
+			lastBirthday.Load() != fmt.Sprintf("1992-04-%02d", day) {
+			t.Fatalf("profile, scheduled or published birthday differs from April %d", day)
+		}
+		return response
+	}
+	var birth models.ContactImportantDateType
+	check(ts.db.First(&birth, "vault_id = ? AND internal_type = ?", vault.ID, "birthdate").Error)
+	date := dto.CreateImportantDateRequest{Label: "Birthday", ContactImportantDateTypeID: &birth.ID, DatePrecision: "full",
+		CalendarType: "gregorian", Year: new(1992), Month: new(4), Day: new(9), RemindMe: new(true)}
+	created := save(http.MethodPost, dto.CreateContactRequest{FirstName: "Pear", ImportantDates: []dto.CreateImportantDateRequest{date}}, 9)
+	path += "/" + created.ID
+	update := func(changes dto.ImportantDateChangesRequest, day int) dto.UpdateContactResponse {
+		t.Helper()
+		return save(http.MethodPut, dto.UpdateContactRequest{FirstName: "Pear", ImportantDateChanges: &changes}, day)
+	}
+	id := created.ImportantDates[0].ID
+	for _, day := range []int{10, 9} {
+		edit := dto.UpdateImportantDateRequest(date)
+		edit.Day = &day
+		saved := update(dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: id, ImportantDate: edit}}}, day)
+		if saved.ImportantDates[0].ID != id {
+			t.Fatal("edit replaced the birthday")
+		}
+	}
+	update(dto.ImportantDateChangesRequest{Delete: []uint{id}}, 0)
+	added := update(dto.ImportantDateChangesRequest{Create: []dto.CreateImportantDateRequest{date}}, 9)
+	if !reflect.DeepEqual(added.CreatedImportantDateIDs, []uint{added.ImportantDates[0].ID}) {
+		t.Fatal("missing creation receipt")
+	}
+}

@@ -404,3 +404,167 @@ func TestDavReservationSurvivesDeletedPath(t *testing.T) {
 	}
 	assertMappedBirthday(t, worker, id, book.ID, reserved.DistantURI, reminder.ID, 10, 1)
 }
+
+// A lost create response leaves only a candidate href. A replacement at
+// that address is neither a receipt for our UID nor a reason to drop it.
+func TestDavInterruptedCreateAtReusedPath(t *testing.T) {
+	for _, way := range []uint8{SyncWayPush, SyncWayBoth} {
+		for _, scenario := range []string{"immediate", "restart", "released", "assigned", "unavailable", "ambiguous", "weak", "redirect"} {
+			t.Run(fmt.Sprintf("%d/%s", way, scenario), func(t *testing.T) {
+				pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+				db := pull.db
+				id := createPublishedBirthday(t, db, vault, user)
+				book := createPushSubscription(t, books, vault, user, way)
+				_, err := books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{AddressBookPath: "/people/"})
+				checkDavPublication(t, err)
+				var reminder models.ContactReminder
+				checkDavPublication(t, db.First(&reminder).Error)
+				original := "/people/" + id + ".vcf"
+				other := carddav.AddressObject{Path: original, ETag: "separate", Card: makeVCard("Fern", "", "another-person")}
+				other.Card.SetValue("BDAY", "2000-03-03")
+				client := &mockCardDAVClient{}
+				factory := &mockCardDAVClientFactory{client: client}
+				publisher := NewDavPushService(db, books, cards)
+				publisher.SetClientFactory(factory)
+				occupied := true
+				var remote *carddav.AddressObject
+				var puts, searches int
+				client.putAddrObjFn = func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
+					cond := ctx.Value(davConditionKey{}).(*davWriteCondition)
+					cond.sent = true
+					puts++
+					if card.Value("UID") != id || !strings.HasPrefix(path, "/people/") {
+						t.Fatalf("wrong identity or book: %s %s", card.Value("UID"), path)
+					}
+					if puts == 1 {
+						if path != original || cond.etag != "" || card.Value("BDAY") != "1992-04-10" {
+							t.Fatal("wrong initial creation")
+						}
+						if scenario == "assigned" {
+							remote = &carddav.AddressObject{Path: "/people/assigned.vcf", ETag: "first", Card: card}
+						}
+						if scenario == "immediate" {
+							editPublishedBirthday(t, db, id, vault, 11)
+							otherWorker := NewDavPushService(db, books, cards)
+							otherWorker.SetClientFactory(factory)
+							otherWorker.PushContactChange(id, vault)
+						}
+						return nil, errors.New("connection lost during first PUT")
+					}
+					if puts != 2 || occupied && path == original || card.Value("BDAY") != "1992-04-11" ||
+						remote == nil && cond.etag != "" || remote != nil && (remote.Path != path || cond.etag != remote.ETag) {
+						t.Fatalf("unsafe or duplicate PUT %d to %s with %q, birthday %q", puts, path, cond.etag, card.Value("BDAY"))
+					}
+					remote = &carddav.AddressObject{Path: path, ETag: "latest", Card: card}
+					return remote, nil
+				}
+				uncertain := scenario == "unavailable" || scenario == "ambiguous" || scenario == "weak" || scenario == "redirect" || scenario == "released"
+				client.getAddrObjFn = func(ctx context.Context, path string) (*carddav.AddressObject, error) {
+					if path != original {
+						t.Fatalf("unexpected revision lookup %s", path)
+					}
+					if !occupied {
+						ctx.Value(davConditionKey{}).(*davWriteCondition).status = http.StatusNotFound
+						return nil, errors.New("vacant")
+					}
+					obj := other
+					if uncertain && scenario == "weak" {
+						obj.ETag = ""
+					}
+					if uncertain && scenario == "redirect" {
+						obj.Path = "/people/redirect.vcf"
+					}
+					return &obj, nil
+				}
+				client.queryFn = func(_ context.Context, path string, query *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+					var objects []carddav.AddressObject
+					if len(query.PropFilters) > 0 {
+						searches++
+						filter := query.PropFilters[0]
+						if path != "/people/" || filter.Name != "UID" || filter.TextMatches[0].Text != id || filter.TextMatches[0].MatchType != carddav.MatchEquals {
+							t.Fatal("expected same-book exact UID lookup")
+						}
+						if uncertain && scenario == "ambiguous" {
+							return []carddav.AddressObject{other, other}, nil
+						}
+						if uncertain && (scenario == "unavailable" || scenario == "released") {
+							return nil, errors.New("incomplete UID search")
+						}
+					} else {
+						if way == SyncWayPush {
+							t.Fatal("push-only subscription attempted a pull")
+						}
+						if occupied {
+							objects = append(objects, other)
+						}
+					}
+					if remote != nil {
+						objects = append(objects, *remote)
+					}
+					return objects, nil
+				}
+				client.removeAllFn = func(context.Context, string) error {
+					t.Fatal("independent card must survive")
+					return nil
+				}
+				mapping := func() models.ContactSubscriptionState {
+					t.Helper()
+					var state models.ContactSubscriptionState
+					checkDavPublication(t, db.First(&state, "contact_id = ? AND address_book_subscription_id = ?", id, book.ID).Error)
+					return state
+				}
+				scan := func() {
+					t.Helper()
+					next := NewDavSyncService(db, books, cards)
+					next.SetClientFactory(factory)
+					result, err := next.SyncSubscription(context.Background(), book.ID, vault)
+					checkDavPublication(t, err)
+					if result.Errors != 0 {
+						t.Fatalf("recovery failed: %+v", result)
+					}
+				}
+				editPublishedBirthday(t, db, id, vault, 10)
+				publisher.PushContactChange(id, vault)
+				start := mapping()
+				if scenario == "immediate" {
+					if puts != 2 {
+						t.Fatal("concurrent edit did not drain on lease release")
+					}
+				} else {
+					editPublishedBirthday(t, db, id, vault, 11)
+					if !start.PendingCreate || !start.PushRequested || start.CardDigest == "" || start.PushLeaseUntil != nil {
+						t.Fatalf("lost first attempt: %+v", start)
+					}
+				}
+				if uncertain {
+					for i := 1; i <= 2; i++ {
+						scan()
+						row := mapping()
+						if searches != i || puts != 1 || row.ID != start.ID || !row.PendingCreate || !row.PushRequested ||
+							row.DistantURI != original || row.CardDigest != start.CardDigest || row.PushLeaseUntil != nil {
+							t.Fatalf("inconclusive scan %d consumed or repeated the request: searches=%d puts=%d %+v", i, searches, puts, row)
+						}
+					}
+					uncertain = false
+					occupied = scenario != "released"
+				}
+				scan()
+				if puts != 2 || remote == nil || remote.ETag != "latest" || mapping().ID != start.ID {
+					t.Fatalf("missing latest birthday after recovery, PUTs=%d", puts)
+				}
+				settled := searches
+				for range 3 {
+					scan()
+				}
+				if searches != settled || puts != 2 || mapping().CardDigest != "" {
+					t.Fatal("continued replay after receipt")
+				}
+				count := 1
+				if way == SyncWayBoth && occupied {
+					count++
+				}
+				assertMappedBirthday(t, pull, id, book.ID, remote.Path, reminder.ID, 11, count)
+			})
+		}
+	}
+}

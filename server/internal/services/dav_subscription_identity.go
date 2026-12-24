@@ -396,6 +396,16 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 		moving[source.ContactID] = true
 		moves[obj.Path] = source
 	}
+	// A different UID displaces the candidate href, not the pending
+	// creation. Unless this batch also locates its owner, let the
+	// publisher verify the lost PUT before unlinking or importing the
+	// replacement. Keep the checkpoint and defer the entire move plan.
+	for _, old := range displaced {
+		if !moving[old.ContactID] && old.PendingCreate && sub.SyncWay&SyncWayPush != 0 &&
+			(old.PushRequested || old.PushLeaseUntil != nil) {
+			return invalidateDavPull(tx, sub)
+		}
+	}
 	for path, state := range moves {
 		if old, ok := displaced[path]; ok && !moving[old.ContactID] {
 			if err := unlinkDavObject(tx, sub, old); err != nil {
