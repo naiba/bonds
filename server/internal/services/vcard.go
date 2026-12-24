@@ -633,34 +633,36 @@ func extractFullNameFromCard(card vcard.Card) vcardNameComponents {
 	return vcardNameComponents{}
 }
 
-// UpsertContactFromVCard creates or updates a contact from a vCard.
-// If existingContactID is non-empty, it identifies the contact through its per-subscription
-// DAV state. Otherwise, distantURI is used for compatibility with legacy pull records.
-// lastSyncAt is used for conflict detection: if the contact was locally modified after lastSyncAt, the local version wins.
-// Returns the contact ID and an action string: "created", "updated", "skipped", or "conflict_local_wins".
+// UpsertContactFromVCard supports direct imports without a subscription.
+// A legacy URI can identify a contact only outside subscribed books. DAV
+// callers resolve the contact and the revision within their own book first.
 func (s *VCardService) UpsertContactFromVCard(tx *gorm.DB, card vcard.Card, vaultID, userID, accountID, existingContactID, distantURI, distantEtag string, lastSyncAt *time.Time) (contactID string, action string, err error) {
-	// Read conflict metadata under the same parent lock as local Jobs edits.
-	// Locking only during child reconciliation lets a stale Save undo a deletion.
 	var existing models.Contact
-	var findErr error
+	query := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("vault_id = ?", vaultID)
 	if existingContactID != "" {
-		findErr = tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ? AND vault_id = ?", existingContactID, vaultID).First(&existing).Error
-	}
-	if existingContactID == "" || errors.Is(findErr, gorm.ErrRecordNotFound) {
-		if distantURI != "" {
-			findErr = tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("vault_id = ? AND distant_uri = ?", vaultID, distantURI).First(&existing).Error
-		} else {
-			findErr = gorm.ErrRecordNotFound
+		if err := query.Where("id = ?", existingContactID).First(&existing).Error; err != nil {
+			return "", "", err
+		}
+	} else if distantURI != "" {
+		books := tx.Model(&models.AddressBookSubscription{}).Select("1").Where("vault_id = ?", vaultID)
+		var matches []models.Contact
+		if err := query.Where("distant_uri = ? AND NOT EXISTS (?)", distantURI, books).Limit(2).Find(&matches).Error; err != nil {
+			return "", "", err
+		}
+		if len(matches) == 1 {
+			existing = matches[0]
 		}
 	}
-	if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
-		return "", "", findErr
+	if distantEtag != "" && ptrToStr(existing.DistantEtag) == distantEtag {
+		return existing.ID, "skipped", nil
 	}
-	if findErr == nil {
-		if existing.DistantEtag != nil && *existing.DistantEtag == distantEtag {
-			return existing.ID, "skipped", nil
-		}
+	return s.applyVCard(tx, card, vaultID, userID, accountID, existing, distantURI, distantEtag, lastSyncAt)
+}
 
+// The caller locks the contact before comparing its revision, so a local
+// edit cannot be overwritten between conflict detection and reconciliation.
+func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID, accountID string, existing models.Contact, distantURI, distantEtag string, lastSyncAt *time.Time) (contactID string, action string, err error) {
+	if existing.ID != "" {
 		// Conflict detection: if contact was locally modified since last sync, local wins
 		if lastSyncAt != nil && existing.LastUpdatedAt != nil && existing.LastUpdatedAt.After(*lastSyncAt) {
 			return existing.ID, "conflict_local_wins", nil

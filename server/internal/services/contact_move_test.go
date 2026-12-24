@@ -13,11 +13,16 @@ import (
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/search"
 	"github.com/naiba/bonds/internal/testutil"
+	"gorm.io/gorm"
 )
 
 func setupContactMoveTest(t *testing.T) (*ContactMoveService, string, string, string, string) {
 	t.Helper()
-	db := testutil.SetupTestDB(t)
+	return setupContactMoveWithDB(t, testutil.SetupTestDB(t))
+}
+
+func setupContactMoveWithDB(t *testing.T, db *gorm.DB) (*ContactMoveService, string, string, string, string) {
+	t.Helper()
 	cfg := testutil.TestJWTConfig()
 	authSvc := NewAuthService(db, cfg)
 	vaultSvc := NewVaultService(db)

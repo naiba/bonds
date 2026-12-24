@@ -402,58 +402,55 @@ func (s *DavSyncService) upsertFromObject(
 	var action string
 
 	err := s.applyPullChange(sub, func(tx *gorm.DB) error {
-		var state models.ContactSubscriptionState
-		stateErr := tx.Where("address_book_subscription_id = ? AND distant_uri = ?", subID, obj.Path).First(&state).Error
-		if stateErr != nil && !errors.Is(stateErr, gorm.ErrRecordNotFound) {
-			return stateErr
+		state, err := resolveDavObject(tx, sub, obj.Path)
+		if err != nil {
+			return err
 		}
-		if stateErr == nil && obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) {
-			var mappedContact models.Contact
-			findErr := tx.Select("id").Where("id = ? AND vault_id = ?", state.ContactID, vaultID).First(&mappedContact).Error
-			if findErr == nil {
-				contactID = state.ContactID
-				action = "skipped"
-				return nil
-			}
-			if !errors.Is(findErr, gorm.ErrRecordNotFound) {
-				return findErr
-			}
-			if err := tx.Delete(&state).Error; err != nil {
+		var owner models.Contact
+		if state.ContactID != "" {
+			if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+				Where("id = ? AND vault_id = ?", state.ContactID, vaultID).Take(&owner).Error; err != nil {
 				return err
 			}
-			state = models.ContactSubscriptionState{}
-			stateErr = gorm.ErrRecordNotFound
+			// An href can be reused for a different person, even with the same ETag.
+			// Local cards published by Bonds use the contact ID as their UID.
+			uid := ptrToStr(owner.DistantUUID)
+			if uid == "" && owner.DistantURI == nil {
+				uid = owner.ID
+			}
+			incoming := obj.Card.Value(vcard.FieldUID)
+			if uid == "" && incoming != "" {
+				// Legacy imports may predate UID storage. Learn the first known
+				// UID even on an unchanged revision, without marking a local edit.
+				if err := tx.Model(&owner).UpdateColumn("distant_uuid", incoming).Error; err != nil {
+					return err
+				}
+			}
+			if uid != "" && incoming != "" && incoming != uid {
+				if err := unlinkDavObject(tx, sub, state); err != nil {
+					return err
+				}
+				owner = models.Contact{}
+			} else if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) {
+				contactID, action = state.ContactID, "skipped"
+				if state.ID == 0 {
+					return upsertContactSubscriptionState(tx, contactID, subID, obj.Path, obj.ETag)
+				}
+				return nil
+			}
 		}
-
-		existingContactID := ""
-		if stateErr == nil {
-			existingContactID = state.ContactID
-		}
-
 		var upsertErr error
-		contactID, action, upsertErr = s.vcardService.UpsertContactFromVCard(
-			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, existingContactID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
+		contactID, action, upsertErr = s.vcardService.applyVCard(
+			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, obj.Path, obj.ETag, sub.LastSynchronizedAt,
 		)
 		if upsertErr != nil {
 			return upsertErr
 		}
-		if stateErr == nil && state.ContactID != contactID {
-			if err := tx.Delete(&state).Error; err != nil {
-				return err
-			}
-			state = models.ContactSubscriptionState{}
-			stateErr = gorm.ErrRecordNotFound
-		}
-
 		if action == "conflict_local_wins" {
 			// The subscription checkpoint advances after a successful pull. Remember
 			// the rejected version separately, or the next pull can restore deleted
 			// fields. Only this column may change: a concurrent push owns its URI/ETag.
-			var contact models.Contact
-			if err := tx.Select("distant_etag").First(&contact, "id = ?", contactID).Error; err != nil {
-				return err
-			}
-			mapping := models.ContactSubscriptionState{ContactID: contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path, DistantEtag: ptrToStr(contact.DistantEtag), RejectedEtag: obj.ETag}
+			mapping := models.ContactSubscriptionState{ContactID: contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path, DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag}
 			return tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
 				DoUpdates: clause.AssignmentColumns([]string{"rejected_etag"}),
@@ -509,38 +506,39 @@ func upsertContactSubscriptionState(db *gorm.DB, contactID, subID, distantURI, d
 }
 
 func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.AddressBookSubscription, result *dto.TriggerSyncResponse) {
-	var contacts []models.Contact
-	if err := s.db.Where("vault_id = ? AND distant_uri IN ?", sub.VaultID, deletedPaths).Find(&contacts).Error; err != nil {
-		result.Errors++
-		s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", err.Error())
-		return
-	}
-	for _, contact := range contacts {
-		contactID := contact.ID
+	for _, path := range deletedPaths {
+		var contactID string
 		err := s.applyPullChange(sub, func(tx *gorm.DB) error {
-			// A pull-only deletion just unlinks the local copy.
-			if sub.SyncWay == SyncWayPull {
-				return tx.Model(&contact).Where("vault_id = ? AND distant_uri = ?", sub.VaultID, contact.DistantURI).
-					Updates(map[string]any{"distant_uri": nil, "distant_etag": nil, "distant_uuid": nil}).Error
+			state, err := resolveDavObject(tx, sub, path)
+			if err != nil || state.ContactID == "" {
+				return err
 			}
-			// Use the same ordered parent locks as local deletion.
+			contactID = state.ContactID
+			if sub.SyncWay == SyncWayPull {
+				return unlinkDavObject(tx, sub, state)
+			}
+			// The local deletion transaction also retires pending deliveries and
+			// mappings. Do not echo a remote delete to the other subscriptions.
 			owners, err := LockContactDeletionOwners(tx, []string{contactID}, sub.VaultID)
 			if err != nil {
 				return err
 			}
-			return tx.Delete(&owners[0]).Error
+			_, err = NewContactService(tx).deleteContactInTransaction(tx, &owners[0])
+			return err
 		})
 		switch {
 		case errors.Is(err, errPullSuperseded):
 			result.Skipped++
 		case err != nil:
-			s.logSyncAction(sub.ID, &contactID, ptrToStr(contact.DistantURI), "", "error", err.Error())
+			s.logSyncAction(sub.ID, strPtrOrNil(contactID), path, "", "error", err.Error())
 			result.Errors++
+		case contactID == "":
+			continue
 		case sub.SyncWay == SyncWayPull:
-			s.logSyncAction(sub.ID, &contactID, ptrToStr(contact.DistantURI), "", "unlinked", "")
+			s.logSyncAction(sub.ID, &contactID, path, "", "unlinked", "")
 			result.Skipped++
 		default:
-			s.logSyncAction(sub.ID, &contactID, ptrToStr(contact.DistantURI), "", "deleted", "")
+			s.logSyncAction(sub.ID, &contactID, path, "", "deleted", "")
 			result.Deleted++
 		}
 	}

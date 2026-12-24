@@ -19,35 +19,19 @@ func NewVaultReminderService(db *gorm.DB) *VaultReminderService {
 }
 
 func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminderItem, error) {
-	var contacts []models.Contact
-	if err := s.db.Where("vault_id = ?", vaultID).Select("id, vault_id, first_name, last_name, middle_name, nickname, maiden_name, prefix, suffix").Find(&contacts).Error; err != nil {
-		return nil, err
-	}
-	if len(contacts) == 0 {
-		return []dto.VaultReminderItem{}, nil
-	}
-	viewer, err := GetCalendarViewer(s.db, userID)
+	snapshot, err := readVaultCalendar(s.db, vaultID, userID, nil)
 	if err != nil {
 		return nil, err
 	}
-
+	viewer, contacts := snapshot.viewer, snapshot.contacts
 	contactMap := make(map[string]models.Contact, len(contacts))
-	contactIDs := calendarContactIDs(s.db, vaultID)
 	for _, c := range contacts {
 		contactMap[c.ID] = c
 	}
 
-	var reminders []models.ContactReminder
-	if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&reminders).Error; err != nil {
-		return nil, err
-	}
-
 	// The dashboard takes the first five rows. Sort by the next delivery,
 	// never the lunar date's stored reference-year projection.
-	dates, err := viewer.reminderScheduleDates(s.db, reminders)
-	if err != nil {
-		return nil, err
-	}
+	reminders, dates := snapshot.reminders, snapshot.schedules
 	result := make([]dto.VaultReminderItem, len(reminders))
 	for i, r := range reminders {
 		contact := contactMap[r.ContactID]

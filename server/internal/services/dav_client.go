@@ -144,70 +144,113 @@ func (s *DavClientService) Get(id, vaultID string) (*dto.DavSubscriptionResponse
 
 func (s *DavClientService) Update(id, vaultID string, req dto.UpdateDavSubscriptionRequest) (*dto.DavSubscriptionResponse, error) {
 	var sub models.AddressBookSubscription
-	if err := s.db.Where("id = ? AND vault_id = ?", id, vaultID).First(&sub).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrSubscriptionNotFound
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		if err := lockDavBook(tx, id, vaultID, &sub); err != nil {
+			return err
 		}
-		return nil, err
-	}
+		original := sub
+		if req.URI != "" {
+			// 保存的远端密码会发给订阅指向的主机。改主机却不重新输入密码的话，任何有权编辑
+			// 订阅的成员都能把它指向自己的服务器，骗走创建者保存的远端凭据。
+			if req.Password == "" && davSubscriptionHost(req.URI) != davSubscriptionHost(sub.URI) {
+				return ErrSubscriptionPasswordRequired
+			}
+			sub.URI = req.URI
+		}
+		if req.Username != "" {
+			sub.Username = req.Username
+		}
+		if req.Password != "" {
+			encryptedPwd, err := s.encryptPassword(req.Password)
+			if err != nil {
+				return err
+			}
+			sub.Password = encryptedPwd
+		}
+		if req.SyncWay != 0 {
+			sub.SyncWay = req.SyncWay
+		}
+		if req.Frequency != 0 {
+			sub.Frequency = req.Frequency
+		}
+		if req.Active != nil {
+			sub.Active = *req.Active
+		}
+		if req.CustomCAPEM != nil {
+			sub.CustomCAPEM = *req.CustomCAPEM
+		}
+		if req.SkipTLSVerify != nil {
+			sub.SkipTLSVerify = *req.SkipTLSVerify
+		}
 
-	if req.URI != "" {
-		// 保存的远端密码会发给订阅指向的主机。改主机却不重新输入密码的话，任何有权编辑
-		// 订阅的成员都能把它指向自己的服务器，骗走创建者保存的远端凭据。
-		if req.Password == "" && davSubscriptionHost(req.URI) != davSubscriptionHost(sub.URI) {
-			return nil, ErrSubscriptionPasswordRequired
+		if req.AddressBookPath != "" {
+			sub.AddressBookPath = req.AddressBookPath
 		}
-		sub.URI = req.URI
-	}
-	if req.Username != "" {
-		sub.Username = req.Username
-	}
-	if req.Password != "" {
-		encryptedPwd, err := s.encryptPassword(req.Password)
-		if err != nil {
-			return nil, err
+		if (!sameDavLocation(sub.URI, original.URI) || sub.Username != original.Username) && req.AddressBookPath == "" {
+			sub.AddressBookPath = ""
 		}
-		sub.Password = encryptedPwd
-	}
-	if req.SyncWay != 0 {
-		sub.SyncWay = req.SyncWay
-	}
-	if req.Frequency != 0 {
-		sub.Frequency = req.Frequency
-	}
-	if req.Active != nil {
-		sub.Active = *req.Active
-	}
-	if req.CustomCAPEM != nil {
-		sub.CustomCAPEM = *req.CustomCAPEM
-	}
-	if req.SkipTLSVerify != nil {
-		sub.SkipTLSVerify = *req.SkipTLSVerify
-	}
-
-	if req.AddressBookPath != "" {
-		sub.AddressBookPath = req.AddressBookPath
-	}
-	// A settings edit cancels pulls started with the old settings. Never
-	// restore an older checkpoint read before a concurrent pull finished.
-	sub.LastBatch = nil
-	if err := s.db.Model(&sub).Select("URI", "Username", "Password", "SyncWay", "Frequency", "Active",
-		"CustomCAPEM", "SkipTLSVerify", "AddressBookPath", "LastBatch").Updates(&sub).Error; err != nil {
+		if !sameDavBook(&original, &sub) {
+			if err := unlinkDavBook(tx, &original); err != nil {
+				return err
+			}
+			sub.LastSynchronizedAt = nil
+			sub.DistantSyncToken = nil
+		}
+		// A settings edit cancels pulls started with the old settings. The row
+		// lock also preserves a completed checkpoint for non-identity changes.
+		sub.LastBatch = nil
+		return tx.Model(&sub).Select("URI", "Username", "Password", "SyncWay", "Frequency", "Active",
+			"CustomCAPEM", "SkipTLSVerify", "AddressBookPath", "LastBatch", "LastSynchronizedAt", "DistantSyncToken").Updates(&sub).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	resp := toDavSubscriptionResponse(&sub)
 	return &resp, nil
 }
 
-func (s *DavClientService) Delete(id, vaultID string) error {
-	result := s.db.Where("id = ? AND vault_id = ?", id, vaultID).Delete(&models.AddressBookSubscription{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
+func lockDavBook(tx *gorm.DB, id, vaultID string, sub *models.AddressBookSubscription) error {
+	err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ? AND vault_id = ?", id, vaultID).First(sub).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrSubscriptionNotFound
 	}
-	return nil
+	return err
+}
+
+// Host case and collection trailing slashes do not select a different
+// address book. Preserve the mapping and checkpoint on such settings edits.
+func sameDavLocation(a, b string) bool {
+	if a == b {
+		return true
+	}
+	left, err := url.Parse(a)
+	if err != nil {
+		return false
+	}
+	right, err := url.Parse(b)
+	if err != nil {
+		return false
+	}
+	left.Host, right.Host = strings.ToLower(left.Host), strings.ToLower(right.Host)
+	left.Path, right.Path = strings.TrimSuffix(left.Path, "/"), strings.TrimSuffix(right.Path, "/")
+	return left.String() == right.String()
+}
+
+func sameDavBook(a, b *models.AddressBookSubscription) bool {
+	return sameDavLocation(a.URI, b.URI) && a.Username == b.Username && sameDavLocation(a.AddressBookPath, b.AddressBookPath)
+}
+
+func (s *DavClientService) Delete(id, vaultID string) error {
+	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		var sub models.AddressBookSubscription
+		if err := lockDavBook(tx, id, vaultID, &sub); err != nil {
+			return err
+		}
+		if err := unlinkDavBook(tx, &sub); err != nil {
+			return err
+		}
+		return tx.Delete(&sub).Error
+	})
 }
 
 func (s *DavClientService) GetDecryptedPassword(id, vaultID string) (sub *models.AddressBookSubscription, password string, err error) {

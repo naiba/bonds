@@ -25,70 +25,53 @@ func NewCalendarICSService(db *gorm.DB) *CalendarICSService {
 // ExportVault renders every dated item in a vault — important dates, reminders,
 // tasks and activities — into a single read-only iCalendar feed.
 func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error) {
-	viewer, err := GetCalendarViewer(s.db, userID)
+	var dates []models.ContactImportantDate
+	var tasks []models.ContactTask
+	var activities []models.Activity
+	snapshot, err := readVaultCalendar(s.db, vaultID, userID, func(tx *gorm.DB) error {
+		if err := calendarDatesQuery(tx, vaultID, 0).Find(&dates).Error; err != nil {
+			return err
+		}
+		if err := CalendarTasks(tx, vaultID).Find(&tasks).Error; err != nil {
+			return err
+		}
+		return tx.Where("activities.vault_id = ?", vaultID).Find(&activities).Error
+	})
 	if err != nil {
 		return nil, err
 	}
-
+	// Expand recurrences and encode the feed after releasing the read transaction.
+	viewer, contacts := snapshot.viewer, snapshot.contacts
 	cal := ical.NewCalendar()
 	cal.Props.SetText(ical.PropProductID, "-//Bonds//Calendar Feed//EN")
 	cal.Props.SetText(ical.PropVersion, "2.0")
 	cal.Props.SetText(ical.PropCalendarScale, "GREGORIAN")
 	cal.Props.SetText("X-WR-CALNAME", "Bonds")
 
-	var contacts []models.Contact
-	if err := s.db.Where("vault_id = ?", vaultID).
-		Select("id, first_name, middle_name, last_name, nickname, maiden_name, prefix, suffix").
-		Find(&contacts).Error; err != nil {
-		return nil, err
-	}
-	contactIDs := calendarContactIDs(s.db, vaultID)
 	contactNames := make(map[string]string, len(contacts))
 	for i, c := range contacts {
 		contactNames[c.ID] = utils.FormatContactName(viewer.User.NameOrder, &contacts[i], "")
 	}
 
-	if len(contacts) > 0 {
-		var dates []models.ContactImportantDate
-		if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&dates).Error; err != nil {
-			return nil, err
-		}
-		for i := range dates {
-			if event := ImportantDateEvent(&dates[i], contactNames[dates[i].ContactID], viewer.Now.Year(), 50); event != nil {
-				cal.Children = append(cal.Children, event)
-			}
-		}
-
-		var reminders []models.ContactReminder
-		if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&reminders).Error; err != nil {
-			return nil, err
-		}
-		schedules, err := viewer.reminderScheduleDates(s.db, reminders)
-		if err != nil {
-			return nil, err
-		}
-		for i := range reminders {
-			r := &reminders[i]
-			if schedule, ok := schedules[r.ID]; ok {
-				if event := icsReminderEvent(r, schedule.start, viewer.Now.Year()); event != nil {
-					cal.Children = append(cal.Children, event)
-				}
-			}
+	for i := range dates {
+		if event := ImportantDateEvent(&dates[i], contactNames[dates[i].ContactID], viewer.Now.Year(), 50); event != nil {
+			cal.Children = append(cal.Children, event)
 		}
 	}
 
-	var tasks []models.ContactTask
-	if err := CalendarTasks(s.db, vaultID).Find(&tasks).Error; err != nil {
-		return nil, err
+	reminders, schedules := snapshot.reminders, snapshot.schedules
+	for i := range reminders {
+		r := &reminders[i]
+		if schedule, ok := schedules[r.ID]; ok {
+			if event := icsReminderEvent(r, schedule.start, viewer.Now.Year()); event != nil {
+				cal.Children = append(cal.Children, event)
+			}
+		}
 	}
 	for i := range tasks {
 		cal.Children = append(cal.Children, icsTaskToDo(&tasks[i]))
 	}
 
-	activities, err := s.listVaultActivities(vaultID)
-	if err != nil {
-		return nil, err
-	}
 	for i := range activities {
 		cal.Children = append(cal.Children, icsActivityEvent(&activities[i]))
 	}
@@ -122,16 +105,6 @@ func CalendarTasks(db *gorm.DB, vaultID string) *gorm.DB {
 		WHERE tc.contact_task_id = contact_tasks.id AND tc.contact_id IN (?)
 	)`
 	return q.Where("("+assigned+") OR ("+standalone+")", calendarContactIDs(db, vaultID))
-}
-
-func (s *CalendarICSService) listVaultActivities(vaultID string) ([]models.Activity, error) {
-	var events []models.Activity
-	if err := s.db.
-		Where("activities.vault_id = ?", vaultID).
-		Find(&events).Error; err != nil {
-		return nil, err
-	}
-	return events, nil
 }
 
 // ImportantDateEvent builds the same all-day event for ICS and CalDAV.

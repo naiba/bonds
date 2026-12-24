@@ -164,13 +164,12 @@ func (s *ContactService) deleteContactInTransaction(tx *gorm.DB, contact *models
 	if err := tx.Model(&models.Note{}).Where("contact_id = ?", contact.ID).Pluck("id", &work.noteIDs).Error; err != nil {
 		return work, err
 	}
-	var states []models.ContactSubscriptionState
-	if err := tx.Where("contact_id = ?", contact.ID).Find(&states).Error; err != nil {
-		return work, err
-	}
-	work.remoteDeleteTargets = make([]contactRemoteDeletionTarget, len(states))
-	for index := range states {
-		work.remoteDeleteTargets[index] = newContactRemoteDeletionTarget(states[index])
+	if s.davPushService != nil {
+		targets, err := captureDavDeleteTargets(tx, []string{contact.ID}, contact.VaultID)
+		if err != nil {
+			return work, err
+		}
+		work.remoteDeleteTargets = targets
 	}
 	if err := tx.Where("contact_id = ?", contact.ID).Delete(&models.ContactVaultUser{}).Error; err != nil {
 		return work, err

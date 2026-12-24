@@ -1,6 +1,7 @@
 package services
 
 import (
+	"database/sql"
 	"errors"
 	"strconv"
 	"time"
@@ -52,6 +53,58 @@ func calendarContactIDs(db *gorm.DB, vaultID string) *gorm.DB {
 	return db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
 }
 
+// Names, dates, reminders and their schedules must see the same side of a
+// contact move. PostgreSQL's default READ COMMITTED takes a new snapshot
+// per statement. SQLite already pins its snapshot at the first read.
+type vaultCalendarSnapshot struct {
+	viewer    *CalendarViewer
+	contacts  []models.Contact
+	reminders []models.ContactReminder
+	schedules map[uint]reminderSchedule
+}
+
+func readVaultCalendar(db *gorm.DB, vaultID, userID string, extra func(*gorm.DB) error) (*vaultCalendarSnapshot, error) {
+	var snapshot vaultCalendarSnapshot
+	err := db.Transaction(func(tx *gorm.DB) error {
+		viewer, err := GetCalendarViewer(tx, userID)
+		if err != nil {
+			return err
+		}
+		snapshot.viewer = viewer
+		if err := tx.Where("vault_id = ?", vaultID).
+			Select("id, first_name, middle_name, last_name, nickname, maiden_name, prefix, suffix").
+			Find(&snapshot.contacts).Error; err != nil {
+			return err
+		}
+		if len(snapshot.contacts) > 0 {
+			// Filtering by the stored month loses lunar dates and weekly or monthly repeats.
+			if err := tx.Where("contact_id IN (?)", calendarContactIDs(tx, vaultID)).Find(&snapshot.reminders).Error; err != nil {
+				return err
+			}
+			snapshot.schedules, err = viewer.reminderScheduleDates(tx, snapshot.reminders)
+			if err != nil {
+				return err
+			}
+		}
+		if extra != nil {
+			return extra(tx)
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func calendarDatesQuery(tx *gorm.DB, vaultID string, month int) *gorm.DB {
+	query := tx.Where("contact_id IN (?)", calendarContactIDs(tx, vaultID))
+	if month > 0 {
+		query = query.Where("month = ? OR (calendar_type <> ? AND original_day IS NOT NULL AND original_month IS NOT NULL)", month, string(calendarPkg.Gregorian))
+	}
+	return query
+}
+
 func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, locale string) (*dto.CalendarResponse, error) {
 	// Year zero means definitions only. Go's time.Date also accepts years
 	// beyond 9999, so check the window before expanding any recurrence.
@@ -63,18 +116,14 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	if month != 0 && !isValidCalendarMonth(month) {
 		return nil, ErrInvalidCalendarMonth
 	}
-	viewer, err := GetCalendarViewer(s.db, userID)
+	var dates []models.ContactImportantDate
+	snapshot, err := readVaultCalendar(s.db, vaultID, userID, func(tx *gorm.DB) error {
+		return calendarDatesQuery(tx, vaultID, month).Find(&dates).Error
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	var contacts []models.Contact
-	if err := s.db.Where("vault_id = ?", vaultID).
-		Select("id, first_name, middle_name, last_name, nickname, maiden_name, prefix, suffix").
-		Find(&contacts).Error; err != nil {
-		return nil, err
-	}
-	contactIDs := calendarContactIDs(s.db, vaultID)
+	viewer, contacts := snapshot.viewer, snapshot.contacts
 	contactNames := make(map[string]string, len(contacts))
 	for i, c := range contacts {
 		contactNames[c.ID] = utils.FormatContactName(viewer.User.NameOrder, &contacts[i], i18n.T(locale, "reminder.unknown_contact"))
@@ -85,24 +134,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 		Reminders:      []dto.CalendarReminderItem{},
 	}
 
-	if len(contacts) == 0 {
-		return resp, nil
-	}
-
-	var dates []models.ContactImportantDate
-	query := s.db.Where("contact_id IN (?)", contactIDs)
-	if month > 0 {
-		query = query.Where(
-			"month = ? OR (calendar_type <> ? AND original_day IS NOT NULL AND original_month IS NOT NULL)",
-			month, string(calendarPkg.Gregorian),
-		)
-	}
-	// Important dates (especially birthdays) should appear every year regardless
-	// of what year is stored. The year field is only used for display, not filtering.
-	if err := query.Find(&dates).Error; err != nil {
-		return nil, err
-	}
-
+	// The stored birth year is for display, not filtering.
 	importantDates := make([]dto.CalendarDateItem, 0, len(dates))
 	for _, d := range dates {
 		item := dto.CalendarDateItem{
@@ -136,16 +168,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 	}
 	resp.ImportantDates = importantDates
 
-	var reminders []models.ContactReminder
-	// Filtering the stored month in SQL loses lunar occurrences that move
-	// between Gregorian months, as well as weekly and monthly repetitions.
-	if err := s.db.Where("contact_id IN (?)", contactIDs).Find(&reminders).Error; err != nil {
-		return nil, err
-	}
-	schedules, err := viewer.reminderScheduleDates(s.db, reminders)
-	if err != nil {
-		return nil, err
-	}
+	reminders, schedules := snapshot.reminders, snapshot.schedules
 	reminderItems := make([]dto.CalendarReminderItem, 0, len(reminders))
 	for i := range reminders {
 		r := &reminders[i]
