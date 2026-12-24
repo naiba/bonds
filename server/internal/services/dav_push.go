@@ -320,8 +320,10 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 						} else {
 							outcome = davCreateRejected
 						}
-					} else if clearErr := matchingDavWrite(s.db, state).UpdateColumn("card_digest", "").Error; clearErr != nil {
-						log.Printf("[dav-push] failed to clear rejected version: %v", clearErr)
+					} else if outcome == davPushDeferred {
+						outcome = davUpdateDeferred
+					} else {
+						outcome = davUpdateRejected
 					}
 				}
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", fmt.Sprintf("PUT failed: %v", err))

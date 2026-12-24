@@ -55,33 +55,12 @@ func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantD
 // until an asynchronous worker acquires the process lock can lose the edit.
 // Lock the contact before any date or reminder rows, matching merge order.
 func (s *ImportantDateService) writeDate(contactID, vaultID string, write func(*gorm.DB) error) error {
-	var requests map[string]uint
-	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
-		var books []models.AddressBookSubscription
-		var err error
-		if s.davPushService != nil {
-			books, err = lockPushSubscriptions(tx, vaultID)
-			if err != nil {
-				return err
-			}
-		}
+	return s.davPushService.writeContact(s.db, vaultID, &contactID, func(tx *gorm.DB) error {
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
-		if err := write(tx); err != nil || len(books) == 0 {
-			return err
-		}
-		var contact models.Contact
-		if err := tx.Take(&contact, "id = ? AND vault_id = ?", contactID, vaultID).Error; err != nil {
-			return err
-		}
-		requests, err = queueDavPushes(tx, &contact, books)
-		return err
+		return write(tx)
 	})
-	if err == nil && len(requests) > 0 {
-		s.davPushService.publishRequestedAsync(vaultID, []davPublicationRequest{{contactID, requests}})
-	}
-	return err
 }
 
 func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {

@@ -182,7 +182,10 @@ test("members label contacts in bulk and choose their own CardDAV label and fiel
     ).toContainText(search === "birthday" ? "Birthday" : "Postal addresses");
     await page.keyboard.press("Enter");
   }
-  await form.getByText("Synchronized fields").click();
+  // The multi-select stays open after Enter. Clicking its label can
+  // focus the input again and leave the menu over the Save button.
+  await syncFields.press("Escape");
+  await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
   await form.getByRole("button", { name: /Save/ }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("Limit your devices by label?");
@@ -197,6 +200,9 @@ test("members label contacts in bulk and choose their own CardDAV label and fiel
   await dialog.getByRole("button", { name: /Save/ }).click();
   expect((await saveResponse).status()).toBe(200);
   await page.reload();
+  await expect(
+    form.locator(".ant-select-selection-item").filter({ hasText: "Birthday" }),
+  ).toBeVisible();
   await expect(
     form
       .locator(".ant-select-selection-item")

@@ -564,7 +564,8 @@ func (s *DavSyncService) upsertFromObject(
 					return err
 				}
 			}
-			if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) {
+			echo := state.CardDigest != "" && uid == incoming && state.CardDigest == davCardDigest(obj.Card)
+			if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) && !echo {
 				contactID, action = state.ContactID, "skipped"
 				if state.ID == 0 {
 					return upsertContactSubscriptionState(tx, contactID, subID, obj.Path, obj.ETag)
@@ -573,16 +574,18 @@ func (s *DavSyncService) upsertFromObject(
 			}
 			// A matching UID alone does not acknowledge a PUT. Independent
 			// edits (including BDAY removal) need the normal reconciliation.
-			if state.CardDigest != "" && uid == incoming && state.CardDigest == davCardDigest(obj.Card) {
+			if echo {
 				contactID, action = state.ContactID, "skipped"
 				if !strongDavRevision(obj.ETag) {
 					return nil
 				}
 				updates := map[string]any{"pending_create": false, "distant_etag": obj.ETag, "card_digest": ""}
-				if state.PushRequested {
-					// An echo confirms only the card it represents. A later
-					// edit may be queued on the very same mapping.
-					changed, err := davExportChanged(tx, contactID, vaultID, incoming, state.CardDigest)
+				// The strong receipt settles the staged PUT, not a later
+				// edit. Keep the deadline as a withdrawal fence until the
+				// original request returns or expires. With no digest or
+				// request it cannot cause another PUT on takeover.
+				if state.PushRequested || state.PushLeaseUntil != nil {
+					changed, err := davExportChanged(tx, contactID, vaultID, state.CardDigest)
 					if err != nil {
 						return err
 					}

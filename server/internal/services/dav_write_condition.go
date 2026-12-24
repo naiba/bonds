@@ -97,6 +97,13 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 	return claimDavPush(db, sub, contact, digest, deadline, 0)
 }
 
+// A strong receipt can arrive through REPORT while the original HTTP
+// request is still outstanding. Its lease still fences withdrawal, but
+// an expired lease alone is not evidence that a PUT is missing.
+func confirmedDavVersion(state models.ContactSubscriptionState) bool {
+	return !state.PendingCreate && state.CardDigest == "" && strongDavRevision(state.DistantEtag)
+}
+
 // A queued edit belongs to one mapping. Recheck its identity and request
 // under the book lock so a competing worker cannot replay it after success.
 func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time, queuedID uint) (models.ContactSubscriptionState, bool, error) {
@@ -120,6 +127,11 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 			if target.ID != queuedID || active || !target.PushRequested && target.PushLeaseUntil == nil {
 				return nil
 			}
+			if !target.PushRequested && confirmedDavVersion(target) {
+				// This is the last fence of an acknowledged PUT. A different
+				// claimant or a new request must not be cleared by a stale scan.
+				return matchingDavState(tx, target).Where("push_requested = ?", false).UpdateColumn("push_lease_until", nil).Error
+			}
 		}
 		state = target
 		// The per-service contact lock cannot coordinate different servers.
@@ -139,18 +151,20 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 		until := deadline.UTC().Truncate(time.Microsecond)
 		state.PushLeaseUntil = &until
 		if state.ID != 0 {
-			// Consume the request under the lease. Keep its previous value
-			// in the claim so an explicit publisher also retries on failure.
-			// A worker can stop between the claim and stageDavWrite.
-			// An unsent creation still requires If-None-Match.
+			// Until staging, an established mapping still describes the
+			// previous receipt. Keep the intent across a crash here. For
+			// uncertain writes the digest or reservation already records
+			// unfinished work, even when the claimant exits during GET.
 			if unsentDavCreate(state) {
 				create, state.DistantURI = true, path
 			}
-			return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = ?, push_requested = ?, distant_uri = ? WHERE id = ?", until, false, state.DistantURI, state.ID).Error
+			return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = ?, push_requested = ?, distant_uri = ? WHERE id = ?", until, confirmedDavVersion(state), state.DistantURI, state.ID).Error
 		}
 		create = state.ContactID == ""
 		state.ContactID, state.AddressBookSubscriptionID = contact.ID, sub.ID
 		state.DistantURI, state.PendingCreate = path, create
+		// Legacy contacts can supply an established version on first claim.
+		state.PushRequested = confirmedDavVersion(state)
 		return tx.Create(&state).Error
 	})
 	return state, create, err
@@ -162,19 +176,21 @@ const (
 	davPushFinished davPushOutcome = iota
 	davCreateRejected
 	davCreateDeferred
+	davUpdateRejected
+	davUpdateDeferred
 	davPushDeferred
 	davPushUnconfirmed
 )
 
 // A contact timestamp alone cannot tell whether the exported card
 // changed. For example an anniversary lives only in important dates.
-func davExportChanged(tx *gorm.DB, id, vault, uid, digest string) (bool, error) {
+func davExportChanged(tx *gorm.DB, id, vault, digest string) (bool, error) {
 	var latest models.Contact
 	if err := preloadContactVCardRelations(tx).Take(&latest, "id = ? AND vault_id = ?", id, vault).Error; err != nil {
 		return false, err
 	}
 	card := BuildContactVCard(&latest)
-	if uid != "" {
+	if uid := ptrToStr(latest.DistantUUID); uid != "" {
 		card.SetValue(vcard.FieldUID, uid)
 	}
 	return davCardDigest(card) != digest, nil
@@ -220,6 +236,12 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
+		// A lookup failure before staging leaves our own preparation
+		// request in the row. Recheck the projection below to distinguish
+		// a later edit from this attempt, without immediately retrying it.
+		if confirmedDavVersion(state) && state.DistantEtag == row.DistantEtag && row.CardDigest == "" {
+			row.PushRequested = false
+		}
 		var newer bool
 		// A post-commit worker may still be waiting for the process lock.
 		// Check the actual projection before consuming its predecessor's
@@ -227,7 +249,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// edit marker and must not be echoed back as a new edit.
 		if owned && row.RetiringUID == nil && (localDavEdit(&owner, exported) || checkDavExport(&owner, exported) == nil) && (!row.PushRequested || receipt != nil) {
 			var err error
-			newer, err = davExportChanged(tx, owner.ID, owner.VaultID, ptrToStr(owner.DistantUUID), digest)
+			newer, err = davExportChanged(tx, owner.ID, owner.VaultID, digest)
 			if err != nil {
 				return err
 			}
@@ -250,6 +272,16 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 			// A pull has already advanced this revision. Release just our
 			// lease below without resetting the accepted version.
 		}
+		// A late rejection (including 429) belongs only to the staged
+		// update. A REPORT may already have confirmed it. Decide whether
+		// to retry before clearing the digest, under the same row lock.
+		sameAttempt := row.CardDigest == state.CardDigest
+		if sameAttempt && (outcome == davUpdateDeferred || outcome == davUpdateRejected) {
+			if err := tx.Model(&row).UpdateColumn("card_digest", "").Error; err != nil {
+				return err
+			}
+			row.CardDigest = ""
+		}
 		requested = row.PushRequested
 		if row.RetiringUID != nil {
 			row.PushLeaseUntil, row.PushRequested = nil, false
@@ -259,7 +291,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// edit should cause an immediate export, or an outage loops here.
 		// A pull may already have confirmed or superseded this digest
 		// before the publisher learns that its response was lost.
-		retry := outcome == davPushDeferred || outcome == davPushUnconfirmed && row.CardDigest == state.CardDigest
+		retry := sameAttempt && (outcome == davPushDeferred || outcome == davUpdateDeferred || outcome == davPushUnconfirmed)
 		// Only an explicit request prompts an immediate retry. Also
 		// persist changes detected before their notification arrives.
 		pending := newer || requested || retiring == nil && retry
@@ -328,8 +360,17 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 	// The ownership transaction holds the subscription and contact locks.
 	// Staging is conditional on the version observed before the lookup.
 	pending := condition.etag == ""
-	changed := tx.Exec("UPDATE contact_subscription_states SET distant_etag = ?, pending_create = ?, card_digest = ? WHERE id IN (?)",
-		condition.etag, pending, digest, matchingDavState(tx, *state).Select("id"))
+	updates := map[string]any{"distant_etag": condition.etag, "pending_create": pending, "card_digest": digest}
+	if confirmedDavVersion(*state) {
+		// The lease is about to carry a digest. Consume the preparation
+		// request only if it still represents the current local card.
+		newer, err := davExportChanged(tx, state.ContactID, sub.VaultID, digest)
+		if err != nil {
+			return err
+		}
+		updates["push_requested"] = newer
+	}
+	changed := matchingDavState(tx, *state).UpdateColumns(updates)
 	if changed.Error != nil {
 		return changed.Error
 	}

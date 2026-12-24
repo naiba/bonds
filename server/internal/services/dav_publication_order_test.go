@@ -137,7 +137,11 @@ func TestDavPullOverlapsBirthdayPublication(t *testing.T) {
 
 func TestDavRecoverUncertainBirthdayWrite(t *testing.T) {
 	for _, way := range []uint8{SyncWayPush, SyncWayBoth} {
-		for _, mode := range []string{"create", "update", "created", "updated", "new_edit", "lost_response", "pull_echo", "pull_echo_newer", "early_echo", "conflict", "throttled", "independent", "pull_independent", "outage"} {
+		modes := []string{"create", "update", "created", "updated", "new_edit", "lost_response", "pull_echo", "pull_echo_newer", "early_echo", "conflict", "throttled", "independent", "pull_independent", "outage"}
+		if way == SyncWayBoth {
+			modes = append(modes, "early_echo_throttled", "early_echo_rejected")
+		}
+		for _, mode := range modes {
 			t.Run(fmt.Sprintf("%d/%s", way, mode), func(t *testing.T) {
 				pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 				db := pull.db
@@ -175,9 +179,15 @@ func TestDavRecoverUncertainBirthdayWrite(t *testing.T) {
 							cond.status = http.StatusTooManyRequests
 						case "conflict":
 							cond.status = http.StatusPreconditionFailed
-						case "created", "updated", "pull_echo", "pull_echo_newer", "early_echo", "new_edit", "independent", "pull_independent":
+						case "created", "updated", "pull_echo", "pull_echo_newer", "early_echo", "early_echo_throttled", "early_echo_rejected", "new_edit", "independent", "pull_independent":
 							remote = &carddav.AddressObject{Path: path, ETag: "accepted", Card: c}
-							if mode == "early_echo" && way == SyncWayBoth {
+							if strings.HasPrefix(mode, "early_echo") && way == SyncWayBoth {
+								switch mode {
+								case "early_echo_throttled":
+									cond.status = http.StatusTooManyRequests
+								case "early_echo_rejected":
+									cond.status = http.StatusPreconditionFailed
+								}
 								pull.SetClientFactory(factory)
 								r, err := pull.SyncSubscription(context.Background(), book.ID, vault)
 								checkDavPublication(t, err)
@@ -230,7 +240,7 @@ func TestDavRecoverUncertainBirthdayWrite(t *testing.T) {
 				case "new_edit", "pull_echo_newer":
 					day = 11
 					editPublishedBirthday(t, db, id, vault, day)
-				case "created", "updated", "pull_echo", "early_echo", "independent", "pull_independent", "conflict":
+				case "created", "updated", "pull_echo", "early_echo", "early_echo_throttled", "early_echo_rejected", "independent", "pull_independent", "conflict":
 					want = 1
 				case "outage":
 					want = 4

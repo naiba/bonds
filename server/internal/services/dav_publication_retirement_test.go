@@ -16,7 +16,7 @@ import (
 // Place the second instance's transaction inside the first client's PUT.
 // Its post-commit worker finishes before the server makes the card visible.
 func TestDavRetireBirthdayPublication(t *testing.T) {
-	for _, mode := range []string{"move", "delete", "assigned", "lost_response", "independent_edit", "retry_delete", "restart", "pull_during_delete", "early_confirmation", "late_report", "legacy_without_uid"} {
+	for _, mode := range []string{"move", "delete", "assigned", "lost_response", "independent_edit", "retry_delete", "restart", "pull_during_delete", "early_confirmation", "early_confirmation_delete", "late_report", "legacy_without_uid"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, cards, src, user, account := setupDavSyncTest(t)
 			db := pull.db
@@ -83,7 +83,7 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 			client.putAddrObjFn = func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
 				puts++
 				ctx.Value(davConditionKey{}).(*davWriteCondition).sent = true
-				if mode == "early_confirmation" {
+				if mode == "early_confirmation" || mode == "early_confirmation_delete" {
 					remote = &carddav.AddressObject{Path: path, Card: card, ETag: "publication"}
 					syncBook()
 				}
@@ -91,7 +91,7 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 					remote = &carddav.AddressObject{Path: path, Card: card, ETag: "publication"}
 					return remote, nil
 				}
-				if mode == "delete" {
+				if mode == "delete" || mode == "early_confirmation_delete" {
 					contacts := NewContactService(db)
 					contacts.SetDavPushService(second)
 					checkDavPublication(t, contacts.DeleteContact(id, src))
@@ -192,7 +192,7 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 			var pending []models.ContactReminderScheduled
 			checkDavPublication(t, db.Find(&contacts).Error)
 			checkDavPublication(t, db.Where("triggered_at IS NULL").Find(&pending).Error)
-			if mode == "delete" {
+			if mode == "delete" || mode == "early_confirmation_delete" {
 				if len(contacts)+len(pending) != 0 {
 					t.Fatal("deleted birthday was reimported or scheduled")
 				}

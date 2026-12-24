@@ -587,26 +587,30 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 	err = b.calendarDates(vaultID).Where(services.CalendarUIDQuery(b.db, "important-date", uid)).First(&existing).Error
 	if err == nil {
 		var object *caldav.CalendarObject
-		var birthdayChanged bool
+		var publication services.DavPublication
 		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, options, func(tx *gorm.DB) error {
+			if err := publication.LockBooks(tx, b.push, vaultID); err != nil {
+				return err
+			}
 			current, viewer, err := NewCalDAVBackend(tx).lockedEvent(&existing, vaultID, userID, options)
 			if err != nil {
 				return err
 			}
 			label := strings.TrimPrefix(summary, importantDateSummaryPrefix(&current.Contact, viewer.User.NameOrder))
-			birthdayChanged, err = services.NewImportantDateService(tx).UpdateCalendarFields(current, vaultID, label, dt)
+			birthdayChanged, err := services.NewImportantDateService(tx).UpdateCalendarFields(current, vaultID, label, dt)
 			if err != nil {
 				return err
 			}
 			object, err = importantDateToCalendarObject(current, viewer)
-			return err
+			if err != nil || !birthdayChanged {
+				return err
+			}
+			return publication.Queue(tx, current.ContactID)
 		})
 		if err != nil {
 			return nil, calendarObjectError(err)
 		}
-		if birthdayChanged && b.push != nil {
-			b.push.PushContactChangesAsync([]string{existing.ContactID}, vaultID)
-		}
+		publication.PublishAsync()
 		return object, nil
 	}
 
@@ -764,19 +768,25 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 		return calendarObjectError(err)
 	}
 	options, _ := ctx.Value(calendarWriteConditions{}).(*caldav.PutCalendarObjectOptions)
-	var birthdayChanged bool
+	var publication services.DavPublication
 	err = b.db.Transaction(func(tx *gorm.DB) error {
 		if err := services.LockCalendarCollection(tx, vaultID); err != nil {
 			return err
 		}
 		writer := NewCalDAVBackend(tx)
 		if date != nil {
+			if err := publication.LockBooks(tx, b.push, vaultID); err != nil {
+				return err
+			}
 			current, _, err := writer.lockedEvent(date, vaultID, userID, options)
 			if err != nil {
 				return err
 			}
-			birthdayChanged, err = services.NewImportantDateService(tx).DeleteCalendarEvent(current, vaultID)
-			return err
+			birthdayChanged, err := services.NewImportantDateService(tx).DeleteCalendarEvent(current, vaultID)
+			if err != nil || !birthdayChanged {
+				return err
+			}
+			return publication.Queue(tx, current.ContactID)
 		}
 		current, _, err := writer.lockedTask(task, vaultID, userID, options)
 		if err != nil {
@@ -794,8 +804,8 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 		}
 		return nil
 	})
-	if err == nil && birthdayChanged && b.push != nil {
-		b.push.PushContactChangesAsync([]string{date.ContactID}, vaultID)
+	if err == nil {
+		publication.PublishAsync()
 	}
 	return calendarObjectError(err)
 }

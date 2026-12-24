@@ -257,24 +257,25 @@ func omitUnrequestedCardDAVPhoto(object *carddav.AddressObject, request *carddav
 
 func (b *CardDAVBackend) PutAddressObject(ctx context.Context, path string, card vcard.Card, options *carddav.PutAddressObjectOptions) (*carddav.AddressObject, error) {
 	var result *carddav.AddressObject
+	var publication services.DavPublication
 	err := services.CalendarWriteTransaction(b.db, func(tx *gorm.DB) error {
 		backend := *b
 		backend.db = tx
 		var err error
-		result, err = backend.putAddressObject(ctx, path, card, options)
-		return err
+		result, err = backend.putAddressObject(ctx, path, card, options, &publication)
+		if err != nil {
+			return err
+		}
+		// Newly created cards use the server-assigned ID, not the requested href.
+		return publication.Queue(tx, extractObjectIDFromPath(result.Path, ".vcf"))
 	})
-	// Publish the committed contact, including a server-assigned ID on
-	// creation. A rollback must never escape to a subscribed address book.
-	if err == nil && b.push != nil {
-		id := extractObjectIDFromPath(result.Path, ".vcf")
-		vault := extractVaultIDFromAddressObjectPath(result.Path, UserIDFromContext(ctx))
-		b.push.PushContactChangesAsync([]string{id}, vault)
+	if err == nil {
+		publication.PublishAsync()
 	}
 	return result, err
 }
 
-func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card vcard.Card, options *carddav.PutAddressObjectOptions) (*carddav.AddressObject, error) {
+func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card vcard.Card, options *carddav.PutAddressObjectOptions, publication *services.DavPublication) (*carddav.AddressObject, error) {
 	// Accept the same versions we advertise, through the same permission and
 	// transactional reconciliation path; negotiation must not bypass write safety.
 	if version := card.Value(vcard.FieldVersion); version != "3.0" && version != "4.0" {
@@ -296,6 +297,9 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		return nil, err
 	}
 
+	if err := publication.LockBooks(b.db, b.push, vaultID); err != nil {
+		return nil, err
+	}
 	contactID := extractObjectIDFromPath(path, ".vcf")
 	now := time.Now()
 

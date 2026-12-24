@@ -19,6 +19,11 @@ import (
 // Exercise the registered HTTP handlers, local transaction, and asynchronous
 // subscription client together. Only committed birthday changes can escape.
 func TestDavDeviceBirthdayPublication(t *testing.T) {
+	t.Run("immediate", func(t *testing.T) { testDeviceBirthdayPublication(t, false) })
+	t.Run("restarted", func(t *testing.T) { testDeviceBirthdayPublication(t, true) })
+}
+
+func testDeviceBirthdayPublication(t *testing.T, restart bool) {
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -36,7 +41,18 @@ func TestDavDeviceBirthdayPublication(t *testing.T) {
 	check(err)
 	sent := make(chan string, 10)
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expectedID := id
 		if r.URL.Path != "/published/"+id+".vcf" {
+			// The device supplied an href, but the committed contact owns the exported UID.
+			var created models.Contact
+			if err := db.Take(&created, "vault_id=? AND first_name=?", vault, "Cedar").Error; err != nil || created.ID == id || created.ID == "new" || r.Header.Get("If-None-Match") != "*" {
+				t.Errorf("unexpected device creation: %v", err)
+				w.WriteHeader(400)
+				return
+			}
+			expectedID = created.ID
+		}
+		if r.URL.Path != "/published/"+expectedID+".vcf" {
 			t.Errorf("unexpected destination: %s", r.URL.Path)
 		}
 		if r.Method == http.MethodDelete {
@@ -48,7 +64,7 @@ func TestDavDeviceBirthdayPublication(t *testing.T) {
 			return
 		}
 		card, err := vcard.NewDecoder(r.Body).Decode()
-		if r.Method != http.MethodPut || err != nil || card.Value(vcard.FieldUID) != id {
+		if r.Method != http.MethodPut || err != nil || card.Value(vcard.FieldUID) != expectedID {
 			t.Errorf("invalid %s: %v", r.Method, err)
 			w.WriteHeader(400)
 			return
@@ -113,6 +129,29 @@ func TestDavDeviceBirthdayPublication(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
+	var subscription models.AddressBookSubscription
+	check(db.First(&subscription, "sync_way = ?", services.SyncWayPush).Error)
+	interrupt := testutil.InterruptDavPublisher(t, db)
+	publish := func(method, path, body, tag string, status int) {
+		t.Helper()
+		if !restart {
+			request(method, path, body, tag, status)
+			return
+		}
+		wait := interrupt()
+		request(method, path, body, tag, status)
+		wait()
+		for range 2 {
+			worker := services.NewDavSyncService(db, books, services.NewVCardService(db))
+			_, err := worker.SyncSubscription(t.Context(), subscription.ID, vault)
+			check(err)
+		}
+		var state models.ContactSubscriptionState
+		check(db.First(&state, "address_book_subscription_id = ?", subscription.ID).Error)
+		if state.PushRequested || state.PushLeaseUntil != nil || len(sent) != 1 {
+			t.Fatalf("unexpected pending=%t or writes=%d", state.PushRequested, len(sent))
+		}
+	}
 	push.PushContactChange(id, vault)
 	expect("19920409", 1)
 	calendar := NewCalDAVBackend(db)
@@ -129,18 +168,18 @@ func TestDavDeviceBirthdayPublication(t *testing.T) {
 	if got := calendarSnapshot(t, db); len(got.Dates) != 1 || *got.Dates[0].Day != 9 || len(got.Schedules) != 1 {
 		t.Fatal("stale write changed the birthday")
 	}
-	request(http.MethodPut, event, body, original.Header().Get("ETag"), 201)
+	publish(http.MethodPut, event, body, original.Header().Get("ETag"), 201)
 	expect("19920410", 2)
 	path := "/dav/addressbooks/" + user + "/" + vault + "/" + id + ".vcf"
 	card := request(http.MethodGet, path, "", "", 200)
 	body = strings.ReplaceAll(strings.ReplaceAll(card.Body.String(), "19920410", "19920411"), "1992-04-10", "1992-04-11")
-	request(http.MethodPut, path, body, card.Header().Get("ETag"), 201)
+	publish(http.MethodPut, path, body, card.Header().Get("ETag"), 201)
 	expect("19920411", 3)
 	if got := calendarSnapshot(t, db); len(got.Dates) != 1 || *got.Dates[0].Day != 11 || len(got.Schedules) != 1 || len(got.Reminders) != 1 || *got.Reminders[0].Day != 11 {
 		t.Fatalf("wrong birthday or schedule %+v", got)
 	}
 	current := request(http.MethodGet, event, "", "", 200)
-	request(http.MethodDelete, event, "", current.Header().Get("ETag"), 204)
+	publish(http.MethodDelete, event, "", current.Header().Get("ETag"), 204)
 	expect("", 4)
 	if got := calendarSnapshot(t, db); len(got.Dates)+len(got.Schedules)+len(got.Reminders) != 0 {
 		t.Fatal("birthday deletion left pending delivery")
@@ -151,5 +190,15 @@ func TestDavDeviceBirthdayPublication(t *testing.T) {
 	check(db.Model(&models.ContactSubscriptionState{}).Count(&states).Error)
 	if states != 0 || len(sent) != 0 {
 		t.Fatalf("remaining mappings %d, extra publications %d", states, len(sent))
+	}
+	body = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:cedar\r\nFN:Cedar\r\nBDAY:19920412\r\nEND:VCARD\r\n"
+	publish(http.MethodPut, "/dav/addressbooks/"+user+"/"+vault+"/new.vcf", body, "", 201)
+	expect("19920412", 6)
+	var created models.Contact
+	check(db.Take(&created, "vault_id=? AND first_name=?", vault, "Cedar").Error)
+	var mappings []models.ContactSubscriptionState
+	check(db.Find(&mappings).Error)
+	if len(mappings) != 1 || mappings[0].ContactID != created.ID || mappings[0].AddressBookSubscriptionID != subscription.ID || mappings[0].DistantEtag != "19920412" || len(sent) != 0 {
+		t.Fatalf("wrong destination for new card: %+v", mappings)
 	}
 }

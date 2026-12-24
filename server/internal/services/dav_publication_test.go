@@ -137,12 +137,12 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 				push.PushContactChange(id, vault)
 			}
 			if scenario == "during_confirmation" {
-				// The first INSERT now reserves ownership before a card exists.
-				// Interleave a pull of the actual PUT at acknowledgement instead.
+				// Reservation and staging both write the mapping before PUT.
+				// Interleave the pull at the first update after the server accepts it.
 				const hook = "dav:overlap_confirmation"
 				var echo chan dto.TriggerSyncResponse
 				checkDavPublication(t, db.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
-					if tx.Statement.Table != "contact_subscription_states" || echo != nil {
+					if calls == 0 || tx.Statement.Table != "contact_subscription_states" || echo != nil {
 						return
 					}
 					if remote.Card == nil || remote.ETag == "" {
@@ -171,16 +171,21 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 				// The remote accepted the PUT. Lose its acknowledgement and
 				// restart with no in-memory operation locks or cached state.
 				const hook = "dav:interrupt_confirmation"
+				interrupted := false
 				checkDavPublication(t, db.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
-					if tx.Statement.Table == "contact_subscription_states" {
+					if calls == 1 && tx.Statement.Table == "contact_subscription_states" {
+						interrupted = true
 						tx.AddError(errors.New("interrupted confirmation"))
 					}
 				}))
 				publish()
 				checkDavPublication(t, db.Callback().Update().Remove(hook))
+				if !interrupted || calls != 1 || remote.ETag == "" {
+					t.Fatal("expected interruption after exactly one accepted PUT")
+				}
 				var pending models.ContactSubscriptionState
 				checkDavPublication(t, db.First(&pending, "contact_id=?", id).Error)
-				if !pending.PendingCreate || pending.DistantEtag != "" || pending.DistantURI != "/contacts/"+id+".vcf" {
+				if !pending.PendingCreate || pending.DistantEtag != "" || pending.DistantURI != "/contacts/"+id+".vcf" || !pending.PushRequested || pending.PushLeaseUntil != nil || pending.CardDigest == "" || pending.CardDigest != davCardDigest(remote.Card) {
 					t.Fatalf("lost claim %+v", pending)
 				}
 				if scenario == "lost_response_retry" {

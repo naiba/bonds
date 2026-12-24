@@ -103,3 +103,67 @@ func (s *DavPushService) publishRequestedAsync(vault string, requests []davPubli
 		}
 	}()
 }
+
+// DavPublication binds a single contact mutation to its destinations.
+// Lock the books before the contact, queue after the final local write,
+// and wake the worker only after commit. The worker is optional: a later
+// sync can claim the very same mappings if the process exits.
+type DavPublication struct {
+	push    *DavPushService
+	vault   string
+	books   []models.AddressBookSubscription
+	request davPublicationRequest
+}
+
+func (p *DavPublication) LockBooks(tx *gorm.DB, push *DavPushService, vault string) error {
+	if push == nil {
+		return nil
+	}
+	books, err := lockPushSubscriptions(tx, vault)
+	if err != nil {
+		return err
+	}
+	p.push, p.vault, p.books = push, vault, books
+	return nil
+}
+
+// Queue uses the live owner, including any URI assigned by this write.
+func (p *DavPublication) Queue(tx *gorm.DB, contactID string) error {
+	if len(p.books) == 0 {
+		return nil
+	}
+	var contact models.Contact
+	if err := tx.Take(&contact, "id = ? AND vault_id = ?", contactID, p.vault).Error; err != nil {
+		return err
+	}
+	mappings, err := queueDavPushes(tx, &contact, p.books)
+	if err != nil {
+		return err
+	}
+	p.request = davPublicationRequest{contactID, mappings}
+	return nil
+}
+
+func (p *DavPublication) PublishAsync() {
+	if len(p.request.mappings) > 0 {
+		p.push.publishRequestedAsync(p.vault, []davPublicationRequest{p.request})
+	}
+}
+
+// New contacts receive their ID inside write.
+func (s *DavPushService) writeContact(db *gorm.DB, vault string, id *string, write func(*gorm.DB) error) error {
+	var publication DavPublication
+	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
+		if err := publication.LockBooks(tx, s, vault); err != nil {
+			return err
+		}
+		if err := write(tx); err != nil {
+			return err
+		}
+		return publication.Queue(tx, *id)
+	})
+	if err == nil {
+		publication.PublishAsync()
+	}
+	return err
+}
