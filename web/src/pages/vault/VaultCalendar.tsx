@@ -28,6 +28,7 @@ import type {
 import type { Dayjs } from "dayjs";
 import dayjs from "dayjs";
 import { useTranslation } from "react-i18next";
+import { calendarDateFromParts } from "@/utils/dateOnlyInput";
 import { queryKeyPrefixes } from "@/utils/queryInvalidation";
 
 const { Title } = Typography;
@@ -48,7 +49,16 @@ export default function VaultCalendar() {
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [panelDate, setPanelDate] = useState<Dayjs>(dayjs());
+  const [panelDate, setPanelDate] = useState<Dayjs>(() => {
+    // Start on the user's local day, then let the grid add calendar days
+    // without local offset transitions skipping a cell (Apia, 2011-12-30).
+    const today = dayjs();
+    return calendarDateFromParts(
+      today.year(),
+      today.month() + 1,
+      today.date(),
+    )!;
+  });
   const [calendarMode, setCalendarMode] = useState<"month" | "year">("month");
   const panelChangingRef = useRef(0);
 
@@ -130,8 +140,11 @@ export default function VaultCalendar() {
       day: number | null,
     ): string | null {
       if (!month || !day) return null;
-      const y = year ?? panelYear;
-      return `${y}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      return (
+        calendarDateFromParts(year ?? panelYear, month, day)?.format(
+          "YYYY-MM-DD",
+        ) ?? null
+      );
     }
 
     const sources: MonthPayload[] =

@@ -21,6 +21,26 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		}
 	}()
 
+	// A label edit leaves the pending instant unchanged. Claim the scanned
+	// pair before reading the message so an edit committed before the claim
+	// is reflected in both the provider request and its receipt.
+	claim, err := claimReminderDelivery(s.db, scheduled)
+	if err != nil {
+		log.Printf("[reminder-scheduler] Claim scheduled reminder %d: %v", scheduled.ID, err)
+		return
+	}
+	if claim == nil {
+		return
+	}
+	confirmed := false
+	defer func() {
+		if confirmed {
+			claim.finishAttempt()
+		} else {
+			claim.release()
+		}
+	}()
+
 	current, eligible, err := s.loadEligibleSchedule(scheduled)
 	if err != nil {
 		log.Printf("[reminder-scheduler] Load delivery eligibility for scheduled reminder %d: %v", scheduled.ID, err)
@@ -49,36 +69,17 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	localDelivery := scheduledReminderDay(current, userLocation(channel.User))
 	subject, htmlBody := reminderDeliveryContent(reminder, localDelivery, locale, enableAltCalendar, contactName)
 
-	// due_since records when retries became due. Updating it succeeds on
-	// every replica, even while a previous provider call is still running.
-	// Own this reminder/channel through the receipt, including any rebuild.
-	claim, err := claimReminderDelivery(s.db, current)
-	if err != nil {
-		log.Printf("[reminder-scheduler] Claim scheduled reminder %d: %v", current.ID, err)
-		return
-	}
-	if claim == nil {
-		return
-	}
-	confirmed := false
-	defer func() {
-		if confirmed {
-			claim.finishAttempt()
-		} else {
-			claim.release()
-		}
-	}()
-
 	// Loading recipients and formatting can overlap an in-place correction.
 	// Commit the attempt against this exact instant as the last step before
 	// dispatch. A conditional write serializes with both SQLite and Postgres
 	// editors without holding their locks across external I/O.
 	// A channel can be paused or its owner removed after the preload.
-	// Verify the destination and current audience in the attempt itself.
+	// Verify the destination, audience and label in the attempt itself.
+	// A rename during formatting leaves the row due for the next scan.
 	eligibleChannels := reminderRecipients(s.db).Select("ch.id").
 		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
 		Where("r.id = ? AND ch.id = ? AND ch.user_id = ? AND ch.active = ?", reminder.ID, channel.ID, channel.UserID, true).
-		Where("ch.type = ? AND ch.content = ?", channel.Type, channel.Content)
+		Where("r.label = ? AND ch.type = ? AND ch.content = ?", reminder.Label, channel.Type, channel.Content)
 	if current.DueSince == nil {
 		current.DueSince = &current.ScheduledAt
 	}
@@ -123,7 +124,9 @@ func (s *ReminderSchedulerService) loadEligibleSchedule(scanned *models.ContactR
 	// Match the scanned instant at database precision (microseconds on
 	// PostgreSQL) and leave changed rows pending for the next scan.
 	err := s.db.Preload("ContactReminder.Contact").Preload("UserNotificationChannel.User").
-		Where("id = ? AND scheduled_at = ? AND start_date IS NOT NULL", scanned.ID, scanned.ScheduledAt).First(&scheduled).Error
+		Where("id = ? AND scheduled_at = ? AND start_date IS NOT NULL", scanned.ID, scanned.ScheduledAt).
+		Where("contact_reminder_id = ? AND user_notification_channel_id = ?", scanned.ContactReminderID, scanned.UserNotificationChannelID).
+		First(&scheduled).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, false, nil
 	}

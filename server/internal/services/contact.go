@@ -867,6 +867,11 @@ func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, ch
 	if err := lockReminderMemberships(db, vaultID); err != nil {
 		return err
 	}
+	// An early reschedule locks users, while a later date or reminder
+	// creation needs publication. Take publication first, as moves do.
+	if err := models.LockCalendarPublicationShared(db, vaultID); err != nil {
+		return err
+	}
 	// Lock the entire batch before the first change locks recipients.
 	// Otherwise a direct edit can hold a later reminder and wait for those users.
 	dateIDs := make([]uint, 0, len(changes.Delete)+len(changes.Update))

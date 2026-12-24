@@ -36,6 +36,15 @@ func LockCalendarPublication(tx *gorm.DB, vaultID string) error {
 	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "bonds:calendar:publication:"+vaultID).Error
 }
 
+// LockCalendarPublicationShared lets a batch reserve publication before
+// it reschedules an earlier item. PostgreSQL keeps the lock until commit.
+func LockCalendarPublicationShared(tx *gorm.DB, vaultID string) error {
+	if tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return tx.Exec("SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))", "bonds:calendar:publication:"+vaultID).Error
+}
+
 // CreateCalendarRecord runs inside the caller's transaction. An ordinary
 // identity cannot collide with another derived identity. Only a previously
 // assigned UID or custom DAV path can displace it. Never rename the incumbent.
@@ -57,10 +66,8 @@ func CreateCalendarRecord(tx *gorm.DB, vaultID string, row any) error {
 	default:
 		return errors.New("unsupported calendar record")
 	}
-	if tx.Dialector.Name() == "postgres" {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))", "bonds:calendar:publication:"+vaultID).Error; err != nil {
-			return err
-		}
+	if err := LockCalendarPublicationShared(tx, vaultID); err != nil {
+		return err
 	}
 	uid := DerivedCalendarUID(kind, id)
 	conflict := tx.Where("uuid = ?", uid)

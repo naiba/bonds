@@ -55,7 +55,7 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	var scheduled []models.ContactReminderScheduled
 	// loadEligibleSchedule rechecks each row and its recipients. Preloading
 	// them here would bind every due reminder ID in one query.
-	err := s.db.Select("id", "scheduled_at").
+	err := s.db.Select("id", "scheduled_at", "contact_reminder_id", "user_notification_channel_id").
 		Where("scheduled_at <= ? AND triggered_at IS NULL AND start_date IS NOT NULL", now).
 		Where("user_notification_channel_id IN (?)", active).
 		Find(&scheduled).Error
