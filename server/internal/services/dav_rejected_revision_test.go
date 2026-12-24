@@ -245,13 +245,15 @@ func TestSubscriptionRejectedRevisionMigration(t *testing.T) {
 	}
 	// Explicit projection avoids reusing a PostgreSQL SELECT * plan across the
 	// simulated column drop/re-add, which changes the physical column order.
-	const mappingColumns = "id, contact_id, address_book_subscription_id, distant_uri, distant_etag, rejected_etag, created_at, updated_at"
+	const mappingColumns = "id, contact_id, address_book_subscription_id, distant_uri, distant_etag, rejected_etag, pending_create, created_at, updated_at"
 	var before models.ContactSubscriptionState
 	if err := syncer.db.Select(mappingColumns).Where("contact_id = ?", contact.ID).First(&before).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := syncer.db.Migrator().DropColumn(&models.ContactSubscriptionState{}, "rejected_etag"); err != nil {
-		t.Fatal(err)
+	for _, column := range []string{"rejected_etag", "pending_create"} {
+		if err := syncer.db.Migrator().DropColumn(&models.ContactSubscriptionState{}, column); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for range 2 {
 		if err := database.AutoMigrate(syncer.db); err != nil {
@@ -267,8 +269,8 @@ func TestSubscriptionRejectedRevisionMigration(t *testing.T) {
 	}
 }
 
-// A push can finish after pull has read its mapping but before the rejected
-// version is recorded. The acknowledgement must update only its own column.
+// A concurrent push now waits for the pull's ownership lock. The rejected
+// revision and the new pushed revision must both survive the interleaving.
 func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 	f := setupJobSubscription(t)
 	if f.push.db.Dialector.Name() != "postgres" {
@@ -306,11 +308,8 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 			return
 		}
 		pushed = true
-		f.push.PushContactChange(id, f.vaultID)
-		f.expect(t, map[string][2]string{id: {"", ""}})
-		if err := f.push.db.Where("contact_id = ?", id).First(&newer).Error; err != nil {
-			t.Fatal(err)
-		}
+		go f.push.PushContactChange(id, f.vaultID)
+		waitForContactDAVLockReferences(t, &f.push.operationLocks, id, 1)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +324,12 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 		result, err := syncer.SyncSubscription(context.Background(), f.subscriptionID, f.vaultID)
 		if err != nil || result.Errors != 0 || result.Skipped != 1 || result.Updated != 0 {
 			t.Fatalf("conflict pull: %+v %v", result, err)
+		}
+		if round == 0 {
+			f.expect(t, map[string][2]string{id: {"", ""}})
+			if err := f.push.db.Where("contact_id = ?", id).First(&newer).Error; err != nil {
+				t.Fatal(err)
+			}
 		}
 		var actual models.ContactSubscriptionState
 		if err := f.push.db.Where("contact_id = ?", id).First(&actual).Error; err != nil {

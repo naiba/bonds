@@ -7,6 +7,7 @@ import (
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"gorm.io/gorm"
 )
 
 // Dimension keys returned by the demographics report. Age is derived rather
@@ -45,9 +46,20 @@ var ageBands = []struct {
 // dimension nothing in the vault carries is still returned, because "nobody has
 // a religion recorded" is itself the answer to a coverage question.
 func (s *ReportService) DemographicsReport(vaultID, userID, locale string) (*dto.DemographicsReportResponse, error) {
+	// Every dimension and its denominator must see the same vault membership.
+	var result *dto.DemographicsReportResponse
+	err := readCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		var err error
+		result, err = NewReportService(tx).demographics(vaultID, userID, locale)
+		return err
+	})
+	return result, err
+}
+
+func (s *ReportService) demographics(vaultID, userID, locale string) (*dto.DemographicsReportResponse, error) {
 	var contacts []models.Contact
 	if err := s.db.
-		Select("id, gender_id, pronoun_id, religion_id").
+		Select("gender_id, pronoun_id, religion_id").
 		Where("vault_id = ? AND listed = ?", vaultID, true).
 		Find(&contacts).Error; err != nil {
 		return nil, err
@@ -62,20 +74,18 @@ func (s *ReportService) DemographicsReport(vaultID, userID, locale string) (*dto
 		return response, nil
 	}
 
-	contactIDs := make([]string, len(contacts))
-	for i, contact := range contacts {
-		contactIDs[i] = contact.ID
-	}
+	listed := s.db.Model(&models.Contact{}).Where("vault_id = ? AND listed = ?", vaultID, true)
+	contactIDs := listed.Session(&gorm.Session{}).Select("id")
 
-	genders, err := s.genderLabels(contacts, locale)
+	genders, err := s.genderLabels(listed, locale)
 	if err != nil {
 		return nil, err
 	}
-	pronouns, err := s.pronounLabels(contacts, locale)
+	pronouns, err := s.pronounLabels(listed, locale)
 	if err != nil {
 		return nil, err
 	}
-	religions, err := s.religionLabels(contacts, locale)
+	religions, err := s.religionLabels(listed, locale)
 	if err != nil {
 		return nil, err
 	}
@@ -127,19 +137,11 @@ func countLookup(counts map[string]int, id *uint) {
 	counts[strconv.FormatUint(uint64(*id), 10)]++
 }
 
-func (s *ReportService) genderLabels(contacts []models.Contact, locale string) (map[string]string, error) {
-	ids := make([]uint, 0, len(contacts))
-	for _, contact := range contacts {
-		if contact.GenderID != nil {
-			ids = append(ids, *contact.GenderID)
-		}
-	}
-	labels := make(map[string]string, len(ids))
-	if len(ids) == 0 {
-		return labels, nil
-	}
+func (s *ReportService) genderLabels(listed *gorm.DB, locale string) (map[string]string, error) {
+	labels := make(map[string]string)
+	ids := listed.Session(&gorm.Session{}).Select("gender_id")
 	var rows []models.Gender
-	if err := s.db.Where("id IN ?", uniqueUints(ids)).Find(&rows).Error; err != nil {
+	if err := s.db.Where("id IN (?)", ids).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
@@ -148,19 +150,11 @@ func (s *ReportService) genderLabels(contacts []models.Contact, locale string) (
 	return labels, nil
 }
 
-func (s *ReportService) pronounLabels(contacts []models.Contact, locale string) (map[string]string, error) {
-	ids := make([]uint, 0, len(contacts))
-	for _, contact := range contacts {
-		if contact.PronounID != nil {
-			ids = append(ids, *contact.PronounID)
-		}
-	}
-	labels := make(map[string]string, len(ids))
-	if len(ids) == 0 {
-		return labels, nil
-	}
+func (s *ReportService) pronounLabels(listed *gorm.DB, locale string) (map[string]string, error) {
+	labels := make(map[string]string)
+	ids := listed.Session(&gorm.Session{}).Select("pronoun_id")
 	var rows []models.Pronoun
-	if err := s.db.Where("id IN ?", uniqueUints(ids)).Find(&rows).Error; err != nil {
+	if err := s.db.Where("id IN (?)", ids).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
@@ -172,19 +166,11 @@ func (s *ReportService) pronounLabels(contacts []models.Contact, locale string) 
 // religionLabels reads the religion rows. Religion names its key column
 // TranslationKey where Gender and Pronoun use NameTranslationKey, so this
 // cannot share their body.
-func (s *ReportService) religionLabels(contacts []models.Contact, locale string) (map[string]string, error) {
-	ids := make([]uint, 0, len(contacts))
-	for _, contact := range contacts {
-		if contact.ReligionID != nil {
-			ids = append(ids, *contact.ReligionID)
-		}
-	}
-	labels := make(map[string]string, len(ids))
-	if len(ids) == 0 {
-		return labels, nil
-	}
+func (s *ReportService) religionLabels(listed *gorm.DB, locale string) (map[string]string, error) {
+	labels := make(map[string]string)
+	ids := listed.Session(&gorm.Session{}).Select("religion_id")
 	var rows []models.Religion
-	if err := s.db.Where("id IN ?", uniqueUints(ids)).Find(&rows).Error; err != nil {
+	if err := s.db.Where("id IN (?)", ids).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
@@ -202,11 +188,11 @@ func (s *ReportService) religionLabels(contacts []models.Contact, locale string)
 // birthday at all. A year alone, though, is enough: ages here only need to
 // land in a ~decade band, so the "year" and "month" precisions the date model
 // explicitly supports must not be discarded for lacking a day.
-func (s *ReportService) ageDimension(contactIDs []string, total int, today time.Time) (*dto.DemographicDimension, error) {
+func (s *ReportService) ageDimension(contactIDs *gorm.DB, total int, today time.Time) (*dto.DemographicDimension, error) {
 	var dates []models.ContactImportantDate
 	if err := s.db.
 		Joins("JOIN contact_important_date_types ON contact_important_date_types.id = contact_important_dates.contact_important_date_type_id").
-		Where("contact_important_dates.contact_id IN ? AND contact_important_date_types.internal_type = ?", contactIDs, "birthdate").
+		Where("contact_important_dates.contact_id IN (?) AND contact_important_date_types.internal_type = ?", contactIDs, "birthdate").
 		Where("contact_important_dates.deleted_at IS NULL").
 		Find(&dates).Error; err != nil {
 		return nil, err
@@ -261,7 +247,7 @@ func ageBandKey(age int) string {
 
 // labelDimension counts contacts per label. Unlike gender a contact can carry
 // several labels, so the buckets deliberately sum to more than Known.
-func (s *ReportService) labelDimension(contactIDs []string, total int) (*dto.DemographicDimension, error) {
+func (s *ReportService) labelDimension(contactIDs *gorm.DB, total int) (*dto.DemographicDimension, error) {
 	type row struct {
 		ContactID string `gorm:"column:contact_id"`
 		ID        uint   `gorm:"column:id"`
@@ -271,7 +257,7 @@ func (s *ReportService) labelDimension(contactIDs []string, total int) (*dto.Dem
 	if err := s.db.Table("contact_label").
 		Select("contact_label.contact_id, labels.id, labels.name").
 		Joins("JOIN labels ON labels.id = contact_label.label_id").
-		Where("contact_label.contact_id IN ?", contactIDs).
+		Where("contact_label.contact_id IN (?)", contactIDs).
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -293,7 +279,7 @@ func (s *ReportService) labelDimension(contactIDs []string, total int) (*dto.Dem
 // groupDimension counts contacts per group. Groups are soft-deleted, so the
 // deleted ones are excluded explicitly — the manual join means GORM will not do
 // it for us.
-func (s *ReportService) groupDimension(contactIDs []string, total int) (*dto.DemographicDimension, error) {
+func (s *ReportService) groupDimension(contactIDs *gorm.DB, total int) (*dto.DemographicDimension, error) {
 	type row struct {
 		ContactID string `gorm:"column:contact_id"`
 		ID        uint   `gorm:"column:id"`
@@ -303,7 +289,7 @@ func (s *ReportService) groupDimension(contactIDs []string, total int) (*dto.Dem
 	if err := s.db.Table("contact_group").
 		Select("contact_group.contact_id, groups.id, groups.name").
 		Joins("JOIN groups ON groups.id = contact_group.group_id").
-		Where("contact_group.contact_id IN ? AND groups.deleted_at IS NULL", contactIDs).
+		Where("contact_group.contact_id IN (?) AND groups.deleted_at IS NULL", contactIDs).
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}

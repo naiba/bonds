@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -21,7 +22,25 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		transport = http.DefaultTransport
 	}
 
+	// go-webdav exposes no conditional headers on PUT or DELETE. Apply
+	// them to this request only, including authentication retries.
+	condition, _ := request.Context().Value(davConditionKey{}).(*davWriteCondition)
+	if condition != nil && (request.Method == http.MethodPut || request.Method == http.MethodDelete) {
+		request = request.Clone(request.Context())
+		if condition.etag == "" {
+			if request.Method != http.MethodPut {
+				return nil, errDavObjectChanged
+			}
+			request.Header.Set("If-None-Match", "*")
+		} else {
+			request.Header.Set("If-Match", strconv.Quote(condition.etag))
+		}
+		condition.sent = true
+	}
 	response, err := transport.RoundTrip(request)
+	if condition != nil && response != nil {
+		condition.status = response.StatusCode
+	}
 	if err != nil || response == nil || response.Body == nil || !isXMLContentType(response.Header.Get("Content-Type")) {
 		return response, err
 	}

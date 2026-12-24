@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -12,7 +13,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type DavPushService struct {
@@ -28,9 +28,16 @@ type contactRemoteDeletionTarget struct {
 	ContactID       string
 	SubscriptionID  string
 	DistantURI      string
+	DistantEtag     string
+	DistantUUID     string
+	PendingCreate   bool
 	URI             string
 	Username        string
 	AddressBookPath string
+}
+
+func (target contactRemoteDeletionTarget) mapping() models.ContactSubscriptionState {
+	return models.ContactSubscriptionState{ID: target.ID, ContactID: target.ContactID, AddressBookSubscriptionID: target.SubscriptionID, DistantURI: target.DistantURI, DistantEtag: target.DistantEtag, PendingCreate: target.PendingCreate}
 }
 
 // Capture the destination with the mapping. A queued delete must never
@@ -38,7 +45,8 @@ type contactRemoteDeletionTarget struct {
 func captureDavDeleteTargets(tx *gorm.DB, contactIDs []string, vaultID string) ([]contactRemoteDeletionTarget, error) {
 	var targets []contactRemoteDeletionTarget
 	err := tx.Table("contact_subscription_states AS state").
-		Select("state.id, state.contact_id, state.distant_uri, book.id AS subscription_id, book.uri, book.username, book.address_book_path").
+		Select("state.id, state.contact_id, state.distant_uri, state.distant_etag, state.pending_create, contacts.distant_uuid, book.id AS subscription_id, book.uri, book.username, book.address_book_path").
+		Joins("JOIN contacts ON contacts.id = state.contact_id").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
 		Where("state.contact_id IN ? AND book.vault_id = ?", contactIDs, vaultID).
 		Order("state.contact_id ASC, book.id ASC").Find(&targets).Error
@@ -153,13 +161,36 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			state, putPath, err := davPushTarget(s.db, &contact, &sub)
+			state, create, err := reserveDavPush(s.db, &sub, &contact)
 			if err != nil {
 				s.logPushAction(sub.ID, &contactID, "", "", "error", fmt.Sprintf("load subscription state failed: %v", err))
 				return
 			}
+			putPath := state.DistantURI
+			ctx, condition, err := conditionalDavWrite(ctx, client, putPath, card.Value("UID"), state.DistantEtag, create, state.PendingCreate)
+			if err == nil {
+				// A client lookup or an earlier subscriber can yield to an
+				// administrator changing the destination or withdrawing push.
+				err = withPushOwner(s.db, &sub, contactID, func(tx *gorm.DB, current *models.Contact) error {
+					if !sameDavExport(current, &contact) {
+						return errDavObjectChanged
+					}
+					return checkPushMapping(tx, &sub, state)
+				})
+			}
+			if err != nil {
+				if create {
+					s.releaseDavReservation(state)
+				}
+				s.logPushAction(sub.ID, &contactID, putPath, "", "error", err.Error())
+				return
+			}
 			result, err := client.PutAddressObject(ctx, putPath, card)
 			if err != nil {
+				// Preserve uncertain writes for a UID-checked retry after restart.
+				if create && (!condition.sent || condition.status >= http.StatusBadRequest && condition.status < http.StatusInternalServerError) {
+					s.releaseDavReservation(state)
+				}
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", fmt.Sprintf("PUT failed: %v", err))
 				return
 			}
@@ -174,7 +205,7 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 				resultPath = putPath
 			}
 
-			if err := saveDavPush(s.db, &sub, contactID, state, resultPath, resultEtag); err != nil {
+			if err := saveDavPush(s.db, &sub, state, resultPath, resultEtag); err != nil {
 				s.logPushAction(sub.ID, &contactID, resultPath, resultEtag, "error", fmt.Sprintf("save subscription state failed: %v", err))
 				return
 			}
@@ -235,41 +266,10 @@ func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBook
 	return state, path, err
 }
 
-// A response to an in-flight PUT cannot restore a removed mapping, rebind
-// a reused href, or advance a different book's revision. No lock spans I/O.
-func saveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contactID string, before models.ContactSubscriptionState, path, etag string) error {
-	return CalendarWriteTransaction(db, func(tx *gorm.DB) error {
-		var current models.AddressBookSubscription
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).Where("id = ? AND vault_id = ?", sub.ID, sub.VaultID).First(&current).Error; err != nil {
-			return err
-		}
-		if !sameDavBook(&current, sub) {
-			return errDavObjectChanged
-		}
-		if taken, err := davPathOccupied(tx, sub, path, contactID); err != nil {
-			return err
-		} else if taken {
-			return errDavObjectChanged
-		}
-		if before.ID != 0 {
-			changed := tx.Model(&models.ContactSubscriptionState{}).Where("id = ? AND distant_uri = ? AND distant_etag = ?", before.ID, before.DistantURI, before.DistantEtag).Updates(map[string]any{"distant_uri": path, "distant_etag": etag})
-			if changed.Error != nil {
-				return changed.Error
-			}
-			if changed.RowsAffected == 0 {
-				return errDavObjectChanged
-			}
-			return nil
-		}
-		var owner models.Contact
-		if err := tx.Select("id", "distant_uri").Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).Where("id = ? AND vault_id = ?", contactID, sub.VaultID).Take(&owner).Error; err != nil {
-			return err
-		}
-		if before.ContactID != "" && ptrToStr(owner.DistantURI) != before.DistantURI {
-			return errDavObjectChanged
-		}
-		return tx.Create(&models.ContactSubscriptionState{ContactID: contactID, AddressBookSubscriptionID: sub.ID, DistantURI: path, DistantEtag: etag}).Error
-	})
+func (s *DavPushService) releaseDavReservation(state models.ContactSubscriptionState) {
+	if err := matchingDavState(s.db, state).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+		log.Printf("[dav-push] failed to release pending mapping %d: %v", state.ID, err)
+	}
 }
 
 func davURIHasBase(rawURI, rawBase string) bool {
@@ -337,7 +337,7 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 			var sub models.AddressBookSubscription
 			if err := s.db.Where("id = ? AND active = ? AND (sync_way & ?) != 0", target.SubscriptionID, true, SyncWayPush).First(&sub).Error; err != nil {
 				if deleteLocalState && errors.Is(err, gorm.ErrRecordNotFound) {
-					if err := s.db.Where("id = ? AND distant_uri = ?", target.ID, target.DistantURI).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+					if err := matchingDavState(s.db, target.mapping()).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
 						log.Printf("[dav-push] failed to retire state for contact %s: %v", target.ContactID, err)
 					}
 				}
@@ -345,16 +345,6 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 			}
 			if !sameDavBook(&sub, &models.AddressBookSubscription{URI: target.URI, Username: target.Username, AddressBookPath: target.AddressBookPath}) {
 				return
-			}
-			// The old href may already belong to a replacement contact.
-			if taken, err := davPathOccupied(s.db, &sub, target.DistantURI, target.ContactID); err != nil || taken {
-				return
-			}
-			if deleteLocalState {
-				var count int64
-				if err := s.db.Model(&models.ContactSubscriptionState{}).Where("id = ? AND distant_uri = ?", target.ID, target.DistantURI).Count(&count).Error; err != nil || count == 0 {
-					return
-				}
 			}
 			password, err := s.clientService.decryptPassword(sub.Password)
 			if err != nil {
@@ -371,13 +361,39 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			if err := client.RemoveAll(ctx, target.DistantURI); err != nil {
+			uid := target.DistantUUID
+			if uid == "" {
+				uid = target.ContactID
+			}
+			ctx, _, err = conditionalDavWrite(ctx, client, target.DistantURI, uid, target.DistantEtag, false, false)
+			if err == nil {
+				err = CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+					if err := checkPushBook(tx, &sub); err != nil {
+						return err
+					}
+					if deleteLocalState {
+						return checkPushMapping(tx, &sub, target.mapping())
+					}
+					// Captured deletions have already retired the old mapping.
+					// Even a re-created mapping of the same contact supersedes it.
+					if taken, err := davPathOccupied(tx, &sub, target.DistantURI, ""); err != nil {
+						return err
+					} else if taken {
+						return errDavObjectChanged
+					}
+					return nil
+				})
+			}
+			if err == nil {
+				err = client.RemoveAll(ctx, target.DistantURI)
+			}
+			if err != nil {
 				s.logPushAction(sub.ID, &target.ContactID, target.DistantURI, "", "error", fmt.Sprintf("DELETE failed: %v", err))
 				return
 			}
 
 			if deleteLocalState {
-				if err := s.db.Where("id = ? AND distant_uri = ?", target.ID, target.DistantURI).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+				if err := matchingDavState(s.db, target.mapping()).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
 					log.Printf("[dav-push] failed to delete state for contact %s: %v", target.ContactID, err)
 					return
 				}

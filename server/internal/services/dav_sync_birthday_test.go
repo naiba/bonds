@@ -102,9 +102,11 @@ func TestDavSyncBirthdayChanges(t *testing.T) {
 							return err
 						}
 						if edit == "calendar_delete" {
-							return NewImportantDateService(tx).DeleteCalendarEvent(&date, vault)
+							_, err := NewImportantDateService(tx).DeleteCalendarEvent(&date, vault)
+							return err
 						}
-						return NewImportantDateService(tx).UpdateCalendarFields(&date, vault, date.Label, time.Date(1990, 1, 11, 0, 0, 0, 0, time.UTC))
+						_, err := NewImportantDateService(tx).UpdateCalendarFields(&date, vault, date.Label, time.Date(1990, 1, 11, 0, 0, 0, 0, time.UTC))
+						return err
 					})
 				}
 				if strings.HasPrefix(edit, "profile_") {

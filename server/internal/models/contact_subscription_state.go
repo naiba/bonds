@@ -11,6 +11,8 @@ type ContactSubscriptionState struct {
 	AddressBookSubscriptionID string `json:"address_book_subscription_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub;index:idx_subscription_uri,priority:1"`
 	DistantURI                string `json:"distant_uri" gorm:"size:2096;not null;index:idx_subscription_uri,priority:2"`
 	DistantEtag               string `json:"distant_etag" gorm:"size:256"`
+	// PendingCreate reserves a first PUT before its remote revision is known.
+	PendingCreate bool `json:"-" gorm:"not null;default:false"`
 	// RejectedEtag remembers the last local-wins revision independently of pushes.
 	RejectedEtag string    `json:"-" gorm:"size:256"`
 	CreatedAt    time.Time `json:"created_at"`

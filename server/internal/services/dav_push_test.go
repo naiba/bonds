@@ -313,6 +313,11 @@ func TestDavPushService_PushUpdatesPullOrigin(t *testing.T) {
 	var putPath string
 	var pushedUID string
 	mc := &mockCardDAVClient{
+		getAddrObjFn: func(_ context.Context, path string) (*carddav.AddressObject, error) {
+			card := make(vcard.Card)
+			card.SetValue(vcard.FieldUID, distantUUID)
+			return &carddav.AddressObject{Path: path, ETag: "prior-version", Card: card}, nil
+		},
 		putAddrObjFn: func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
 			putPath = path
 			pushedUID = card.Value(vcard.FieldUID)

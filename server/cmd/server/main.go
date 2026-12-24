@@ -165,9 +165,9 @@ func main() {
 	e.Use(echoMiddleware.Recover())
 	e.Use(appMiddleware.Locale())
 
-	handlers.RegisterRoutes(e, db, cfg, Version, reloadBackup)
+	davPush := handlers.RegisterRoutes(e, db, cfg, Version, reloadBackup)
 
-	dav.SetupDAVRoutes(e, db, cfg.Storage.UploadDir, dav.WithPasswordAuthPolicy(func() bool {
+	dav.SetupDAVRoutesWithPush(e, db, cfg.Storage.UploadDir, davPush, dav.WithPasswordAuthPolicy(func() bool {
 		return systemSettingService.GetBool("auth.password.enabled", true)
 	}))
 

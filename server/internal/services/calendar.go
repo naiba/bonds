@@ -63,9 +63,13 @@ type vaultCalendarSnapshot struct {
 	schedules map[uint]reminderSchedule
 }
 
+func readCalendarSnapshot(db *gorm.DB, read func(*gorm.DB) error) error {
+	return db.Transaction(read, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+}
+
 func readVaultCalendar(db *gorm.DB, vaultID, userID string, extra func(*gorm.DB) error) (*vaultCalendarSnapshot, error) {
 	var snapshot vaultCalendarSnapshot
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := readCalendarSnapshot(db, func(tx *gorm.DB) error {
 		viewer, err := GetCalendarViewer(tx, userID)
 		if err != nil {
 			return err
@@ -90,7 +94,7 @@ func readVaultCalendar(db *gorm.DB, vaultID, userID string, extra func(*gorm.DB)
 			return extra(tx)
 		}
 		return nil
-	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	})
 	if err != nil {
 		return nil, err
 	}

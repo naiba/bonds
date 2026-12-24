@@ -11,6 +11,7 @@ import (
 	"github.com/emersion/go-webdav/caldav"
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/labstack/echo/v5"
+	"github.com/naiba/bonds/internal/services"
 	"gorm.io/gorm"
 )
 
@@ -18,8 +19,15 @@ const utf8Charset = "utf-8"
 
 // SetupDAVRoutes registers CardDAV and CalDAV routes on the Echo instance.
 func SetupDAVRoutes(e *echo.Echo, db *gorm.DB, uploadDir string, authOptions ...AuthOption) {
+	SetupDAVRoutesWithPush(e, db, uploadDir, nil, authOptions...)
+}
+
+// SetupDAVRoutesWithPush shares the application's contact operation locks
+// between REST mutations and changes committed by device clients.
+func SetupDAVRoutesWithPush(e *echo.Echo, db *gorm.DB, uploadDir string, push *services.DavPushService, authOptions ...AuthOption) {
 	cardBackend := NewCardDAVBackend(db, uploadDir)
 	calBackend := NewCalDAVBackend(db)
+	cardBackend.push, calBackend.push = push, push
 
 	cardHandler := newCardDAVHandler(cardBackend)
 	calHandler := newCalDAVHandler(calBackend)

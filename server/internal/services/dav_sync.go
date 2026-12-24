@@ -284,8 +284,9 @@ func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID st
 	}
 	var token *string
 	if syncErr == nil && (query.SyncToken != "" || len(resp.Updated) > 0) {
-		s.processCollectionUpdates(ctx, client, resp, sub, accountID, result)
-		if query.SyncToken != "" && len(resp.Deleted) > 0 {
+		s.processCollectionUpdates(ctx, client, resp, sub, accountID, result, query.SyncToken == "")
+		// A failed update may be the other half of a rename. Retry both.
+		if query.SyncToken != "" && len(resp.Deleted) > 0 && result.Errors == 0 {
 			s.processDeletedPaths(resp.Deleted, sub, result)
 		}
 		token = &resp.SyncToken
@@ -313,10 +314,20 @@ func (s *DavSyncService) processCollectionUpdates(
 	sub *models.AddressBookSubscription,
 	accountID string,
 	result *dto.TriggerSyncResponse,
+	full bool,
 ) {
+	changes := davCollectionPaths{full: full, paths: make(map[string]bool)}
+	if !full {
+		for _, path := range syncResp.Deleted {
+			changes.paths[path] = true
+		}
+	}
 	paths := make([]string, len(syncResp.Updated))
 	for i, obj := range syncResp.Updated {
 		paths[i] = obj.Path
+		if full {
+			changes.paths[obj.Path] = true
+		}
 	}
 
 	for i := 0; i < len(paths); i += 50 {
@@ -339,11 +350,22 @@ func (s *DavSyncService) processCollectionUpdates(
 			continue
 		}
 
+		// A successful multistatus may omit an individual card. Advancing
+		// the token or applying the deleted half of a rename would lose it.
+		byPath := make(map[string]carddav.AddressObject, len(objects))
 		for _, obj := range objects {
-			if obj.Card == nil {
+			for _, path := range davObjectURIs(sub, obj.Path) {
+				byPath[path] = obj
+			}
+		}
+		for _, path := range batch {
+			obj, found := byPath[path]
+			if !found || obj.Card == nil {
+				s.logSyncAction(sub.ID, nil, path, "", "error", "MultiGet did not return the requested card")
+				result.Errors++
 				continue
 			}
-			s.upsertFromObject(obj, sub, accountID, result)
+			s.upsertFromObject(obj, sub, accountID, result, changes)
 		}
 	}
 }
@@ -365,11 +387,12 @@ func (s *DavSyncService) queryFullAddressBook(
 		return
 	}
 
+	changes := davCollectionPaths{full: true, paths: make(map[string]bool, len(objects))}
 	for _, obj := range objects {
-		if obj.Card == nil {
-			continue
-		}
-		s.upsertFromObject(obj, sub, accountID, result)
+		changes.paths[obj.Path] = true
+	}
+	for _, obj := range objects {
+		s.upsertFromObject(obj, sub, accountID, result, changes)
 	}
 }
 
@@ -380,7 +403,7 @@ var errPullSuperseded = errors.New("subscription pull superseded")
 func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, change func(*gorm.DB) error) error {
 	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var owner models.AddressBookSubscription
-		err := currentPull(tx, sub).Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).Take(&owner).Error
+		err := currentPull(tx, sub).Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Take(&owner).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return errPullSuperseded
 		}
@@ -396,7 +419,12 @@ func (s *DavSyncService) upsertFromObject(
 	sub *models.AddressBookSubscription,
 	accountID string,
 	result *dto.TriggerSyncResponse,
+	collection ...davCollectionPaths,
 ) {
+	if obj.Card == nil || obj.Path == "" {
+		result.Errors++
+		return
+	}
 	subID, vaultID := sub.ID, sub.VaultID
 	var contactID string
 	var action string
@@ -405,6 +433,15 @@ func (s *DavSyncService) upsertFromObject(
 		state, err := resolveDavObject(tx, sub, obj.Path)
 		if err != nil {
 			return err
+		}
+		incoming := obj.Card.Value(vcard.FieldUID)
+		renamed := false
+		if state.ContactID == "" && len(collection) > 0 {
+			state, err = collection[0].renamedObject(tx, sub, incoming)
+			if err != nil {
+				return err
+			}
+			renamed = state.ContactID != ""
 		}
 		var owner models.Contact
 		if state.ContactID != "" {
@@ -418,7 +455,25 @@ func (s *DavSyncService) upsertFromObject(
 			if uid == "" && owner.DistantURI == nil {
 				uid = owner.ID
 			}
-			incoming := obj.Card.Value(vcard.FieldUID)
+			if renamed {
+				if incoming != uid {
+					return errDavObjectChanged
+				}
+				if err := moveDavMapping(tx, sub, &state, obj.Path); err != nil {
+					return err
+				}
+			}
+			if state.PendingCreate {
+				// A first PUT can be visible before its response is saved.
+				// Confirm its echo without reimporting the exported birthday.
+				if incoming == "" {
+					return errDavObjectChanged
+				}
+				if uid == incoming {
+					contactID, action = state.ContactID, "skipped"
+					return matchingDavState(tx, state).Updates(map[string]any{"pending_create": false, "distant_etag": obj.ETag}).Error
+				}
+			}
 			if uid == "" && incoming != "" {
 				// Legacy imports may predate UID storage. Learn the first known
 				// UID even on an unchanged revision, without marking a local edit.
@@ -514,6 +569,10 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 				return err
 			}
 			contactID = state.ContactID
+			if state.PendingCreate {
+				contactID = ""
+				return unlinkDavObject(tx, sub, state)
+			}
 			if sub.SyncWay == SyncWayPull {
 				return unlinkDavObject(tx, sub, state)
 			}

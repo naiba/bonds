@@ -36,18 +36,6 @@ func (s *ReportService) ImportantDatesReport(vaultID, userID string) ([]dto.Impo
 	if err != nil {
 		return nil, err
 	}
-	var contacts []models.Contact
-	if err := s.db.Where("vault_id = ?", vaultID).Select("id").Find(&contacts).Error; err != nil {
-		return nil, err
-	}
-	contactIDs := make([]string, len(contacts))
-	for i, c := range contacts {
-		contactIDs[i] = c.ID
-	}
-	if len(contactIDs) == 0 {
-		return []dto.ImportantDateReportItem{}, nil
-	}
-
 	type dateRow struct {
 		ContactID     string  `gorm:"column:contact_id"`
 		VaultID       string  `gorm:"column:vault_id"`
@@ -69,12 +57,14 @@ func (s *ReportService) ImportantDatesReport(vaultID, userID string) ([]dto.Impo
 	}
 
 	var rows []dateRow
-	queryErr := s.db.Model(&models.ContactImportantDate{}).
+	// Select the date and its live owner together. Unlike overview and
+	// demographics this report has always included unlisted contacts.
+	queryErr := s.db.Model(&models.Contact{}).
 		Select("contact_important_dates.contact_id, contacts.vault_id, contacts.first_name, contacts.last_name, contacts.middle_name, contacts.nickname, contacts.maiden_name, contacts.prefix, contacts.suffix, contact_important_dates.label, contact_important_dates.day, contact_important_dates.month, contact_important_dates.year, contact_important_dates.calendar_type, contact_important_dates.original_day, contact_important_dates.original_month, contact_important_dates.original_year").
-		Joins("JOIN contacts ON contacts.id = contact_important_dates.contact_id").
-		Where("contact_important_dates.contact_id IN ?", contactIDs).
+		Joins("JOIN contact_important_dates ON contacts.id = contact_important_dates.contact_id AND contact_important_dates.deleted_at IS NULL").
+		Where("contacts.vault_id = ?", vaultID).
 		Order("contact_important_dates.month ASC, contact_important_dates.day ASC").
-		Scan(&rows).Error
+		Find(&rows).Error
 	if queryErr != nil {
 		return nil, queryErr
 	}
@@ -110,6 +100,16 @@ func (s *ReportService) ImportantDatesReport(vaultID, userID string) ([]dto.Impo
 }
 
 func (s *ReportService) Overview(vaultID, userID string) (*dto.ReportOverviewResponse, error) {
+	var result *dto.ReportOverviewResponse
+	err := readCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		var err error
+		result, err = NewReportService(tx).overview(vaultID, userID)
+		return err
+	})
+	return result, err
+}
+
+func (s *ReportService) overview(vaultID, userID string) (*dto.ReportOverviewResponse, error) {
 	var totalContacts int64
 	if err := s.db.Model(&models.Contact{}).Where("vault_id = ? AND listed = ?", vaultID, true).Count(&totalContacts).Error; err != nil {
 		return nil, err
@@ -120,16 +120,10 @@ func (s *ReportService) Overview(vaultID, userID string) (*dto.ReportOverviewRes
 		return nil, err
 	}
 
-	var contactIDs []string
-	if err := s.db.Model(&models.Contact{}).Where("vault_id = ? AND listed = ?", vaultID, true).Pluck("id", &contactIDs).Error; err != nil {
-		return nil, err
-	}
-
 	var totalDates int64
-	if len(contactIDs) > 0 {
-		if err := s.db.Model(&models.ContactImportantDate{}).Where("contact_id IN ?", contactIDs).Count(&totalDates).Error; err != nil {
-			return nil, err
-		}
+	listed := calendarContactIDs(s.db, vaultID).Where("listed = ?", true)
+	if err := s.db.Model(&models.ContactImportantDate{}).Where("contact_id IN (?)", listed).Count(&totalDates).Error; err != nil {
+		return nil, err
 	}
 
 	var totalMood int64

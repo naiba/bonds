@@ -22,6 +22,7 @@ import (
 
 // CardDAVBackend implements the carddav.Backend interface.
 type CardDAVBackend struct {
+	push      *services.DavPushService
 	db        *gorm.DB
 	uploadDir string
 }
@@ -254,6 +255,13 @@ func (b *CardDAVBackend) PutAddressObject(ctx context.Context, path string, card
 		result, err = backend.putAddressObject(ctx, path, card, options)
 		return err
 	})
+	// Publish the committed contact, including a server-assigned ID on
+	// creation. A rollback must never escape to a subscribed address book.
+	if err == nil && b.push != nil {
+		id := extractObjectIDFromPath(result.Path, ".vcf")
+		vault := extractVaultIDFromAddressObjectPath(result.Path, UserIDFromContext(ctx))
+		b.push.PushContactChangesAsync([]string{id}, vault)
+	}
 	return result, err
 }
 
@@ -470,17 +478,9 @@ func (b *CardDAVBackend) DeleteAddressObject(ctx context.Context, path string) e
 		return webdav.NewHTTPError(http.StatusForbidden, fmt.Errorf("contact cannot be deleted"))
 	}
 
-	// DAV deletion reaches the same introducer-clearing model hook as the
-	// REST API. Reuse its parent lock protocol rather than locking referrers
-	// inside the hook before the selected contact, opposite to merge.
-	err := b.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		contacts, err := services.LockContactDeletionOwners(tx, []string{contactID}, contact.VaultID)
-		if err != nil {
-			return err
-		}
-		if !contacts[0].CanBeDeleted {
-			return services.ErrContactCannotBeDeleted
-		}
+	contacts := services.NewContactService(b.db.WithContext(ctx))
+	contacts.SetDavPushService(b.push)
+	err := contacts.DeleteVisibleContact(contactID, contact.VaultID, func(tx *gorm.DB) error {
 		var current models.Contact
 		if err := preloadContactForCardDAV(tx).First(&current, "id = ?", contactID).Error; err != nil {
 			return err
@@ -494,7 +494,7 @@ func (b *CardDAVBackend) DeleteAddressObject(ctx context.Context, path string) e
 		if !view.matches(&current) {
 			return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
 		}
-		return tx.Delete(&contacts[0]).Error
+		return nil
 	})
 	switch {
 	case errors.Is(err, services.ErrContactNotFound):

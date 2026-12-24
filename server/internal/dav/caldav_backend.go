@@ -25,7 +25,8 @@ import (
 
 // CalDAVBackend implements the caldav.Backend interface.
 type CalDAVBackend struct {
-	db *gorm.DB
+	push *services.DavPushService
+	db   *gorm.DB
 }
 
 // NewCalDAVBackend creates a new CalDAV backend.
@@ -554,13 +555,15 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 	err = b.calendarDates(vaultID).Where(services.CalendarUIDQuery(b.db, "important-date", uid)).First(&existing).Error
 	if err == nil {
 		var object *caldav.CalendarObject
+		var birthdayChanged bool
 		err := b.calendarPutTransaction(vaultID, userID, name, comp.Name, uid, existing.ID, nil, options, func(tx *gorm.DB) error {
 			current, viewer, err := NewCalDAVBackend(tx).lockedEvent(&existing, vaultID, userID, options)
 			if err != nil {
 				return err
 			}
 			label := strings.TrimPrefix(summary, importantDateSummaryPrefix(&current.Contact, viewer.User.NameOrder))
-			if err := services.NewImportantDateService(tx).UpdateCalendarFields(current, vaultID, label, dt); err != nil {
+			birthdayChanged, err = services.NewImportantDateService(tx).UpdateCalendarFields(current, vaultID, label, dt)
+			if err != nil {
 				return err
 			}
 			object, err = importantDateToCalendarObject(current, viewer)
@@ -568,6 +571,9 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 		})
 		if err != nil {
 			return nil, calendarObjectError(err)
+		}
+		if birthdayChanged && b.push != nil {
+			b.push.PushContactChangesAsync([]string{existing.ContactID}, vaultID)
 		}
 		return object, nil
 	}
@@ -726,6 +732,7 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 		return calendarObjectError(err)
 	}
 	options, _ := ctx.Value(calendarWriteConditions{}).(*caldav.PutCalendarObjectOptions)
+	var birthdayChanged bool
 	err = b.db.Transaction(func(tx *gorm.DB) error {
 		if err := services.LockCalendarCollection(tx, vaultID); err != nil {
 			return err
@@ -736,7 +743,8 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 			if err != nil {
 				return err
 			}
-			return services.NewImportantDateService(tx).DeleteCalendarEvent(current, vaultID)
+			birthdayChanged, err = services.NewImportantDateService(tx).DeleteCalendarEvent(current, vaultID)
+			return err
 		}
 		current, _, err := writer.lockedTask(task, vaultID, userID, options)
 		if err != nil {
@@ -754,6 +762,9 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 		}
 		return nil
 	})
+	if err == nil && birthdayChanged && b.push != nil {
+		b.push.PushContactChangesAsync([]string{date.ContactID}, vaultID)
+	}
 	return calendarObjectError(err)
 }
 

@@ -106,9 +106,13 @@ func resolveDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path str
 }
 
 func resolveLegacyDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, uris []string) (models.ContactSubscriptionState, error) {
+	return legacyDavOwner(tx, sub, legacyDavContacts(tx, sub).Where("distant_uri IN ?", uris))
+}
+
+func legacyDavOwner(tx *gorm.DB, sub *models.AddressBookSubscription, query *gorm.DB) (models.ContactSubscriptionState, error) {
 	var match models.ContactSubscriptionState
 	var candidates []models.Contact
-	if err := legacyDavContacts(tx, sub).Select("id", "distant_uri", "distant_etag").Where("distant_uri IN ?", uris).Find(&candidates).Error; err != nil || len(candidates) == 0 {
+	if err := query.Select("id", "distant_uri", "distant_etag").Find(&candidates).Error; err != nil || len(candidates) == 0 {
 		return match, err
 	}
 	books, err := subscriptionBooks(tx, sub.VaultID)
@@ -174,5 +178,77 @@ func unlinkDavBook(tx *gorm.DB, sub *models.AddressBookSubscription) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// A UID identifies a rename only within this subscription and only when
+// the old href disappeared. An incremental response must explicitly delete
+// it. A full listing must no longer contain it.
+type davCollectionPaths struct {
+	full  bool
+	paths map[string]bool
+}
+
+func (p davCollectionPaths) removed(sub *models.AddressBookSubscription, path string) bool {
+	if p.paths == nil {
+		return false
+	}
+	for _, spelling := range davObjectURIs(sub, path) {
+		if p.paths[spelling] {
+			return !p.full
+		}
+	}
+	return p.full
+}
+
+func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSubscription, uid string) (models.ContactSubscriptionState, error) {
+	var match models.ContactSubscriptionState
+	if uid == "" || p.paths == nil || !p.full && len(p.paths) == 0 {
+		return match, nil
+	}
+	var candidates []models.ContactSubscriptionState
+	err := tx.Table("contact_subscription_states AS state").Select("state.*").
+		Joins("JOIN contacts ON contacts.id = state.contact_id").
+		Where("state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
+		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid).
+		Limit(2).Find(&candidates).Error
+	if err != nil {
+		return match, err
+	}
+	if len(candidates) > 1 {
+		return match, errDavObjectChanged
+	}
+	if len(candidates) == 0 {
+		// A rename may be the first sync after an upgrade. Require a unique
+		// legacy book as well as the UID before moving its old href.
+		legacy, err := legacyDavOwner(tx, sub, legacyDavContacts(tx, sub).Where("distant_uuid = ?", uid))
+		if err != nil || legacy.ContactID == "" {
+			return match, err
+		}
+		candidates = append(candidates, legacy)
+	}
+	if p.removed(sub, candidates[0].DistantURI) {
+		match = candidates[0]
+	}
+	return match, nil
+}
+
+func moveDavMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, path string) error {
+	if err := tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ? AND distant_uri IN ?", state.ContactID, sub.VaultID, davObjectURIs(sub, state.DistantURI)).
+		UpdateColumn("distant_uri", path).Error; err != nil {
+		return err
+	}
+	if state.ID == 0 {
+		state.DistantURI = path
+		return tx.Create(state).Error
+	}
+	moved := matchingDavState(tx, *state).UpdateColumn("distant_uri", path)
+	if moved.Error != nil {
+		return moved.Error
+	}
+	if moved.RowsAffected != 1 {
+		return errDavObjectChanged
+	}
+	state.DistantURI = path
 	return nil
 }

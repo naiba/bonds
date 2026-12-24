@@ -16,7 +16,7 @@ type contactDeletionWork struct {
 }
 
 func (s *ContactService) DeleteContact(contactID, vaultID string) error {
-	_, err := s.deleteContacts([]string{contactID}, vaultID)
+	_, err := s.deleteContacts([]string{contactID}, vaultID, nil)
 	return err
 }
 
@@ -28,14 +28,21 @@ func (s *ContactService) DeleteContacts(contactIDs []string, vaultID string) (*d
 	if len(uniqueContactIDs) == 0 {
 		return nil, ErrContactDeleteEmpty
 	}
-	deletedCount, err := s.deleteContacts(uniqueContactIDs, vaultID)
+	deletedCount, err := s.deleteContacts(uniqueContactIDs, vaultID, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &dto.BulkDeleteContactsResponse{DeletedCount: deletedCount}, nil
 }
 
-func (s *ContactService) deleteContacts(contactIDs []string, vaultID string) (int, error) {
+// DeleteVisibleContact checks the DAV member's address-book filters under
+// the same lock as deletion, retaining post-commit publication and cleanup.
+func (s *ContactService) DeleteVisibleContact(contactID, vaultID string, check func(*gorm.DB) error) error {
+	_, err := s.deleteContacts([]string{contactID}, vaultID, check)
+	return err
+}
+
+func (s *ContactService) deleteContacts(contactIDs []string, vaultID string, check func(*gorm.DB) error) (int, error) {
 	uniqueContactIDs := dedupeContactIDs(contactIDs)
 	if len(uniqueContactIDs) == 0 {
 		return 0, ErrContactDeleteEmpty
@@ -57,6 +64,11 @@ func (s *ContactService) deleteContacts(contactIDs []string, vaultID string) (in
 		contacts, err := loadDeletableContacts(tx, uniqueContactIDs, vaultID)
 		if err != nil {
 			return err
+		}
+		if check != nil {
+			if err := check(tx); err != nil {
+				return err
+			}
 		}
 		for index := range contacts {
 			work, err := s.deleteContactInTransaction(tx, &contacts[index])

@@ -60,7 +60,8 @@ func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateI
 		if err != nil {
 			return err
 		}
-		return dates.markBirthdayChange(contactID, vaultID, req.ContactImportantDateTypeID)
+		_, err = dates.markBirthdayChange(contactID, vaultID, req.ContactImportantDateTypeID)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -225,7 +226,7 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 
 	// A type change can remove BDAY even when every date field is unchanged.
 	if !sameOptionalUint(date.ContactImportantDateTypeID, previous.ContactImportantDateTypeID) || linkedReminderDateChanged(&date, &previous) {
-		if err := s.markBirthdayChange(contactID, vaultID, previous.ContactImportantDateTypeID, date.ContactImportantDateTypeID); err != nil {
+		if _, err := s.markBirthdayChange(contactID, vaultID, previous.ContactImportantDateTypeID, date.ContactImportantDateTypeID); err != nil {
 			return nil, err
 		}
 	}
@@ -247,7 +248,8 @@ func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error 
 			}
 			return err
 		}
-		return NewImportantDateService(tx).DeleteCalendarEvent(&date, vaultID)
+		_, err := NewImportantDateService(tx).DeleteCalendarEvent(&date, vaultID)
+		return err
 	})
 	if err == nil {
 		pushContactDetailChange(s.davPushService, vaultID, contactID)
@@ -274,7 +276,7 @@ func (s *ImportantDateService) delete(id uint, contactID, vaultID string) error 
 
 // Only the explicit birthdate type participates in BDAY reconciliation.
 // Changing an unrelated anniversary must still allow incoming vCard updates.
-func (s *ImportantDateService) markBirthdayChange(contactID, vaultID string, types ...*uint) error {
+func (s *ImportantDateService) markBirthdayChange(contactID, vaultID string, types ...*uint) (bool, error) {
 	var ids []uint
 	for _, id := range types {
 		if id != nil {
@@ -282,18 +284,18 @@ func (s *ImportantDateService) markBirthdayChange(contactID, vaultID string, typ
 		}
 	}
 	if len(ids) == 0 {
-		return nil
+		return false, nil
 	}
 	var birthdays int64
 	if err := s.db.Model(&models.ContactImportantDateType{}).
 		Where("vault_id = ? AND id IN ? AND internal_type = ?", vaultID, ids, "birthdate").
 		Count(&birthdays).Error; err != nil {
-		return err
+		return false, err
 	}
 	if birthdays != 0 {
-		return markLocalVCardChanged(s.db, contactID, vaultID)
+		return true, markLocalVCardChanged(s.db, contactID, vaultID)
 	}
-	return nil
+	return false, nil
 }
 
 func (s *ImportantDateService) resolveType(typeID uint, vaultID string) (*models.ContactImportantDateType, error) {
@@ -431,45 +433,46 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 
 // DeleteCalendarEvent cascades from the same locked row whose projection
 // and version the DAV writer just validated in this transaction.
-func (s *ImportantDateService) DeleteCalendarEvent(date *models.ContactImportantDate, vaultID string) error {
+func (s *ImportantDateService) DeleteCalendarEvent(date *models.ContactImportantDate, vaultID string) (bool, error) {
 	if err := s.delete(date.ID, date.ContactID, vaultID); err != nil {
-		return err
+		return false, err
 	}
 	return s.markBirthdayChange(date.ContactID, vaultID, date.ContactImportantDateTypeID)
 }
 
 // UpdateCalendarFields applies an edit to the same locked date that the
 // CalDAV caller just validated. Its transaction includes the linked reminder.
-func (s *ImportantDateService) UpdateCalendarFields(date *models.ContactImportantDate, vaultID, label string, dt time.Time) error {
+func (s *ImportantDateService) UpdateCalendarFields(date *models.ContactImportantDate, vaultID, label string, dt time.Time) (bool, error) {
 	previous := *date
 	// A yearless anniversary also needs a full DTSTART. Do not copy
 	// the projection year back to the source or the linked reminder.
 	start, ok := importantDateStart(date, dt.Year())
 	if !ok {
-		return ErrImportantDateNotFound
+		return false, ErrImportantDateNotFound
 	}
 	columns := []string{"label"}
 	if dt.Year() != start.Year() || dt.Month() != start.Month() || dt.Day() != start.Day() {
 		// DTSTART cannot express a change to source precision or lunar fields.
 		if (date.CalendarType != "" && date.CalendarType != "gregorian") || responseImportantDatePrecision(date) != importantDatePrecisionFull {
-			return ErrCalendarProjectionEdit
+			return false, ErrCalendarProjectionEdit
 		}
 		date.Day, date.Month, date.Year = new(dt.Day()), new(int(dt.Month())), new(dt.Year())
 		columns = append(columns, "day", "month", "year")
 	} else if date.Label == label {
-		return nil
+		return false, nil
 	}
 	date.Label = label
 	if err := updateContactRecord(s.db, date, date.ContactID, vaultID, ErrImportantDateNotFound, columns...); err != nil {
-		return err
-	}
-	if linkedReminderDateChanged(date, &previous) {
-		if err := s.markBirthdayChange(date.ContactID, vaultID, date.ContactImportantDateTypeID); err != nil {
-			return err
-		}
+		return false, err
 	}
 	if date.RemindMe {
-		return s.ensureReminder(vaultID, date, &previous)
+		if err := s.ensureReminder(vaultID, date, &previous); err != nil {
+			return false, err
+		}
 	}
-	return nil
+	// Only a changed BDAY is published, and only after the caller commits.
+	if linkedReminderDateChanged(date, &previous) {
+		return s.markBirthdayChange(date.ContactID, vaultID, date.ContactImportantDateTypeID)
+	}
+	return false, nil
 }

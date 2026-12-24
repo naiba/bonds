@@ -293,7 +293,7 @@ func TestImportantDateLegacyLunarBirthdayHasNoAge(t *testing.T) {
 			t.Errorf("contact inferred an age or year from a reference date: birthday=%+v age=%v", c.Birthdate, c.Age)
 		}
 	}
-	dimension, err := NewReportService(ctx.db).ageDimension([]string{ctx.contactID}, 1, time.Now())
+	dimension, err := NewReportService(ctx.db).ageDimension(calendarContactIDs(ctx.db, ctx.vaultID).Where("id = ?", ctx.contactID), 1, time.Now())
 	if err != nil || dimension.Known != 0 || dimension.Unset != 1 {
 		t.Errorf("age distribution: %+v %v", dimension, err)
 	}
@@ -679,7 +679,7 @@ func TestLegacyLunarBirthdaySource(t *testing.T) {
 					t.Errorf("%s inferred a year from an invalid yearless source: %+v", view, b)
 				}
 			}
-			dimension, err := NewReportService(ctx.db).ageDimension([]string{ctx.contactID}, 1, time.Now())
+			dimension, err := NewReportService(ctx.db).ageDimension(calendarContactIDs(ctx.db, ctx.vaultID).Where("id = ?", ctx.contactID), 1, time.Now())
 			if err != nil || dimension.Known != 0 || dimension.Unset != 1 || len(dimension.Buckets) != 0 {
 				t.Errorf("unexpected age band: %+v %v", dimension, err)
 			}

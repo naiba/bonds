@@ -118,8 +118,8 @@ func TestCalendarLargeVaultContactSelection(t *testing.T) {
 		size = 65536
 	}
 	result := db.Exec(`WITH RECURSIVE residents(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM residents WHERE n < ?)
-		INSERT INTO contacts(id, vault_id, first_name)
-		SELECT 'resident-' || n, ?, 'Resident' FROM residents`, size, dst)
+		INSERT INTO contacts(id, vault_id, first_name, listed)
+		SELECT 'resident-' || n, ?, 'Resident', true FROM residents`, size, dst)
 	if result.Error != nil {
 		t.Fatal(result.Error)
 	}
@@ -149,4 +149,18 @@ func TestCalendarLargeVaultContactSelection(t *testing.T) {
 	if err != nil || strings.Count(string(feed), "BEGIN:VEVENT") != 2 || !strings.Contains(string(feed), "SUMMARY:John - Anniversary\r\n") {
 		t.Fatalf("calendar export: %s, %v", feed, err)
 	}
+	reports := NewReportService(db)
+	dates, err := reports.ImportantDatesReport(dst, user)
+	if err != nil || len(dates) != 1 || dates[0].ContactID != id {
+		t.Fatalf("dates %+v, %v", dates, err)
+	}
+	overview, err := reports.Overview(dst, user)
+	if err != nil || overview.TotalContacts != size+1 || overview.TotalImportantDates != 1 {
+		t.Fatalf("overview %+v, %v", overview, err)
+	}
+	ages, err := reports.DemographicsReport(dst, user, "en")
+	if err != nil || ages.TotalContacts != size+1 {
+		t.Fatalf("demographics %+v, %v", ages, err)
+	}
+	assertKnownBirthdays(t, ages, 0)
 }
