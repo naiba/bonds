@@ -515,3 +515,231 @@ test("list, profile and demographics follow the viewer's birthday boundary", asy
     });
   }
 });
+
+for (const change of [
+  "create",
+  "delete",
+  "revert",
+  "edit pending",
+  "edit during success",
+  "success",
+]) {
+  test("profile date after label save: " + change, async ({ page }, info) => {
+    const { api, vault, createContact, modal, open, save, firstName } =
+      await setupEditor(page);
+    const label = await api(vault + "/settings/labels", { name: "Gardeners" });
+    const extraLabel =
+      change === "create"
+        ? await api(vault + "/settings/labels", { name: "Neighbors" })
+        : undefined;
+    const contact = await createContact("Iris", 1);
+    const { path } = contact;
+    const [birthday] = await api(path + "/dates");
+    const [reminder] = await api(path + "/reminders");
+    await page.clock.setFixedTime(new Date("2025-01-03T12:00:00Z"));
+    await page.goto(path);
+    await open(contact);
+    await modal
+      .locator(".ant-select")
+      .filter({ has: page.locator("#label_ids") })
+      .click();
+    await page
+      .locator(".ant-select-dropdown:visible .ant-select-item-option")
+      .filter({ hasText: "Gardeners" })
+      .click();
+    if (extraLabel) {
+      await page
+        .locator(".ant-select-dropdown:visible .ant-select-item-option")
+        .filter({ hasText: "Neighbors" })
+        .click();
+    }
+    await firstName.click();
+
+    const day = modal
+      .locator(".ant-form-item")
+      .filter({ has: page.locator("label").filter({ hasText: /^Birthdate$/ }) })
+      .last()
+      .locator(".ant-space-compact .ant-select")
+      .nth(2);
+    const panel = modal
+      .locator(".ant-collapse")
+      .filter({ hasText: "Other important dates" });
+    const fields = panel.locator(".ant-space-compact .ant-select");
+    const inFlight = change.startsWith("edit ");
+    const failLabel = !change.endsWith("success");
+    const adding = change !== "delete" && change !== "revert";
+    if (adding) {
+      await modal.getByText(/Other important dates/).click();
+      await panel.locator(".ant-btn-dashed").click();
+      await panel.locator("input.ant-input").fill("Garden Day");
+      await pickCalendarOption(page, fields.nth(1), /^April$/);
+      await pickCalendarOption(page, fields.nth(2), /^9$/);
+      await panel.getByRole("switch").click();
+      await expect(panel.getByRole("switch")).toBeChecked();
+    } else if (change === "delete") {
+      await modal
+        .getByRole("button", { name: "Delete", exact: true })
+        .first()
+        .click();
+    } else {
+      await pickCalendarOption(page, day, /^2$/);
+    }
+
+    // The profile commits independently. A later label failure leaves this
+    // same form open, including edits made while the PUT response was pending.
+    let attempts = 0;
+    let extraAttempts = 0;
+    await page.route("**/api" + path + "/labels", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      if (route.request().postDataJSON().label_id !== label.id) {
+        extraAttempts++;
+        return route.continue();
+      }
+      if (++attempts === 1 && failLabel) {
+        return route.fulfill({
+          status: 503,
+          json: { success: false, error: { message: "Label unavailable" } },
+        });
+      }
+      return route.continue();
+    });
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    if (inFlight) {
+      await page.route("**/api" + path, async (route) => {
+        if (route.request().method() !== "PUT") return route.continue();
+        const response = await route.fetch();
+        held.resolve();
+        await release.promise;
+        await route.fulfill({ response });
+      });
+    }
+    const profileStatuses: number[] = [];
+    page.on("response", (response) => {
+      if (
+        response.url().endsWith(path) &&
+        response.request().method() === "PUT"
+      ) {
+        profileStatuses.push(response.status());
+      }
+    });
+    try {
+      await save.click();
+      if (inFlight) {
+        await held.promise;
+        await pickCalendarOption(page, fields.nth(2), /^10$/);
+      }
+    } finally {
+      release.resolve();
+    }
+    await expect.poll(() => profileStatuses).toEqual([200]);
+    await expect.poll(() => attempts).toBe(1);
+    const committed = await api(path + "/dates");
+    const linked = await api(path + "/reminders");
+    expect(committed).toHaveLength(adding ? 2 : change === "delete" ? 0 : 1);
+    expect(linked).toHaveLength(committed.length);
+    const garden = committed.find(
+      (d: { label: string }) => d.label === "Garden Day",
+    );
+    const gardenReminder = linked.find(
+      (r: { label: string }) => r.label === "Garden Day",
+    );
+    if (adding) {
+      expect(garden).toMatchObject({ day: 9, month: 4, remind_me: true });
+      expect(gardenReminder).toMatchObject({ day: 9, month: 4 });
+    }
+    if (change !== "success") {
+      await expect(modal).toBeVisible();
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      if (failLabel) {
+        expect(await api(path + "/labels")).toMatchObject(
+          extraLabel ? [{ label_id: extraLabel.id }] : [],
+        );
+      } else {
+        const completion = page.getByText("Contact updated", { exact: true });
+        await expect(completion).toBeVisible();
+        await expect(save).toBeEnabled();
+        expect(await api(path + "/labels")).toMatchObject([
+          { label_id: label.id },
+        ]);
+      }
+      if (inFlight) await expect(fields.nth(2)).toHaveText("10");
+      if (change === "revert") {
+        expect(committed).toMatchObject([{ id: birthday.id, day: 2 }]);
+        await pickCalendarOption(page, day, /^1$/);
+      }
+      await save.click();
+    }
+    await expect(modal).toBeHidden();
+    expect(profileStatuses).toEqual(
+      inFlight || change === "revert" ? [200, 200] : [200],
+    );
+    expect(attempts).toBe(failLabel ? 2 : 1);
+    expect(extraAttempts).toBe(extraLabel ? 1 : 0);
+    const assigned = await api(path + "/labels");
+    expect(assigned).toHaveLength(extraLabel ? 2 : 1);
+    for (const expectedLabel of extraLabel ? [label, extraLabel] : [label]) {
+      expect(assigned).toContainEqual(
+        expect.objectContaining({ label_id: expectedLabel.id }),
+      );
+    }
+
+    const expected =
+      change === "delete"
+        ? []
+        : [
+            {
+              id: birthday.id,
+              reminder: reminder.id,
+              month: 1,
+              day: 1,
+              display: "Jan 1, 2025",
+            },
+          ];
+    if (adding) {
+      const day = inFlight ? 10 : 9;
+      expected.push({
+        id: garden.id,
+        reminder: gardenReminder.id,
+        month: 4,
+        day,
+        display: "Apr " + day + ", 2025",
+      });
+    }
+    const dates = await api(path + "/dates");
+    const reminders = await api(path + "/reminders");
+    const pending = await api(vault + "/reminders");
+    for (const rows of [dates, reminders, pending])
+      expect(rows).toHaveLength(expected.length);
+    await page.reload();
+    await page.getByRole("button", { name: "Profile and contact" }).click();
+    const card = page
+      .locator(".ant-card")
+      .filter({ hasText: "Important Dates" });
+    await expect(card).toBeVisible();
+    await expect(card.locator('[aria-label="edit"]')).toHaveCount(
+      expected.length,
+    );
+    for (const { id, reminder, month, day, display } of expected) {
+      expect(dates).toContainEqual(
+        expect.objectContaining({ id, month, day, remind_me: true }),
+      );
+      expect(reminders).toContainEqual(
+        expect.objectContaining({ id: reminder, month, day }),
+      );
+      expect(pending).toContainEqual(
+        expect.objectContaining({
+          id: reminder,
+          next_occurrence: expect.stringMatching(
+            new RegExp("-0" + month + "-" + String(day).padStart(2, "0") + "$"),
+          ),
+        }),
+      );
+      await expect(card.getByText(display, { exact: true })).toBeVisible();
+    }
+    await card.screenshot({
+      path: info.outputPath("profile-dates.png"),
+      animations: "disabled",
+    });
+  });
+}

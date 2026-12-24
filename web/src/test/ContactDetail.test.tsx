@@ -1512,8 +1512,11 @@ describe("ContactDetail", () => {
     const submittedOperation = mockMutate.mock.calls.at(-1)?.[0];
     expect(submittedOperation).toEqual({
       contact: { vaultId: SOURCE_VAULT_ID, contactId: SOURCE_CONTACT_ID },
+      dates: [],
       labelIds: [],
+      profileRevision: 0,
       request: expect.objectContaining({ first_name: "John" }),
+      revision: 0,
     });
     expect(Object.isFrozen(submittedOperation)).toBe(true);
     expect(Object.isFrozen(submittedOperation.contact)).toBe(true);

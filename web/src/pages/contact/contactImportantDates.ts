@@ -46,6 +46,18 @@ export function importantDatesToDrafts(
   }));
 }
 
+// Only the submitted rows belong to this save. A detail refetch may
+// already include a different editor's additions, even with identical values.
+export function committedImportantDateDrafts(
+  submitted: readonly ContactImportantDateDraft[],
+  createdIDs: readonly number[],
+): ContactImportantDateDraft[] {
+  let index = 0;
+  return submitted.map((draft) =>
+    draft.id === undefined ? { ...draft, id: createdIDs[index++] } : draft,
+  );
+}
+
 function hasValidCalendarDate(
   value: CalendarDatePickerValue | undefined,
 ): value is CalendarDatePickerValue {
@@ -64,7 +76,7 @@ function hasValidCalendarDate(
 
 export function areImportantDateDraftsValid(
   drafts: readonly ContactImportantDateDraft[] | undefined,
-  originalDates?: readonly ImportantDate[],
+  originalDates?: readonly ContactImportantDateDraft[],
 ): boolean {
   // A legacy lunar year may be impossible to recover. Only validate
   // dates that will actually be written with the profile.
@@ -76,7 +88,7 @@ export function areImportantDateDraftsValid(
 
 function draftToRequest(
   draft: ContactImportantDateDraft,
-  original?: ImportantDate,
+  original?: ContactImportantDateDraft,
 ): CreateImportantDateRequest {
   if (!draft.calendarDate) {
     throw new Error("important date draft is missing its date");
@@ -100,17 +112,18 @@ export function buildImportantDateCreates(
 }
 
 function importantDateMatchesDraft(
-  date: ImportantDate,
+  date: ContactImportantDateDraft,
   draft: ContactImportantDateDraft,
 ): boolean {
   // Compare the same source fields that populated the form. Serializing
   // first can turn a recovered lunar year into an unintended date edit.
-  const original = buildImportantDatePickerValue(date);
+  const original = date.calendarDate;
   const edited = draft.calendarDate;
   return (
-    (date.label ?? "") === draft.label &&
+    original !== undefined &&
+    date.label === draft.label &&
     original.calendarType === edited?.calendarType &&
-    original.datePrecision === (edited.datePrecision ?? "full") &&
+    (original.datePrecision ?? "full") === (edited.datePrecision ?? "full") &&
     original.year === edited.year &&
     original.month === edited.month &&
     original.day === edited.day &&
@@ -121,7 +134,7 @@ function importantDateMatchesDraft(
 }
 
 function changedImportantDateDrafts(
-  originals: readonly ImportantDate[],
+  originals: readonly ContactImportantDateDraft[],
   drafts: readonly ContactImportantDateDraft[],
 ) {
   const originalByID = new Map(
@@ -139,7 +152,7 @@ function changedImportantDateDrafts(
 }
 
 export function buildImportantDateChanges(
-  originalDates: readonly ImportantDate[] | undefined,
+  originalDates: readonly ContactImportantDateDraft[] | undefined,
   drafts: readonly ContactImportantDateDraft[] | undefined,
 ): ImportantDateChanges {
   const originals = originalDates ?? [];

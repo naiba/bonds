@@ -52,6 +52,13 @@ type UpdateContactRequest struct {
 	ImportantDateChanges     *ImportantDateChangesRequest `json:"important_date_changes,omitempty"`
 }
 
+type UpdateContactResponse struct {
+	ContactResponse
+	// IDs follow important_date_changes.create order. Contact detail can
+	// include other writers' dates and is sorted independently.
+	CreatedImportantDateIDs []uint `json:"created_important_date_ids,omitempty"`
+}
+
 type ContactResponse struct {
 	ID                       string                  `json:"id" example:"550e8400-e29b-41d4-a716-446655440000"`
 	VaultID                  string                  `json:"vault_id" example:"550e8400-e29b-41d4-a716-446655440000"`

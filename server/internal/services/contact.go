@@ -306,7 +306,7 @@ func (s *ContactService) contactDetail(contact *models.Contact, contactID, userI
 	return &resp, nil
 }
 
-func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dto.UpdateContactRequest) (*dto.ContactResponse, error) {
+func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dto.UpdateContactRequest) (*dto.UpdateContactResponse, error) {
 	if err := validateContactName(req.FirstName, req.Nickname); err != nil {
 		return nil, err
 	}
@@ -368,6 +368,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		contact.NeedsVerification = *req.NeedsVerification
 	}
 
+	var createdIDs []uint
 	if err := s.davPushService.writeContact(s.db, vaultID, &contact.ID, func(tx *gorm.DB) error {
 		owners := []string{contactID}
 		if contact.FirstMetThroughContactID != nil {
@@ -389,7 +390,9 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		if err := updateContactProfile(tx, &contact, vaultID, columns...); err != nil {
 			return err
 		}
-		if err := applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges); err != nil {
+		var err error
+		createdIDs, err = applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges)
+		if err != nil {
 			return err
 		}
 
@@ -403,7 +406,11 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	}); err != nil {
 		return nil, err
 	}
-	return s.committedContact(contactID, userID, vaultID)
+	detail, err := s.committedContact(contactID, userID, vaultID)
+	if err != nil {
+		return nil, err
+	}
+	return &dto.UpdateContactResponse{ContactResponse: *detail, CreatedImportantDateIDs: createdIDs}, nil
 }
 
 func (s *ContactService) ToggleArchive(contactID, vaultID, userID string) (*dto.ContactResponse, error) {
@@ -788,18 +795,18 @@ func daysBetween(from, to time.Time) int {
 	return int(to.Sub(from).Hours() / 24)
 }
 
-func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, changes *dto.ImportantDateChangesRequest) error {
+func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, changes *dto.ImportantDateChangesRequest) ([]uint, error) {
 	if changes == nil {
-		return nil
+		return nil, nil
 	}
 	// A later update or creation in this batch may add a linked reminder.
 	if err := lockReminderMemberships(db, vaultID); err != nil {
-		return err
+		return nil, err
 	}
 	// An early reschedule locks users, while a later date or reminder
 	// creation needs publication. Take publication first, as moves do.
 	if err := models.LockCalendarPublicationShared(db, vaultID); err != nil {
-		return err
+		return nil, err
 	}
 	// Lock the entire batch before the first change locks recipients.
 	// Otherwise a direct edit can hold a later reminder and wait for those users.
@@ -810,26 +817,31 @@ func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, ch
 	}
 	if len(dateIDs) > 1 {
 		if _, err := lockReminderIDs(db.Where("contact_id = ? AND important_date_id IN ?", contactID, dateIDs)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	importantDateService := NewImportantDateService(db)
 	for _, id := range changes.Delete {
 		if err := importantDateService.delete(id, contactID, vaultID); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for _, update := range changes.Update {
 		if _, err := importantDateService.update(update.ID, contactID, vaultID, update.ImportantDate); err != nil {
-			return err
+			return nil, err
 		}
 	}
+	// Capture each insert here. Equal dates are legitimate distinct rows,
+	// and a later read cannot identify which ones this transaction created.
+	var createdIDs []uint
 	for _, create := range changes.Create {
-		if _, err := importantDateService.create(contactID, vaultID, create); err != nil {
-			return err
+		created, err := importantDateService.create(contactID, vaultID, create)
+		if err != nil {
+			return nil, err
 		}
+		createdIDs = append(createdIDs, created.ID)
 	}
-	return nil
+	return createdIDs, nil
 }
 
 func (viewer *CalendarViewer) nameFormatter() *contactNameFormatter {

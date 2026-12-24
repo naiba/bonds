@@ -241,7 +241,7 @@ func (h *ContactHandler) Get(c *echo.Context) error {
 //	@Param			vault_id	path		string						true	"Vault ID"
 //	@Param			id			path		string						true	"Contact ID"
 //	@Param			request		body		dto.UpdateContactRequest		true	"Contact details"
-//	@Success		200			{object}	response.APIResponse{data=dto.ContactResponse}
+//	@Success		200			{object}	response.APIResponse{data=dto.UpdateContactResponse}
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse

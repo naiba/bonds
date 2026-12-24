@@ -4,6 +4,7 @@ import {
   areImportantDateDraftsValid,
   buildImportantDateChanges,
   buildImportantDateCreates,
+  committedImportantDateDrafts,
   createEmptyImportantDateDraft,
   importantDatesToDrafts,
 } from "@/pages/contact/contactImportantDates";
@@ -34,6 +35,58 @@ const anniversary: ImportantDate = {
 };
 
 describe("contact important-date aggregate helpers", () => {
+  it("binds identical new rows in request order and retires removed rows only once", () => {
+    const [existing] = importantDatesToDrafts([birthdate]);
+    const added = () => ({
+      ...createEmptyImportantDateDraft(),
+      label: "Garden Day",
+      calendarDate: {
+        calendarType: "gregorian" as const,
+        day: 9,
+        month: 4,
+        year: 2025,
+      },
+      remind_me: true,
+    });
+    const first = added();
+    const second = added();
+    const saved = committedImportantDateDrafts(
+      [first, existing, second],
+      [83, 90],
+    );
+    expect(saved).toEqual([
+      { ...first, id: 83 },
+      existing,
+      { ...second, id: 90 },
+    ]);
+    expect(buildImportantDateChanges(saved, saved)).toEqual({
+      create: [],
+      update: [],
+      delete: [],
+    });
+    const next = [{ ...saved[2], label: "Seed Day" }, existing];
+    expect(buildImportantDateChanges(saved, next)).toEqual({
+      create: [],
+      update: [
+        {
+          id: 90,
+          important_date: expect.objectContaining({
+            label: "Seed Day",
+            day: 9,
+          }),
+        },
+      ],
+      delete: [83],
+    });
+    expect(
+      buildImportantDateChanges(committedImportantDateDrafts(next, []), next),
+    ).toEqual({
+      create: [],
+      update: [],
+      delete: [],
+    });
+  });
+
   it.each([birthdate, anniversary])(
     "only sends an explicit change to the original reminder switch for $label",
     (date) => {
@@ -41,7 +94,7 @@ describe("contact important-date aggregate helpers", () => {
       const renamed = { ...draft, label: "Revised" };
       const change = (remind_me: boolean) => {
         const { update } = buildImportantDateChanges(
-          [date],
+          [draft],
           [{ ...renamed, remind_me }],
         );
         expect(update).toHaveLength(1);
@@ -81,9 +134,9 @@ describe("contact important-date aggregate helpers", () => {
         month: lunarMonth,
         day: lunarDay,
       });
-      expect(buildImportantDateChanges([date], [draft]).update).toEqual([]);
+      expect(buildImportantDateChanges([draft], [draft]).update).toEqual([]);
       const renamed = { ...draft, label: "Family celebration" };
-      expect(buildImportantDateChanges([date], [renamed]).update).toEqual([
+      expect(buildImportantDateChanges([draft], [renamed]).update).toEqual([
         {
           id: date.id,
           important_date: expect.objectContaining({
@@ -104,7 +157,7 @@ describe("contact important-date aggregate helpers", () => {
         ...draft,
         calendarDate: { ...draft.calendarDate!, year: lunarYear + 1 },
       };
-      expect(buildImportantDateChanges([date], [edited]).update).toEqual([
+      expect(buildImportantDateChanges([draft], [edited]).update).toEqual([
         {
           id: date.id,
           important_date: expect.objectContaining({
@@ -131,17 +184,17 @@ describe("contact important-date aggregate helpers", () => {
       calendarType: "lunar",
       month: -6,
     });
-    expect(buildImportantDateChanges([legacy], legacyDrafts).update).toEqual(
-      [],
-    );
+    expect(
+      buildImportantDateChanges(legacyDrafts, legacyDrafts).update,
+    ).toEqual([]);
     const drafts = importantDatesToDrafts([date]);
-    expect(buildImportantDateChanges([date], drafts).update).toEqual([]);
+    expect(buildImportantDateChanges(drafts, drafts).update).toEqual([]);
 
     const edited = {
       ...drafts[0]!,
       calendarDate: { ...drafts[0]!.calendarDate!, day: 16 },
     };
-    expect(buildImportantDateChanges([date], [edited]).update).toEqual([
+    expect(buildImportantDateChanges(drafts, [edited]).update).toEqual([
       {
         id: date.id,
         important_date: expect.objectContaining({
@@ -174,9 +227,9 @@ describe("contact important-date aggregate helpers", () => {
         month: 8,
         day: 15,
       });
-      expect(buildImportantDateChanges([date], drafts).update).toEqual([]);
+      expect(buildImportantDateChanges(drafts, drafts).update).toEqual([]);
       const renamed = { ...draft, label: "Family celebration" };
-      expect(buildImportantDateChanges([date], [renamed]).update).toEqual([
+      expect(buildImportantDateChanges(drafts, [renamed]).update).toEqual([
         {
           id: date.id,
           important_date: expect.objectContaining({
@@ -192,7 +245,7 @@ describe("contact important-date aggregate helpers", () => {
         ...draft,
         calendarDate: { ...draft.calendarDate!, year: 2027 },
       };
-      expect(buildImportantDateChanges([date], [moved]).update).toEqual([
+      expect(buildImportantDateChanges(drafts, [moved]).update).toEqual([
         {
           id: date.id,
           important_date: expect.objectContaining({ original_year: 2027 }),
@@ -204,13 +257,11 @@ describe("contact important-date aggregate helpers", () => {
   it("does not emit updates for unchanged dates", () => {
     const drafts = importantDatesToDrafts([birthdate, anniversary]);
 
-    expect(buildImportantDateChanges([birthdate, anniversary], drafts)).toEqual(
-      {
-        create: [],
-        update: [],
-        delete: [],
-      },
-    );
+    expect(buildImportantDateChanges(drafts, drafts)).toEqual({
+      create: [],
+      update: [],
+      delete: [],
+    });
   });
 
   it("builds create, update, and delete mutations from the edited collection", () => {
@@ -234,10 +285,10 @@ describe("contact important-date aggregate helpers", () => {
       },
     };
 
-    const changes = buildImportantDateChanges(
-      [birthdate, anniversary],
-      [changedBirthdate, newDate],
-    );
+    const changes = buildImportantDateChanges(drafts, [
+      changedBirthdate,
+      newDate,
+    ]);
 
     expect(changes.create).toEqual([
       expect.objectContaining({
@@ -326,8 +377,8 @@ describe("historical lunar birthdays in the profile editor", () => {
       month: 9,
       day: 14,
     });
-    expect(areImportantDateDraftsValid([draft], [legacy])).toBe(true);
-    expect(buildImportantDateChanges([legacy], [draft])).toEqual({
+    expect(areImportantDateDraftsValid([draft], [draft])).toBe(true);
+    expect(buildImportantDateChanges([draft], [draft])).toEqual({
       create: [],
       update: [],
       delete: [],
@@ -343,22 +394,22 @@ describe("historical lunar birthdays in the profile editor", () => {
       { calendarDate: undefined },
     ]) {
       expect(
-        areImportantDateDraftsValid([{ ...draft, ...edit }], [legacy]),
+        areImportantDateDraftsValid([{ ...draft, ...edit }], [draft]),
       ).toBe(false);
     }
     expect(
       areImportantDateDraftsValid(
         [draft, createEmptyImportantDateDraft()],
-        [legacy],
+        [draft],
       ),
     ).toBe(false);
     const corrected = {
       ...draft,
       calendarDate: { ...draft.calendarDate!, year: 2025 },
     };
-    expect(areImportantDateDraftsValid([corrected], [legacy])).toBe(true);
+    expect(areImportantDateDraftsValid([corrected], [draft])).toBe(true);
     expect(
-      buildImportantDateChanges([legacy], [corrected]).update,
+      buildImportantDateChanges([draft], [corrected]).update,
     ).toMatchObject([
       {
         id: legacy.id,
@@ -387,17 +438,17 @@ describe("historical lunar birthdays in the profile editor", () => {
       day: 31,
       datePrecision: "month_day",
     });
-    expect(areImportantDateDraftsValid([draft], [invalid])).toBe(true);
+    expect(areImportantDateDraftsValid([draft], [draft])).toBe(true);
     expect(
-      areImportantDateDraftsValid([{ ...draft, remind_me: false }], [invalid]),
+      areImportantDateDraftsValid([{ ...draft, remind_me: false }], [draft]),
     ).toBe(false);
     const corrected = {
       ...draft,
       calendarDate: { ...draft.calendarDate!, day: 30 },
     };
-    expect(areImportantDateDraftsValid([corrected], [invalid])).toBe(true);
+    expect(areImportantDateDraftsValid([corrected], [draft])).toBe(true);
     expect(
-      buildImportantDateChanges([invalid], [corrected]).update,
+      buildImportantDateChanges([draft], [corrected]).update,
     ).toMatchObject([
       {
         id: invalid.id,

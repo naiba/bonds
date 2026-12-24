@@ -131,6 +131,7 @@ import ContactImportantDatesEditor from "./ContactImportantDatesEditor";
 import {
   areImportantDateDraftsValid,
   buildImportantDateChanges,
+  committedImportantDateDrafts,
   importantDatesToDrafts,
 } from "./contactImportantDates";
 import type { ContactImportantDateDraft } from "./contactImportantDates";
@@ -193,6 +194,18 @@ type ContactMutationOperation = {
 
 type UpdateContactMutationOperation = ContactMutationOperation & {
   readonly request: UpdateContactRequest;
+};
+
+type ProfileBaseline = {
+  readonly dates: readonly ContactImportantDateDraft[];
+  readonly savedRevision?: number;
+};
+
+type SaveProfileOperation = ContactMutationOperation & {
+  readonly request?: UpdateContactRequest;
+  readonly dates: readonly ContactImportantDateDraft[];
+  readonly revision: number;
+  readonly profileRevision: number;
   readonly labelIds?: readonly number[];
 };
 
@@ -216,7 +229,7 @@ function createContactQueryScope(
 
 function buildUpdateContactRequest(
   values: ContactEditFormValues,
-  originalImportantDates: Contact["important_dates"],
+  originalImportantDates: readonly ContactImportantDateDraft[],
 ): UpdateContactRequest {
   const contactValues = { ...values };
   const importantDateDrafts = contactValues.important_dates;
@@ -245,8 +258,20 @@ function buildUpdateContactRequest(
   return request;
 }
 
-function contactLabelAssignmentsQueryKey(vaultId: string, contactId: string) {
-  return ["vaults", vaultId, "contacts", contactId, "labels"] as const;
+function contactLabelAssignmentsQuery({
+  vaultId,
+  contactId,
+}: ContactQueryScope) {
+  return {
+    queryKey: ["vaults", vaultId, "contacts", contactId, "labels"] as const,
+    queryFn: async () => {
+      const response = await api.contactLabels.contactsLabelsList(
+        vaultId,
+        contactId,
+      );
+      return response.data ?? [];
+    },
+  };
 }
 
 // How far a jumped-to anchor must stay below the viewport top: past the app
@@ -762,10 +787,11 @@ export default function ContactDetail() {
   const nameOrder = useNameOrder();
   const dateFormats = useDateFormat();
   const contactScope = createContactQueryScope(vaultId, cId);
-  const editor = useContactEditSession<NonNullable<Contact["important_dates"]>>(
-    contactScope,
-  );
+  const editor = useContactEditSession<ProfileBaseline>(contactScope);
   const editSession = editor.session;
+  const editRevision = useRef(0);
+  const profileRevision = useRef(0);
+  const saving = useRef<ContactQueryScope | undefined>(undefined);
   const [isMoveModalOpen, setIsMoveModalOpen] = useState(false);
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
   const [isLayoutDrawerOpen, setIsLayoutDrawerOpen] = useState(false);
@@ -852,75 +878,110 @@ export default function ContactDetail() {
     enabled: editSession !== undefined,
   });
 
+  async function refreshProfile(vaultId: string) {
+    await Promise.all([
+      // The vault contacts prefix already refreshes the profile and its
+      // modules. A second invalidation restarts their in-flight requests.
+      invalidateContactQueries(queryClient, [vaultId]),
+      invalidateFeedQueries(queryClient, {
+        vaultIds: [vaultId],
+        contacts: [],
+      }),
+      invalidateCalendarQueries(queryClient, {
+        vaultIds: [vaultId],
+        contacts: [],
+      }),
+      invalidateReminderQueries(queryClient, {
+        vaultIds: [vaultId],
+        contacts: [],
+      }),
+      refreshMostConsultedProjections(queryClient, [{ vaultId }]),
+    ]);
+  }
+
+  async function saveProfile(operation: SaveProfileOperation) {
+    // Retrying a label alone must not emit another profile update or DAV push.
+    if (!operation.request) return;
+    const response = await api.contacts.contactsUpdate(
+      operation.contact.vaultId,
+      operation.contact.contactId,
+      operation.request,
+    );
+    // The profile has committed even if the next label request fails.
+    // A late receipt belongs only to the opening that submitted these rows.
+    if (!editor.isCurrent(operation.contact)) return;
+    const ids = response.data?.created_important_date_ids ?? [];
+    const dates = committedImportantDateDrafts(operation.dates, ids);
+    editor.open(
+      { dates, savedRevision: operation.profileRevision },
+      operation.contact,
+    );
+    if (!ids.length) return;
+
+    // Preserve edits and removals made while waiting for the response.
+    const byKey = new Map(dates.map(({ key, id }) => [key, id]));
+    const current: ContactImportantDateDraft[] =
+      editForm.getFieldValue("important_dates") ?? [];
+    editForm.setFieldValue(
+      "important_dates",
+      current.map((draft) =>
+        draft.id === undefined && byKey.has(draft.key)
+          ? { ...draft, id: byKey.get(draft.key) }
+          : draft,
+      ),
+    );
+  }
+
+  async function saveLabels(operation: SaveProfileOperation) {
+    if (operation.labelIds === undefined) return;
+    // An earlier batch may have succeeded only in part. Its invalidated
+    // assignments need a fresh read even if the labels module is unmounted.
+    const currentAssignments = await queryClient.fetchQuery({
+      ...contactLabelAssignmentsQuery(operation.contact),
+      staleTime: Infinity,
+    });
+    const syncPlan = buildContactLabelSyncPlan(
+      currentAssignments,
+      operation.labelIds,
+    );
+    const results = await Promise.allSettled([
+      ...syncPlan.addLabelIds.map((labelId) =>
+        api.contactLabels.contactsLabelsCreate(
+          operation.contact.vaultId,
+          operation.contact.contactId,
+          { label_id: labelId },
+        ),
+      ),
+      ...syncPlan.removeAssignmentIds.map((assignmentId) =>
+        api.contactLabels.contactsLabelsDelete(
+          operation.contact.vaultId,
+          operation.contact.contactId,
+          assignmentId,
+        ),
+      ),
+    ]);
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
+  }
+
   const updateContactMutation = useMutation({
     ...contactCalendarMutationOptions(contactScope),
-    mutationFn: async (operation: UpdateContactMutationOperation) => {
-      const response = await api.contacts.contactsUpdate(
-        operation.contact.vaultId,
-        operation.contact.contactId,
-        operation.request,
-      );
-      if (operation.labelIds === undefined) return response;
-
-      const currentAssignments =
-        queryClient.getQueryData<ContactLabel[]>(
-          contactLabelAssignmentsQueryKey(
-            operation.contact.vaultId,
-            operation.contact.contactId,
-          ),
-        ) ?? [];
-      const syncPlan = buildContactLabelSyncPlan(
-        currentAssignments,
-        operation.labelIds,
-      );
+    mutationFn: async (operation: SaveProfileOperation) => {
+      await saveProfile(operation);
       try {
-        await Promise.all([
-          ...syncPlan.addLabelIds.map((labelId) =>
-            api.contactLabels.contactsLabelsCreate(
-              operation.contact.vaultId,
-              operation.contact.contactId,
-              { label_id: labelId },
-            ),
-          ),
-          ...syncPlan.removeAssignmentIds.map((assignmentId) =>
-            api.contactLabels.contactsLabelsDelete(
-              operation.contact.vaultId,
-              operation.contact.contactId,
-              assignmentId,
-            ),
-          ),
-        ]);
-      } catch (error) {
-        await invalidateContactQueries(queryClient, [
-          operation.contact.vaultId,
-        ]);
-        throw error;
+        await saveLabels(operation);
+      } finally {
+        await refreshProfile(operation.contact.vaultId);
       }
-      return response;
     },
-    onSuccess: async (_, operation) => {
-      await Promise.all([
-        // The vault contacts prefix already refreshes the profile and its
-        // modules. A second invalidation restarts their in-flight requests.
-        invalidateContactQueries(queryClient, [operation.contact.vaultId]),
-        invalidateFeedQueries(queryClient, {
-          vaultIds: [operation.contact.vaultId],
-          contacts: [],
-        }),
-        invalidateCalendarQueries(queryClient, {
-          vaultIds: [operation.contact.vaultId],
-          contacts: [],
-        }),
-        invalidateReminderQueries(queryClient, {
-          vaultIds: [operation.contact.vaultId],
-          contacts: [],
-        }),
-        refreshMostConsultedProjections(queryClient, [
-          { vaultId: operation.contact.vaultId },
-        ]),
-      ]);
+    onSuccess: (_, operation) => {
       message.success(t("contact.detail.edit_success"));
-      editor.closeSaved(operation.contact);
+      if (editRevision.current === operation.revision) {
+        editor.closeSaved(operation.contact);
+      }
+    },
+    onSettled: (_, __, operation) => {
+      if (saving.current === operation.contact) saving.current = undefined;
     },
     onError: (err: APIError) => {
       message.error(err.message || t("common.error"));
@@ -1226,16 +1287,7 @@ export default function ContactDetail() {
       // Module edits refresh the dates query independently of the profile.
       // Use one snapshot for the form, validation and the eventual diff.
       [assignedLabels, dates] = await Promise.all([
-        queryClient.fetchQuery({
-          queryKey: contactLabelAssignmentsQueryKey(vaultId, cId),
-          queryFn: async () => {
-            const response = await api.contactLabels.contactsLabelsList(
-              vaultId,
-              cId,
-            );
-            return response.data ?? [];
-          },
-        }),
+        queryClient.fetchQuery(contactLabelAssignmentsQuery(source)),
         queryClient.fetchQuery(contactImportantDatesQuery(source)),
       ]);
     } catch (error) {
@@ -1249,6 +1301,7 @@ export default function ContactDetail() {
     }
 
     if (!editor.isCurrent(source)) return;
+    const drafts = importantDatesToDrafts(dates);
     editForm.setFieldsValue({
       prefix: contact.prefix,
       first_name: contact.first_name,
@@ -1264,12 +1317,12 @@ export default function ContactDetail() {
       last_talked_to: timestampToDateInput(contact.last_talked_to),
       stay_in_touch_frequency_days: contact.stay_in_touch_frequency_days,
       needs_verification: contact.needs_verification,
-      important_dates: importantDatesToDrafts(dates),
+      important_dates: drafts,
       label_ids: assignedLabels.flatMap((label) =>
         label.label_id === undefined ? [] : [label.label_id],
       ),
     });
-    editor.open(dates, source);
+    editor.open({ dates: drafts }, source);
   }
 
   const initials = formatContactInitials(nameOrder, contact);
@@ -1918,18 +1971,36 @@ export default function ContactDetail() {
         <Form
           form={editForm}
           layout="vertical"
-          onFinish={(values: ContactEditFormValues) => {
-            if (!editSession || !editor.isCurrent(editSession.contact)) {
-              return;
+          onValuesChange={(changed) => {
+            editRevision.current += 1;
+            if (Object.keys(changed).some((field) => field !== "label_ids")) {
+              profileRevision.current = editRevision.current;
             }
+          }}
+          onFinish={(values: ContactEditFormValues) => {
+            if (
+              !editSession ||
+              !editor.isCurrent(editSession.contact) ||
+              saving.current === editSession.contact
+            )
+              return;
+            const baseline = editSession.value;
+            const request =
+              baseline.savedRevision === profileRevision.current
+                ? undefined
+                : Object.freeze(
+                    buildUpdateContactRequest(values, baseline.dates),
+                  );
+            saving.current = editSession.contact;
             updateContactMutation.mutate(
               Object.freeze({
                 contact: editSession.contact,
-                request: Object.freeze(
-                  buildUpdateContactRequest(values, editSession.value),
-                ),
+                request,
+                profileRevision: profileRevision.current,
+                dates: values.important_dates ?? [],
+                revision: editRevision.current,
                 labelIds: values.label_ids,
-              } satisfies UpdateContactMutationOperation),
+              } satisfies SaveProfileOperation),
             );
           }}
         >
@@ -2055,7 +2126,7 @@ export default function ContactDetail() {
             rules={[
               {
                 validator: (_, drafts) =>
-                  areImportantDateDraftsValid(drafts, editSession?.value)
+                  areImportantDateDraftsValid(drafts, editSession?.value.dates)
                     ? Promise.resolve()
                     : Promise.reject(
                         new Error(

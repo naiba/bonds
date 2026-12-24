@@ -9845,3 +9845,87 @@ func TestImportantDateReminderUpgrade(t *testing.T) {
 	request("PUT", path, edit, &updated)
 	check("Party", true)
 }
+
+// A profile retry must be able to edit one of two identical additions without
+// inferring ownership from the sorted dates in the contact detail.
+func TestProfileImportantDateReceiptsAndSchedules(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "garden@example.com")
+	vault := ts.createTestVault(t, token, "Garden")
+	contact := ts.createTestContact(t, token, vault.ID, "Iris")
+	path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID
+	request := ts.calendarRequest(t, token)
+	date := dto.CreateImportantDateRequest{
+		Label: "Garden Day", DatePrecision: "full", CalendarType: "gregorian",
+		Year: new(1992), Month: new(4), Day: new(9), RemindMe: new(true),
+	}
+	save := func(changes dto.ImportantDateChangesRequest) []uint {
+		t.Helper()
+		var response struct {
+			dto.ContactResponse
+			CreatedIDs []uint `json:"created_important_date_ids"`
+		}
+		request(http.MethodPut, path, dto.UpdateContactRequest{FirstName: "Iris", ImportantDateChanges: &changes}, &response)
+		if response.ID != contact.ID || len(response.CreatedIDs) != len(changes.Create) {
+			t.Fatalf("unexpected profile or creation receipt: %+v", response)
+		}
+		return response.CreatedIDs
+	}
+	invalid := date
+	invalid.Label = ""
+	body, err := json.Marshal(dto.UpdateContactRequest{FirstName: "Iris", ImportantDateChanges: &dto.ImportantDateChangesRequest{
+		Create: []dto.CreateImportantDateRequest{date, invalid},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := ts.doRequest(http.MethodPut, path, string(body), token); rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "created_important_date_ids") {
+		t.Fatalf("unexpected failed batch response: %d %s", rec.Code, rec.Body)
+	}
+
+	ids := save(dto.ImportantDateChangesRequest{Create: []dto.CreateImportantDateRequest{date, date}})
+	if ids[0] == 0 || ids[1] <= ids[0] {
+		t.Fatalf("expected distinct IDs in insertion order: %v", ids)
+	}
+	check := func(days ...int) []models.ContactReminderScheduled {
+		t.Helper()
+		var dates []dto.ImportantDateResponse
+		request(http.MethodGet, path+"/dates", nil, &dates)
+		var reminders []models.ContactReminder
+		if err := ts.db.Where("contact_id = ?", contact.ID).Order("important_date_id").Find(&reminders).Error; err != nil {
+			t.Fatal(err)
+		}
+		var scheduled []models.ContactReminderScheduled
+		if err := ts.db.Where("triggered_at IS NULL").Order("contact_reminder_id").Find(&scheduled).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(dates) != len(days) || len(reminders) != len(days) || len(scheduled) != len(days) {
+			t.Fatalf("expected one date, reminder and pending delivery per day %v: %+v %+v %+v", days, dates, reminders, scheduled)
+		}
+		for i, day := range days {
+			r, s := reminders[i], scheduled[i]
+			if r.ImportantDateID == nil || *r.ImportantDateID != ids[i] || r.Day == nil || *r.Day != day ||
+				s.ContactReminderID != r.ID || s.StartDate == nil || !strings.HasSuffix(*s.StartDate, fmt.Sprintf("-04-%02d", day)) {
+				t.Fatalf("expected date %d on April %d: %+v %+v", ids[i], day, r, s)
+			}
+		}
+		return scheduled
+	}
+	first := check(9, 9)
+	save(dto.ImportantDateChangesRequest{})
+	if retry := check(9, 9); !reflect.DeepEqual(first, retry) {
+		t.Fatalf("unchanged retry replaced pending deliveries: %+v -> %+v", first, retry)
+	}
+	edit := dto.UpdateImportantDateRequest(date)
+	edit.Day = new(10)
+	save(dto.ImportantDateChangesRequest{
+		Update: []dto.UpdateImportantDateWithIDRequest{{ID: ids[0], ImportantDate: edit}}, Delete: ids[1:],
+	})
+	check(10)
+	edit.Day = new(9)
+	save(dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: ids[0], ImportantDate: edit}}})
+	check(9)
+	save(dto.ImportantDateChangesRequest{Delete: ids[:1]})
+	save(dto.ImportantDateChangesRequest{})
+	check()
+}
