@@ -75,6 +75,8 @@ func strongDavRevision(tag string) bool {
 	return isBareDAVETag(tag) && !strings.ContainsAny(tag, "\x00\x7f")
 }
 
+var errDavIndependentRevision = fmt.Errorf("%w: independent revision", errDavObjectChanged)
+
 // A missing response can mean either the previous revision survived, or
 // our last write succeeded. Never borrow a new ETag from a same-UID edit.
 func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string, outgoing vcard.Card) error {
@@ -121,20 +123,24 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	// ETags can be compared only within the same resource.
 	samePath := sameDavObjectURI(sub, state.DistantURI, c.path)
 	known := !missing && !reused && samePath && (obj.ETag == state.DistantEtag || state.RetiringUID == nil && obj.ETag == state.RejectedEtag)
-	if !known {
-		if state.CardDigest != "" {
-			known = state.CardDigest == davCardDigest(obj.Card)
-		} else if state.DistantEtag == "" && outgoing != nil {
-			// Pre-migration rows have no digest. A legacy write may populate
-			// an empty shell or confirm an identical card, never replace data.
-			known = len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 || davCardDigest(outgoing) == davCardDigest(obj.Card)
-		}
+	if state.CardDigest != "" {
+		// Only the exact staged representation can stand in for a lost
+		// receipt. A known base ETag alone only permits a conditional PUT.
+		c.confirmed = state.CardDigest == davCardDigest(obj.Card)
+		known = known || c.confirmed
+	} else if !known && state.DistantEtag == "" && outgoing != nil {
+		// Pre-migration rows have no digest. A legacy write may populate
+		// an empty shell or confirm an identical card, never replace data.
+		known = len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 || davCardDigest(outgoing) == davCardDigest(obj.Card)
 	}
 	if !known {
 		// A unique strong revision with different content is now an
 		// independent edit. Forget our withdrawal, never delete that edit.
-		if state.RetiringUID != nil && davCardDigest(obj.Card) != "" {
-			return errDavPublicationGone
+		if davCardDigest(obj.Card) != "" {
+			if state.RetiringUID != nil {
+				return errDavPublicationGone
+			}
+			return errDavIndependentRevision
 		}
 		return errDavObjectChanged
 	}

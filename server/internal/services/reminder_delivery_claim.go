@@ -117,7 +117,9 @@ func (c *reminderDeliveryClaim) renew() {
 			if result.Error != nil {
 				ticker.Reset(deliveryWriteRetry)
 				log.Printf("[reminder-scheduler] Renew delivery claim %d: %v", c.id, result.Error)
-			} else {
+			} else if saveReceipt == nil {
+				// A heartbeat can succeed while the channel transaction
+				// still fails. Only slow sends may return to minute ticks.
 				ticker.Reset(time.Minute)
 			}
 			// Even if the lease is gone, wait for the provider's result.

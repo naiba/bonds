@@ -95,8 +95,14 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 					t.Fatalf("unexpected echo %+v", r)
 				}
 			}
-			calls := 0
-			client.getAddrObjFn = func(_ context.Context, path string) (*carddav.AddressObject, error) {
+			calls, originalLookups := 0, 0
+			var confirming *models.AddressBookSubscription
+			client.getAddrObjFn = func(ctx context.Context, path string) (*carddav.AddressObject, error) {
+				if scenario == "lost_response_assigned" && path == "/contacts/"+id+".vcf" {
+					originalLookups++
+					ctx.Value(davConditionKey{}).(*davWriteCondition).status = http.StatusNotFound
+					return nil, errors.New("server assigned a different href")
+				}
 				if path != remote.Path {
 					t.Fatalf("retry changed path %s", path)
 				}
@@ -114,6 +120,12 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 				if strings.Contains(scenario, "assigned") {
 					remote.Path = "/contacts/assigned.vcf"
 				}
+				if scenario == "during_confirmation" {
+					// Start after staging so this reader still owns a live batch
+					// when the confirmation transaction takes the book lock.
+					confirming, _, err = books.beginPull(book.ID, vault)
+					checkDavPublication(t, err)
+				}
 				if scenario == "during_put" || scenario == "assigned_during_put" {
 					syncNow()
 				}
@@ -127,8 +139,6 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 			if scenario == "during_confirmation" {
 				// The first INSERT now reserves ownership before a card exists.
 				// Interleave a pull of the actual PUT at acknowledgement instead.
-				sub, _, err := books.beginPull(book.ID, vault)
-				checkDavPublication(t, err)
 				const hook = "dav:overlap_confirmation"
 				var echo chan dto.TriggerSyncResponse
 				checkDavPublication(t, db.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
@@ -142,7 +152,7 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 					echo = make(chan dto.TriggerSyncResponse, 1)
 					go func() {
 						var result dto.TriggerSyncResponse
-						pull.upsertFromObject(remote, sub, account, &result)
+						pull.upsertFromObject(remote, confirming, account, &result)
 						echo <- result
 					}()
 					checkDavPublication(t, wait())
@@ -184,6 +194,9 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 			}
 			syncNow()
 			syncNow()
+			if scenario == "lost_response_assigned" && (originalLookups != 1 || calls != 1 || remote.ETag != "published-1") {
+				t.Fatalf("expected one lookup and one publication, got %d, %d, %q", originalLookups, calls, remote.ETag)
+			}
 			assertPublishedBirthday(t, db, id, book.ID, remote.Path, remote.ETag)
 		})
 	}

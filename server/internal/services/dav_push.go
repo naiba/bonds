@@ -192,6 +192,9 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			outcome := davPushFinished
 			if only[sub.ID] != 0 || state.PushRequested {
 				outcome = davPushDeferred
+				if state.CardDigest != "" && state.CardDigest == digest {
+					outcome = davPushUnconfirmed
+				}
 			}
 			defer func() {
 				queued, retiring, err := finishDavPush(s.db, state, outcome)
@@ -208,6 +211,16 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}()
 			putPath := state.DistantURI
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
+			// A takeover may be reading the result of a successful write
+			// whose response was lost. A newer export still needs its own PUT.
+			if err == nil && only[sub.ID] != 0 && condition.confirmed && state.CardDigest == digest {
+				if err := saveDavPush(s.db, &sub, state, condition.path, condition.etag); err != nil {
+					s.logPushAction(sub.ID, &contactID, condition.path, condition.etag, "error", err.Error())
+					return
+				}
+				outcome = davPushFinished
+				return
+			}
 			if err == nil {
 				// A client lookup or an earlier subscriber can yield to an
 				// administrator changing the destination or withdrawing push.
@@ -219,18 +232,30 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				})
 			}
 			if err != nil {
-				if create {
+				if errors.Is(err, errDavIndependentRevision) {
+					// A verified independent revision ends this attempt just like a 412.
+					outcome = davPushFinished
+				} else if create {
 					outcome = davCreateDeferred
 				}
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", err.Error())
 				return
+			}
+			// After staging even a recovered attempt is a new conditional
+			// request. Definite rejections follow the normal retry policy.
+			if outcome == davPushUnconfirmed {
+				outcome = davPushDeferred
 			}
 			putPath = condition.path
 			result, err := client.PutAddressObject(ctx, putPath, card)
 			if err != nil {
 				// A lost response is not proof of failure. Retain the digest
 				// unless this attempt was never sent or definitely rejected.
-				if !condition.sent || condition.status >= http.StatusBadRequest && condition.status < http.StatusInternalServerError {
+				if condition.sent && (condition.status < http.StatusBadRequest || condition.status >= http.StatusInternalServerError) {
+					// The first attempt can be the only publisher. Leave the
+					// staged digest and a durable request for the next sync.
+					outcome = davPushUnconfirmed
+				} else {
 					switch condition.status {
 					case http.StatusPreconditionFailed:
 						// This version or create condition is obsolete. The
@@ -264,6 +289,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}
 
 			if err := saveDavPush(s.db, &sub, state, resultPath, resultEtag); err != nil {
+				outcome = davPushUnconfirmed
 				s.logPushAction(sub.ID, &contactID, resultPath, resultEtag, "error", fmt.Sprintf("save subscription state failed: %v", err))
 				return
 			}

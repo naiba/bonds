@@ -469,6 +469,49 @@ func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, ch
 	})
 }
 
+// A local edit made during the first pull has no prior checkpoint. If we
+// forget the rejected revision, replaying it can restore the old card on
+// the next sync. Never run import, rename or ownership cleanup here.
+func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscription, obj carddav.AddressObject) (string, error) {
+	uid := obj.Card.Value(vcard.FieldUID)
+	if sub.LastBatch == nil || sub.LastSynchronizedAt == nil || uid == "" || !strongDavRevision(obj.ETag) {
+		return "", nil
+	}
+	var rejected string
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		var book models.AddressBookSubscription
+		locked := tx.Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("id = ? AND last_batch = ?", sub.ID, publishedDavBatch+*sub.LastBatch).Limit(1).Find(&book)
+		if locked.Error != nil || locked.RowsAffected == 0 {
+			return locked.Error
+		}
+		var states []models.ContactSubscriptionState
+		if err := davPublicationCandidates(tx).
+			Where("state.address_book_subscription_id = ? AND state.distant_uri IN ?", sub.ID, davObjectURIs(sub, obj.Path)).
+			Limit(2).Find(&states).Error; err != nil || len(states) != 1 {
+			return err
+		}
+		state := states[0]
+		if state.PushLeaseUntil != nil || state.PushRequested || state.PendingCreate || state.CardDigest != "" ||
+			state.RejectedEtag != "" || !strongDavRevision(state.DistantEtag) || state.DistantEtag == obj.ETag {
+			return nil
+		}
+		var owner models.Contact
+		found := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).
+			Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Limit(1).Find(&owner)
+		if found.Error != nil || found.RowsAffected == 0 || davOwnerUID(&owner) != uid ||
+			owner.LastUpdatedAt == nil || !owner.LastUpdatedAt.After(*sub.LastSynchronizedAt) {
+			return found.Error
+		}
+		changed := matchingDavState(tx, state).UpdateColumn("rejected_etag", obj.ETag)
+		if changed.RowsAffected == 1 {
+			rejected = owner.ID
+		}
+		return changed.Error
+	})
+	return rejected, err
+}
+
 func (s *DavSyncService) upsertFromObject(
 	obj carddav.AddressObject,
 	sub *models.AddressBookSubscription,
@@ -525,7 +568,28 @@ func (s *DavSyncService) upsertFromObject(
 				if !strongDavRevision(obj.ETag) {
 					return nil
 				}
-				return matchingDavState(tx, state).Updates(map[string]any{"pending_create": false, "distant_etag": obj.ETag, "card_digest": ""}).Error
+				updates := map[string]any{"pending_create": false, "distant_etag": obj.ETag, "card_digest": ""}
+				if state.PushRequested {
+					// An echo confirms only the card it represents. A later
+					// edit may be queued on the very same mapping.
+					var latest models.Contact
+					if err := preloadContactVCardRelations(tx).Where("id = ? AND vault_id = ?", contactID, vaultID).Take(&latest).Error; err != nil {
+						return err
+					}
+					card := BuildContactVCard(&latest)
+					card.SetValue(vcard.FieldUID, incoming)
+					updates["push_requested"] = davCardDigest(card) != state.CardDigest
+				}
+				return matchingDavState(tx, state).Updates(updates).Error
+			}
+			// A failed recovery GET can be followed by a successful pull.
+			// Do not replay that uncertain PUT against an independent ETag.
+			// An active publisher owns any edit queued during its lease.
+			if state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest != "" &&
+				uid == incoming && strongDavRevision(obj.ETag) && davCardDigest(obj.Card) != "" {
+				if err := matchingDavState(tx, state).UpdateColumn("push_requested", false).Error; err != nil {
+					return err
+				}
 			}
 		}
 		var upsertErr error
@@ -562,8 +626,12 @@ func (s *DavSyncService) upsertFromObject(
 		return
 	}
 	if errors.Is(err, errPullSuperseded) {
-		result.Skipped++
-		return
+		contactID, err = s.rejectPublishedConflict(sub, obj)
+		if err == nil && contactID == "" {
+			result.Skipped++
+			return
+		}
+		action = "conflict_local_wins"
 	}
 	if err != nil {
 		errMsg := fmt.Sprintf("upsert failed: %v", err)
@@ -614,6 +682,14 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 			state, err := resolveDavObject(tx, sub, path)
 			if err != nil || state.ContactID == "" {
 				return err
+			}
+			// A previous occupant can disappear while our first PUT is
+			// still in flight. Keep the reservation and replay the delta
+			// after the outcome is known, including any real deletion.
+			// Pull-only subscriptions have no publisher to resume after
+			// a direction change. They must still unlink and advance.
+			if sub.SyncWay&SyncWayPush != 0 && (state.PushLeaseUntil != nil || state.PendingCreate && state.PushRequested) {
+				return invalidateDavPull(tx, sub)
 			}
 			contactID = state.ContactID
 			if state.PendingCreate {

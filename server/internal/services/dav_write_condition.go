@@ -12,10 +12,11 @@ import (
 
 type davConditionKey struct{}
 type davWriteCondition struct {
-	path   string
-	etag   string
-	sent   bool
-	status int
+	path      string
+	etag      string
+	sent      bool
+	status    int
+	confirmed bool
 }
 
 // A new href may already be occupied on the server. Existing mappings
@@ -144,6 +145,7 @@ const (
 	davCreateRejected
 	davCreateDeferred
 	davPushDeferred
+	davPushUnconfirmed
 )
 
 // Free the lease independently of the revision. A pull can confirm a PUT
@@ -187,7 +189,10 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		}
 		// A failed takeover stays queued for the next sync. Only a new
 		// edit should cause an immediate export, or an outage loops here.
-		pending := requested || retiring == nil && outcome == davPushDeferred
+		// A pull may already have confirmed or superseded this digest
+		// before the publisher learns that its response was lost.
+		retry := outcome == davPushDeferred || outcome == davPushUnconfirmed && row.CardDigest == state.CardDigest
+		pending := requested || retiring == nil && retry
 		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_requested = ? WHERE id = ?", pending, state.ID).Error
 	})
 	return requested, retiring, err
@@ -252,7 +257,8 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 		return errDavObjectChanged
 	}
 	state.DistantEtag, state.PendingCreate, state.CardDigest = condition.etag, pending, digest
-	return nil
+	// An older delta can arrive before the network write even returns.
+	return supersedeDavPull(tx, sub)
 }
 
 // A response can race with a pull of the exact same revision, an unlink,
@@ -285,6 +291,11 @@ func saveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, before models
 			return changed.Error
 		}
 		if changed.RowsAffected == 1 {
+			// A new pull may have started during the PUT. Its response
+			// cannot supersede this receipt, even for a tagless server.
+			if err := supersedeDavPull(tx, sub); err != nil {
+				return err
+			}
 			if moved {
 				return moveLegacyDavPath(tx, sub, &before, path)
 			}

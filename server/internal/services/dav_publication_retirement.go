@@ -150,8 +150,6 @@ func finishDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state
 		if finished.Error != nil || finished.RowsAffected == 0 {
 			return finished.Error
 		}
-		// Discard any pull that already read the now-deleted card. Its
-		// checkpoint must not advance past unrelated changes in that batch.
-		return tx.Model(sub).UpdateColumn("last_batch", nil).Error
+		return invalidateDavPull(tx, sub)
 	})
 }

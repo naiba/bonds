@@ -424,3 +424,58 @@ func TestBirthdayDeliveryAfterMissedScans(t *testing.T) {
 		checkBirthdayRecovery(t, ctx, id, ch, mail, sentAt)
 	})
 }
+
+// Claim renewal can commit even while the transaction that also updates
+// the notification channel is failing. A healthy heartbeat is not a receipt.
+func TestBirthdayReceiptRetryAfterHeartbeat(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	var offline atomic.Bool
+	var failures, renewals atomic.Int32
+	err := ctx.db.Callback().Update().Before("gorm:update").Register("test:channel_unavailable", func(tx *gorm.DB) {
+		if offline.Load() && tx.Statement.Table == "user_notification_channels" {
+			failures.Add(1)
+			tx.AddError(errors.New("channel unavailable"))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ctx.db.Callback().Update().After("gorm:update").Register("test:delivery_renewed", func(tx *gorm.DB) {
+		if m, ok := tx.Statement.Dest.(map[string]any); ok && m["heartbeat_at"] != nil && tx.Error == nil && tx.RowsAffected == 1 {
+			renewals.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withBirthdaySchedulers(t, ctx, func(t *testing.T, first *gorm.DB) {
+		id := decemberBirthdayReminder(t, ctx)
+		ch := reminderChannelForTest(t, ctx)
+		mail := &preferenceChangeMailer{change: func() {
+			// A slow provider still needs only the normal minute heartbeat.
+			time.Sleep(61 * time.Second)
+			if renewals.Load() != 1 {
+				t.Errorf("slow delivery heartbeats=%d", renewals.Load())
+			}
+			offline.Store(true)
+		}}
+		time.Sleep(time.Hour)
+		NewReminderSchedulerService(first, mail, nil).ProcessDueReminders()
+		accepted := time.Now()
+		time.Sleep(6 * time.Second)
+		offline.Store(false)
+		var claim models.ContactReminderDeliveryClaim
+		if err := ctx.db.First(&claim, "contact_reminder_id=?", id).Error; err != nil || claim.Receipt != nil || renewals.Load() != 2 || failures.Load() < 2 {
+			t.Fatalf("missing partial outage: failures=%d renewals=%d receipt=%v err=%v", failures.Load(), renewals.Load(), claim.Receipt != nil, err)
+		}
+		time.Sleep(5 * time.Second)
+		if err := ctx.db.First(&claim, claim.ID).Error; err != nil || claim.Receipt == nil {
+			t.Errorf("receipt not saved on the first recovered tick: %v", err)
+			time.Sleep(time.Minute)
+		}
+		replica := NewReminderSchedulerService(ctx.db, mail, nil)
+		replica.ProcessDueReminders()
+		replica.ProcessDueReminders()
+		checkBirthdayRecovery(t, ctx, id, ch, &mail.mockMailer, accepted)
+	})
+}

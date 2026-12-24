@@ -309,6 +309,24 @@ func (s *DavClientService) beginPull(id, vaultID string) (*models.AddressBookSub
 	return sub, password, err
 }
 
+// A REPORT can predate a committed PUT or DELETE. A missing href has
+// no ETag to compare. Fence the entire batch under the same book lock,
+// retaining the old token so unrelated changes can be fetched again.
+// Keep the batch identity only for local-wins conflict accounting.
+// Settings changes, withdrawals and new pulls revoke even that right.
+const publishedDavBatch = "published:"
+
+func supersedeDavPull(tx *gorm.DB, sub *models.AddressBookSubscription) error {
+	return tx.Model(&models.AddressBookSubscription{}).
+		Where("id = ? AND last_batch NOT LIKE ?", sub.ID, publishedDavBatch+"%").
+		UpdateColumn("last_batch", gorm.Expr("? || last_batch", publishedDavBatch)).Error
+}
+
+func invalidateDavPull(tx *gorm.DB, sub *models.AddressBookSubscription) error {
+	return tx.Model(&models.AddressBookSubscription{}).
+		Where("id = ? AND last_batch IS NOT NULL", sub.ID).UpdateColumn("last_batch", nil).Error
+}
+
 func currentPull(db *gorm.DB, sub *models.AddressBookSubscription) *gorm.DB {
 	return db.Model(&models.AddressBookSubscription{}).Where("id = ?", sub.ID).
 		Where(map[string]any{"last_batch": sub.LastBatch})
@@ -317,11 +335,18 @@ func currentPull(db *gorm.DB, sub *models.AddressBookSubscription) *gorm.DB {
 func (s *DavClientService) UpdateSyncStatus(sub *models.AddressBookSubscription, syncToken *string, startedAt time.Time) error {
 	// Query fallback has no token. Clear the expired one atomically with
 	// the checkpoint, only if this batch still owns the subscription.
-	return currentPull(s.db, sub).Updates(map[string]any{
+	saved := currentPull(s.db, sub).Updates(map[string]any{
 		"last_synchronized_at": startedAt,
 		"distant_sync_token":   syncToken,
 		"last_batch":           nil,
-	}).Error
+	})
+	if saved.Error != nil || saved.RowsAffected != 0 || sub.LastBatch == nil {
+		return saved.Error
+	}
+	// Release only our superseded batch. Its checkpoint must be replayed.
+	return s.db.Model(&models.AddressBookSubscription{}).
+		Where("id = ? AND last_batch = ?", sub.ID, publishedDavBatch+*sub.LastBatch).
+		UpdateColumn("last_batch", nil).Error
 }
 
 func toDavSubscriptionResponse(sub *models.AddressBookSubscription) dto.DavSubscriptionResponse {
