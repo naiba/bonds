@@ -15,6 +15,10 @@ type ContactSubscriptionState struct {
 	PendingCreate bool `json:"-" gorm:"not null;default:false"`
 	// CardDigest binds an unconfirmed PUT or a tagless pull to its content.
 	CardDigest string `json:"-" gorm:"size:64;not null;default:''"`
+	// The request deadline bounds a publisher that exits before releasing
+	// its claim. A concurrent edit requests a new export after confirmation.
+	PushLeaseUntil *time.Time `json:"-"`
+	PushRequested  bool       `json:"-" gorm:"not null;default:false"`
 	// RejectedEtag remembers the last local-wins revision independently of pushes.
 	RejectedEtag string    `json:"-" gorm:"size:256"`
 	CreatedAt    time.Time `json:"created_at"`

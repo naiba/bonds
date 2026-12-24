@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type DavPushService struct {
@@ -105,6 +106,18 @@ func (s *DavPushService) PushContactChange(contactID, vaultID string) {
 
 // pushContactChange requires the caller to hold contactID's DAV operation lock.
 func (s *DavPushService) pushContactChange(contactID, vaultID string) {
+	var retry map[string]bool
+	for {
+		retry = s.pushContactRevision(contactID, vaultID, retry)
+		if len(retry) == 0 {
+			return
+		}
+	}
+}
+
+// Only subscriptions that received another edit during this PUT need
+// another export. Always reload both the card and the current subscriptions.
+func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map[string]bool) (retry map[string]bool) {
 	subs, err := s.findPushSubscriptions(vaultID)
 	if err != nil {
 		log.Printf("[dav-push] failed to find push subscriptions for vault %s: %v", vaultID, err)
@@ -132,6 +145,9 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 
 	digest := davCardDigest(card)
 	for _, sub := range subs {
+		if only != nil && !only[sub.ID] {
+			continue
+		}
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -154,11 +170,27 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			state, create, err := reserveDavPush(s.db, &sub, &contact)
+			deadline, _ := ctx.Deadline()
+			state, create, err := reserveDavPush(s.db, &sub, &contact, digest, deadline)
 			if err != nil {
 				s.logPushAction(sub.ID, &contactID, "", "", "error", fmt.Sprintf("load subscription state failed: %v", err))
 				return
 			}
+			if state.ID == 0 {
+				return
+			}
+			release := false
+			defer func() {
+				queued, err := finishDavPush(s.db, state, release)
+				if err != nil {
+					log.Printf("[dav-push] failed to release publication for mapping %d: %v", state.ID, err)
+				} else if queued {
+					if retry == nil {
+						retry = make(map[string]bool)
+					}
+					retry[sub.ID] = true
+				}
+			}()
 			putPath := state.DistantURI
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
 			if err == nil {
@@ -173,7 +205,7 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 			}
 			if err != nil {
 				if create {
-					s.releaseDavReservation(state)
+					release = true
 				}
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", err.Error())
 				return
@@ -185,7 +217,7 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 				// unless this attempt was never sent or definitely rejected.
 				if !condition.sent || condition.status >= http.StatusBadRequest && condition.status < http.StatusInternalServerError {
 					if state.PendingCreate {
-						s.releaseDavReservation(state)
+						release = true
 					} else if clearErr := matchingDavState(s.db, state).UpdateColumn("card_digest", "").Error; clearErr != nil {
 						log.Printf("[dav-push] failed to clear rejected version: %v", clearErr)
 					}
@@ -212,6 +244,7 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 			s.logPushAction(sub.ID, &contactID, resultPath, resultEtag, "pushed", "")
 		}()
 	}
+	return retry
 }
 
 func davPathOccupied(db *gorm.DB, sub *models.AddressBookSubscription, path, contactID string) (bool, error) {
@@ -233,7 +266,7 @@ func davPathOccupied(db *gorm.DB, sub *models.AddressBookSubscription, path, con
 
 func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBookSubscription) (models.ContactSubscriptionState, string, error) {
 	var state models.ContactSubscriptionState
-	err := db.Where("contact_id = ? AND address_book_subscription_id = ?", contact.ID, sub.ID).Take(&state).Error
+	err := db.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("contact_id = ? AND address_book_subscription_id = ?", contact.ID, sub.ID).Take(&state).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return state, "", err
 	}
@@ -263,12 +296,6 @@ func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBook
 		path = base + "/" + uuid.NewString() + ".vcf"
 	}
 	return state, path, err
-}
-
-func (s *DavPushService) releaseDavReservation(state models.ContactSubscriptionState) {
-	if err := matchingDavState(s.db, state).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
-		log.Printf("[dav-push] failed to release pending mapping %d: %v", state.ID, err)
-	}
 }
 
 func davURIHasBase(rawURI, rawBase string) bool {

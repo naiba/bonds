@@ -316,7 +316,7 @@ func (s *DavSyncService) processCollectionUpdates(
 	result *dto.TriggerSyncResponse,
 	full bool,
 ) {
-	changes := davCollectionPaths{full: full, paths: make(map[string]bool)}
+	changes := davCollectionPaths{full: full, paths: make(map[string]bool), updated: make(map[string]bool, len(syncResp.Updated))}
 	if !full {
 		for _, path := range syncResp.Deleted {
 			changes.paths[path] = true
@@ -325,6 +325,7 @@ func (s *DavSyncService) processCollectionUpdates(
 	paths := make([]string, len(syncResp.Updated))
 	for i, obj := range syncResp.Updated {
 		paths[i] = obj.Path
+		changes.updated[obj.Path] = true
 		if full {
 			changes.paths[obj.Path] = true
 		}
@@ -365,9 +366,10 @@ func (s *DavSyncService) processCollectionUpdates(
 				result.Errors++
 				continue
 			}
-			s.upsertFromObject(obj, sub, accountID, result, changes)
+			s.upsertFromObject(obj, sub, accountID, result, &changes)
 		}
 	}
+	s.finishCollection(&changes, sub, accountID, result)
 }
 
 func (s *DavSyncService) queryFullAddressBook(
@@ -391,7 +393,29 @@ func (s *DavSyncService) queryFullAddressBook(
 	for _, obj := range objects {
 		changes.paths[obj.Path] = true
 	}
+	changes.updated = changes.paths
 	for _, obj := range objects {
+		s.upsertFromObject(obj, sub, accountID, result, &changes)
+	}
+	s.finishCollection(&changes, sub, accountID, result)
+}
+
+func (s *DavSyncService) finishCollection(changes *davCollectionPaths, sub *models.AddressBookSubscription, accountID string, result *dto.TriggerSyncResponse) {
+	if result.Errors != 0 || len(changes.deferred) == 0 {
+		return
+	}
+	changes.updated = nil
+	err := s.applyPullChange(sub, func(tx *gorm.DB) error { return changes.reconcileReplacements(tx, sub) })
+	if errors.Is(err, errPullSuperseded) {
+		result.Skipped += len(changes.deferred)
+		return
+	}
+	if err != nil {
+		result.Errors++
+		s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", fmt.Sprintf("reconcile renamed cards: %v", err))
+		return
+	}
+	for _, obj := range changes.deferred {
 		s.upsertFromObject(obj, sub, accountID, result, changes)
 	}
 }
@@ -419,7 +443,7 @@ func (s *DavSyncService) upsertFromObject(
 	sub *models.AddressBookSubscription,
 	accountID string,
 	result *dto.TriggerSyncResponse,
-	collection ...davCollectionPaths,
+	collection ...*davCollectionPaths,
 ) {
 	if obj.Card == nil || obj.Path == "" {
 		result.Errors++
@@ -432,7 +456,7 @@ func (s *DavSyncService) upsertFromObject(
 	err := s.applyPullChange(sub, func(tx *gorm.DB) error {
 		var paths davCollectionPaths
 		if len(collection) > 0 {
-			paths = collection[0]
+			paths = *collection[0]
 		}
 		incoming := obj.Card.Value(vcard.FieldUID)
 		state, owner, err := paths.claimDavObject(tx, sub, obj.Path, incoming)
@@ -497,6 +521,10 @@ func (s *DavSyncService) upsertFromObject(
 
 		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest)
 	})
+	if errors.Is(err, errAwaitDavCollection) {
+		collection[0].deferred = append(collection[0].deferred, obj)
+		return
+	}
 	if errors.Is(err, errPullSuperseded) {
 		result.Skipped++
 		return

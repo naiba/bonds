@@ -542,3 +542,57 @@ func TestCalendarValidatesAnniversarySourceBeforeProjection(t *testing.T) {
 	}
 	t.Fatal("lost original April 31 definition")
 }
+
+// The definitions endpoint can be used to edit a reminder. Returning the
+// clamped first occurrence changes the monthly anchor on a round trip.
+func TestCalendarLeapReminderDefinitions(t *testing.T) {
+	for _, kind := range []string{"one_time", "recurring_week", "recurring_month", "recurring_year"} {
+		t.Run(kind, func(t *testing.T) {
+			c := setupImportantDateTest(t)
+			atReminderTime(t, "2025-01-10 10:00", func(t *testing.T) {
+				date, err := c.svc.Create(c.contactID, c.vaultID, dto.CreateImportantDateRequest{Label: "Leap day", DatePrecision: "month_day", CalendarType: "gregorian", Month: new(2), Day: new(29), RemindMe: new(true)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var linked models.ContactReminder
+				if err := c.db.First(&linked, "important_date_id = ?", date.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				save := func(y, m, d *int) {
+					t.Helper()
+					_, err := NewReminderService(c.db).Update(linked.ID, c.contactID, c.vaultID, dto.UpdateReminderRequest{Label: linked.Label, Type: kind, CalendarType: "gregorian", Year: y, Month: m, Day: d})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				save(nil, new(2), new(29))
+				read := func(month, year int) dto.CalendarReminderItem {
+					t.Helper()
+					list, err := NewCalendarService(c.db).GetCalendar(c.vaultID, c.userID, month, year, "en")
+					if err != nil || len(list.Reminders) != 1 || list.Reminders[0].ID != linked.ID {
+						t.Fatalf("calendar %d/%d: %+v %v", year, month, list, err)
+					}
+					return list.Reminders[0]
+				}
+				for _, month := range []int{0, 2} {
+					def := read(month, 0)
+					if def.Year != nil || def.Month == nil || *def.Month != 2 || def.Day == nil || *def.Day != 29 {
+						t.Errorf("expected --02-29 definition, got %+v", def)
+					}
+					if month == 2 {
+						save(def.Year, def.Month, def.Day)
+					}
+				}
+				if feb := read(2, 2025); feb.Day == nil || *feb.Day != 28 {
+					t.Errorf("non-leap occurrence %+v", feb)
+				}
+				if got := onlyPendingReminder(t, c, linked.ID); ptrToStr(got.StartDate) != "2025-02-28" {
+					t.Errorf("pending %+v", got)
+				}
+				if kind == "recurring_month" && *read(3, 2025).Day != 29 {
+					t.Error("monthly reminder lost day 29 after saving the definition")
+				}
+			})
+		})
+	}
+}

@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"time"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/models"
@@ -73,7 +74,7 @@ func sameDavExport(current, exported *models.Contact) bool {
 		ptrToStr(current.DistantEtag) == ptrToStr(exported.DistantEtag)
 }
 
-func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact) (models.ContactSubscriptionState, bool, error) {
+func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time) (models.ContactSubscriptionState, bool, error) {
 	var state models.ContactSubscriptionState
 	var create bool
 	err := withPushOwner(db, sub, contact.ID, func(tx *gorm.DB, current *models.Contact) error {
@@ -85,8 +86,24 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 			return err
 		}
 		state = target
-		if state.ID != 0 {
+		// The per-service contact lock cannot coordinate different servers.
+		// Claim this mapping only for the duration of the bounded request.
+		// A second publisher must not replace its digest or release it on 412.
+		if state.PushLeaseUntil != nil && state.PushLeaseUntil.After(time.Now()) {
+			if !state.PushRequested && (state.CardDigest == "" || state.CardDigest != digest) {
+				if err := tx.Exec("UPDATE contact_subscription_states SET push_requested = ? WHERE id = ?", true, state.ID).Error; err != nil {
+					return err
+				}
+			}
+			state = models.ContactSubscriptionState{}
 			return nil
+		}
+		// PostgreSQL stores microseconds. Use the same value to fence late
+		// responses on both engines, including after a process restart.
+		until := deadline.UTC().Truncate(time.Microsecond)
+		state.PushLeaseUntil, state.PushRequested = &until, false
+		if state.ID != 0 {
+			return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = ?, push_requested = ? WHERE id = ?", until, false, state.ID).Error
 		}
 		create = state.ContactID == ""
 		state.ContactID, state.AddressBookSubscriptionID = contact.ID, sub.ID
@@ -96,10 +113,34 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 	return state, create, err
 }
 
+// Free the lease independently of the revision. A pull can confirm a PUT
+// before its publisher receives the response. A later lease must survive.
+func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, release bool) (bool, error) {
+	var requested bool
+	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
+		var row models.ContactSubscriptionState
+		result := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Select("push_requested").
+			Where("id = ? AND push_lease_until = ?", state.ID, state.PushLeaseUntil).Limit(1).Find(&row)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		requested = row.PushRequested
+		if release {
+			removed := matchingDavState(tx, state).Delete(&models.ContactSubscriptionState{})
+			if removed.Error != nil || removed.RowsAffected == 1 {
+				return removed.Error
+			}
+		}
+		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_requested = ? WHERE id = ?", false, state.ID).Error
+	})
+	return requested, err
+}
+
 // Both revision columns are nullable on legacy mappings. GORM reads an
 // absent revision into the same empty Go string as an explicit empty tag.
 func matchingDavState(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.DB {
 	return tx.Model(&models.ContactSubscriptionState{}).
+		Where(map[string]any{"push_lease_until": state.PushLeaseUntil}).
 		Where("id = ? AND contact_id = ? AND address_book_subscription_id = ?", state.ID, state.ContactID, state.AddressBookSubscriptionID).
 		Where("distant_uri = ? AND COALESCE(distant_etag, '') = ? AND pending_create = ?", state.DistantURI, state.DistantEtag, state.PendingCreate).
 		Where("card_digest = ? AND COALESCE(rejected_etag, '') = ?", state.CardDigest, state.RejectedEtag)

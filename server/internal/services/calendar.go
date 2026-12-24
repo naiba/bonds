@@ -192,26 +192,31 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			Type:          r.Type,
 			CreatedAt:     r.CreatedAt,
 		}
+		// A series start may already have clamped a yearless February 29.
+		// Definitions must round-trip with the original precision and anchor.
+		item.Year, item.Month, item.Day = ReminderResponseDate(r)
+		if year == 0 {
+			if month == 0 || item.Month != nil && *item.Month == month {
+				reminderItems = append(reminderItems, item)
+			}
+			continue
+		}
 		start := schedule.start
 		switch r.Type {
 		case "one_time":
-			if year > 0 && start.Year() != year {
+			if start.Year() != year {
 				continue
 			}
 			item.Day, item.Month, item.Year = new(start.Day()), new(int(start.Month())), new(start.Year())
 		case "recurring_week", "recurring_month":
-			if year > 0 {
-				for _, date := range reminderOccurrencesInPeriod(r, start, year, month) {
-					item.Day, item.Month, item.Year = new(date.Day()), new(int(date.Month())), new(date.Year())
-					reminderItems = append(reminderItems, item)
-				}
-				continue
+			for _, date := range reminderOccurrencesInPeriod(r, start, year, month) {
+				item.Day, item.Month, item.Year = new(date.Day()), new(int(date.Month())), new(date.Year())
+				reminderItems = append(reminderItems, item)
 			}
-			item.Day, item.Month, item.Year = new(start.Day()), new(int(start.Month())), new(start.Year())
+			continue
 		case "recurring_year":
 			// Keep the source year even when the anniversary falls in another month.
-			item.Year, item.Month, item.Day = ReminderResponseDate(r)
-			if year > 0 && (r.Day != nil && r.Month != nil || r.OriginalDay != nil && r.OriginalMonth != nil) {
+			if r.Day != nil && r.Month != nil || r.OriginalDay != nil && r.OriginalMonth != nil {
 				for _, date := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, year) {
 					if (month == 0 || int(date.Month()) == month) && matchesAnnualInterval(r, start, date) {
 						item.Day, item.Month = new(date.Day()), new(int(date.Month()))
@@ -219,11 +224,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 					}
 				}
 				continue
-			} else if isYearlessLunarReminder(r) {
-				item.Day, item.Month = new(start.Day()), new(int(start.Month()))
 			}
-		default:
-			item.Year, item.Month, item.Day = ReminderResponseDate(r)
 		}
 		if month > 0 && (item.Month == nil || *item.Month != month) {
 			continue

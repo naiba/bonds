@@ -245,12 +245,12 @@ func TestSubscriptionRejectedRevisionMigration(t *testing.T) {
 	}
 	// Explicit projection avoids reusing a PostgreSQL SELECT * plan across the
 	// simulated column drop/re-add, which changes the physical column order.
-	const mappingColumns = "id, contact_id, address_book_subscription_id, distant_uri, distant_etag, rejected_etag, pending_create, card_digest, created_at, updated_at"
+	const mappingColumns = "id, contact_id, address_book_subscription_id, distant_uri, distant_etag, rejected_etag, pending_create, card_digest, push_lease_until, push_requested, created_at, updated_at"
 	var before models.ContactSubscriptionState
 	if err := syncer.db.Select(mappingColumns).Where("contact_id = ?", contact.ID).First(&before).Error; err != nil {
 		t.Fatal(err)
 	}
-	for _, column := range []string{"rejected_etag", "pending_create", "card_digest"} {
+	for _, column := range []string{"rejected_etag", "pending_create", "card_digest", "push_lease_until", "push_requested"} {
 		if err := syncer.db.Migrator().DropColumn(&models.ContactSubscriptionState{}, column); err != nil {
 			t.Fatal(err)
 		}

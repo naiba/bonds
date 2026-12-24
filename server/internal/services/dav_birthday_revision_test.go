@@ -19,9 +19,10 @@ import (
 // Exercise the actual HTTP preconditions and start a fresh publisher every
 // time. No in-memory state is available after the server accepts a lost PUT.
 func TestDavBirthdayRevisionRecovery(t *testing.T) {
-	for _, mode := range []string{"unchanged", "changed", "changed_delete", "unchanged_delete", "changed_pull", "changed_after_loss", "changed_tagless_conflict", "lost_update", "local_wins", "local_wins_new_path", "legacy_null_etag", "assigned_retry", "interrupted_retry"} {
+	for _, mode := range []string{"unchanged", "changed", "changed_delete", "unchanged_delete", "changed_pull", "changed_after_loss", "changed_tagless_conflict", "lost_update", "moved_update", "moved_independent", "moved_missing", "local_wins", "local_wins_new_path", "legacy_null_etag", "assigned_retry", "interrupted_retry"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+			movedUpdate := strings.HasPrefix(mode, "moved_")
 			localWins := mode == "local_wins" || mode == "local_wins_new_path"
 			db := pull.db
 			id := createPublishedBirthday(t, db, vault, user)
@@ -33,6 +34,20 @@ func TestDavBirthdayRevisionRecovery(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
+				if r.Method == "REPORT" && movedUpdate && r.URL.Path == "/people/" {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusMultiStatus)
+					fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">`)
+					if mode != "moved_missing" {
+						fmt.Fprintf(w, `<d:response><d:href>%s</d:href><d:propstat><d:prop><d:getetag>"%s"</d:getetag><c:address-data>`, remote.Path, remote.ETag)
+						if err := vcard.NewEncoder(w).Encode(remote.Card); err != nil {
+							t.Error(err)
+						}
+						fmt.Fprint(w, `</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`)
+					}
+					fmt.Fprint(w, `</d:multistatus>`)
+					return
+				}
 				if r.Method == "REPORT" && mode == "assigned_retry" && r.URL.Path == "/people/" {
 					w.Header().Set("Content-Type", "application/xml")
 					w.WriteHeader(http.StatusMultiStatus)
@@ -79,6 +94,13 @@ END:VCARD
 				}
 				writes++
 				remote = carddav.AddressObject{Path: r.URL.Path, Card: card, ETag: fmt.Sprintf("published-%d", writes)}
+				if movedUpdate && writes == 2 {
+					remote.Path = assigned
+					if mode == "moved_independent" {
+						remote.Card.SetValue("BDAY", "19920413")
+					}
+					panic(http.ErrAbortHandler)
+				}
 				if mode == "interrupted_retry" && writes == 1 {
 					// The server commits the retried creation but drops the acknowledgement.
 					panic(http.ErrAbortHandler)
@@ -96,14 +118,14 @@ END:VCARD
 					remote.Path = assigned
 					w.Header().Set("Location", assigned)
 				}
-				if writes > 1 || mode == "lost_update" || localWins {
+				if movedUpdate || writes > 1 || mode == "lost_update" || localWins {
 					w.Header().Set("ETag", fmt.Sprintf("%q", remote.ETag))
 				}
 				w.WriteHeader(201)
 			}))
 			defer server.Close()
 			way := uint8(SyncWayBoth)
-			if mode == "lost_update" || mode == "assigned_retry" {
+			if movedUpdate || mode == "lost_update" || mode == "assigned_retry" {
 				way = SyncWayPush
 			}
 			book, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: server.URL + "/", AddressBookPath: "/people/", Username: "calendar", Password: "synthetic", SyncWay: way})
@@ -160,13 +182,26 @@ END:VCARD
 			case "changed_pull", "changed_after_loss":
 				syncTwice()
 				wantDay, wantLocal = 10, 10
-			case "lost_update":
+			case "lost_update", "moved_update", "moved_independent", "moved_missing":
 				edit(10)
 				publish()
 				syncTwice()
 				edit(11)
 				publish()
 				wantWrites, wantDay, wantLocal = 3, 11, 11
+				if mode == "moved_independent" {
+					wantWrites, wantDay = 2, 13
+				}
+				if mode == "moved_missing" {
+					wantWrites, wantDay = 2, 10
+				}
+				if mode == "moved_update" {
+					var state models.ContactSubscriptionState
+					checkDavPublication(t, db.First(&state, "contact_id=?", id).Error)
+					if state.DistantURI != assigned || state.DistantEtag != "published-3" || state.CardDigest != "" {
+						t.Errorf("wrong recovered mapping %+v", state)
+					}
+				}
 			case "legacy_null_etag":
 				// Older mappings allow a SQL NULL when no revision was available.
 				checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("contact_id = ?", id).
@@ -212,7 +247,7 @@ END:VCARD
 			var events []models.DavSyncLog
 			checkDavPublication(t, db.Where("action IN ?", []string{"pushed", "push_deleted"}).Find(&events).Error)
 			expected := wantWrites + wantRemoved
-			if mode == "lost_update" || mode == "assigned_retry" || mode == "changed_after_loss" || mode == "interrupted_retry" {
+			if movedUpdate || mode == "lost_update" || mode == "assigned_retry" || mode == "changed_after_loss" || mode == "interrupted_retry" {
 				expected--
 			}
 			if len(events) != expected {

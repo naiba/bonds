@@ -79,14 +79,16 @@ func strongDavRevision(tag string) bool {
 // our last write succeeded. Never borrow a new ETag from a same-UID edit.
 func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string, outgoing vcard.Card) error {
 	obj, err := client.GetAddressObject(ctx, state.DistantURI)
-	if err != nil && c.status == http.StatusNotFound && state.PendingCreate {
+	// A successful update can also assign a new Location and lose the
+	// response. Only the staged content can prove ownership at a new path.
+	if err != nil && c.status == http.StatusNotFound && (state.PendingCreate || state.CardDigest != "") {
 		if state.CardDigest == "" {
 			obj, err = nil, nil
 		} else {
 			obj, err = findPublishedDavCard(ctx, client, sub, uid)
 		}
 		// Only a confirmed absence permits another If-None-Match creation.
-		if err == nil && obj == nil && outgoing != nil {
+		if state.PendingCreate && err == nil && obj == nil && outgoing != nil {
 			return nil
 		}
 	}

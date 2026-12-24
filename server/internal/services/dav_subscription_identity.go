@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/emersion/go-vcard"
+	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -187,12 +189,15 @@ func unlinkDavBook(tx *gorm.DB, sub *models.AddressBookSubscription) error {
 	return nil
 }
 
-// A UID identifies a rename only within this subscription and only when
-// the old href disappeared. An incremental response must explicitly delete
-// it. A full listing must no longer contain it.
+// A replacement may be the source of a rename in a later MultiGet.
+// Defer only ambiguous cards, keeping ordinary batches streaming.
+var errAwaitDavCollection = errors.New("waiting for CardDAV replacement identities")
+
 type davCollectionPaths struct {
-	full  bool
-	paths map[string]bool
+	full     bool
+	paths    map[string]bool
+	updated  map[string]bool
+	deferred []carddav.AddressObject
 }
 
 func (p davCollectionPaths) removed(sub *models.AddressBookSubscription, path string) bool {
@@ -219,7 +224,7 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
 	// A server-assigned first Location has no deleted href in the delta.
 	// Only unconfirmed creates can move without evidence of removal.
-	onlyPending := !p.full && len(p.paths) == 0
+	onlyPending := !p.full && len(p.paths) == 0 && len(p.updated) <= 1
 	if onlyPending {
 		query = query.Where("state.pending_create = ?", true)
 	}
@@ -240,6 +245,11 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 			return match, err
 		}
 		candidates = append(candidates, legacy)
+	}
+	for _, path := range davObjectURIs(sub, candidates[0].DistantURI) {
+		if p.updated[path] {
+			return match, errAwaitDavCollection
+		}
 	}
 	if candidates[0].PendingCreate || p.removed(sub, candidates[0].DistantURI) {
 		match = candidates[0]
@@ -303,6 +313,9 @@ func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookS
 		if incoming == "" || uid == "" || incoming == uid {
 			return state, owner, nil
 		}
+		if p.updated != nil {
+			return state, owner, errAwaitDavCollection
+		}
 		if err := unlinkDavObject(tx, sub, state); err != nil {
 			return state, owner, err
 		}
@@ -320,4 +333,66 @@ func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookS
 	}
 	err = moveDavMapping(tx, sub, &state, path)
 	return state, owner, err
+}
+
+// A reused href has lost its old UID even if the server never reports a
+// deletion. Plan every move before changing any mapping so swaps and chains
+// preserve identities regardless of response order. The caller locks the book.
+func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.AddressBookSubscription) error {
+	displaced := make(map[string]models.ContactSubscriptionState)
+	for _, obj := range p.deferred {
+		state, err := resolveDavObject(tx, sub, obj.Path)
+		if err != nil {
+			return err
+		}
+		if state.ContactID == "" {
+			continue
+		}
+		var contact models.Contact
+		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Take(&contact).Error; err != nil {
+			return err
+		}
+		uid := davOwnerUID(&contact)
+		if uid == "" || uid == obj.Card.Value(vcard.FieldUID) {
+			continue
+		}
+		displaced[obj.Path] = state
+		for _, path := range davObjectURIs(sub, obj.Path) {
+			if p.full {
+				delete(p.paths, path)
+			} else {
+				p.paths[path] = true
+			}
+		}
+	}
+	if len(displaced) == 0 {
+		return nil
+	}
+	moves := make(map[string]models.ContactSubscriptionState)
+	moving := make(map[string]bool)
+	for _, obj := range p.deferred {
+		source, err := p.renamedObject(tx, sub, obj.Card.Value(vcard.FieldUID))
+		if err != nil {
+			return err
+		}
+		if source.ContactID == "" {
+			continue
+		}
+		if moving[source.ContactID] {
+			return errDavObjectChanged
+		}
+		moving[source.ContactID] = true
+		moves[obj.Path] = source
+	}
+	for path, state := range moves {
+		if old, ok := displaced[path]; ok && !moving[old.ContactID] {
+			if err := unlinkDavObject(tx, sub, old); err != nil {
+				return err
+			}
+		}
+		if err := moveDavMapping(tx, sub, &state, path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
