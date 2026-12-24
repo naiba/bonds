@@ -48,7 +48,7 @@ var ageBands = []struct {
 func (s *ReportService) DemographicsReport(vaultID, userID, locale string) (*dto.DemographicsReportResponse, error) {
 	// Every dimension and its denominator must see the same vault membership.
 	var result *dto.DemographicsReportResponse
-	err := readCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
 		var err error
 		result, err = NewReportService(tx).demographics(vaultID, userID, locale)
 		return err

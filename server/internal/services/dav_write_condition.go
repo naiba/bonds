@@ -75,6 +75,12 @@ func sameDavExport(current, exported *models.Contact) bool {
 }
 
 func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time) (models.ContactSubscriptionState, bool, error) {
+	return claimDavPush(db, sub, contact, digest, deadline, 0)
+}
+
+// A queued edit belongs to one mapping. Recheck its identity and request
+// under the book lock so a competing worker cannot replay it after success.
+func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time, queuedID uint) (models.ContactSubscriptionState, bool, error) {
 	var state models.ContactSubscriptionState
 	var create bool
 	err := withPushOwner(db, sub, contact.ID, func(tx *gorm.DB, current *models.Contact) error {
@@ -88,11 +94,17 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 		if target.RetiringUID != nil {
 			return errDavObjectChanged
 		}
+		active := target.PushLeaseUntil != nil && target.PushLeaseUntil.After(time.Now())
+		if queuedID != 0 {
+			if target.ID != queuedID || active || !target.PushRequested && target.PushLeaseUntil == nil {
+				return nil
+			}
+		}
 		state = target
 		// The per-service contact lock cannot coordinate different servers.
 		// Claim this mapping only for the duration of the bounded request.
 		// A second publisher must not replace its digest or release it on 412.
-		if state.PushLeaseUntil != nil && state.PushLeaseUntil.After(time.Now()) {
+		if active {
 			if !state.PushRequested && (state.CardDigest == "" || state.CardDigest != digest) {
 				if err := tx.Exec("UPDATE contact_subscription_states SET push_requested = ? WHERE id = ?", true, state.ID).Error; err != nil {
 					return err
@@ -116,9 +128,17 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 	return state, create, err
 }
 
+type davPushOutcome uint8
+
+const (
+	davPushFinished davPushOutcome = iota
+	davCreateRejected
+	davPushDeferred
+)
+
 // Free the lease independently of the revision. A pull can confirm a PUT
 // before its publisher receives the response. A later lease must survive.
-func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, release bool) (bool, *models.ContactSubscriptionState, error) {
+func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome davPushOutcome) (bool, *models.ContactSubscriptionState, error) {
 	var requested bool
 	var retiring *models.ContactSubscriptionState
 	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
@@ -129,7 +149,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, release b
 			return result.Error
 		}
 		requested = row.PushRequested
-		if release {
+		if outcome == davCreateRejected {
 			// A definite rejection of our creation leaves nothing to
 			// withdraw, even when the contact left during the request.
 			state.RetiringUID = row.RetiringUID
@@ -142,7 +162,10 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, release b
 			row.PushLeaseUntil, row.PushRequested = nil, false
 			retiring, requested = &row, false
 		}
-		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_requested = ? WHERE id = ?", false, state.ID).Error
+		// A failed takeover stays queued for the next sync. Only a new
+		// edit should cause an immediate export, or an outage loops here.
+		pending := requested || retiring == nil && outcome == davPushDeferred
+		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_requested = ? WHERE id = ?", pending, state.ID).Error
 	})
 	return requested, retiring, err
 }

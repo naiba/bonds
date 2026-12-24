@@ -63,7 +63,7 @@ func calendarSnapshot(t *testing.T, db *gorm.DB) calendarRecords {
 func TestCalDAVMovedCalendarObjects(t *testing.T) {
 	for _, scenario := range []string{"cached_path", "move_before_event_delete", "move_before_task_delete"} {
 		t.Run(scenario, func(t *testing.T) {
-			b, db, ctx, source, user := setupCalDAVTest(t)
+			b, db, ctx, source, user := setupCalDAVSnapshotTest(t)
 			target, err := services.NewVaultService(db).CreateVault(AccountIDFromContext(ctx), user, dto.CreateVaultRequest{Name: "Destination"}, "en")
 			if err != nil {
 				t.Fatal(err)
@@ -227,7 +227,7 @@ func TestCalDAVCollectionPathAndPermissions(t *testing.T) {
 func TestCalDAVCollectionMoveBeforeUIDAssignment(t *testing.T) {
 	for _, kind := range []string{"event", "task"} {
 		t.Run(kind, func(t *testing.T) {
-			b, db, ctx, source, user := setupCalDAVTest(t)
+			b, db, ctx, source, user := setupCalDAVSnapshotTest(t)
 			target, err := services.NewVaultService(db).CreateVault(AccountIDFromContext(ctx), user, dto.CreateVaultRequest{Name: "Destination"}, "en")
 			if err != nil {
 				t.Fatal(err)

@@ -58,12 +58,36 @@ func (s *ContactService) ListContacts(vaultID, userID string, page, perPage int,
 }
 
 func (s *ContactService) ListContactsWithCompany(vaultID, userID string, page, perPage int, search, sort, filter string, companyID uint) ([]dto.ContactResponse, response.Meta, error) {
+	return s.contactPage(vaultID, userID, page, perPage, search, sort, filter, companyID, nil)
+}
+
+func (s *ContactService) ListContactsByLabel(vaultID, userID string, labelID uint, page, perPage int, sort, filter string) ([]dto.ContactResponse, response.Meta, error) {
+	return s.contactPage(vaultID, userID, page, perPage, "", sort, filter, 0, &labelID)
+}
+
+// Collect the page, including the birthday and groups, before a move can
+// associate any of these contact IDs with another vault's data.
+func (s *ContactService) contactPage(vaultID, userID string, page, perPage int, search, sort, filter string, companyID uint, labelID *uint) ([]dto.ContactResponse, response.Meta, error) {
+	var result []dto.ContactResponse
+	var meta response.Meta
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		var err error
+		result, meta, err = NewContactService(tx).readContactPage(vaultID, userID, page, perPage, search, sort, filter, companyID, labelID)
+		return err
+	})
+	return result, meta, err
+}
+
+func (s *ContactService) readContactPage(vaultID, userID string, page, perPage int, search, sort, filter string, companyID uint, labelID *uint) ([]dto.ContactResponse, response.Meta, error) {
 	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, response.Meta{}, err
 	}
 
 	query := s.db.Where("vault_id = ?", vaultID)
+	if labelID != nil {
+		query = query.Where("id IN (SELECT contact_id FROM contact_label WHERE label_id = ?)", *labelID)
+	}
 	if companyID != 0 {
 		query = query.Where(`EXISTS (SELECT 1 FROM contact_companies cc JOIN companies co ON co.id = cc.company_id
 			WHERE cc.contact_id = contacts.id AND co.vault_id = ? AND co.id = ?)`, vaultID, companyID)
@@ -117,13 +141,18 @@ func (s *ContactService) ListContactsWithCompany(vaultID, userID string, page, p
 	favoriteMap := make(map[string]bool)
 	if len(contactIDs) > 0 {
 		var cvus []models.ContactVaultUser
-		s.db.Where("contact_id IN ? AND user_id = ?", contactIDs, userID).Find(&cvus)
+		if err := s.db.Where("contact_id IN ? AND user_id = ?", contactIDs, userID).Find(&cvus).Error; err != nil {
+			return nil, response.Meta{}, err
+		}
 		for _, cvu := range cvus {
 			favoriteMap[cvu.ContactID] = cvu.IsFavorite
 		}
 	}
 
-	birthdayMap, groupMap := s.fetchBirthdayAndGroupMaps(contactIDs)
+	birthdayMap, groupMap, err := s.fetchBirthdayAndGroupMaps(contactIDs)
+	if err != nil {
+		return nil, response.Meta{}, err
+	}
 	result := make([]dto.ContactResponse, len(contacts))
 	for i, c := range contacts {
 		resp, err := toContactResponse(&c, favoriteMap[c.ID], viewer.nameFormatter())
@@ -228,55 +257,53 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 		return nil, err
 	}
 
-	if err := s.db.Preload("FirstMetThrough", "vault_id = ?", vaultID).First(&contact, "id = ?", contact.ID).Error; err != nil {
-		return nil, err
-	}
-	viewer, err := GetCalendarViewer(s.db, userID)
+	return s.committedContact(contact.ID, userID, vaultID)
+}
+
+func (s *ContactService) committedContact(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
+	var contact models.Contact
+	resp, err := s.contactDetail(&contact, contactID, userID, vaultID, false)
 	if err != nil {
 		return nil, err
 	}
-
 	if s.searchService != nil {
 		s.searchService.IndexContact(&contact)
 	}
-
 	if s.davPushService != nil {
-		s.davPushService.PushContactChangesAsync([]string{contact.ID}, vaultID)
+		s.davPushService.PushContactChangesAsync([]string{contactID}, vaultID)
 	}
-
-	resp, err := toContactResponse(&contact, false, viewer.nameFormatter())
-	if err != nil {
-		return nil, err
-	}
-	if err := enrichContactWithImportantDates(s.db, &resp, viewer.Now); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return resp, nil
 }
 
 func (s *ContactService) GetContact(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
-	var contact models.Contact
-	if err := s.db.Preload("FirstMetThrough", "vault_id = ?", vaultID).Where("id = ? AND vault_id = ?", contactID, vaultID).First(&contact).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrContactNotFound
-		}
-		return nil, err
-	}
-
+	// Viewing updates history. Keep the write outside the read-only snapshot.
 	isFav, err := recordContactView(s.db, contactID, userID, vaultID)
 	if err != nil {
 		return nil, err
 	}
+	return s.contactDetail(&models.Contact{}, contactID, userID, vaultID, isFav)
+}
 
-	viewer, err := GetCalendarViewer(s.db, userID)
+func (s *ContactService) contactDetail(contact *models.Contact, contactID, userID, vaultID string, isFav bool) (*dto.ContactResponse, error) {
+	var resp dto.ContactResponse
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		if err := tx.Preload("FirstMetThrough", "vault_id = ?", vaultID).Where("id = ? AND vault_id = ?", contactID, vaultID).First(contact).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrContactNotFound
+			}
+			return err
+		}
+		viewer, err := GetCalendarViewer(tx, userID)
+		if err != nil {
+			return err
+		}
+		resp, err = toContactResponse(contact, isFav, viewer.nameFormatter())
+		if err != nil {
+			return err
+		}
+		return enrichContactWithImportantDates(tx, &resp, viewer.Now)
+	})
 	if err != nil {
-		return nil, err
-	}
-	resp, err := toContactResponse(&contact, isFav, viewer.nameFormatter())
-	if err != nil {
-		return nil, err
-	}
-	if err := enrichContactWithImportantDates(s.db, &resp, viewer.Now); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -379,30 +406,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	}); err != nil {
 		return nil, err
 	}
-	if err := s.db.Preload("FirstMetThrough", "vault_id = ?", vaultID).First(&contact, "id = ?", contact.ID).Error; err != nil {
-		return nil, err
-	}
-	viewer, err := GetCalendarViewer(s.db, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	if s.searchService != nil {
-		s.searchService.IndexContact(&contact)
-	}
-
-	if s.davPushService != nil {
-		s.davPushService.PushContactChangesAsync([]string{contactID}, vaultID)
-	}
-
-	resp, err := toContactResponse(&contact, false, viewer.nameFormatter())
-	if err != nil {
-		return nil, err
-	}
-	if err := enrichContactWithImportantDates(s.db, &resp, viewer.Now); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return s.committedContact(contactID, userID, vaultID)
 }
 
 func (s *ContactService) ToggleArchive(contactID, vaultID, userID string) (*dto.ContactResponse, error) {
@@ -575,78 +579,6 @@ func (s *ContactService) MarkCaughtUp(contactID, vaultID, userID string) (*dto.C
 		return nil, err
 	}
 	return &resp, nil
-}
-
-func (s *ContactService) ListContactsByLabel(vaultID, userID string, labelID uint, page, perPage int, sort, filter string) ([]dto.ContactResponse, response.Meta, error) {
-	query := s.db.Where("vault_id = ? AND id IN (SELECT contact_id FROM contact_label WHERE label_id = ?)", vaultID, labelID)
-	// Apply filter
-	switch filter {
-	case "archived":
-		query = query.Where("listed = ?", false)
-	case "all":
-		// no filter
-	case "favorites":
-		query = query.Where("listed = ?", true)
-		query = query.Where("id IN (SELECT contact_id FROM contact_vault_user WHERE user_id = ? AND is_favorite = ?)", userID, true)
-	case "needs_verification":
-		// Spans active and archived: a contact flagged for verification should
-		// remain discoverable even if the user archived it before reviewing.
-		query = query.Where("needs_verification = ?", true)
-	default: // "active" or empty
-		query = query.Where("listed = ?", true)
-	}
-	var total int64
-	if err := query.Model(&models.Contact{}).Count(&total).Error; err != nil {
-		return nil, response.Meta{}, err
-	}
-	if page < 1 {
-		page = 1
-	}
-	if perPage < 1 {
-		perPage = 15
-	}
-	offset := (page - 1) * perPage
-	orderClause := contactSortOrder(sort)
-	finalOrder := favoriteOrderClause(userID) + ", " + orderClause
-	var contacts []models.Contact
-	if err := query.Preload("FirstMetThrough", "vault_id = ?", vaultID).Offset(offset).Limit(perPage).Order(finalOrder).Find(&contacts).Error; err != nil {
-		return nil, response.Meta{}, err
-	}
-	viewer, err := GetCalendarViewer(s.db, userID)
-	if err != nil {
-		return nil, response.Meta{}, err
-	}
-	contactIDs := make([]string, len(contacts))
-	for i, c := range contacts {
-		contactIDs[i] = c.ID
-	}
-	favoriteMap := make(map[string]bool)
-	if len(contactIDs) > 0 {
-		var cvus []models.ContactVaultUser
-		s.db.Where("contact_id IN ? AND user_id = ?", contactIDs, userID).Find(&cvus)
-		for _, cvu := range cvus {
-			favoriteMap[cvu.ContactID] = cvu.IsFavorite
-		}
-	}
-
-	birthdayMap, groupMap := s.fetchBirthdayAndGroupMaps(contactIDs)
-	result := make([]dto.ContactResponse, len(contacts))
-	for i, c := range contacts {
-		resp, err := toContactResponse(&c, favoriteMap[c.ID], viewer.nameFormatter())
-		if err != nil {
-			return nil, response.Meta{}, err
-		}
-		result[i] = resp
-	}
-
-	enrichContactsWithBirthdayAndGroups(result, contacts, birthdayMap, groupMap, viewer.Now)
-	meta := response.Meta{
-		Page:       page,
-		PerPage:    perPage,
-		Total:      total,
-		TotalPages: int(math.Ceil(float64(total) / float64(perPage))),
-	}
-	return result, meta, nil
 }
 
 func (s *ContactService) QuickSearch(vaultID, term, userID string) ([]dto.ContactSearchItem, error) {
@@ -931,15 +863,17 @@ func enrichContactWithImportantDates(db *gorm.DB, contact *dto.ContactResponse, 
 	return nil
 }
 
-func (s *ContactService) fetchBirthdayAndGroupMaps(contactIDs []string) (map[string]*models.ContactImportantDate, map[string][]dto.ContactGroupBrief) {
+func (s *ContactService) fetchBirthdayAndGroupMaps(contactIDs []string) (map[string]*models.ContactImportantDate, map[string][]dto.ContactGroupBrief, error) {
 	birthdayMap := make(map[string]*models.ContactImportantDate)
 	if len(contactIDs) > 0 {
 		var dates []models.ContactImportantDate
-		s.db.Joins("JOIN contact_important_date_types ON contact_important_date_types.id = contact_important_dates.contact_important_date_type_id").
+		if err := s.db.Joins("JOIN contact_important_date_types ON contact_important_date_types.id = contact_important_dates.contact_important_date_type_id").
 			Where("contact_important_dates.contact_id IN ? AND contact_important_date_types.internal_type = ?", contactIDs, "birthdate").
 			Where("contact_important_dates.deleted_at IS NULL").
 			Order("contact_important_dates.created_at ASC, contact_important_dates.id ASC").
-			Find(&dates)
+			Find(&dates).Error; err != nil {
+			return nil, nil, err
+		}
 		for i := range dates {
 			birthdayMap[dates[i].ContactID] = &dates[i]
 		}
@@ -953,18 +887,20 @@ func (s *ContactService) fetchBirthdayAndGroupMaps(contactIDs []string) (map[str
 			GroupName string
 		}
 		var rows []groupRow
-		s.db.Table("contact_group").
+		if err := s.db.Table("contact_group").
 			Select("contact_group.contact_id, groups.id as group_id, groups.name as group_name").
 			Joins("JOIN groups ON groups.id = contact_group.group_id").
 			Where("contact_group.contact_id IN ?", contactIDs).
 			Where("groups.deleted_at IS NULL").
-			Scan(&rows)
+			Scan(&rows).Error; err != nil {
+			return nil, nil, err
+		}
 		for _, r := range rows {
 			groupMap[r.ContactID] = append(groupMap[r.ContactID], dto.ContactGroupBrief{ID: r.GroupID, Name: r.GroupName})
 		}
 	}
 
-	return birthdayMap, groupMap
+	return birthdayMap, groupMap, nil
 }
 
 func enrichContactsWithBirthdayAndGroups(result []dto.ContactResponse, contacts []models.Contact, birthdayMap map[string]*models.ContactImportantDate, groupMap map[string][]dto.ContactGroupBrief, today time.Time) {

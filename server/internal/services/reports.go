@@ -101,7 +101,7 @@ func (s *ReportService) ImportantDatesReport(vaultID, userID string) ([]dto.Impo
 
 func (s *ReportService) Overview(vaultID, userID string) (*dto.ReportOverviewResponse, error) {
 	var result *dto.ReportOverviewResponse
-	err := readCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
 		var err error
 		result, err = NewReportService(tx).overview(vaultID, userID)
 		return err

@@ -40,7 +40,9 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		return vault, nil
 	case "contact":
 		var contact models.Contact
-		if err := f.db.Preload("ContactInformations").Preload("Notes").Preload("ImportantDates").Where("listed = ?", true).First(&contact, "id = ?", parsed.id).Error; err != nil {
+		if err := services.ReadCalendarSnapshot(f.db, func(tx *gorm.DB) error {
+			return tx.Preload("ContactInformations").Preload("Notes").Preload("ImportantDates").Where("listed = ?", true).First(&contact, "id = ?", parsed.id).Error
+		}); err != nil {
 			return nil, err
 		}
 		if err := f.vaultService.CheckUserVaultAccess(userID, contact.VaultID, models.PermissionViewer); err != nil {
@@ -82,7 +84,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		return task, nil
 	case "reminder":
 		var reminder models.ContactReminder
-		if err := f.db.Preload("Contact").First(&reminder, "id = ?", parsed.id).Error; err != nil {
+		if err := f.db.InnerJoins("Contact").First(&reminder, "contact_reminders.id = ?", parsed.id).Error; err != nil {
 			return nil, err
 		}
 		if !reminder.Contact.Listed {
@@ -95,7 +97,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		return reminder, nil
 	case "important-date":
 		var date models.ContactImportantDate
-		if err := f.db.Preload("Contact").First(&date, "id = ?", parsed.id).Error; err != nil {
+		if err := f.db.InnerJoins("Contact").First(&date, "contact_important_dates.id = ?", parsed.id).Error; err != nil {
 			return nil, err
 		}
 		if !date.Contact.Listed {

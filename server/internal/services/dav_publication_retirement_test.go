@@ -16,7 +16,7 @@ import (
 // Place the second instance's transaction inside the first client's PUT.
 // Its post-commit worker finishes before the server makes the card visible.
 func TestDavRetireBirthdayPublication(t *testing.T) {
-	for _, mode := range []string{"move", "delete", "assigned", "lost_response", "independent_edit", "retry_delete", "restart"} {
+	for _, mode := range []string{"move", "delete", "assigned", "lost_response", "independent_edit", "retry_delete", "restart", "pull_during_delete", "early_confirmation", "late_report", "legacy_without_uid"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, cards, src, user, account := setupDavSyncTest(t)
 			db := pull.db
@@ -35,6 +35,7 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 			first, second := NewDavPushService(db, books, cards), NewDavPushService(db, books, cards)
 			var remote *carddav.AddressObject
 			var puts, deletes int
+			publishedBeforeMove := mode == "pull_during_delete" || mode == "legacy_without_uid" || mode == "late_report"
 			client := &mockCardDAVClient{}
 			first.SetClientFactory(&mockCardDAVClientFactory{client: client})
 			second.SetClientFactory(&mockCardDAVClientFactory{client: client})
@@ -50,10 +51,24 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 				if remote == nil {
 					return nil, nil
 				}
+				if mode == "legacy_without_uid" {
+					delete(remote.Card, vcard.FieldUID)
+				}
 				return []carddav.AddressObject{*remote}, nil
+			}
+			syncBook := func() {
+				t.Helper()
+				result, err := pull.SyncSubscription(context.Background(), book.ID, src)
+				checkDavPublication(t, err)
+				if result.Errors+result.Created+result.Updated+result.Deleted != 0 {
+					t.Errorf("retired publication was applied: %+v", result)
+				}
 			}
 			client.removeAllFn = func(ctx context.Context, path string) error {
 				deletes++
+				if (mode == "pull_during_delete" || mode == "legacy_without_uid") && deletes == 1 {
+					syncBook()
+				}
 				condition := ctx.Value(davConditionKey{}).(*davWriteCondition)
 				if remote == nil || path != remote.Path || remote.ETag != "publication" || condition.etag != remote.ETag {
 					t.Errorf("unsafe delete %s with revision %s", path, condition.etag)
@@ -65,17 +80,17 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 				remote = nil
 				return nil
 			}
-			syncBook := func() {
-				t.Helper()
-				result, err := pull.SyncSubscription(context.Background(), book.ID, src)
-				checkDavPublication(t, err)
-				if result.Errors+result.Created+result.Updated+result.Deleted != 0 {
-					t.Errorf("retired publication was applied: %+v", result)
-				}
-			}
 			client.putAddrObjFn = func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
 				puts++
 				ctx.Value(davConditionKey{}).(*davWriteCondition).sent = true
+				if mode == "early_confirmation" {
+					remote = &carddav.AddressObject{Path: path, Card: card, ETag: "publication"}
+					syncBook()
+				}
+				if publishedBeforeMove {
+					remote = &carddav.AddressObject{Path: path, Card: card, ETag: "publication"}
+					return remote, nil
+				}
 				if mode == "delete" {
 					contacts := NewContactService(db)
 					contacts.SetDavPushService(second)
@@ -127,6 +142,30 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 				checkDavPublication(t, db.Model(&state).UpdateColumn("push_lease_until", time.Now().UTC().Add(-time.Minute)).Error)
 			} else {
 				first.PushContactChange(id, src)
+			}
+			if publishedBeforeMove {
+				move := func() {
+					mover := NewContactMoveService(db)
+					mover.SetDavPushService(second)
+					_, err := mover.Move(id, src, dest.ID, user)
+					checkDavPublication(t, err)
+				}
+				if mode == "late_report" {
+					// A REPORT can have read the card before its DELETE completed.
+					query := client.queryFn
+					client.queryFn = func(ctx context.Context, path string, q *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+						cards, err := query(ctx, path, q)
+						client.queryFn = query
+						move()
+						return cards, err
+					}
+					syncBook()
+				} else {
+					move()
+				}
+				if deletes != 1 {
+					t.Fatalf("expected one withdrawal, got %d", deletes)
+				}
 			}
 			if puts != 1 {
 				t.Fatalf("expected one creation, got %d", puts)

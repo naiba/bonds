@@ -20,7 +20,7 @@ import (
 func TestCalDAVDeleteConditions(t *testing.T) {
 	for _, change := range []string{"rename", "date", "rename_during_delete", "date_during_delete", "task_during_delete"} {
 		t.Run(change, func(t *testing.T) {
-			b, db, ctx, vault, user := setupCalDAVTest(t)
+			b, db, ctx, vault, user := setupCalDAVSnapshotTest(t)
 			c := createTestContact(t, db, vault, user, "Alice", "Calendar")
 			root := "/dav/calendars/" + user + "/" + vault + "/"
 			svc := services.NewImportantDateService(db)

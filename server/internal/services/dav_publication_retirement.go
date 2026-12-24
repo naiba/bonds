@@ -22,7 +22,10 @@ func retireDavPublications(tx *gorm.DB, ids []string, vaultID string) ([]contact
 	}
 	immediate := targets[:0]
 	for _, target := range targets {
-		if target.PushLeaseUntil == nil || target.CardDigest == "" {
+		// A pull may already have confirmed the PUT and cleared its digest.
+		// A normal two-way mapping also needs an echo guard until DELETE
+		// completes. Push-only books have no concurrent reader to guard.
+		if target.PushLeaseUntil == nil && (!target.Active || target.SyncWay != SyncWayBoth) {
 			immediate = append(immediate, target)
 			continue
 		}
@@ -33,8 +36,26 @@ func retireDavPublications(tx *gorm.DB, ids []string, vaultID string) ([]contact
 		if err := tx.Model(&models.ContactSubscriptionState{}).Where("id = ?", target.ID).UpdateColumn("retiring_uid", uid).Error; err != nil {
 			return nil, err
 		}
+		if target.PushLeaseUntil == nil || !target.PushLeaseUntil.After(time.Now()) {
+			target.RetiringUID = &uid
+			immediate = append(immediate, target)
+		}
 	}
 	return immediate, nil
+}
+
+// Multiple sync workers can see the same withdrawal, including a pull
+// started while the original DELETE is still waiting for its response.
+func claimDavWithdrawal(db *gorm.DB, state *models.ContactSubscriptionState, deadline time.Time) (bool, error) {
+	until := deadline.UTC().Truncate(time.Microsecond)
+	result := matchingDavState(db, *state).
+		Where("push_lease_until IS NULL OR push_lease_until <= ?", time.Now().UTC()).
+		UpdateColumn("push_lease_until", until)
+	if result.Error != nil || result.RowsAffected != 1 {
+		return false, result.Error
+	}
+	state.PushLeaseUntil = &until
+	return true, nil
 }
 
 func (s *DavPushService) withdrawPublication(sub *models.AddressBookSubscription, state models.ContactSubscriptionState) {
@@ -68,11 +89,16 @@ func (s *DavSyncService) resumeDavWithdrawals(subID, vaultID string) error {
 
 func retiringDavEcho(tx *gorm.DB, sub *models.AddressBookSubscription, obj carddav.AddressObject) (bool, error) {
 	uid := obj.Card.Value(vcard.FieldUID)
+	query := tx.Where("address_book_subscription_id = ? AND retiring_uid IS NOT NULL", sub.ID)
 	if uid == "" {
-		return false, nil
+		// Legacy cards can lack a UID. Their strong revision is scoped
+		// to the original href, never to another object in this book.
+		query = query.Where("distant_uri IN ?", davObjectURIs(sub, obj.Path))
+	} else {
+		query = query.Where("retiring_uid = ?", uid)
 	}
 	var pending []models.ContactSubscriptionState
-	if err := tx.Where("address_book_subscription_id = ? AND retiring_uid = ?", sub.ID, uid).Find(&pending).Error; err != nil {
+	if err := query.Find(&pending).Error; err != nil {
 		return false, err
 	}
 	for _, state := range pending {

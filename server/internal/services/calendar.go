@@ -53,9 +53,6 @@ func calendarContactIDs(db *gorm.DB, vaultID string) *gorm.DB {
 	return db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
 }
 
-// Names, dates, reminders and their schedules must see the same side of a
-// contact move. PostgreSQL's default READ COMMITTED takes a new snapshot
-// per statement. SQLite already pins its snapshot at the first read.
 type vaultCalendarSnapshot struct {
 	viewer    *CalendarViewer
 	contacts  []models.Contact
@@ -63,13 +60,16 @@ type vaultCalendarSnapshot struct {
 	schedules map[uint]reminderSchedule
 }
 
-func readCalendarSnapshot(db *gorm.DB, read func(*gorm.DB) error) error {
+// ReadCalendarSnapshot keeps ownership and child rows on the same side of a
+// contact move. PostgreSQL's default READ COMMITTED takes a new snapshot
+// per statement. SQLite already pins its snapshot at the first read.
+func ReadCalendarSnapshot(db *gorm.DB, read func(*gorm.DB) error) error {
 	return db.Transaction(read, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 }
 
 func readVaultCalendar(db *gorm.DB, vaultID, userID string, extra func(*gorm.DB) error) (*vaultCalendarSnapshot, error) {
 	var snapshot vaultCalendarSnapshot
-	err := readCalendarSnapshot(db, func(tx *gorm.DB) error {
+	err := ReadCalendarSnapshot(db, func(tx *gorm.DB) error {
 		viewer, err := GetCalendarViewer(tx, userID)
 		if err != nil {
 			return err

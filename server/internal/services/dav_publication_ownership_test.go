@@ -279,7 +279,7 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 			if uri != path {
 				t.Fatal(uri)
 			}
-			queued, retiring, err := finishDavPush(push.db, previous, true)
+			queued, retiring, err := finishDavPush(push.db, previous, davCreateRejected)
 			checkDavPublication(t, err)
 			if queued || retiring != nil {
 				t.Fatal("late publisher consumed another claim")
@@ -302,4 +302,101 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 	}
 	checkLease(false)
 	assertPublishedBirthday(t, push.db, id, book.ID, path, "confirmed")
+}
+
+// A stopped publisher cannot drain the next edit when its lease expires.
+// Both scheduled and manual sync must pick it up without a second user edit.
+func TestDavResumeQueuedBirthday(t *testing.T) {
+	for _, tc := range []struct {
+		direction    uint8
+		interruption bool
+	}{{SyncWayPush, false}, {SyncWayBoth, false}, {SyncWayPush, true}, {SyncWayBoth, true}} {
+		direction := tc.direction
+		t.Run(fmt.Sprintf("direction=%d/interruption=%t", direction, tc.interruption), func(t *testing.T) {
+			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+			db := pull.db
+			id := createPublishedBirthday(t, db, vault, user)
+			book := createPushSubscription(t, books, vault, user, direction)
+			_, err := books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{AddressBookPath: "/contacts/"})
+			checkDavPublication(t, err)
+			var rem models.ContactReminder
+			checkDavPublication(t, db.First(&rem).Error)
+			original, err := cards.ExportContactToVCard(id, vault)
+			checkDavPublication(t, err)
+			remote := carddav.AddressObject{Path: "/contacts/" + id + ".vcf", Card: original, ETag: "first"}
+			state := models.ContactSubscriptionState{AddressBookSubscriptionID: book.ID, ContactID: id, DistantURI: remote.Path, CardDigest: davCardDigest(original), PendingCreate: true, PushLeaseUntil: new(time.Now().UTC().Add(time.Minute))}
+			checkDavPublication(t, db.Create(&state).Error)
+			var date models.ContactImportantDate
+			checkDavPublication(t, db.First(&date).Error)
+			_, err = NewImportantDateService(db).Update(date.ID, id, vault, dto.UpdateImportantDateRequest{Label: date.Label, ContactImportantDateTypeID: date.ContactImportantDateTypeID, DatePrecision: "full", Year: date.Year, Month: date.Month, Day: new(10), RemindMe: new(true)})
+			checkDavPublication(t, err)
+			writes, attempts := 0, 0
+			client := &mockCardDAVClient{
+				getAddrObjFn: func(context.Context, string) (*carddav.AddressObject, error) { return &remote, nil },
+				putAddrObjFn: func(ctx context.Context, path string, c vcard.Card) (*carddav.AddressObject, error) {
+					attempts++
+					if tc.interruption && attempts == 1 {
+						cnd := ctx.Value(davConditionKey{}).(*davWriteCondition)
+						cnd.sent, cnd.status = true, http.StatusServiceUnavailable
+						return nil, errors.New("book unavailable during recovery")
+					}
+					writes++
+					if path != remote.Path || ctx.Value(davConditionKey{}).(*davWriteCondition).etag != "first" || strings.ReplaceAll(c.Value("BDAY"), "-", "") != "19920410" {
+						t.Fatal("unexpected birthday revision")
+					}
+					remote.Card, remote.ETag = c, "second"
+					return &remote, nil
+				},
+				queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+					if direction == SyncWayPush {
+						t.Fatal("push-only book attempted a pull")
+					}
+					return []carddav.AddressObject{remote}, nil
+				},
+			}
+			factory := &mockCardDAVClientFactory{client: client}
+			push := NewDavPushService(db, books, cards)
+			push.SetClientFactory(factory)
+			push.PushContactChange(id, vault)
+			pull.SetClientFactory(factory)
+			syncBook := func() {
+				res, err := pull.SyncSubscription(context.Background(), book.ID, vault)
+				checkDavPublication(t, err)
+				if res.Errors+res.Updated+res.Deleted+res.Created != 0 {
+					t.Fatalf("unexpected pull %+v", res)
+				}
+			}
+			syncBook()
+			var queued models.ContactSubscriptionState
+			checkDavPublication(t, db.First(&queued, state.ID).Error)
+			if writes != 0 || !queued.PushRequested || queued.PushLeaseUntil == nil {
+				t.Fatal("active lease was lost")
+			}
+			createPushSubscription(t, books, vault, user, SyncWayPush)
+			checkDavPublication(t, db.Model(&state).UpdateColumn("push_lease_until", time.Now().UTC().Add(-time.Minute)).Error)
+			if tc.interruption {
+				syncBook()
+				if attempts != 1 || writes != 0 {
+					t.Fatalf("expected an interrupted recovery, attempts=%d writes=%d", attempts, writes)
+				}
+				checkDavPublication(t, db.Model(&models.AddressBookSubscription{}).Where("id = ?", book.ID).UpdateColumn("last_synchronized_at", nil).Error)
+				checkDavPublication(t, pull.SyncAllDue(context.Background()))
+				if attempts != 2 || writes != 1 {
+					t.Fatalf("scheduled retry attempts=%d writes=%d", attempts, writes)
+				}
+			} else {
+				syncBook()
+			}
+			syncBook()
+			if writes != 1 || remote.ETag != "second" {
+				t.Fatalf("expected one conditional update, got %d", writes)
+			}
+			var confirmed models.ContactSubscriptionState
+			checkDavPublication(t, db.First(&confirmed, state.ID).Error)
+			if confirmed.PushRequested || confirmed.PushLeaseUntil != nil || confirmed.DistantEtag != remote.ETag {
+				t.Fatalf("unfinished recovery %+v", confirmed)
+			}
+			assertMappedBirthday(t, pull, id, book.ID, remote.Path, rem.ID, 10, 1)
+		})
+	}
 }

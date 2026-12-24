@@ -32,17 +32,20 @@ func (s *ReminderService) SetFeedRecorder(fr *FeedRecorder) {
 }
 
 func (s *ReminderService) List(contactID, vaultID string) ([]dto.ReminderResponse, error) {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
-	}
 	var reminders []models.ContactReminder
-	if err := s.db.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&reminders).Error; err != nil {
-		return nil, err
-	}
-	// Preload would bind every reminder ID to a single IN expression.
 	var selected []models.ContactReminderSelectedUser
-	ids := s.db.Model(&models.ContactReminder{}).Select("id").Where("contact_id = ?", contactID)
-	if err := s.db.Where("contact_reminder_id IN (?)", ids).Find(&selected).Error; err != nil {
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		if err := validateContactBelongsToVault(tx, contactID, vaultID); err != nil {
+			return err
+		}
+		if err := tx.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&reminders).Error; err != nil {
+			return err
+		}
+		// Preload would bind every reminder ID to a single IN expression.
+		ids := tx.Model(&models.ContactReminder{}).Select("id").Where("contact_id = ?", contactID)
+		return tx.Where("contact_reminder_id IN (?)", ids).Find(&selected).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	byReminder := make(map[uint][]models.ContactReminderSelectedUser)

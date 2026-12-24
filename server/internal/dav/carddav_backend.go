@@ -129,21 +129,25 @@ func (b *CardDAVBackend) GetAddressObject(ctx context.Context, path string, requ
 	}
 
 	var contact models.Contact
-	// CardDAV should not expose archived contacts.
-	if err := preloadContactForCardDAV(b.db).Where("id = ? AND listed = ?", contactID, true).First(&contact).Error; err != nil {
-		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
-	}
-
-	if err := b.verifyVaultAccess(userID, contact.VaultID); err != nil {
-		return nil, err
-	}
-
-	// The object path and every read entry point must use the same collection
-	// visibility; a cached multiget href must not bypass a vault's filter.
-	if contact.VaultID != extractVaultIDFromAddressObjectPath(path, userID) {
-		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
-	}
-	view, err := b.loadCardDAVAddressBookView(userID, contact.VaultID)
+	var view cardDAVAddressBookView
+	err := services.ReadCalendarSnapshot(b.db, func(tx *gorm.DB) error {
+		// Keep membership filters, contact ownership and BDAY on the same
+		// side of a move, including for cached multiget hrefs.
+		reader := *b
+		reader.db = tx
+		if err := preloadContactForCardDAV(tx).Where("id = ? AND listed = ?", contactID, true).First(&contact).Error; err != nil {
+			return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
+		}
+		if err := reader.verifyVaultAccess(userID, contact.VaultID); err != nil {
+			return err
+		}
+		if contact.VaultID != extractVaultIDFromAddressObjectPath(path, userID) {
+			return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
+		}
+		var err error
+		view, err = reader.loadCardDAVAddressBookView(userID, contact.VaultID)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -177,18 +181,23 @@ func (b *CardDAVBackend) collectAddressObjects(ctx context.Context, path string,
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address book not found"))
 	}
 
-	if err := b.verifyVaultAccess(userID, vaultID); err != nil {
-		return nil, err
-	}
-
-	view, err := b.loadCardDAVAddressBookView(userID, vaultID)
-	if err != nil {
-		return nil, err
-	}
+	var view cardDAVAddressBookView
 	var contacts []models.Contact
-	// Sync only listed contacts so archived entries stay off DAV clients.
-	if err := preloadContactForCardDAV(b.db).
-		Where("vault_id = ? AND listed = ?", vaultID, true).Find(&contacts).Error; err != nil {
+	err := services.ReadCalendarSnapshot(b.db, func(tx *gorm.DB) error {
+		reader := *b
+		reader.db = tx
+		if err := reader.verifyVaultAccess(userID, vaultID); err != nil {
+			return err
+		}
+		var err error
+		view, err = reader.loadCardDAVAddressBookView(userID, vaultID)
+		if err != nil {
+			return err
+		}
+		// Sync only listed contacts so archived entries stay off DAV clients.
+		return preloadContactForCardDAV(tx).Where("vault_id = ? AND listed = ?", vaultID, true).Find(&contacts).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 

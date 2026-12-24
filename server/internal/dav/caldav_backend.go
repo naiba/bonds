@@ -149,6 +149,20 @@ func (b *CalDAVBackend) calendarObject(vaultID, key string, match func(*gorm.DB,
 	}
 }
 
+// Events and tasks share one href namespace. A replacement between the
+// two queries must not appear as a second object or a spurious conflict.
+// PUT already resolves both rows inside its locked write transaction.
+func (b *CalDAVBackend) readCalendarObject(vaultID, name string) (*models.ContactImportantDate, *models.ContactTask, error) {
+	var date *models.ContactImportantDate
+	var task *models.ContactTask
+	err := services.ReadCalendarSnapshot(b.db, func(tx *gorm.DB) error {
+		var err error
+		date, task, err = NewCalDAVBackend(tx).calendarObject(vaultID, name, calendarNameQuery)
+		return err
+	})
+	return date, task, err
+}
+
 func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *caldav.CalendarCompRequest) (*caldav.CalendarObject, error) {
 	userID := UserIDFromContext(ctx)
 	if userID == "" {
@@ -161,7 +175,7 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 	if err := b.verifyVaultAccess(userID, vaultID); err != nil {
 		return nil, err
 	}
-	date, task, err := b.calendarObject(vaultID, name, calendarNameQuery)
+	date, task, err := b.readCalendarObject(vaultID, name)
 	if err != nil {
 		return nil, calendarObjectError(err)
 	}
@@ -200,16 +214,27 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 	if err := b.verifyVaultAccess(userID, vaultID); err != nil {
 		return nil, err
 	}
-	viewer, err := services.GetCalendarViewer(b.db, userID)
+	var viewer *services.CalendarViewer
+	var dates []models.ContactImportantDate
+	var tasks []models.ContactTask
+	err := services.ReadCalendarSnapshot(b.db, func(tx *gorm.DB) error {
+		var err error
+		viewer, err = services.GetCalendarViewer(tx, userID)
+		if err != nil {
+			return err
+		}
+		if err := NewCalDAVBackend(tx).calendarDates(vaultID).Find(&dates).Error; err != nil {
+			return err
+		}
+		return services.CalendarTasks(tx, vaultID).Find(&tasks).Error
+	})
 	if err != nil {
 		return nil, err
 	}
 
+	// Only persist legacy UIDs after releasing the read snapshot. A move
+	// can still win the conditional assignment below.
 	var objects []caldav.CalendarObject
-	var dates []models.ContactImportantDate
-	if err := b.calendarDates(vaultID).Find(&dates).Error; err != nil {
-		return nil, err
-	}
 	for i := range dates {
 		needsUID := dates[i].UUID == nil || *dates[i].UUID == ""
 		if needsUID {
@@ -238,7 +263,10 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 				if err != nil {
 					return nil, err
 				}
-				object, err = importantDateToCalendarObject(&current, viewer)
+				// Use the winning UID without mixing a newer date or
+				// filename into the collection we already read.
+				dates[i].UUID = current.UUID
+				object, err = importantDateToCalendarObject(&dates[i], viewer)
 				if errors.Is(err, services.ErrImportantDateNotFound) {
 					continue
 				}
@@ -250,10 +278,6 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 		objects = append(objects, *object)
 	}
 
-	var tasks []models.ContactTask
-	if err := services.CalendarTasks(b.db, vaultID).Find(&tasks).Error; err != nil {
-		return nil, err
-	}
 	for i := range tasks {
 		if tasks[i].UUID == nil || *tasks[i].UUID == "" {
 			tasks[i].UUID = new(services.CalendarUID(nil, "task", tasks[i].ID))
@@ -262,13 +286,15 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 				return nil, result.Error
 			}
 			if result.RowsAffected == 0 {
-				err := services.CalendarTasks(b.db, vaultID).First(&tasks[i], tasks[i].ID).Error
+				var current models.ContactTask
+				err := services.CalendarTasks(b.db, vaultID).First(&current, tasks[i].ID).Error
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					continue
 				}
 				if err != nil {
 					return nil, err
 				}
+				tasks[i].UUID = current.UUID
 			}
 		}
 		object, err := taskToCalendarObject(&tasks[i], userID)
@@ -733,7 +759,7 @@ func (b *CalDAVBackend) DeleteCalendarObject(ctx context.Context, path string) e
 	if err := b.verifyVaultWriteAccess(userID, vaultID); err != nil {
 		return err
 	}
-	date, task, err := b.calendarObject(vaultID, name, calendarNameQuery)
+	date, task, err := b.readCalendarObject(vaultID, name)
 	if err != nil {
 		return calendarObjectError(err)
 	}

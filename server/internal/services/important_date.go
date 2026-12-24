@@ -34,11 +34,14 @@ func (s *ImportantDateService) SetDavPushService(push *DavPushService) {
 }
 
 func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantDateResponse, error) {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
-	}
 	var dates []models.ContactImportantDate
-	if err := s.db.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&dates).Error; err != nil {
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		if err := validateContactBelongsToVault(tx, contactID, vaultID); err != nil {
+			return err
+		}
+		return tx.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&dates).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	result := make([]dto.ImportantDateResponse, len(dates))
