@@ -3,6 +3,7 @@ package testutil
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,29 @@ import (
 const PostgresDSNEnv = "BONDS_TEST_POSTGRES_DSN"
 
 var pgSchemaSeq atomic.Uint64
+
+// SetupConcurrentTestDB allows a writer to commit during a read snapshot.
+func SetupConcurrentTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	if os.Getenv(PostgresDSNEnv) != "" {
+		return SetupTestDB(t)
+	}
+	// The :memory: fixture has a single connection. Use production WAL so
+	// the move can commit on a second connection during a real read snapshot.
+	db, err := database.Connect(&config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "calendar.db")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	if err = database.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
 
 func SetupTestDB(t *testing.T) *gorm.DB {
 	t.Helper()

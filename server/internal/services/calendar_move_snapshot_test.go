@@ -1,13 +1,9 @@
 package services
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/naiba/bonds/internal/config"
-	"github.com/naiba/bonds/internal/database"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/testutil"
@@ -16,24 +12,7 @@ import (
 
 func calendarMoveDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	if os.Getenv(testutil.PostgresDSNEnv) != "" {
-		return testutil.SetupTestDB(t)
-	}
-	// The :memory: fixture has a single connection. Use production WAL so
-	// the move can commit on a second connection during a real read snapshot.
-	db, err := database.Connect(&config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "calendar.db")}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { pool.Close() })
-	if err = database.AutoMigrate(db); err != nil {
-		t.Fatal(err)
-	}
-	return db
+	return testutil.SetupConcurrentTestDB(t)
 }
 
 func TestCalendarSnapshotDuringContactMove(t *testing.T) {

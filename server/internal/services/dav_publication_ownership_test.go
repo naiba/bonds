@@ -122,6 +122,11 @@ func TestDavOverlappingBirthdayPublication(t *testing.T) {
 
 func assertMappedBirthday(t *testing.T, pull *DavSyncService, id, book, path string, reminderID uint, day, count int) {
 	t.Helper()
+	assertBirthdayPublicationState(t, pull, id, book, path, reminderID, day, count, count, false)
+}
+
+func assertBirthdayPublicationState(t *testing.T, pull *DavSyncService, id, book, path string, reminderID uint, day, count, dateCount int, queued bool) {
+	t.Helper()
 	db := pull.db
 	var contacts []models.Contact
 	var dates []models.ContactImportantDate
@@ -131,7 +136,7 @@ func assertMappedBirthday(t *testing.T, pull *DavSyncService, id, book, path str
 	checkDavPublication(t, db.Find(&dates).Error)
 	checkDavPublication(t, db.Where("address_book_subscription_id=?", book).Find(&states).Error)
 	checkDavPublication(t, db.Where("triggered_at IS NULL").Find(&pending).Error)
-	if len(contacts) != count || len(states) != count || len(dates) != count || len(pending) != 1 || pending[0].ContactReminderID != reminderID || !strings.HasSuffix(ptrToStr(pending[0].StartDate), fmt.Sprintf("-04-%02d", day)) {
+	if len(contacts) != count || len(states) != count || len(dates) != dateCount || len(pending) != 1 || pending[0].ContactReminderID != reminderID || !strings.HasSuffix(ptrToStr(pending[0].StartDate), fmt.Sprintf("-04-%02d", day)) {
 		t.Fatalf("contacts=%d mappings=%d birthdays=%d pending=%d, want %d contacts with one pending reminder %d for April %d", len(contacts), len(states), len(dates), len(pending), count, reminderID, day)
 	}
 	var reminder models.ContactReminder
@@ -145,7 +150,7 @@ func assertMappedBirthday(t *testing.T, pull *DavSyncService, id, book, path str
 		t.Fatalf("wrong birthday %+v", linked)
 	}
 	for _, state := range states {
-		if state.ContactID == id && state.DistantURI == path && !state.PendingCreate && state.DistantEtag != "" && state.PushLeaseUntil == nil && !state.PushRequested {
+		if state.ContactID == id && state.DistantURI == path && !state.PendingCreate && state.DistantEtag != "" && state.PushLeaseUntil == nil && state.PushRequested == queued {
 			return
 		}
 	}
@@ -265,6 +270,8 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 		PushLeaseUntil: new(time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)), PushRequested: true,
 	}
 	checkDavPublication(t, push.db.Create(&previous).Error)
+	var exported models.Contact
+	checkDavPublication(t, push.db.First(&exported, "id = ?", id).Error)
 	checkLease := func(active bool) {
 		t.Helper()
 		var state models.ContactSubscriptionState
@@ -280,7 +287,7 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 			return nil, errors.New("not created")
 		},
 		putAddrObjFn: func(ctx context.Context, uri string, c vcard.Card) (*carddav.AddressObject, error) {
-			queued, retiring, err := finishDavPush(push.db, previous, davCreateRejected)
+			queued, retiring, err := finishDavPush(push.db, previous, davCreateRejected, &exported, davCardDigest(c))
 			checkDavPublication(t, err)
 			if queued || retiring != nil {
 				t.Fatal("late publisher consumed another claim")

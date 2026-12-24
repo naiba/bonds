@@ -492,8 +492,11 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 			return err
 		}
 		state := states[0]
-		if state.PushLeaseUntil != nil || state.PushRequested || state.PendingCreate || state.CardDigest != "" ||
-			state.RejectedEtag != "" || !strongDavRevision(state.DistantEtag) || state.DistantEtag == obj.ETag {
+		// A staged PUT may still receive 412. Remember the competing
+		// revision before this batch loses its first-sync reference, but
+		// never reject a readback of the exact staged representation.
+		if state.PendingCreate || state.RejectedEtag != "" || !strongDavRevision(state.DistantEtag) || state.DistantEtag == obj.ETag ||
+			state.CardDigest != "" && (state.PushLeaseUntil == nil && !state.PushRequested || state.CardDigest == davCardDigest(obj.Card)) {
 			return nil
 		}
 		var owner models.Contact
@@ -503,7 +506,14 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 			owner.LastUpdatedAt == nil || !owner.LastUpdatedAt.After(*sub.LastSynchronizedAt) {
 			return found.Error
 		}
-		changed := matchingDavState(tx, state).UpdateColumn("rejected_etag", obj.ETag)
+		// The book lock excludes a new publication, but a failed PUT
+		// can release its lease and clear its digest during this read.
+		// Neither action invalidates a conflict on the same base revision.
+		changed := matchingDavResource(tx, state).
+			Where("COALESCE(rejected_etag, '') = ''").
+			Where("push_lease_until IS NULL OR push_lease_until = ?", state.PushLeaseUntil).
+			Where("card_digest = '' OR card_digest = ?", state.CardDigest).
+			UpdateColumn("rejected_etag", obj.ETag)
 		if changed.RowsAffected == 1 {
 			rejected = owner.ID
 		}
@@ -572,13 +582,11 @@ func (s *DavSyncService) upsertFromObject(
 				if state.PushRequested {
 					// An echo confirms only the card it represents. A later
 					// edit may be queued on the very same mapping.
-					var latest models.Contact
-					if err := preloadContactVCardRelations(tx).Where("id = ? AND vault_id = ?", contactID, vaultID).Take(&latest).Error; err != nil {
+					changed, err := davExportChanged(tx, contactID, vaultID, incoming, state.CardDigest)
+					if err != nil {
 						return err
 					}
-					card := BuildContactVCard(&latest)
-					card.SetValue(vcard.FieldUID, incoming)
-					updates["push_requested"] = davCardDigest(card) != state.CardDigest
+					updates["push_requested"] = changed
 				}
 				return matchingDavState(tx, state).Updates(updates).Error
 			}

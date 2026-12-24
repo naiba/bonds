@@ -197,7 +197,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				}
 			}
 			defer func() {
-				queued, retiring, err := finishDavPush(s.db, state, outcome)
+				queued, retiring, err := finishDavPush(s.db, state, outcome, &contact, digest)
 				if err != nil {
 					log.Printf("[dav-push] failed to release publication for mapping %d: %v", state.ID, err)
 				} else if retiring != nil {
@@ -211,6 +211,14 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}()
 			putPath := state.DistantURI
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
+			// A transient lookup failure says nothing about the latest
+			// edit. Keep the earlier digest for verification on the next
+			// sync, even when this was the first attempt at the new edit.
+			if err != nil && !errors.Is(err, errDavObjectChanged) &&
+				(condition.status == 0 || condition.status == http.StatusRequestTimeout ||
+					condition.status == http.StatusTooManyRequests || condition.status >= http.StatusInternalServerError) {
+				outcome = davPushDeferred
+			}
 			// A takeover may be reading the result of a successful write
 			// whose response was lost. A newer export still needs its own PUT.
 			if err == nil && only[sub.ID] != 0 && condition.confirmed && state.CardDigest == digest {
@@ -270,7 +278,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 						} else {
 							outcome = davCreateRejected
 						}
-					} else if clearErr := matchingDavState(s.db, state).UpdateColumn("card_digest", "").Error; clearErr != nil {
+					} else if clearErr := matchingDavWrite(s.db, state).UpdateColumn("card_digest", "").Error; clearErr != nil {
 						log.Printf("[dav-push] failed to clear rejected version: %v", clearErr)
 					}
 				}

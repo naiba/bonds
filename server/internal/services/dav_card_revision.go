@@ -122,7 +122,10 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	}
 	// ETags can be compared only within the same resource.
 	samePath := sameDavObjectURI(sub, state.DistantURI, c.path)
-	known := !missing && !reused && samePath && (obj.ETag == state.DistantEtag || state.RetiringUID == nil && obj.ETag == state.RejectedEtag)
+	// A concurrent REPORT can record a local-wins conflict while a PUT
+	// is in flight. It cannot change the base of that uncertain request.
+	canReplaceRejected := state.RetiringUID == nil && state.CardDigest == "" && obj.ETag == state.RejectedEtag
+	known := !missing && !reused && samePath && (obj.ETag == state.DistantEtag || canReplaceRejected)
 	if state.CardDigest != "" {
 		// Only the exact staged representation can stand in for a lost
 		// receipt. A known base ETag alone only permits a conditional PUT.

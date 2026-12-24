@@ -122,12 +122,25 @@ func (s *BondsSearcher) Search(userID string, args SearchBondsArgs) (*SearchBond
 		items = append(items, bleveItems...)
 	}
 
-	sqlItems, err := s.sqlSearch(args.VaultID, userID, nameOrder, query, perPage)
-	if err != nil {
-		return nil, err
+	// The calendar projects occurrence IDs first. Keep the corresponding
+	// labels, visibility and contact links in that same database snapshot.
+	read := func(db *gorm.DB) error {
+		view := *s
+		view.db = db
+		sqlItems, err := view.sqlSearch(args.VaultID, userID, nameOrder, query, perPage)
+		if err != nil {
+			return err
+		}
+		items = mergeSearchItems(items, sqlItems)
+		return view.attachContacts(args.VaultID, nameOrder, items)
 	}
-	items = mergeSearchItems(items, sqlItems)
-	if err := s.attachContacts(args.VaultID, nameOrder, items); err != nil {
+	switch normalizedNaturalQuery(query) {
+	case "today_reminders", "next_month_birthdays":
+		err = services.ReadCalendarSnapshot(s.db, read)
+	default:
+		err = read(s.db)
+	}
+	if err != nil {
 		return nil, err
 	}
 
