@@ -3,11 +3,13 @@ package services
 import (
 	"errors"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var errDavObjectChanged = errors.New("CardDAV object ownership changed")
@@ -27,6 +29,10 @@ func davObjectURIs(sub *models.AddressBookSubscription, path string) []string {
 		return append(uris, u.RequestURI())
 	}
 	return uris
+}
+
+func sameDavObjectURI(sub *models.AddressBookSubscription, oldPath, newPath string) bool {
+	return slices.Contains(davObjectURIs(sub, oldPath), newPath)
 }
 
 func matchesDavBook(path string, sub *models.AddressBookSubscription) bool {
@@ -203,22 +209,30 @@ func (p davCollectionPaths) removed(sub *models.AddressBookSubscription, path st
 
 func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSubscription, uid string) (models.ContactSubscriptionState, error) {
 	var match models.ContactSubscriptionState
-	if uid == "" || p.paths == nil || !p.full && len(p.paths) == 0 {
+	if uid == "" {
 		return match, nil
 	}
 	var candidates []models.ContactSubscriptionState
-	err := tx.Table("contact_subscription_states AS state").Select("state.*").
+	query := tx.Table("contact_subscription_states AS state").Select("state.*").
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
 		Where("state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
-		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid).
-		Limit(2).Find(&candidates).Error
-	if err != nil {
+		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
+	// A server-assigned first Location has no deleted href in the delta.
+	// Only unconfirmed creates can move without evidence of removal.
+	onlyPending := !p.full && len(p.paths) == 0
+	if onlyPending {
+		query = query.Where("state.pending_create = ?", true)
+	}
+	if err := query.Limit(2).Find(&candidates).Error; err != nil {
 		return match, err
 	}
 	if len(candidates) > 1 {
 		return match, errDavObjectChanged
 	}
 	if len(candidates) == 0 {
+		if onlyPending {
+			return match, nil
+		}
 		// A rename may be the first sync after an upgrade. Require a unique
 		// legacy book as well as the UID before moving its old href.
 		legacy, err := legacyDavOwner(tx, sub, legacyDavContacts(tx, sub).Where("distant_uuid = ?", uid))
@@ -227,28 +241,83 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 		}
 		candidates = append(candidates, legacy)
 	}
-	if p.removed(sub, candidates[0].DistantURI) {
+	if candidates[0].PendingCreate || p.removed(sub, candidates[0].DistantURI) {
 		match = candidates[0]
 	}
 	return match, nil
 }
 
+func moveLegacyDavPath(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, path string) error {
+	return tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ? AND distant_uri IN ?", state.ContactID, sub.VaultID, davObjectURIs(sub, state.DistantURI)).
+		UpdateColumns(map[string]any{"distant_uri": path, "distant_etag": nil}).Error
+}
+
 func moveDavMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, path string) error {
-	if err := tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ? AND distant_uri IN ?", state.ContactID, sub.VaultID, davObjectURIs(sub, state.DistantURI)).
-		UpdateColumn("distant_uri", path).Error; err != nil {
+	if err := moveLegacyDavPath(tx, sub, state, path); err != nil {
 		return err
 	}
+	// The destination may reuse the old ETag for different content.
+	// Carry the person's identity and pending digest, never the old href's tags.
+	before := *state
+	state.DistantURI, state.DistantEtag, state.RejectedEtag = path, "", ""
 	if state.ID == 0 {
-		state.DistantURI = path
 		return tx.Create(state).Error
 	}
-	moved := matchingDavState(tx, *state).UpdateColumn("distant_uri", path)
+	moved := matchingDavState(tx, before).UpdateColumns(map[string]any{
+		"distant_uri": path, "distant_etag": "", "rejected_etag": "",
+	})
 	if moved.Error != nil {
 		return moved.Error
 	}
 	if moved.RowsAffected != 1 {
 		return errDavObjectChanged
 	}
-	state.DistantURI = path
 	return nil
+}
+
+func davOwnerUID(owner *models.Contact) string {
+	if uid := ptrToStr(owner.DistantUUID); uid != "" || owner.DistantURI != nil {
+		return uid
+	}
+	return owner.ID
+}
+
+// Resolve a reused destination and a disappearing source together. Treating
+// them independently would create a duplicate, then delete the original
+// contact and its scheduled reminders when processing the old href.
+func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path, incoming string) (models.ContactSubscriptionState, models.Contact, error) {
+	var owner models.Contact
+	state, err := resolveDavObject(tx, sub, path)
+	if err != nil {
+		return state, owner, err
+	}
+	load := func() error {
+		return tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Take(&owner).Error
+	}
+	if state.ContactID != "" {
+		if err := load(); err != nil {
+			return state, owner, err
+		}
+		uid := davOwnerUID(&owner)
+		if incoming == "" || uid == "" || incoming == uid {
+			return state, owner, nil
+		}
+		if err := unlinkDavObject(tx, sub, state); err != nil {
+			return state, owner, err
+		}
+		owner = models.Contact{}
+	}
+	state, err = p.renamedObject(tx, sub, incoming)
+	if err != nil || state.ContactID == "" {
+		return state, owner, err
+	}
+	if err := load(); err != nil {
+		return state, owner, err
+	}
+	if davOwnerUID(&owner) != incoming {
+		return state, owner, errDavObjectChanged
+	}
+	err = moveDavMapping(tx, sub, &state, path)
+	return state, owner, err
 }

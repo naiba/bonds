@@ -61,7 +61,7 @@ func assertPublishedBirthday(t *testing.T, db *gorm.DB, id, book, path, tag stri
 }
 
 func TestDavFirstPublicationRecovery(t *testing.T) {
-	for _, scenario := range []string{"during_put", "during_confirmation", "after_commit", "lost_response_pull", "lost_response_retry"} {
+	for _, scenario := range []string{"during_put", "during_confirmation", "after_commit", "assigned_during_put", "lost_response_assigned", "lost_response_pull", "lost_response_retry"} {
 		t.Run(scenario, func(t *testing.T) {
 			pull, books, cards, vault, user, account := setupDavSyncTest(t)
 			db := pull.db
@@ -73,6 +73,18 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 			client := &mockCardDAVClient{queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
 				return []carddav.AddressObject{remote}, nil
 			}}
+			if strings.Contains(scenario, "assigned") {
+				checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, new("known"), time.Now()))
+				client.syncCollFn = func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+					if q.SyncToken == "" {
+						t.Fatal("expected incremental pull")
+					}
+					return &carddav.SyncResponse{SyncToken: "after", Updated: []carddav.AddressObject{remote}}, nil
+				}
+				client.multiGetFn = func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+					return []carddav.AddressObject{remote}, nil
+				}
+			}
 			factory := &mockCardDAVClientFactory{client: client}
 			pull.SetClientFactory(factory)
 			syncNow := func() {
@@ -99,7 +111,10 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 					t.Fatal("unconditional retry")
 				}
 				remote = carddav.AddressObject{Path: path, Card: c, ETag: fmt.Sprintf("published-%d", calls)}
-				if scenario == "during_put" {
+				if strings.Contains(scenario, "assigned") {
+					remote.Path = "/contacts/assigned.vcf"
+				}
+				if scenario == "during_put" || scenario == "assigned_during_put" {
 					syncNow()
 				}
 				return &remote, nil
@@ -155,7 +170,7 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 				checkDavPublication(t, db.Callback().Update().Remove(hook))
 				var pending models.ContactSubscriptionState
 				checkDavPublication(t, db.First(&pending, "contact_id=?", id).Error)
-				if !pending.PendingCreate || pending.DistantEtag != "" || pending.DistantURI != remote.Path {
+				if !pending.PendingCreate || pending.DistantEtag != "" || pending.DistantURI != "/contacts/"+id+".vcf" {
 					t.Fatalf("lost claim %+v", pending)
 				}
 				if scenario == "lost_response_retry" {

@@ -13,6 +13,8 @@ type ContactSubscriptionState struct {
 	DistantEtag               string `json:"distant_etag" gorm:"size:256"`
 	// PendingCreate reserves a first PUT before its remote revision is known.
 	PendingCreate bool `json:"-" gorm:"not null;default:false"`
+	// CardDigest binds an unconfirmed PUT or a tagless pull to its content.
+	CardDigest string `json:"-" gorm:"size:64;not null;default:''"`
 	// RejectedEtag remembers the last local-wins revision independently of pushes.
 	RejectedEtag string    `json:"-" gorm:"size:256"`
 	CreatedAt    time.Time `json:"created_at"`

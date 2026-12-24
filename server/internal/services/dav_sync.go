@@ -430,49 +430,19 @@ func (s *DavSyncService) upsertFromObject(
 	var action string
 
 	err := s.applyPullChange(sub, func(tx *gorm.DB) error {
-		state, err := resolveDavObject(tx, sub, obj.Path)
+		var paths davCollectionPaths
+		if len(collection) > 0 {
+			paths = collection[0]
+		}
+		incoming := obj.Card.Value(vcard.FieldUID)
+		state, owner, err := paths.claimDavObject(tx, sub, obj.Path, incoming)
 		if err != nil {
 			return err
 		}
-		incoming := obj.Card.Value(vcard.FieldUID)
-		renamed := false
-		if state.ContactID == "" && len(collection) > 0 {
-			state, err = collection[0].renamedObject(tx, sub, incoming)
-			if err != nil {
-				return err
-			}
-			renamed = state.ContactID != ""
-		}
-		var owner models.Contact
 		if state.ContactID != "" {
-			if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
-				Where("id = ? AND vault_id = ?", state.ContactID, vaultID).Take(&owner).Error; err != nil {
-				return err
-			}
-			// An href can be reused for a different person, even with the same ETag.
-			// Local cards published by Bonds use the contact ID as their UID.
-			uid := ptrToStr(owner.DistantUUID)
-			if uid == "" && owner.DistantURI == nil {
-				uid = owner.ID
-			}
-			if renamed {
-				if incoming != uid {
-					return errDavObjectChanged
-				}
-				if err := moveDavMapping(tx, sub, &state, obj.Path); err != nil {
-					return err
-				}
-			}
-			if state.PendingCreate {
-				// A first PUT can be visible before its response is saved.
-				// Confirm its echo without reimporting the exported birthday.
-				if incoming == "" {
-					return errDavObjectChanged
-				}
-				if uid == incoming {
-					contactID, action = state.ContactID, "skipped"
-					return matchingDavState(tx, state).Updates(map[string]any{"pending_create": false, "distant_etag": obj.ETag}).Error
-				}
+			uid := davOwnerUID(&owner)
+			if state.PendingCreate && incoming == "" {
+				return errDavObjectChanged
 			}
 			if uid == "" && incoming != "" {
 				// Legacy imports may predate UID storage. Learn the first known
@@ -481,17 +451,21 @@ func (s *DavSyncService) upsertFromObject(
 					return err
 				}
 			}
-			if uid != "" && incoming != "" && incoming != uid {
-				if err := unlinkDavObject(tx, sub, state); err != nil {
-					return err
-				}
-				owner = models.Contact{}
-			} else if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) {
+			if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) {
 				contactID, action = state.ContactID, "skipped"
 				if state.ID == 0 {
 					return upsertContactSubscriptionState(tx, contactID, subID, obj.Path, obj.ETag)
 				}
 				return nil
+			}
+			// A matching UID alone does not acknowledge a PUT. Independent
+			// edits (including BDAY removal) need the normal reconciliation.
+			if state.CardDigest != "" && uid == incoming && state.CardDigest == davCardDigest(obj.Card) {
+				contactID, action = state.ContactID, "skipped"
+				if !strongDavRevision(obj.ETag) {
+					return nil
+				}
+				return matchingDavState(tx, state).Updates(map[string]any{"pending_create": false, "distant_etag": obj.ETag, "card_digest": ""}).Error
 			}
 		}
 		var upsertErr error
@@ -501,24 +475,27 @@ func (s *DavSyncService) upsertFromObject(
 		if upsertErr != nil {
 			return upsertErr
 		}
+		digest := ""
+		if !strongDavRevision(obj.ETag) {
+			// Tagless responses also need replay detection. Otherwise the
+			// very next pull would undo a local win after its checkpoint.
+			digest = davCardDigest(obj.Card)
+		}
 		if action == "conflict_local_wins" {
 			// The subscription checkpoint advances after a successful pull. Remember
 			// the rejected version separately, or the next pull can restore deleted
-			// fields. Only this column may change: a concurrent push owns its URI/ETag.
-			mapping := models.ContactSubscriptionState{ContactID: contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path, DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag}
+			// fields. Preserve the last accepted URI and ETag across this conflict.
+			mapping := models.ContactSubscriptionState{
+				ContactID: contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path,
+				DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag, CardDigest: digest,
+			}
 			return tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-				DoUpdates: clause.AssignmentColumns([]string{"rejected_etag"}),
+				DoUpdates: clause.AssignmentColumns([]string{"rejected_etag", "pending_create", "card_digest"}),
 			}).Create(&mapping).Error
 		}
 
-		if err := upsertContactSubscriptionState(tx, contactID, subID, obj.Path, obj.ETag); err != nil {
-			return err
-		}
-		// A newly accepted remote version ends the previous conflict lifecycle.
-		return tx.Model(&models.ContactSubscriptionState{}).
-			Where("contact_id = ? AND address_book_subscription_id = ?", contactID, subID).
-			UpdateColumn("rejected_etag", "").Error
+		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest)
 	})
 	if errors.Is(err, errPullSuperseded) {
 		result.Skipped++
@@ -548,7 +525,13 @@ func (s *DavSyncService) upsertFromObject(
 }
 
 func upsertContactSubscriptionState(db *gorm.DB, contactID, subID, distantURI, distantEtag string) error {
+	return acceptDavRevision(db, contactID, subID, distantURI, distantEtag, "")
+}
+
+// An accepted pull supersedes pending publications and prior conflicts.
+func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, digest string) error {
 	state := models.ContactSubscriptionState{
+		CardDigest:                digest,
 		ContactID:                 contactID,
 		AddressBookSubscriptionID: subID,
 		DistantURI:                distantURI,
@@ -556,7 +539,7 @@ func upsertContactSubscriptionState(db *gorm.DB, contactID, subID, distantURI, d
 	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "rejected_etag", "pending_create", "card_digest", "updated_at"}),
 	}).Create(&state).Error
 }
 

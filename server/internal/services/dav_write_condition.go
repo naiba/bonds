@@ -2,8 +2,6 @@ package services
 
 import (
 	"context"
-	"net/http"
-	"strings"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/models"
@@ -13,6 +11,7 @@ import (
 
 type davConditionKey struct{}
 type davWriteCondition struct {
+	path   string
 	etag   string
 	sent   bool
 	status int
@@ -20,32 +19,20 @@ type davWriteCondition struct {
 
 // A new href may already be occupied on the server. Existing mappings
 // require a strong revision, even for a queued deletion after a move.
-func conditionalDavWrite(ctx context.Context, client CardDAVClient, path, uid, tag string, create, recovering bool) (context.Context, *davWriteCondition, error) {
-	condition := &davWriteCondition{}
+func conditionalDavWrite(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string, outgoing vcard.Card, create bool) (context.Context, *davWriteCondition, error) {
+	condition := &davWriteCondition{path: state.DistantURI}
 	ctx = context.WithValue(ctx, davConditionKey{}, condition)
 	if create {
 		return ctx, condition, nil
 	}
-	if tag == "" {
-		// Older mappings and interrupted first writes lack a revision. Only
-		// the matching remote UID may supply it. A missing pending resource
-		// can be created again, with the same no-overwrite precondition.
-		obj, err := client.GetAddressObject(ctx, path)
-		if err != nil {
-			if recovering && condition.status == http.StatusNotFound {
-				return ctx, condition, nil
-			}
-			return ctx, condition, err
-		}
-		if obj == nil || uid == "" || obj.Card.Value(vcard.FieldUID) != uid {
-			return ctx, condition, errDavObjectChanged
-		}
-		tag = obj.ETag
+	if state.CardDigest != "" || state.DistantEtag == "" || state.RejectedEtag != "" {
+		err := condition.recoverRevision(ctx, client, sub, state, uid, outgoing)
+		return ctx, condition, err
 	}
-	if !isBareDAVETag(tag) || strings.ContainsAny(tag, "\x00\x7f") {
+	if !strongDavRevision(state.DistantEtag) {
 		return ctx, condition, errDavObjectChanged
 	}
-	condition.etag = tag
+	condition.etag = state.DistantEtag
 	return ctx, condition, nil
 }
 
@@ -109,10 +96,13 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 	return state, create, err
 }
 
+// Both revision columns are nullable on legacy mappings. GORM reads an
+// absent revision into the same empty Go string as an explicit empty tag.
 func matchingDavState(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.DB {
 	return tx.Model(&models.ContactSubscriptionState{}).
 		Where("id = ? AND contact_id = ? AND address_book_subscription_id = ?", state.ID, state.ContactID, state.AddressBookSubscriptionID).
-		Where("distant_uri = ? AND distant_etag = ? AND pending_create = ?", state.DistantURI, state.DistantEtag, state.PendingCreate)
+		Where("distant_uri = ? AND COALESCE(distant_etag, '') = ? AND pending_create = ?", state.DistantURI, state.DistantEtag, state.PendingCreate).
+		Where("card_digest = ? AND COALESCE(rejected_etag, '') = ?", state.CardDigest, state.RejectedEtag)
 }
 
 func checkPushMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) error {
@@ -131,6 +121,38 @@ func checkPushMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state mo
 	return nil
 }
 
+// Record the exact outgoing version before doing I/O. In particular a
+// restarted publisher must be able to prove that a newer ETag is its own
+// lost update. Commit a recovered path and revision in the same operation.
+func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, condition *davWriteCondition, digest string) error {
+	if err := checkPushMapping(tx, sub, *state); err != nil {
+		return err
+	}
+	if !sameDavObjectURI(sub, state.DistantURI, condition.path) {
+		if taken, err := davPathOccupied(tx, sub, condition.path, state.ContactID); err != nil {
+			return err
+		} else if taken {
+			return errDavObjectChanged
+		}
+		if err := moveDavMapping(tx, sub, state, condition.path); err != nil {
+			return err
+		}
+	}
+	// The ownership transaction holds the subscription and contact locks.
+	// Staging is conditional on the version observed before the lookup.
+	pending := condition.etag == ""
+	changed := tx.Exec("UPDATE contact_subscription_states SET distant_etag = ?, pending_create = ?, card_digest = ? WHERE id IN (?)",
+		condition.etag, pending, digest, matchingDavState(tx, *state).Select("id"))
+	if changed.Error != nil {
+		return changed.Error
+	}
+	if changed.RowsAffected != 1 {
+		return errDavObjectChanged
+	}
+	state.DistantEtag, state.PendingCreate, state.CardDigest = condition.etag, pending, digest
+	return nil
+}
+
 // A response can race with a pull of the exact same revision, an unlink,
 // or a change to the subscription. Only the first case is idempotent.
 func saveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, before models.ContactSubscriptionState, path, etag string) error {
@@ -140,11 +162,34 @@ func saveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, before models
 		} else if taken {
 			return errDavObjectChanged
 		}
-		changed := matchingDavState(tx, before).Updates(map[string]any{"distant_uri": path, "distant_etag": etag, "pending_create": false})
-		if changed.Error != nil || changed.RowsAffected == 1 {
+		digest := before.CardDigest
+		if strongDavRevision(etag) {
+			digest = ""
+		} else {
+			etag = ""
+		}
+		// A server can also assign a new Location on an update. A rejected
+		// ETag protects against replay only at its original resource.
+		moved := !sameDavObjectURI(sub, before.DistantURI, path)
+		rejected := before.RejectedEtag
+		if moved {
+			rejected = ""
+		}
+		changed := matchingDavState(tx, before).Updates(map[string]any{
+			"distant_uri": path, "distant_etag": etag, "pending_create": false,
+			"card_digest": digest, "rejected_etag": rejected,
+		})
+		if changed.Error != nil {
 			return changed.Error
 		}
+		if changed.RowsAffected == 1 {
+			if moved {
+				return moveLegacyDavPath(tx, sub, &before, path)
+			}
+			return nil
+		}
 		before.DistantURI, before.DistantEtag, before.PendingCreate = path, etag, false
+		before.CardDigest, before.RejectedEtag = digest, rejected
 		return checkPushMapping(tx, sub, before)
 	})
 }

@@ -35,6 +35,9 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		} else {
 			request.Header.Set("If-Match", strconv.Quote(condition.etag))
 		}
+		// A failed write may have no HTTP response. Do not mistake a
+		// preceding lookup's 404 for a rejection of the PUT itself.
+		condition.status = 0
 		condition.sent = true
 	}
 	response, err := transport.RoundTrip(request)

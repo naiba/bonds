@@ -1,0 +1,128 @@
+package services
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"maps"
+	"net/http"
+	"strings"
+
+	"github.com/emersion/go-vcard"
+	"github.com/emersion/go-webdav/carddav"
+	"github.com/naiba/bonds/internal/models"
+)
+
+// A UID identifies a person, not a version. Retain only a digest of the
+// representation until its strong ETag is known. The encoder sorts keys and
+// parameters. Normalize the equivalent date and default name forms returned
+// by CardDAV servers without changing the exported card.
+func davCardDigest(card vcard.Card) string {
+	if card == nil {
+		return ""
+	}
+	normalized := maps.Clone(card)
+	delete(normalized, vcard.FieldRevision)
+	delete(normalized, vcard.FieldProductID)
+	normalized.SetValue(vcard.FieldVersion, "4.0")
+	if normalized.Get(vcard.FieldKind) == nil {
+		normalized.SetKind(vcard.KindIndividual)
+	}
+	if normalized.Get(vcard.FieldName) == nil {
+		normalized.SetName(&vcard.Name{GivenName: card.Value(vcard.FieldFormattedName)})
+	}
+	if y, m, d, err := parseVCardBirthday(card); err == nil && m != 0 && d != 0 {
+		// A reduced date has no year. Zero is not a valid vCard birth year.
+		value := fmt.Sprintf("--%02d%02d", m, d)
+		if y != 0 {
+			value = fmt.Sprintf("%04d%02d%02d", y, m, d)
+		}
+		normalized.SetValue(vcard.FieldBirthday, value)
+	}
+	digest := sha256.New()
+	if err := vcard.NewEncoder(digest).Encode(normalized); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// A server can choose a different Location and lose the PUT response.
+// Search only this book, and never import data on a push-only subscription.
+func findPublishedDavCard(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, uid string) (*carddav.AddressObject, error) {
+	book := sub.AddressBookPath
+	if book == "" {
+		book = sub.URI
+	}
+	matches, err := client.QueryAddressBook(ctx, book, &carddav.AddressBookQuery{
+		DataRequest: carddav.AddressDataRequest{AllProp: true},
+		PropFilters: []carddav.PropFilter{{Name: vcard.FieldUID, TextMatches: []carddav.TextMatch{{Text: uid, MatchType: carddav.MatchEquals}}}},
+		Limit:       2,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	if len(matches) != 1 || !matchesDavBook(matches[0].Path, sub) || matches[0].Card.Value(vcard.FieldUID) != uid {
+		return nil, errDavObjectChanged
+	}
+	return &matches[0], nil
+}
+
+func strongDavRevision(tag string) bool {
+	return isBareDAVETag(tag) && !strings.ContainsAny(tag, "\x00\x7f")
+}
+
+// A missing response can mean either the previous revision survived, or
+// our last write succeeded. Never borrow a new ETag from a same-UID edit.
+func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string, outgoing vcard.Card) error {
+	obj, err := client.GetAddressObject(ctx, state.DistantURI)
+	if err != nil && c.status == http.StatusNotFound && state.PendingCreate {
+		if state.CardDigest == "" {
+			obj, err = nil, nil
+		} else {
+			obj, err = findPublishedDavCard(ctx, client, sub, uid)
+		}
+		// Only a confirmed absence permits another If-None-Match creation.
+		if err == nil && obj == nil && outgoing != nil {
+			return nil
+		}
+	}
+	if err != nil {
+		// An optional lookup of a previously rejected conflict may fail. The
+		// last confirmed ETag still protects a conditional write in that case.
+		if state.CardDigest == "" && strongDavRevision(state.DistantEtag) {
+			c.etag = state.DistantEtag
+			return nil
+		}
+		return err
+	}
+	if obj == nil || uid == "" || obj.Card.Value(vcard.FieldUID) != uid || !strongDavRevision(obj.ETag) {
+		return errDavObjectChanged
+	}
+	if obj.Path != "" && obj.Path != state.DistantURI {
+		if !matchesDavBook(obj.Path, sub) {
+			return errDavObjectChanged
+		}
+		c.path = obj.Path
+	}
+	// ETags can be compared only within the same resource.
+	samePath := sameDavObjectURI(sub, state.DistantURI, c.path)
+	known := samePath && (obj.ETag == state.DistantEtag || obj.ETag == state.RejectedEtag)
+	if !known {
+		if state.CardDigest != "" {
+			known = state.CardDigest == davCardDigest(obj.Card)
+		} else if state.DistantEtag == "" && outgoing != nil {
+			// Pre-migration rows have no digest. A legacy write may populate
+			// an empty shell or confirm an identical card, never replace data.
+			known = len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 || davCardDigest(outgoing) == davCardDigest(obj.Card)
+		}
+	}
+	if !known {
+		return errDavObjectChanged
+	}
+	c.etag = obj.ETag
+	return nil
+}
