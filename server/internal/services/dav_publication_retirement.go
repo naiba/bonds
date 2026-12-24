@@ -1,11 +1,14 @@
 package services
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav/carddav"
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -121,20 +124,28 @@ func ownsDavPublication(tx *gorm.DB, state models.ContactSubscriptionState) (boo
 }
 
 // The previous resource is gone or was never created. Retain the queue
-// identity if the current owner needs a fresh export, but no href or
+// identity if the current owner needs a fresh export, but no old href or
 // revision that a pull or a later DELETE could mistake for a publication.
-func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publish bool) *gorm.DB {
+func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publish bool, reservation string) *gorm.DB {
 	mapping := matchingDavState(tx, state)
 	if !publish {
 		return mapping.Delete(&models.ContactSubscriptionState{})
 	}
 	return mapping.UpdateColumns(map[string]any{
 		"retiring_uid": nil, "push_lease_until": nil, "push_requested": true, "pending_create": true,
-		"distant_uri": "", "distant_etag": "", "rejected_etag": "", "card_digest": "",
+		"distant_uri": reservation, "distant_etag": "", "rejected_etag": "", "card_digest": "",
 	})
 }
 
-func finishDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) error {
+type davWithdrawalResult uint8
+
+const (
+	davWithdrawn davWithdrawalResult = iota
+	davPathReused
+	davPathNeedsCheck
+)
+
+func finishDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, result davWithdrawalResult) error {
 	if state.RetiringUID == nil {
 		return matchingDavState(db, state).Delete(&models.ContactSubscriptionState{}).Error
 	}
@@ -146,10 +157,63 @@ func finishDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state
 		if err != nil {
 			return err
 		}
-		finished := endDavPublication(tx, state, returned)
+		// The replacement can occupy our preferred creation path even
+		// in a push-only book where there is no local mapping for it.
+		// Reserve a fresh name before the next worker claims the card.
+		var reservation string
+		preferred := sameDavObjectURI(sub, state.DistantURI, davCreatePath(sub, state.ContactID))
+		if preferred && returned && result == davPathReused {
+			reservation = davCreatePath(sub, uuid.NewString())
+		}
+		finished := endDavPublication(tx, state, returned, reservation)
 		if finished.Error != nil || finished.RowsAffected == 0 {
 			return finished.Error
 		}
+		// The name belongs to the book. A later move purges contact logs
+		// even if the preferred name is still occupied. Record the unlink
+		// against the href alone, without either person's contact data.
+		if preferred && result != davWithdrawn {
+			if err := tx.Create(&models.DavSyncLog{
+				AddressBookSubscriptionID: sub.ID,
+				Action:                    "unlinked",
+				DistantURI:                state.DistantURI,
+				DistantEtag:               state.DistantEtag,
+			}).Error; err != nil {
+				return err
+			}
+		}
 		return invalidateDavPull(tx, sub)
 	})
+}
+
+// An unlink is only a hint to recheck the name, never authority to write
+// an existing card. A later edit may arrive after the old mapping is gone.
+// Stage a fresh path only for a verified different UID. Incomplete lookups
+// leave the unsent creation queued without replaying the old DELETE.
+func (c *davWriteCondition) checkUnlinkedPath(ctx context.Context, db *gorm.DB, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string) error {
+	if !sameDavObjectURI(sub, c.path, davCreatePath(sub, state.ContactID)) {
+		return nil
+	}
+	var previous models.DavSyncLog
+	found := db.Select("distant_etag").Where("address_book_subscription_id = ? AND action = ? AND distant_uri IN ?",
+		sub.ID, "unlinked", davObjectURIs(sub, c.path)).
+		Where("contact_id IS NULL OR contact_id = ?", state.ContactID).Order("id DESC").Limit(1).Find(&previous)
+	if found.Error != nil || found.RowsAffected == 0 {
+		return found.Error
+	}
+	obj, err := client.GetAddressObject(ctx, c.path)
+	if err != nil {
+		if c.status == http.StatusNotFound {
+			return nil
+		}
+		return err
+	}
+	if obj == nil || !sameDavObjectURI(sub, c.path, obj.Path) || !strongDavRevision(obj.ETag) || obj.ETag == previous.DistantEtag || obj.Card.Value(vcard.FieldUID) == "" {
+		return errDavRevisionIncomplete
+	}
+	if obj.Card.Value(vcard.FieldUID) == uid {
+		return errDavIndependentRevision
+	}
+	c.path = davCreatePath(sub, uuid.NewString())
+	return nil
 }

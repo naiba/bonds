@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/emersion/go-vcard"
@@ -13,11 +14,16 @@ import (
 
 type davConditionKey struct{}
 type davWriteCondition struct {
-	path      string
-	etag      string
-	sent      bool
-	status    int
-	confirmed bool
+	path       string
+	etag       string
+	sent       bool
+	status     int
+	confirmed  bool
+	withdrawal davWithdrawalResult
+}
+
+func needsDavRevisionLookup(state models.ContactSubscriptionState) bool {
+	return state.CardDigest != "" || state.DistantEtag == "" || state.RejectedEtag != ""
 }
 
 // A new href may already be occupied on the server. Existing mappings
@@ -28,7 +34,7 @@ func conditionalDavWrite(ctx context.Context, client CardDAVClient, sub *models.
 	if create {
 		return ctx, condition, nil
 	}
-	if state.CardDigest != "" || state.DistantEtag == "" || state.RejectedEtag != "" {
+	if needsDavRevisionLookup(state) {
 		err := condition.recoverRevision(ctx, client, sub, state, uid, outgoing)
 		return ctx, condition, err
 	}
@@ -265,7 +271,13 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 			// Leave retries to the next sync, especially after a 429.
 			state.RetiringUID = row.RetiringUID
 			publish := owned && (newer || row.PushRequested || row.RetiringUID != nil || outcome == davCreateDeferred)
-			finished := endDavPublication(tx, state, publish)
+			// A deferred create can have reserved an alternative name
+			// because the preferred path belongs to another UID.
+			var reservation string
+			if outcome == davCreateDeferred {
+				reservation = state.DistantURI
+			}
+			finished := endDavPublication(tx, state, publish, reservation)
 			if finished.Error != nil || finished.RowsAffected == 1 {
 				return finished.Error
 			}
@@ -320,11 +332,13 @@ func matchingDavResource(tx *gorm.DB, state models.ContactSubscriptionState) *go
 		Where("distant_uri = ? AND COALESCE(distant_etag, '') = ? AND pending_create = ?", state.DistantURI, state.DistantEtag, state.PendingCreate)
 }
 
+var errDavPathOccupied = fmt.Errorf("%w: path occupied", errDavObjectChanged)
+
 func checkPushMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) error {
 	if taken, err := davPathOccupied(tx, sub, state.DistantURI, state.ContactID); err != nil {
 		return err
 	} else if taken {
-		return errDavObjectChanged
+		return errDavPathOccupied
 	}
 	return checkDavRevision(tx, state)
 }

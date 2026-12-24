@@ -87,6 +87,24 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	// only from a unique same-book UID and the exact staged content.
 	missing := err != nil && c.status == http.StatusNotFound
 	reused := err == nil && obj != nil && obj.Card.Value(vcard.FieldUID) != "" && obj.Card.Value(vcard.FieldUID) != uid
+	// Remember who occupies the requested href separately from where a
+	// staged PUT actually landed. A different UID alone (or a redirect)
+	// cannot confirm a replacement, and a lost receipt still requires
+	// the same-book UID and digest lookup below.
+	if state.RetiringUID != nil {
+		if reused {
+			// A UID search may prove the staged card absent even though
+			// this GET did not supply a usable version for the occupant.
+			c.withdrawal = davPathNeedsCheck
+			if strongDavRevision(obj.ETag) && obj.ETag != state.DistantEtag &&
+				sameDavObjectURI(sub, state.DistantURI, obj.Path) {
+				c.withdrawal = davPathReused
+			}
+		}
+		if confirmedDavVersion(state) && (missing || c.withdrawal == davPathReused) {
+			return errDavPublicationGone
+		}
+	}
 	if (missing || reused) && uid != "" && state.CardDigest != "" {
 		obj, err = findPublishedDavCard(ctx, client, sub, uid)
 		if err != nil {

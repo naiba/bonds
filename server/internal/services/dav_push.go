@@ -249,6 +249,9 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}()
 			putPath := state.DistantURI
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
+			if err == nil && create {
+				err = condition.checkUnlinkedPath(ctx, s.db, client, &sub, state, card.Value("UID"))
+			}
 			// A transient lookup failure says nothing about the latest
 			// edit. Keep the earlier digest for verification on the next
 			// sync, even when this was the first attempt at the new edit.
@@ -283,6 +286,9 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				if errors.Is(err, errDavIndependentRevision) {
 					// A verified independent revision ends this attempt just like a 412.
 					outcome = davPushFinished
+					if create {
+						outcome = davCreateRejected
+					}
 				} else if create {
 					outcome = davCreateDeferred
 				}
@@ -382,18 +388,22 @@ func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBoo
 	return state, nil
 }
 
+func davCreatePath(sub *models.AddressBookSubscription, name string) string {
+	base := strings.TrimRight(sub.AddressBookPath, "/")
+	if sub.AddressBookPath == "" {
+		base = strings.TrimRight(sub.URI, "/")
+	}
+	return base + "/" + name + ".vcf"
+}
+
 func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBookSubscription) (models.ContactSubscriptionState, string, error) {
 	state, err := davPushMapping(db, contact, sub)
 	if err != nil {
 		return state, "", err
 	}
 	path := state.DistantURI
-	base := strings.TrimRight(sub.AddressBookPath, "/")
-	if sub.AddressBookPath == "" {
-		base = strings.TrimRight(sub.URI, "/")
-	}
 	if path == "" {
-		path = base + "/" + contact.ID + ".vcf"
+		path = davCreatePath(sub, contact.ID)
 	}
 	occupied, err := davPathOccupied(db, sub, path, contact.ID)
 	if occupied {
@@ -401,7 +411,7 @@ func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBook
 			return state, "", errDavObjectChanged
 		}
 		// A server can already have a different card at our preferred filename.
-		path = base + "/" + uuid.NewString() + ".vcf"
+		path = davCreatePath(sub, uuid.NewString())
 	}
 	return state, path, err
 }
@@ -518,13 +528,6 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 				uid = target.ContactID
 			}
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, target.ContactSubscriptionState, uid, nil, false)
-			if target.RetiringUID != nil && errors.Is(err, errDavPublicationGone) {
-				// A prior DELETE may itself have lost its receipt.
-				err = finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState)
-				if err == nil {
-					return
-				}
-			}
 			if err == nil {
 				err = CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 					if err := checkPushBook(tx, &sub); err != nil {
@@ -550,12 +553,31 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 					return nil
 				})
 			}
+			if errors.Is(err, errDavPathOccupied) && target.RetiringUID != nil && !needsDavRevisionLookup(target.ContactSubscriptionState) {
+				// A pull may have imported another card during a DELETE outage.
+				// Local occupancy forbids deletion but is not a remote receipt.
+				// Verify once outside the transaction. Even a matching GET
+				// cannot lift the other contact's ownership of this path.
+				if proof := condition.recoverRevision(ctx, client, &sub, target.ContactSubscriptionState, uid, nil); proof != nil {
+					err = proof
+				}
+			}
+			if target.RetiringUID != nil && errors.Is(err, errDavPublicationGone) {
+				// A prior DELETE may itself have lost its receipt.
+				err = finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState, condition.withdrawal)
+				if err == nil {
+					return
+				}
+			}
 			if err == nil {
 				err = client.RemoveAll(ctx, condition.path)
 				if err != nil && target.RetiringUID != nil && (condition.status == http.StatusNotFound || condition.status == http.StatusPreconditionFailed) {
 					// Our exact revision has disappeared. Never retry against a
 					// replacement or report that we deleted it.
-					if cleanupErr := finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState); cleanupErr != nil {
+					if condition.status == http.StatusPreconditionFailed && condition.withdrawal != davPathReused {
+						condition.withdrawal = davPathNeedsCheck
+					}
+					if cleanupErr := finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState, condition.withdrawal); cleanupErr != nil {
 						log.Printf("[dav-push] cannot forget withdrawal %d: %v", target.ID, cleanupErr)
 					}
 				}
@@ -566,7 +588,7 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 			}
 
 			if tracked {
-				if err := finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState); err != nil {
+				if err := finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState, condition.withdrawal); err != nil {
 					log.Printf("[dav-push] failed to delete state for contact %s: %v", target.ContactID, err)
 					return
 				}
