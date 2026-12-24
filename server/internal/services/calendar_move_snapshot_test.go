@@ -164,3 +164,50 @@ func TestCalendarLargeVaultContactSelection(t *testing.T) {
 	}
 	assertKnownBirthdays(t, ages, 0)
 }
+
+func TestMergePreviewBirthdaySnapshot(t *testing.T) {
+	db := calendarMoveDB(t)
+	move, target, src, dst, user := setupContactMoveWithDB(t, db)
+	source := createPublishedBirthday(t, db, src, user)
+	service := NewContactService(db)
+	req := dto.MergeContactsRequest{TargetContactID: target, SourceContactIDs: []string{source}}
+	before, err := service.PreviewContactMerge(src, user, req)
+	checkDavPublication(t, err)
+	if len(before.Dates) != 1 || *before.Dates[0].Day != 9 || before.ReviewToken == "" {
+		t.Fatal("missing initial birthday")
+	}
+	moved := false
+	checkDavPublication(t, db.Callback().Query().Before("gorm:query").Register("merge:move_before_dates", func(tx *gorm.DB) {
+		if moved || tx.Statement.Table != "contact_important_dates" {
+			return
+		}
+		moved = true
+		_, err := move.Move(source, src, dst, user)
+		checkDavPublication(t, err)
+		editPublishedBirthday(t, db, source, dst, 10)
+	}))
+	during, err := service.PreviewContactMerge(src, user, req)
+	checkDavPublication(t, err)
+	if !moved || len(during.Dates) != 1 || *during.Dates[0].Day != 9 || during.ReviewToken != before.ReviewToken {
+		t.Errorf("source date changed within preview: %+v", during.Dates)
+	}
+	if _, err := service.PreviewContactMerge(src, user, req); err != ErrContactNotFound {
+		t.Fatalf("stale contact still visible: %v", err)
+	}
+	after, err := NewImportantDateService(db).List(source, dst)
+	checkDavPublication(t, err)
+	if len(after) != 1 || *after[0].Day != 10 {
+		t.Fatalf("destination dates %+v", after)
+	}
+	_, err = move.Move(source, dst, src, user)
+	checkDavPublication(t, err)
+	req.ReviewToken = before.ReviewToken
+	if _, err = service.MergeContacts(src, user, req); err != ErrContactMergeReviewChanged {
+		t.Fatalf("stale preview merge: %v", err)
+	}
+	current, err := service.PreviewContactMerge(src, user, req)
+	checkDavPublication(t, err)
+	if len(current.Dates) != 1 || *current.Dates[0].Day != 10 {
+		t.Fatalf("new preview dates %+v", current.Dates)
+	}
+}

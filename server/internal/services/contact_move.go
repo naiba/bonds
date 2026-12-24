@@ -83,11 +83,12 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 			if err := lockReminderMemberships(tx, targetVaultID); err != nil {
 				return err
 			}
-			sourceTargets, err := retireDavPublications(tx, uniqueContactIDs, currentVaultID)
-			if err != nil {
-				return err
+			if s.davPushService != nil {
+				sourceDAVDeleteTargets, err = retireDavPublications(tx, uniqueContactIDs, currentVaultID)
+				if err != nil {
+					return err
+				}
 			}
-			sourceDAVDeleteTargets = sourceTargets
 			if err := updateBatchFirstMetThrough(tx, uniqueContactIDs, currentVaultID); err != nil {
 				return err
 			}

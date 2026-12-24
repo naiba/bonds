@@ -8,6 +8,7 @@ import (
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var errDavPublicationGone = errors.New("CardDAV publication no longer present")
@@ -22,11 +23,8 @@ func retireDavPublications(tx *gorm.DB, ids []string, vaultID string) ([]contact
 	}
 	immediate := targets[:0]
 	for _, target := range targets {
-		// A pull may already have confirmed the PUT and cleared its digest.
-		// A normal two-way mapping also needs an echo guard until DELETE
-		// completes. Push-only books have no concurrent reader to guard.
-		if target.PushLeaseUntil == nil && (!target.Active || target.SyncWay != SyncWayBoth) {
-			immediate = append(immediate, target)
+		// Push-only books need durable retries too.
+		if target.PushLeaseUntil == nil && (!target.Active || target.SyncWay&SyncWayPush == 0) {
 			continue
 		}
 		uid := target.DistantUUID
@@ -110,6 +108,32 @@ func retiringDavEcho(tx *gorm.DB, sub *models.AddressBookSubscription, obj cardd
 	return false, nil
 }
 
+// Lock the contact before the mapping, in the same order as move and
+// deletion. A contact can return to this book while a request is in flight.
+func ownsDavPublication(tx *gorm.DB, state models.ContactSubscriptionState) (bool, error) {
+	var owner struct{ Current bool }
+	err := tx.Model(&models.Contact{}).
+		Clauses(clause.Locking{Strength: clause.LockingStrengthShare, Table: clause.Table{Name: "contacts"}}).
+		Select("contacts.vault_id = book.vault_id AS current").
+		Joins("JOIN addressbook_subscriptions AS book ON book.id = ?", state.AddressBookSubscriptionID).
+		Where("contacts.id = ?", state.ContactID).Find(&owner).Error
+	return owner.Current, err
+}
+
+// The previous resource is gone or was never created. Retain the queue
+// identity if the current owner needs a fresh export, but no href or
+// revision that a pull or a later DELETE could mistake for a publication.
+func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publish bool) *gorm.DB {
+	mapping := matchingDavState(tx, state)
+	if !publish {
+		return mapping.Delete(&models.ContactSubscriptionState{})
+	}
+	return mapping.UpdateColumns(map[string]any{
+		"retiring_uid": nil, "push_lease_until": nil, "push_requested": true, "pending_create": true,
+		"distant_uri": "", "distant_etag": "", "rejected_etag": "", "card_digest": "",
+	})
+}
+
 func finishDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) error {
 	if state.RetiringUID == nil {
 		return matchingDavState(db, state).Delete(&models.ContactSubscriptionState{}).Error
@@ -118,9 +142,13 @@ func finishDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state
 		if err := checkPushBook(tx, sub); err != nil {
 			return err
 		}
-		removed := matchingDavState(tx, state).Delete(&models.ContactSubscriptionState{})
-		if removed.Error != nil || removed.RowsAffected == 0 {
-			return removed.Error
+		returned, err := ownsDavPublication(tx, state)
+		if err != nil {
+			return err
+		}
+		finished := endDavPublication(tx, state, returned)
+		if finished.Error != nil || finished.RowsAffected == 0 {
+			return finished.Error
 		}
 		// Discard any pull that already read the now-deleted card. Its
 		// checkpoint must not advance past unrelated changes in that batch.

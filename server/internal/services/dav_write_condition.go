@@ -92,7 +92,9 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 			return err
 		}
 		if target.RetiringUID != nil {
-			return errDavObjectChanged
+			// Withdrawal completion rechecks ownership and queues the
+			// current card if the contact has returned to this book.
+			return nil
 		}
 		active := target.PushLeaseUntil != nil && target.PushLeaseUntil.After(time.Now())
 		if queuedID != 0 {
@@ -116,9 +118,16 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 		// PostgreSQL stores microseconds. Use the same value to fence late
 		// responses on both engines, including after a process restart.
 		until := deadline.UTC().Truncate(time.Microsecond)
-		state.PushLeaseUntil, state.PushRequested = &until, false
+		state.PushLeaseUntil = &until
 		if state.ID != 0 {
-			return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = ?, push_requested = ? WHERE id = ?", until, false, state.ID).Error
+			// Consume the request under the lease. Keep its previous value
+			// in the claim so an explicit publisher also retries on failure.
+			// A worker can stop between the claim and stageDavWrite.
+			// An unsent creation still requires If-None-Match.
+			if unsentDavCreate(state) {
+				create, state.DistantURI = true, path
+			}
+			return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = ?, push_requested = ?, distant_uri = ? WHERE id = ?", until, false, state.DistantURI, state.ID).Error
 		}
 		create = state.ContactID == ""
 		state.ContactID, state.AddressBookSubscriptionID = contact.ID, sub.ID
@@ -133,6 +142,7 @@ type davPushOutcome uint8
 const (
 	davPushFinished davPushOutcome = iota
 	davCreateRejected
+	davCreateDeferred
 	davPushDeferred
 )
 
@@ -142,22 +152,35 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 	var requested bool
 	var retiring *models.ContactSubscriptionState
 	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
+		rejected := outcome == davCreateRejected || outcome == davCreateDeferred
+		var owned bool
+		if rejected {
+			var err error
+			owned, err = ownsDavPublication(tx, state)
+			if err != nil {
+				return err
+			}
+		}
 		var row models.ContactSubscriptionState
 		result := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 			Where("id = ? AND push_lease_until = ?", state.ID, state.PushLeaseUntil).Limit(1).Find(&row)
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
-		requested = row.PushRequested
-		if outcome == davCreateRejected {
-			// A definite rejection of our creation leaves nothing to
-			// withdraw, even when the contact left during the request.
+		if rejected {
+			// The rejection only covers the staged card. Removing its
+			// mapping would also discard an edit queued by another server.
+			// Leave retries to the next sync, especially after a 429.
 			state.RetiringUID = row.RetiringUID
-			removed := matchingDavState(tx, state).Delete(&models.ContactSubscriptionState{})
-			if removed.Error != nil || removed.RowsAffected == 1 {
-				return removed.Error
+			publish := owned && (row.PushRequested || row.RetiringUID != nil || outcome == davCreateDeferred)
+			finished := endDavPublication(tx, state, publish)
+			if finished.Error != nil || finished.RowsAffected == 1 {
+				return finished.Error
 			}
+			// A pull has already advanced this revision. Release just our
+			// lease below without resetting the accepted version.
 		}
+		requested = row.PushRequested
 		if row.RetiringUID != nil {
 			row.PushLeaseUntil, row.PushRequested = nil, false
 			retiring, requested = &row, false

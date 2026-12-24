@@ -82,13 +82,25 @@ func legacyDavContacts(db *gorm.DB, sub *models.AddressBookSubscription) *gorm.D
 	return db.Model(&models.Contact{}).Where("vault_id = ? AND distant_uri IS NOT NULL AND NOT EXISTS (?)", sub.VaultID, mapped)
 }
 
+// A claimed filename can still refer to a previous occupant. Until a
+// first PUT has been staged, neither a pull nor a withdrawal has any
+// remote revision to reconcile, even if a UID or the content matches.
+func davPublicationCandidates(tx *gorm.DB) *gorm.DB {
+	return tx.Table("contact_subscription_states AS state").
+		Where("state.retiring_uid IS NULL AND (state.pending_create = ? OR state.card_digest <> '')", false)
+}
+
+func unsentDavCreate(state models.ContactSubscriptionState) bool {
+	return state.PendingCreate && state.CardDigest == ""
+}
+
 // A zero state ID denotes an unambiguous legacy match. An empty contact ID
 // denotes a new object. Never pick an arbitrary owner for a duplicate mapping.
 func resolveDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path string) (models.ContactSubscriptionState, error) {
 	var match models.ContactSubscriptionState
 	uris := davObjectURIs(sub, path)
 	var states []models.ContactSubscriptionState
-	if err := tx.Where("address_book_subscription_id = ? AND distant_uri IN ? AND retiring_uid IS NULL", sub.ID, uris).Find(&states).Error; err != nil {
+	if err := davPublicationCandidates(tx).Where("state.address_book_subscription_id = ? AND state.distant_uri IN ?", sub.ID, uris).Find(&states).Error; err != nil {
 		return match, err
 	}
 	for _, state := range states {
@@ -218,9 +230,9 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 		return match, nil
 	}
 	var candidates []models.ContactSubscriptionState
-	query := tx.Table("contact_subscription_states AS state").Select("state.*").
+	query := davPublicationCandidates(tx).Select("state.*").
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
-		Where("state.retiring_uid IS NULL AND state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
+		Where("state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
 		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
 	// A server-assigned first Location has no deleted href in the delta.
 	// Only unconfirmed creates can move without evidence of removal.

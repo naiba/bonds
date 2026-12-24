@@ -38,7 +38,7 @@ func TestContactDeletionLifecycleCommitsDatabaseAndPostCommitSideEffects(t *test
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminder{}, "id = ?", ctx.reminder.ID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactReminderStart{}, "contact_reminder_id = ? AND user_id = ?", ctx.reminder.ID, ctx.userID, 1)
 	assertContactDeletionCount(t, ctx.db, &models.Note{}, "id = ?", ctx.note.ID, 1)
-	assertContactDeletionCount(t, ctx.db, &models.ContactSubscriptionState{}, "id = ?", ctx.subscriptionState.ID, 0)
+	assertContactDeletionCount(t, ctx.db, &models.ContactSubscriptionState{}, "id = ? AND retiring_uid IS NULL", ctx.subscriptionState.ID, 0)
 	assertContactDeletionCount(t, ctx.db, &models.ContactFeedItem{}, "contact_id = ? AND action = ?", ctx.contact.ID, ActionNoteCreated, 1)
 	assertContactDeletionCount(t, ctx.db, &models.ContactFeedItem{}, "contact_id = ? AND action = ?", ctx.contact.ID, ActionContactDeleted, 1)
 
@@ -82,6 +82,7 @@ func TestContactDeletionLifecycleCommitsDatabaseAndPostCommitSideEffects(t *test
 	// The remote callback runs before the DAV log is written. Wait for
 	// that commit before inspecting the log or dropping the test schema.
 	waitForContactDAVLockRemoval(t, &ctx.contactService.davPushService.operationLocks, ctx.contact.ID)
+	assertContactDeletionCount(t, ctx.db, &models.ContactSubscriptionState{}, "id = ?", ctx.subscriptionState.ID, 0)
 	assertContactDeletionCount(t, ctx.db, &models.DavSyncLog{}, "contact_id = ? AND action = ?", ctx.contact.ID, "push_deleted", 1)
 }
 
@@ -169,7 +170,7 @@ func setupContactDeletionLifecycle(t *testing.T) contactDeletionLifecycleContext
 	pushService := NewDavPushService(db, clientService, NewVCardService(db))
 	pushService.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{removeAllFn: func(_ context.Context, path string) error {
 		remoteDeleteCalls.Add(1)
-		sideEffectStates <- observeContactDeletionSideEffect(db, contact.ID, state.ID, "DAV")
+		sideEffectStates <- observeContactDeletionSideEffect(db, contact.ID, state, "DAV")
 		remoteDeletes <- path
 		return nil
 	}}})
@@ -213,7 +214,7 @@ func setupContactDeletionLifecycle(t *testing.T) contactDeletionLifecycleContext
 		t.Fatalf("create subscription state: %v", err)
 	}
 	searchEngine.sideEffectObserver = func() contactDeletionSideEffectState {
-		return observeContactDeletionSideEffect(db, contact.ID, state.ID, "search")
+		return observeContactDeletionSideEffect(db, contact.ID, state, "search")
 	}
 	searchEngine.sideEffectStates = sideEffectStates
 	return contactDeletionLifecycleContext{db: db, contactService: contactService, contact: contact, vaultID: vault.ID, userID: registration.User.ID, note: note, reminder: reminder, pendingSchedule: pendingSchedule, triggeredSchedule: triggeredSchedule, subscriptionState: state, searchEngine: searchEngine, remoteDeletes: remoteDeletes, remoteDeleteCalls: remoteDeleteCalls, sideEffectStates: sideEffectStates}

@@ -89,7 +89,7 @@ func TestContactDeletionRemovesStateCreatedByInFlightDavPush(t *testing.T) {
 	if err := db.Unscoped().First(&deleted, "id = ?", contact.ID).Error; err != nil || !deleted.DeletedAt.Valid {
 		t.Fatalf("soft-deleted contact = (%v, deleted=%t), want deleted contact", err, deleted.DeletedAt.Valid)
 	}
-	assertContactDeletionCount(t, db, &models.ContactSubscriptionState{}, "contact_id = ?", contact.ID, 0)
+	assertContactDeletionCount(t, db, &models.ContactSubscriptionState{}, "contact_id = ? AND retiring_uid IS NULL", contact.ID, 0)
 	assertContactDeletionCount(t, db, &models.ContactFeedItem{}, "contact_id = ? AND action = ?", contact.ID, ActionContactDeleted, 1)
 	select {
 	case removedPath := <-remoteDeletes:
@@ -104,6 +104,7 @@ func TestContactDeletionRemovesStateCreatedByInFlightDavPush(t *testing.T) {
 		t.Fatalf("remote PUT calls = %d, want 1 after deletion", putCalls.Load())
 	}
 	waitForContactDAVLockRemoval(t, &pushService.operationLocks, contact.ID)
+	assertContactDeletionCount(t, db, &models.ContactSubscriptionState{}, "contact_id = ?", contact.ID, 0)
 }
 
 func TestContactDeletionRollsBackWhenSoftDeleteAffectsZeroRows(t *testing.T) {

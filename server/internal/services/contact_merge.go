@@ -48,7 +48,7 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 		for _, contact := range contacts {
 			byID[contact.ID] = contact
 		}
-		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts)
+		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts, true)
 		if err != nil {
 			return err
 		}

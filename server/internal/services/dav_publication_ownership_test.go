@@ -275,20 +275,17 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 	}
 	writes := 0
 	push.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
-		getAddrObjFn: func(ctx context.Context, uri string) (*carddav.AddressObject, error) {
-			if uri != path {
-				t.Fatal(uri)
-			}
+		getAddrObjFn: func(context.Context, string) (*carddav.AddressObject, error) {
+			t.Error("used a reservation to look up an unconfirmed revision")
+			return nil, errors.New("not created")
+		},
+		putAddrObjFn: func(ctx context.Context, uri string, c vcard.Card) (*carddav.AddressObject, error) {
 			queued, retiring, err := finishDavPush(push.db, previous, davCreateRejected)
 			checkDavPublication(t, err)
 			if queued || retiring != nil {
 				t.Fatal("late publisher consumed another claim")
 			}
 			checkLease(true)
-			ctx.Value(davConditionKey{}).(*davWriteCondition).status = http.StatusNotFound
-			return nil, errors.New("not created")
-		},
-		putAddrObjFn: func(ctx context.Context, uri string, c vcard.Card) (*carddav.AddressObject, error) {
 			writes++
 			if uri != path || ctx.Value(davConditionKey{}).(*davWriteCondition).etag != "" || c.Value(vcard.FieldUID) != id || strings.ReplaceAll(c.Value(vcard.FieldBirthday), "-", "") != "19920409" {
 				t.Fatal("invalid retried create")

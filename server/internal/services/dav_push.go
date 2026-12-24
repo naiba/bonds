@@ -37,11 +37,12 @@ type contactRemoteDeletionTarget struct {
 
 // Capture the destination with the mapping. A queued delete must never
 // follow a subscription to a different address book after local commit.
+// New reservations cannot reach the server before stageDavWrite records
+// the digest. A stopped worker may have chosen a path but sent nothing.
 func captureDavDeleteTargets(tx *gorm.DB, contactIDs []string, vaultID string) ([]contactRemoteDeletionTarget, error) {
 	var targets []contactRemoteDeletionTarget
-	err := tx.Table("contact_subscription_states AS state").
+	err := davPublicationCandidates(tx).
 		Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate, Table: clause.Table{Name: "state"}}).
-		Where("state.retiring_uid IS NULL").
 		Select("state.*, contacts.distant_uuid, book.active, book.sync_way, book.uri, book.username, book.address_book_path").
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
@@ -114,7 +115,9 @@ func (s *DavPushService) pushContactChange(contactID, vaultID string) {
 }
 
 func (s *DavPushService) pushContactRevisions(contactID, vaultID string, retry map[string]uint) {
-	for {
+	// Drain one concurrent edit immediately. If editing continues, the
+	// durable request is available to the next sync without a busy loop.
+	for range 2 {
 		retry = s.pushContactRevision(contactID, vaultID, retry)
 		if len(retry) == 0 {
 			return
@@ -187,7 +190,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				return
 			}
 			outcome := davPushFinished
-			if only[sub.ID] != 0 {
+			if only[sub.ID] != 0 || state.PushRequested {
 				outcome = davPushDeferred
 			}
 			defer func() {
@@ -217,9 +220,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}
 			if err != nil {
 				if create {
-					outcome = davCreateRejected
-				} else if errors.Is(err, errDavObjectChanged) {
-					outcome = davPushFinished
+					outcome = davCreateDeferred
 				}
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", err.Error())
 				return
@@ -230,11 +231,20 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				// A lost response is not proof of failure. Retain the digest
 				// unless this attempt was never sent or definitely rejected.
 				if !condition.sent || condition.status >= http.StatusBadRequest && condition.status < http.StatusInternalServerError {
-					if condition.status == http.StatusPreconditionFailed {
+					switch condition.status {
+					case http.StatusPreconditionFailed:
+						// This version or create condition is obsolete. The
+						// completion transaction still honors a later edit.
 						outcome = davPushFinished
+					case http.StatusTooManyRequests:
+						outcome = davPushDeferred
 					}
 					if state.PendingCreate {
-						outcome = davCreateRejected
+						if outcome == davPushDeferred {
+							outcome = davCreateDeferred
+						} else {
+							outcome = davCreateRejected
+						}
 					} else if clearErr := matchingDavState(s.db, state).UpdateColumn("card_digest", "").Error; clearErr != nil {
 						log.Printf("[dav-push] failed to clear rejected version: %v", clearErr)
 					}
@@ -307,7 +317,7 @@ func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBook
 	}
 	occupied, err := davPathOccupied(db, sub, path, contact.ID)
 	if occupied {
-		if state.ContactID != "" {
+		if state.DistantURI != "" && !unsentDavCreate(state) {
 			return state, "", errDavObjectChanged
 		}
 		// A server can already have a different card at our preferred filename.

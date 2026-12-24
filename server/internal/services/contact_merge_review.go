@@ -40,7 +40,9 @@ func (s *ContactService) PreviewContactMerge(vaultID, userID string, req dto.Mer
 		seen[id] = true
 	}
 	var result *dto.ContactMergePreview
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	// The contact, its references and its birthday must all precede or
+	// follow a move. READ COMMITTED can mix snapshots within one preview.
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
 		if err := NewVaultService(tx).CheckUserVaultAccess(userID, vaultID, models.PermissionEditor); err != nil {
 			return err
 		}
@@ -51,7 +53,7 @@ func (s *ContactService) PreviewContactMerge(vaultID, userID string, req dto.Mer
 		if len(contacts) != len(ids) {
 			return ErrContactNotFound
 		}
-		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts)
+		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts, false)
 		if err != nil {
 			return err
 		}
@@ -61,11 +63,20 @@ func (s *ContactService) PreviewContactMerge(vaultID, userID string, req dto.Mer
 	return result, err
 }
 
-func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.MergeContactsRequest, contacts []models.Contact) (*contactMergeReview, error) {
+// Preview reads a repeatable, read-only snapshot. Only the merge itself
+// locks references after locking their owners and before checking the token.
+func mergeReferenceRows(tx *gorm.DB, forUpdate bool) *gorm.DB {
+	if forUpdate {
+		return tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate})
+	}
+	return tx
+}
+
+func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.MergeContactsRequest, contacts []models.Contact, forUpdate bool) (*contactMergeReview, error) {
 	ids := append([]string{req.TargetContactID}, req.SourceContactIDs...)
 	byID := map[string]models.Contact{}
 	review := &contactMergeReview{ContactMergePreview: &dto.ContactMergePreview{Contacts: []dto.ContactMergeCandidate{}, Fields: []dto.ContactMergeField{}, Effects: map[string]int64{"removed_contacts": int64(len(req.SourceContactIDs))}, Blockers: []string{}}}
-	posts, err := lockContactMergePosts(tx, vaultID, req.SourceContactIDs)
+	posts, err := loadContactMergePosts(tx, vaultID, req.SourceContactIDs, forUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +165,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 		review.Blockers = append(review.Blockers, "dav_push")
 	}
 	var relationships []models.Relationship
-	if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("contact_id IN ? OR related_contact_id IN ?", ids, ids).Order("id ASC").Find(&relationships).Error; err != nil {
+	if err := mergeReferenceRows(tx, forUpdate).Where("contact_id IN ? OR related_contact_id IN ?", ids, ids).Order("id ASC").Find(&relationships).Error; err != nil {
 		return nil, err
 	}
 	// Lock existing rows and carry this exact plan into the write phase. A
@@ -186,7 +197,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 
 	// A moved contact can still pay for an activity in its former vault.
 	// Authorize and lock only source references, then execute this exact plan.
-	content, payers, err := lockContactMergeContent(tx, vaultID, req.SourceContactIDs)
+	content, payers, err := loadContactMergeContent(tx, vaultID, req.SourceContactIDs, forUpdate)
 	if err != nil {
 		return nil, err
 	}
