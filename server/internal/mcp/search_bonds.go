@@ -453,7 +453,9 @@ func (s *BondsSearcher) searchReminders(vaultID, userID, query, likeTerm string,
 }
 
 func (s *BondsSearcher) searchImportantDates(vaultID, userID, query, likeTerm string, limit int) ([]SearchItem, error) {
-	db := s.db.Table("contact_important_dates").
+	// Use the same soft-delete scope as Fetch before limiting either
+	// text matches or a batch of structured calendar occurrences.
+	db := s.db.Model(&models.ContactImportantDate{}).
 		Select("contact_important_dates.id, contact_important_dates.label").
 		Joins("JOIN contacts ON contacts.id = contact_important_dates.contact_id").
 		Where("contacts.vault_id = ? AND contacts.listed = ? AND contacts.deleted_at IS NULL", vaultID, true)

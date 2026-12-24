@@ -79,18 +79,26 @@ func strongDavRevision(tag string) bool {
 // our last write succeeded. Never borrow a new ETag from a same-UID edit.
 func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string, outgoing vcard.Card) error {
 	obj, err := client.GetAddressObject(ctx, state.DistantURI)
-	// A successful update can also assign a new Location and lose the
-	// response. Only the staged content can prove ownership at a new path.
-	if err != nil && c.status == http.StatusNotFound && (state.PendingCreate || state.CardDigest != "") {
-		if state.CardDigest == "" {
-			obj, err = nil, nil
-		} else {
-			obj, err = findPublishedDavCard(ctx, client, sub, uid)
+	// A server-assigned Location may leave a 404 or a different card
+	// at the old href. In either case a lost receipt can be recovered
+	// only from a unique same-book UID and the exact staged content.
+	missing := err != nil && c.status == http.StatusNotFound
+	reused := err == nil && obj != nil && obj.Card.Value(vcard.FieldUID) != "" && obj.Card.Value(vcard.FieldUID) != uid
+	if (missing || reused) && uid != "" && state.CardDigest != "" {
+		obj, err = findPublishedDavCard(ctx, client, sub, uid)
+		if err != nil {
+			return err
 		}
-		// Only a confirmed absence permits another If-None-Match creation.
-		if state.PendingCreate && err == nil && obj == nil && outgoing != nil {
-			return nil
+		if obj == nil && state.RetiringUID != nil {
+			return errDavPublicationGone
 		}
+		if obj != nil && reused && sameDavObjectURI(sub, state.DistantURI, obj.Path) {
+			return errDavObjectChanged
+		}
+	}
+	// Only a vacant filename permits another If-None-Match creation.
+	if missing && uid != "" && state.PendingCreate && obj == nil && outgoing != nil {
+		return nil
 	}
 	if err != nil {
 		// An optional lookup of a previously rejected conflict may fail. The
@@ -112,7 +120,7 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	}
 	// ETags can be compared only within the same resource.
 	samePath := sameDavObjectURI(sub, state.DistantURI, c.path)
-	known := samePath && (obj.ETag == state.DistantEtag || obj.ETag == state.RejectedEtag)
+	known := !missing && !reused && samePath && (obj.ETag == state.DistantEtag || state.RetiringUID == nil && obj.ETag == state.RejectedEtag)
 	if !known {
 		if state.CardDigest != "" {
 			known = state.CardDigest == davCardDigest(obj.Card)
@@ -123,6 +131,11 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 		}
 	}
 	if !known {
+		// A unique strong revision with different content is now an
+		// independent edit. Forget our withdrawal, never delete that edit.
+		if state.RetiringUID != nil && davCardDigest(obj.Card) != "" {
+			return errDavPublicationGone
+		}
 		return errDavObjectChanged
 	}
 	c.etag = obj.ETag

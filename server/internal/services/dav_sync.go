@@ -227,6 +227,9 @@ func (s *DavSyncService) discoverAddressBookPath(ctx context.Context, client Car
 }
 
 func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID string) (*dto.TriggerSyncResponse, error) {
+	if err := s.resumeDavWithdrawals(subID, vaultID); err != nil {
+		return nil, err
+	}
 	sub, password, err := s.clientService.beginPull(subID, vaultID)
 	if err != nil {
 		return nil, err
@@ -459,6 +462,11 @@ func (s *DavSyncService) upsertFromObject(
 			paths = *collection[0]
 		}
 		incoming := obj.Card.Value(vcard.FieldUID)
+		// A PUT can already be visible at a server-assigned href while
+		// its issuing process is still waiting for the response.
+		if echo, err := retiringDavEcho(tx, sub, obj); err != nil || echo {
+			return err
+		}
 		state, owner, err := paths.claimDavObject(tx, sub, obj.Path, incoming)
 		if err != nil {
 			return err

@@ -165,6 +165,10 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 	if err != nil {
 		return nil, calendarObjectError(err)
 	}
+	return b.calendarRepresentation(date, task, userID)
+}
+
+func (b *CalDAVBackend) calendarRepresentation(date *models.ContactImportantDate, task *models.ContactTask, userID string) (*caldav.CalendarObject, error) {
 	if task != nil {
 		return taskToCalendarObject(task, userID)
 	}
@@ -432,12 +436,14 @@ func (b *CalDAVBackend) calendarPutTransaction(vaultID, userID, name, kind, uid 
 			// Conditions apply to the destination, even if the supplied UID
 			// refers to another object. A matching ETag cannot rebind a UID.
 			if options != nil && (options.IfMatch.IsSet() || options.IfNoneMatch.IsSet()) {
-				if date != nil {
-					_, _, err = writer.lockedEvent(date, vaultID, userID, options)
-				} else {
-					_, _, err = writer.lockedTask(task, vaultID, userID, options)
-				}
+				// This request cannot write. Taking a second owner's lock
+				// under exclusive publication would deadlock an ordinary
+				// insert that already owns that contact. Use the GET view.
+				object, err := writer.calendarRepresentation(date, task, userID)
 				if err != nil {
+					return err
+				}
+				if err := checkCalendarPreconditions(options, object.ETag); err != nil {
 					return err
 				}
 			}

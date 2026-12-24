@@ -8,7 +8,7 @@ import "time"
 type ContactSubscriptionState struct {
 	ID                        uint   `json:"id" gorm:"primaryKey;autoIncrement"`
 	ContactID                 string `json:"contact_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub"`
-	AddressBookSubscriptionID string `json:"address_book_subscription_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub;index:idx_subscription_uri,priority:1"`
+	AddressBookSubscriptionID string `json:"address_book_subscription_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub;index:idx_subscription_uri,priority:1;index:idx_dav_retirements,where:retiring_uid IS NOT NULL"`
 	DistantURI                string `json:"distant_uri" gorm:"size:2096;not null;index:idx_subscription_uri,priority:2"`
 	DistantEtag               string `json:"distant_etag" gorm:"size:256"`
 	// PendingCreate reserves a first PUT before its remote revision is known.
@@ -19,6 +19,9 @@ type ContactSubscriptionState struct {
 	// its claim. A concurrent edit requests a new export after confirmation.
 	PushLeaseUntil *time.Time `json:"-"`
 	PushRequested  bool       `json:"-" gorm:"not null;default:false"`
+	// A move clears the contact's remote UID. Keep it on the in-flight
+	// publication until its exact revision can be withdrawn from this book.
+	RetiringUID *string `json:"-"`
 	// RejectedEtag remembers the last local-wins revision independently of pushes.
 	RejectedEtag string    `json:"-" gorm:"size:256"`
 	CreatedAt    time.Time `json:"created_at"`

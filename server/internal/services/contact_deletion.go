@@ -177,7 +177,7 @@ func (s *ContactService) deleteContactInTransaction(tx *gorm.DB, contact *models
 		return work, err
 	}
 	if s.davPushService != nil {
-		targets, err := captureDavDeleteTargets(tx, []string{contact.ID}, contact.VaultID)
+		targets, err := retireDavPublications(tx, []string{contact.ID}, contact.VaultID)
 		if err != nil {
 			return work, err
 		}
@@ -190,7 +190,7 @@ func (s *ContactService) deleteContactInTransaction(tx *gorm.DB, contact *models
 	if err := tx.Where("contact_reminder_id IN (?) AND triggered_at IS NULL", reminderIDs).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 		return work, err
 	}
-	if err := tx.Where("contact_id = ?", contact.ID).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+	if err := tx.Where("contact_id = ?", contact.ID).Where("retiring_uid IS NULL").Delete(&models.ContactSubscriptionState{}).Error; err != nil {
 		return work, err
 	}
 	deleteResult := tx.Delete(contact)

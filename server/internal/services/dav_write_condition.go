@@ -85,6 +85,9 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 		if err != nil {
 			return err
 		}
+		if target.RetiringUID != nil {
+			return errDavObjectChanged
+		}
 		state = target
 		// The per-service contact lock cannot coordinate different servers.
 		// Claim this mapping only for the duration of the bounded request.
@@ -115,32 +118,40 @@ func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *m
 
 // Free the lease independently of the revision. A pull can confirm a PUT
 // before its publisher receives the response. A later lease must survive.
-func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, release bool) (bool, error) {
+func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, release bool) (bool, *models.ContactSubscriptionState, error) {
 	var requested bool
+	var retiring *models.ContactSubscriptionState
 	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
 		var row models.ContactSubscriptionState
-		result := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Select("push_requested").
+		result := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 			Where("id = ? AND push_lease_until = ?", state.ID, state.PushLeaseUntil).Limit(1).Find(&row)
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
 		requested = row.PushRequested
 		if release {
+			// A definite rejection of our creation leaves nothing to
+			// withdraw, even when the contact left during the request.
+			state.RetiringUID = row.RetiringUID
 			removed := matchingDavState(tx, state).Delete(&models.ContactSubscriptionState{})
 			if removed.Error != nil || removed.RowsAffected == 1 {
 				return removed.Error
 			}
 		}
+		if row.RetiringUID != nil {
+			row.PushLeaseUntil, row.PushRequested = nil, false
+			retiring, requested = &row, false
+		}
 		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_requested = ? WHERE id = ?", false, state.ID).Error
 	})
-	return requested, err
+	return requested, retiring, err
 }
 
 // Both revision columns are nullable on legacy mappings. GORM reads an
 // absent revision into the same empty Go string as an explicit empty tag.
 func matchingDavState(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.DB {
 	return tx.Model(&models.ContactSubscriptionState{}).
-		Where(map[string]any{"push_lease_until": state.PushLeaseUntil}).
+		Where(map[string]any{"push_lease_until": state.PushLeaseUntil, "retiring_uid": state.RetiringUID}).
 		Where("id = ? AND contact_id = ? AND address_book_subscription_id = ?", state.ID, state.ContactID, state.AddressBookSubscriptionID).
 		Where("distant_uri = ? AND COALESCE(distant_etag, '') = ? AND pending_create = ?", state.DistantURI, state.DistantEtag, state.PendingCreate).
 		Where("card_digest = ? AND COALESCE(rejected_etag, '') = ?", state.CardDigest, state.RejectedEtag)
@@ -152,6 +163,10 @@ func checkPushMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state mo
 	} else if taken {
 		return errDavObjectChanged
 	}
+	return checkDavRevision(tx, state)
+}
+
+func checkDavRevision(tx *gorm.DB, state models.ContactSubscriptionState) error {
 	var count int64
 	if err := matchingDavState(tx, state).Count(&count).Error; err != nil {
 		return err

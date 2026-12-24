@@ -38,6 +38,8 @@ type contactRemoteDeletionTarget struct {
 func captureDavDeleteTargets(tx *gorm.DB, contactIDs []string, vaultID string) ([]contactRemoteDeletionTarget, error) {
 	var targets []contactRemoteDeletionTarget
 	err := tx.Table("contact_subscription_states AS state").
+		Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate, Table: clause.Table{Name: "state"}}).
+		Where("state.retiring_uid IS NULL").
 		Select("state.*, contacts.distant_uuid, book.uri, book.username, book.address_book_path").
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
@@ -181,9 +183,11 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}
 			release := false
 			defer func() {
-				queued, err := finishDavPush(s.db, state, release)
+				queued, retiring, err := finishDavPush(s.db, state, release)
 				if err != nil {
 					log.Printf("[dav-push] failed to release publication for mapping %d: %v", state.ID, err)
+				} else if retiring != nil {
+					s.withdrawPublication(&sub, *retiring)
 				} else if queued {
 					if retry == nil {
 						retry = make(map[string]bool)
@@ -392,13 +396,25 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 				uid = target.ContactID
 			}
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, target.ContactSubscriptionState, uid, nil, false)
+			if target.RetiringUID != nil && errors.Is(err, errDavPublicationGone) {
+				// A prior DELETE may itself have lost its receipt.
+				err = finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState)
+				if err == nil {
+					return
+				}
+			}
 			if err == nil {
 				err = CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 					if err := checkPushBook(tx, &sub); err != nil {
 						return err
 					}
 					if deleteLocalState {
-						if err := checkPushMapping(tx, &sub, target.ContactSubscriptionState); err != nil || condition.path == target.DistantURI {
+						if sameDavObjectURI(&sub, condition.path, target.DistantURI) {
+							return checkPushMapping(tx, &sub, target.ContactSubscriptionState)
+						}
+						// The old href may already belong to another UID.
+						// Verify the queued revision and only the new target.
+						if err := checkDavRevision(tx, target.ContactSubscriptionState); err != nil {
 							return err
 						}
 					}
@@ -421,7 +437,7 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 			}
 
 			if deleteLocalState {
-				if err := matchingDavState(s.db, target.ContactSubscriptionState).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+				if err := finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState); err != nil {
 					log.Printf("[dav-push] failed to delete state for contact %s: %v", target.ContactID, err)
 					return
 				}

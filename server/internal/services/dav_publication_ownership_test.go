@@ -279,9 +279,9 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 			if uri != path {
 				t.Fatal(uri)
 			}
-			queued, err := finishDavPush(push.db, previous, true)
+			queued, retiring, err := finishDavPush(push.db, previous, true)
 			checkDavPublication(t, err)
-			if queued {
+			if queued || retiring != nil {
 				t.Fatal("late publisher consumed another claim")
 			}
 			checkLease(true)

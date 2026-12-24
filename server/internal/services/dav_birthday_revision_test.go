@@ -19,7 +19,7 @@ import (
 // Exercise the actual HTTP preconditions and start a fresh publisher every
 // time. No in-memory state is available after the server accepts a lost PUT.
 func TestDavBirthdayRevisionRecovery(t *testing.T) {
-	for _, mode := range []string{"unchanged", "changed", "changed_delete", "unchanged_delete", "changed_pull", "changed_after_loss", "changed_tagless_conflict", "lost_update", "moved_update", "moved_independent", "moved_missing", "local_wins", "local_wins_new_path", "legacy_null_etag", "assigned_retry", "interrupted_retry"} {
+	for _, mode := range []string{"unchanged", "changed", "changed_delete", "unchanged_delete", "changed_pull", "changed_after_loss", "changed_tagless_conflict", "lost_update", "moved_update", "moved_independent", "moved_missing", "moved_reused", "moved_reused_changed", "moved_reused_ambiguous", "moved_reused_delete", "local_wins", "local_wins_new_path", "legacy_null_etag", "assigned_retry", "interrupted_retry"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 			movedUpdate := strings.HasPrefix(mode, "moved_")
@@ -38,8 +38,15 @@ func TestDavBirthdayRevisionRecovery(t *testing.T) {
 					w.Header().Set("Content-Type", "application/xml")
 					w.WriteHeader(http.StatusMultiStatus)
 					fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">`)
-					if mode != "moved_missing" {
-						fmt.Fprintf(w, `<d:response><d:href>%s</d:href><d:propstat><d:prop><d:getetag>"%s"</d:getetag><c:address-data>`, remote.Path, remote.ETag)
+					for i := 0; i < 2 && mode != "moved_missing"; i++ {
+						if i == 1 && mode != "moved_reused_ambiguous" {
+							break
+						}
+						href := remote.Path
+						if i == 1 {
+							href = "/people/duplicate.vcf"
+						}
+						fmt.Fprintf(w, `<d:response><d:href>%s</d:href><d:propstat><d:prop><d:getetag>"%s"</d:getetag><c:address-data>`, href, remote.ETag)
 						if err := vcard.NewEncoder(w).Encode(remote.Card); err != nil {
 							t.Error(err)
 						}
@@ -61,6 +68,12 @@ END:VCARD
 					return
 				}
 				if r.Method == "GET" {
+					if r.URL.Path == path && remote.Path == assigned && strings.HasPrefix(mode, "moved_reused") {
+						w.Header().Set("ETag", `"replacement"`)
+						w.Header().Set("Content-Type", "text/vcard")
+						fmt.Fprint(w, "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:other\r\nFN:Fern\r\nBDAY:19930507\r\nEND:VCARD\r\n")
+						return
+					}
 					if r.URL.Path != remote.Path {
 						w.WriteHeader(404)
 						return
@@ -96,7 +109,7 @@ END:VCARD
 				remote = carddav.AddressObject{Path: r.URL.Path, Card: card, ETag: fmt.Sprintf("published-%d", writes)}
 				if movedUpdate && writes == 2 {
 					remote.Path = assigned
-					if mode == "moved_independent" {
+					if mode == "moved_independent" || mode == "moved_reused_changed" {
 						remote.Card.SetValue("BDAY", "19920413")
 					}
 					panic(http.ErrAbortHandler)
@@ -182,20 +195,25 @@ END:VCARD
 			case "changed_pull", "changed_after_loss":
 				syncTwice()
 				wantDay, wantLocal = 10, 10
-			case "lost_update", "moved_update", "moved_independent", "moved_missing":
+			case "lost_update", "moved_update", "moved_independent", "moved_missing", "moved_reused", "moved_reused_changed", "moved_reused_ambiguous", "moved_reused_delete":
 				edit(10)
 				publish()
 				syncTwice()
+				if mode == "moved_reused_delete" {
+					NewDavPushService(db, books, cards).PushContactDelete(id, vault)
+					wantWrites, wantDay, wantLocal, wantRemoved = 2, 10, 10, 1
+					break
+				}
 				edit(11)
 				publish()
 				wantWrites, wantDay, wantLocal = 3, 11, 11
-				if mode == "moved_independent" {
+				if mode == "moved_independent" || mode == "moved_reused_changed" {
 					wantWrites, wantDay = 2, 13
 				}
-				if mode == "moved_missing" {
+				if mode == "moved_missing" || mode == "moved_reused_ambiguous" {
 					wantWrites, wantDay = 2, 10
 				}
-				if mode == "moved_update" {
+				if mode == "moved_update" || mode == "moved_reused" {
 					var state models.ContactSubscriptionState
 					checkDavPublication(t, db.First(&state, "contact_id=?", id).Error)
 					if state.DistantURI != assigned || state.DistantEtag != "published-3" || state.CardDigest != "" {

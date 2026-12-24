@@ -88,7 +88,7 @@ func resolveDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path str
 	var match models.ContactSubscriptionState
 	uris := davObjectURIs(sub, path)
 	var states []models.ContactSubscriptionState
-	if err := tx.Where("address_book_subscription_id = ? AND distant_uri IN ?", sub.ID, uris).Find(&states).Error; err != nil {
+	if err := tx.Where("address_book_subscription_id = ? AND distant_uri IN ? AND retiring_uid IS NULL", sub.ID, uris).Find(&states).Error; err != nil {
 		return match, err
 	}
 	for _, state := range states {
@@ -220,7 +220,7 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 	var candidates []models.ContactSubscriptionState
 	query := tx.Table("contact_subscription_states AS state").Select("state.*").
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
-		Where("state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
+		Where("state.retiring_uid IS NULL AND state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
 		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
 	// A server-assigned first Location has no deleted href in the delta.
 	// Only unconfirmed creates can move without evidence of removal.
