@@ -1,4 +1,3 @@
-import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
 import type { ImportantDate, Reminder, VaultReminderItem } from "@/api";
 import {
@@ -49,7 +48,7 @@ function dateForAgeCalculation(date: ImportantDate) {
 
 export function computeImportantDateAge(
   date: ImportantDate,
-  reference: Dayjs = dayjs(),
+  reference: Dayjs,
 ): number | null {
   const birth = dateForAgeCalculation(date);
   if (!birth || !reference.isValid()) return null;

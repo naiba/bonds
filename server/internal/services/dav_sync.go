@@ -227,8 +227,7 @@ func (s *DavSyncService) discoverAddressBookPath(ctx context.Context, client Car
 }
 
 func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID string) (*dto.TriggerSyncResponse, error) {
-	startedAt := time.Now()
-	sub, password, err := s.clientService.GetDecryptedPassword(subID, vaultID)
+	sub, password, err := s.clientService.beginPull(subID, vaultID)
 	if err != nil {
 		return nil, err
 	}
@@ -240,6 +239,7 @@ func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID st
 		return &dto.TriggerSyncResponse{}, nil
 	}
 
+	startedAt := time.Now()
 	// A first sync has no checkpoint, but must still preserve local changes
 	// committed while its remote requests are in flight. This is not persisted.
 	if sub.LastSynchronizedAt == nil {
@@ -256,7 +256,6 @@ func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID st
 		return nil, fmt.Errorf("vault not found: %w", err)
 	}
 	accountID := vault.AccountID
-	userID := sub.CreatedByUserID
 
 	result := &dto.TriggerSyncResponse{}
 	// Discover address book path if not cached
@@ -268,150 +267,100 @@ func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID st
 		}
 		addressBookPath = discovered
 		// Cache the discovered path
-		s.db.Model(&models.AddressBookSubscription{}).Where("id = ?", sub.ID).Update("address_book_path", addressBookPath)
+		if err := currentPull(s.db, sub).Update("address_book_path", addressBookPath).Error; err != nil {
+			return nil, err
+		}
 		sub.AddressBookPath = addressBookPath
 	}
-	hasToken := sub.DistantSyncToken != nil && *sub.DistantSyncToken != ""
-	if hasToken {
-		syncResp, syncErr := client.SyncCollection(ctx, addressBookPath, &carddav.SyncQuery{
-			DataRequest: carddav.AddressDataRequest{AllProp: true},
-			SyncToken:   *sub.DistantSyncToken,
-		})
-		if syncErr == nil {
-			s.processIncrementalSync(ctx, client, syncResp, sub, addressBookPath, vaultID, userID, accountID, result)
-			// Failed replacements must remain pending; advancing the checkpoint
-			// would acknowledge remote data that the local transaction rejected.
-			if result.Errors == 0 {
-				if err := s.clientService.UpdateSyncStatus(sub.ID, &syncResp.SyncToken); err != nil {
-					log.Printf("[dav-sync] failed to update sync status: %v", err)
-				}
-			}
-			return result, nil
-		}
+	query := &carddav.SyncQuery{
+		DataRequest: carddav.AddressDataRequest{AllProp: true},
+		SyncToken:   ptrToStr(sub.DistantSyncToken),
+	}
+	resp, syncErr := client.SyncCollection(ctx, addressBookPath, query)
+	if syncErr != nil && query.SyncToken != "" {
 		log.Printf("[dav-sync] incremental sync failed for sub %s, falling back to full sync: %v", sub.ID, syncErr)
+		query.SyncToken = ""
+		resp, syncErr = client.SyncCollection(ctx, addressBookPath, query)
+	}
+	var token *string
+	if syncErr == nil && (query.SyncToken != "" || len(resp.Updated) > 0) {
+		s.processCollectionUpdates(ctx, client, resp, sub, accountID, result)
+		if query.SyncToken != "" && len(resp.Deleted) > 0 {
+			s.processDeletedPaths(resp.Deleted, sub, result)
+		}
+		token = &resp.SyncToken
+	} else {
+		if syncErr != nil {
+			log.Printf("[dav-sync] SyncCollection failed, falling back to QueryAddressBook: %v", syncErr)
+		}
+		s.queryFullAddressBook(ctx, client, sub, accountID, result)
 	}
 
-	s.performFullSync(ctx, client, sub, addressBookPath, vaultID, userID, accountID, result)
-
+	// Even an empty delta only covers the remote snapshot. A completion-time
+	// checkpoint would acknowledge local edits committed while awaiting it.
+	if result.Errors == 0 {
+		if err := s.clientService.UpdateSyncStatus(sub, token, startedAt); err != nil {
+			return result, fmt.Errorf("update sync checkpoint: %w", err)
+		}
+	}
 	return result, nil
 }
 
-func (s *DavSyncService) processIncrementalSync(
+func (s *DavSyncService) processCollectionUpdates(
 	ctx context.Context,
 	client CardDAVClient,
 	syncResp *carddav.SyncResponse,
 	sub *models.AddressBookSubscription,
-	addressBookPath string,
-	vaultID, userID, accountID string,
+	accountID string,
 	result *dto.TriggerSyncResponse,
 ) {
-	if len(syncResp.Updated) > 0 {
-		paths := make([]string, len(syncResp.Updated))
-		for i, obj := range syncResp.Updated {
-			paths[i] = obj.Path
-		}
-
-		for i := 0; i < len(paths); i += 50 {
-			end := i + 50
-			if end > len(paths) {
-				end = len(paths)
-			}
-			batch := paths[i:end]
-
-			objects, err := client.MultiGetAddressBook(ctx, addressBookPath, &carddav.AddressBookMultiGet{
-				Paths:       batch,
-				DataRequest: carddav.AddressDataRequest{AllProp: true},
-			})
-			if err != nil {
-				log.Printf("[dav-sync] MultiGet failed for batch: %v", err)
-				for _, p := range batch {
-					s.logSyncAction(sub.ID, nil, p, "", "error", fmt.Sprintf("MultiGet failed: %v", err))
-					result.Errors++
-				}
-				continue
-			}
-
-			for _, obj := range objects {
-				if obj.Card == nil {
-					continue
-				}
-				s.upsertFromObject(obj, sub.ID, vaultID, userID, accountID, sub.LastSynchronizedAt, result)
-			}
-		}
+	paths := make([]string, len(syncResp.Updated))
+	for i, obj := range syncResp.Updated {
+		paths[i] = obj.Path
 	}
 
-	if len(syncResp.Deleted) > 0 {
-		s.processDeletedPaths(syncResp.Deleted, sub.ID, sub.SyncWay, vaultID, result)
+	for i := 0; i < len(paths); i += 50 {
+		end := i + 50
+		if end > len(paths) {
+			end = len(paths)
+		}
+		batch := paths[i:end]
+
+		objects, err := client.MultiGetAddressBook(ctx, sub.AddressBookPath, &carddav.AddressBookMultiGet{
+			Paths:       batch,
+			DataRequest: carddav.AddressDataRequest{AllProp: true},
+		})
+		if err != nil {
+			log.Printf("[dav-sync] MultiGet failed for batch: %v", err)
+			for _, p := range batch {
+				s.logSyncAction(sub.ID, nil, p, "", "error", fmt.Sprintf("MultiGet failed: %v", err))
+				result.Errors++
+			}
+			continue
+		}
+
+		for _, obj := range objects {
+			if obj.Card == nil {
+				continue
+			}
+			s.upsertFromObject(obj, sub, accountID, result)
+		}
 	}
 }
 
-func (s *DavSyncService) performFullSync(
+func (s *DavSyncService) queryFullAddressBook(
 	ctx context.Context,
 	client CardDAVClient,
 	sub *models.AddressBookSubscription,
-	addressBookPath string,
-	vaultID, userID, accountID string,
+	accountID string,
 	result *dto.TriggerSyncResponse,
 ) {
-	syncResp, syncErr := client.SyncCollection(ctx, addressBookPath, &carddav.SyncQuery{
-		DataRequest: carddav.AddressDataRequest{AllProp: true},
-		SyncToken:   "",
-	})
-
-	if syncErr == nil && len(syncResp.Updated) > 0 {
-		paths := make([]string, len(syncResp.Updated))
-		etagMap := make(map[string]string)
-		for i, obj := range syncResp.Updated {
-			paths[i] = obj.Path
-			etagMap[obj.Path] = obj.ETag
-		}
-
-		for i := 0; i < len(paths); i += 50 {
-			end := i + 50
-			if end > len(paths) {
-				end = len(paths)
-			}
-			batch := paths[i:end]
-
-			objects, err := client.MultiGetAddressBook(ctx, addressBookPath, &carddav.AddressBookMultiGet{
-				Paths:       batch,
-				DataRequest: carddav.AddressDataRequest{AllProp: true},
-			})
-			if err != nil {
-				log.Printf("[dav-sync] MultiGet failed for batch: %v", err)
-				for _, p := range batch {
-					s.logSyncAction(sub.ID, nil, p, "", "error", fmt.Sprintf("MultiGet failed: %v", err))
-					result.Errors++
-				}
-				continue
-			}
-
-			for _, obj := range objects {
-				if obj.Card == nil {
-					continue
-				}
-				s.upsertFromObject(obj, sub.ID, vaultID, userID, accountID, sub.LastSynchronizedAt, result)
-			}
-		}
-
-		if result.Errors == 0 {
-			if err := s.clientService.UpdateSyncStatus(sub.ID, &syncResp.SyncToken); err != nil {
-				log.Printf("[dav-sync] failed to update sync status: %v", err)
-			}
-		}
-		return
-	}
-
-	if syncErr != nil {
-		log.Printf("[dav-sync] SyncCollection failed, falling back to QueryAddressBook: %v", syncErr)
-	}
-
-	objects, err := client.QueryAddressBook(ctx, addressBookPath, &carddav.AddressBookQuery{
+	objects, err := client.QueryAddressBook(ctx, sub.AddressBookPath, &carddav.AddressBookQuery{
 		DataRequest: carddav.AddressDataRequest{AllProp: true},
 	})
 	if err != nil {
 		log.Printf("[dav-sync] QueryAddressBook failed: %v", err)
-		s.logSyncAction(sub.ID, nil, addressBookPath, "", "error", fmt.Sprintf("QueryAddressBook failed: %v", err))
+		s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", fmt.Sprintf("QueryAddressBook failed: %v", err))
 		result.Errors++
 		return
 	}
@@ -420,26 +369,39 @@ func (s *DavSyncService) performFullSync(
 		if obj.Card == nil {
 			continue
 		}
-		s.upsertFromObject(obj, sub.ID, vaultID, userID, accountID, sub.LastSynchronizedAt, result)
+		s.upsertFromObject(obj, sub, accountID, result)
 	}
+}
 
-	if result.Errors == 0 {
-		if err := s.clientService.UpdateSyncStatus(sub.ID, nil); err != nil {
-			log.Printf("[dav-sync] failed to update sync status: %v", err)
+var errPullSuperseded = errors.New("subscription pull superseded")
+
+// Checking the token only at completion is too late: an older response
+// could already have replaced a birthday or deleted the newer contact.
+func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, change func(*gorm.DB) error) error {
+	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		var owner models.AddressBookSubscription
+		err := currentPull(tx, sub).Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).Take(&owner).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errPullSuperseded
 		}
-	}
+		if err != nil {
+			return err
+		}
+		return change(tx)
+	})
 }
 
 func (s *DavSyncService) upsertFromObject(
 	obj carddav.AddressObject,
-	subID, vaultID, userID, accountID string,
-	lastSyncAt *time.Time,
+	sub *models.AddressBookSubscription,
+	accountID string,
 	result *dto.TriggerSyncResponse,
 ) {
+	subID, vaultID := sub.ID, sub.VaultID
 	var contactID string
 	var action string
 
-	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+	err := s.applyPullChange(sub, func(tx *gorm.DB) error {
 		var state models.ContactSubscriptionState
 		stateErr := tx.Where("address_book_subscription_id = ? AND distant_uri = ?", subID, obj.Path).First(&state).Error
 		if stateErr != nil && !errors.Is(stateErr, gorm.ErrRecordNotFound) {
@@ -470,7 +432,7 @@ func (s *DavSyncService) upsertFromObject(
 
 		var upsertErr error
 		contactID, action, upsertErr = s.vcardService.UpsertContactFromVCard(
-			tx, obj.Card, vaultID, userID, accountID, existingContactID, obj.Path, obj.ETag, lastSyncAt,
+			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, existingContactID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
 		)
 		if upsertErr != nil {
 			return upsertErr
@@ -506,6 +468,10 @@ func (s *DavSyncService) upsertFromObject(
 			Where("contact_id = ? AND address_book_subscription_id = ?", contactID, subID).
 			UpdateColumn("rejected_etag", "").Error
 	})
+	if errors.Is(err, errPullSuperseded) {
+		result.Skipped++
+		return
+	}
 	if err != nil {
 		errMsg := fmt.Sprintf("upsert failed: %v", err)
 		s.logSyncAction(subID, nil, obj.Path, obj.ETag, "error", errMsg)
@@ -542,58 +508,41 @@ func upsertContactSubscriptionState(db *gorm.DB, contactID, subID, distantURI, d
 	}).Create(&state).Error
 }
 
-func (s *DavSyncService) processDeletedPaths(
-	deletedPaths []string,
-	subID string,
-	syncWay uint8,
-	vaultID string,
-	result *dto.TriggerSyncResponse,
-) {
-	if len(deletedPaths) == 0 {
+func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.AddressBookSubscription, result *dto.TriggerSyncResponse) {
+	var contacts []models.Contact
+	if err := s.db.Where("vault_id = ? AND distant_uri IN ?", sub.VaultID, deletedPaths).Find(&contacts).Error; err != nil {
+		result.Errors++
+		s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", err.Error())
 		return
 	}
-
-	var contacts []models.Contact
-	s.db.Where("vault_id = ? AND distant_uri IN ?", vaultID, deletedPaths).Find(&contacts)
-
 	for _, contact := range contacts {
 		contactID := contact.ID
-
-		// Pull-only 模式下远端删除不应删除本地联系人，只解除同步关联。
-		// 用户选择 pull-only 意味着 Bonds 是数据主副本，远端删除不应传播为本地删除。
-		if syncWay == SyncWayPull {
-			if err := s.db.Model(&contact).Updates(map[string]interface{}{
-				"distant_uri":  nil,
-				"distant_etag": nil,
-				"distant_uuid": nil,
-			}).Error; err != nil {
-				errMsg := fmt.Sprintf("unlink failed: %v", err)
-				s.logSyncAction(subID, &contactID, ptrToStr(contact.DistantURI), "", "error", errMsg)
-				result.Errors++
-				continue
+		err := s.applyPullChange(sub, func(tx *gorm.DB) error {
+			// A pull-only deletion just unlinks the local copy.
+			if sub.SyncWay == SyncWayPull {
+				return tx.Model(&contact).Where("vault_id = ? AND distant_uri = ?", sub.VaultID, contact.DistantURI).
+					Updates(map[string]any{"distant_uri": nil, "distant_etag": nil, "distant_uuid": nil}).Error
 			}
-			s.logSyncAction(subID, &contactID, ptrToStr(contact.DistantURI), "", "unlinked", "")
-			result.Skipped++
-			continue
-		}
-
-		// Remote deletion also invokes the introducer cleanup hook. Keep the
-		// same ordered parent locks as local deletion without adding REST-only
-		// cleanup or changing pull-only unlink semantics.
-		if err := s.db.Transaction(func(tx *gorm.DB) error {
-			owners, err := LockContactDeletionOwners(tx, []string{contactID}, vaultID)
+			// Use the same ordered parent locks as local deletion.
+			owners, err := LockContactDeletionOwners(tx, []string{contactID}, sub.VaultID)
 			if err != nil {
 				return err
 			}
 			return tx.Delete(&owners[0]).Error
-		}); err != nil {
-			errMsg := fmt.Sprintf("delete failed: %v", err)
-			s.logSyncAction(subID, &contactID, ptrToStr(contact.DistantURI), "", "error", errMsg)
+		})
+		switch {
+		case errors.Is(err, errPullSuperseded):
+			result.Skipped++
+		case err != nil:
+			s.logSyncAction(sub.ID, &contactID, ptrToStr(contact.DistantURI), "", "error", err.Error())
 			result.Errors++
-			continue
+		case sub.SyncWay == SyncWayPull:
+			s.logSyncAction(sub.ID, &contactID, ptrToStr(contact.DistantURI), "", "unlinked", "")
+			result.Skipped++
+		default:
+			s.logSyncAction(sub.ID, &contactID, ptrToStr(contact.DistantURI), "", "deleted", "")
+			result.Deleted++
 		}
-		s.logSyncAction(subID, &contactID, ptrToStr(contact.DistantURI), "", "deleted", "")
-		result.Deleted++
 	}
 }
 

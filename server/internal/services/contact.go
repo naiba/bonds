@@ -58,7 +58,7 @@ func (s *ContactService) ListContacts(vaultID, userID string, page, perPage int,
 }
 
 func (s *ContactService) ListContactsWithCompany(vaultID, userID string, page, perPage int, search, sort, filter string, companyID uint) ([]dto.ContactResponse, response.Meta, error) {
-	formatter, err := newContactNameFormatter(s.db, userID)
+	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, response.Meta{}, err
 	}
@@ -126,14 +126,14 @@ func (s *ContactService) ListContactsWithCompany(vaultID, userID string, page, p
 	birthdayMap, groupMap := s.fetchBirthdayAndGroupMaps(contactIDs)
 	result := make([]dto.ContactResponse, len(contacts))
 	for i, c := range contacts {
-		resp, err := toContactResponse(&c, favoriteMap[c.ID], formatter)
+		resp, err := toContactResponse(&c, favoriteMap[c.ID], viewer.nameFormatter())
 		if err != nil {
 			return nil, response.Meta{}, err
 		}
 		result[i] = resp
 	}
 
-	enrichContactsWithBirthdayAndGroups(result, contacts, birthdayMap, groupMap)
+	enrichContactsWithBirthdayAndGroups(result, contacts, birthdayMap, groupMap, viewer.Now)
 	meta := response.Meta{
 		Page:       page,
 		PerPage:    perPage,
@@ -231,7 +231,7 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 	if err := s.db.Preload("FirstMetThrough", "vault_id = ?", vaultID).First(&contact, "id = ?", contact.ID).Error; err != nil {
 		return nil, err
 	}
-	formatter, err := newContactNameFormatter(s.db, userID)
+	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -244,11 +244,11 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 		s.davPushService.PushContactChangesAsync([]string{contact.ID}, vaultID)
 	}
 
-	resp, err := toContactResponse(&contact, false, formatter)
+	resp, err := toContactResponse(&contact, false, viewer.nameFormatter())
 	if err != nil {
 		return nil, err
 	}
-	if err := enrichContactWithImportantDates(s.db, &resp); err != nil {
+	if err := enrichContactWithImportantDates(s.db, &resp, viewer.Now); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -268,15 +268,15 @@ func (s *ContactService) GetContact(contactID, userID, vaultID string) (*dto.Con
 		return nil, err
 	}
 
-	formatter, err := newContactNameFormatter(s.db, userID)
+	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := toContactResponse(&contact, isFav, formatter)
+	resp, err := toContactResponse(&contact, isFav, viewer.nameFormatter())
 	if err != nil {
 		return nil, err
 	}
-	if err := enrichContactWithImportantDates(s.db, &resp); err != nil {
+	if err := enrichContactWithImportantDates(s.db, &resp, viewer.Now); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -382,7 +382,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	if err := s.db.Preload("FirstMetThrough", "vault_id = ?", vaultID).First(&contact, "id = ?", contact.ID).Error; err != nil {
 		return nil, err
 	}
-	formatter, err := newContactNameFormatter(s.db, userID)
+	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -395,11 +395,11 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		s.davPushService.PushContactChangesAsync([]string{contactID}, vaultID)
 	}
 
-	resp, err := toContactResponse(&contact, false, formatter)
+	resp, err := toContactResponse(&contact, false, viewer.nameFormatter())
 	if err != nil {
 		return nil, err
 	}
-	if err := enrichContactWithImportantDates(s.db, &resp); err != nil {
+	if err := enrichContactWithImportantDates(s.db, &resp, viewer.Now); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -612,7 +612,7 @@ func (s *ContactService) ListContactsByLabel(vaultID, userID string, labelID uin
 	if err := query.Preload("FirstMetThrough", "vault_id = ?", vaultID).Offset(offset).Limit(perPage).Order(finalOrder).Find(&contacts).Error; err != nil {
 		return nil, response.Meta{}, err
 	}
-	formatter, err := newContactNameFormatter(s.db, userID)
+	viewer, err := GetCalendarViewer(s.db, userID)
 	if err != nil {
 		return nil, response.Meta{}, err
 	}
@@ -632,14 +632,14 @@ func (s *ContactService) ListContactsByLabel(vaultID, userID string, labelID uin
 	birthdayMap, groupMap := s.fetchBirthdayAndGroupMaps(contactIDs)
 	result := make([]dto.ContactResponse, len(contacts))
 	for i, c := range contacts {
-		resp, err := toContactResponse(&c, favoriteMap[c.ID], formatter)
+		resp, err := toContactResponse(&c, favoriteMap[c.ID], viewer.nameFormatter())
 		if err != nil {
 			return nil, response.Meta{}, err
 		}
 		result[i] = resp
 	}
 
-	enrichContactsWithBirthdayAndGroups(result, contacts, birthdayMap, groupMap)
+	enrichContactsWithBirthdayAndGroups(result, contacts, birthdayMap, groupMap, viewer.Now)
 	meta := response.Meta{
 		Page:       page,
 		PerPage:    perPage,
@@ -903,7 +903,12 @@ func applyContactImportantDateChanges(db *gorm.DB, contactID, vaultID string, ch
 	return nil
 }
 
-func enrichContactWithImportantDates(db *gorm.DB, contact *dto.ContactResponse) error {
+func (viewer *CalendarViewer) nameFormatter() *contactNameFormatter {
+	return &contactNameFormatter{userNameOrder: viewer.User.NameOrder}
+}
+
+// Use one viewer day for the response, including every row of a list.
+func enrichContactWithImportantDates(db *gorm.DB, contact *dto.ContactResponse, today time.Time) error {
 	var dates []models.ContactImportantDate
 	if err := db.Preload("ContactImportantDateType").
 		Where("contact_id = ?", contact.ID).
@@ -920,7 +925,7 @@ func enrichContactWithImportantDates(db *gorm.DB, contact *dto.ContactResponse) 
 			*dates[i].ContactImportantDateType.InternalType == "birthdate" {
 			birthdate := dateResponse
 			contact.Birthdate = &birthdate
-			contact.Age = calculateAgeFromDate(&dates[i])
+			contact.Age = calculateAgeFromDate(&dates[i], today)
 		}
 	}
 	return nil
@@ -962,12 +967,12 @@ func (s *ContactService) fetchBirthdayAndGroupMaps(contactIDs []string) (map[str
 	return birthdayMap, groupMap
 }
 
-func enrichContactsWithBirthdayAndGroups(result []dto.ContactResponse, contacts []models.Contact, birthdayMap map[string]*models.ContactImportantDate, groupMap map[string][]dto.ContactGroupBrief) {
+func enrichContactsWithBirthdayAndGroups(result []dto.ContactResponse, contacts []models.Contact, birthdayMap map[string]*models.ContactImportantDate, groupMap map[string][]dto.ContactGroupBrief, today time.Time) {
 	for i, c := range contacts {
 		if bd, ok := birthdayMap[c.ID]; ok {
 			birthdate := toImportantDateResponse(bd)
 			result[i].Birthdate = &birthdate
-			result[i].Age = calculateAgeFromDate(bd)
+			result[i].Age = calculateAgeFromDate(bd, today)
 		}
 		if groups, ok := groupMap[c.ID]; ok {
 			result[i].Groups = groups
@@ -975,12 +980,12 @@ func enrichContactsWithBirthdayAndGroups(result []dto.ContactResponse, contacts 
 	}
 }
 
-func calculateAgeFromDate(d *models.ContactImportantDate) *int {
+func calculateAgeFromDate(d *models.ContactImportantDate, today time.Time) *int {
 	// Contact views show an exact age. Only age bands allow partial dates.
 	if d.Month == nil || d.Day == nil {
 		return nil
 	}
-	return ageFromPartialBirthdate(d, time.Now())
+	return ageFromPartialBirthdate(d, today)
 }
 
 // A missing month or day can still give a useful age band. Invalid parts

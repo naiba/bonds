@@ -35,7 +35,7 @@ func TestJobChangesRejectDelayedSubscriptionPull(t *testing.T) {
 					t.Fatal(err)
 				}
 				if !firstSync {
-					if err := f.push.clientService.UpdateSyncStatus(f.subscriptionID, nil); err != nil {
+					if err := f.push.clientService.UpdateSyncStatus(&models.AddressBookSubscription{ID: f.subscriptionID}, nil, time.Now()); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -160,7 +160,7 @@ func TestSubscriptionPullPreservesLegacyTitleUpdates(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !firstSync {
-				if err := clients.UpdateSyncStatus(sub.ID, nil); err != nil {
+				if err := clients.UpdateSyncStatus(&models.AddressBookSubscription{ID: sub.ID}, nil, time.Now()); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -224,7 +224,7 @@ func TestJobPullChecksConflictAfterWaitingForDeletion(t *testing.T) {
 	if err := f.push.db.Model(&models.AddressBookSubscription{}).Where("id = ?", f.subscriptionID).Update("sync_way", SyncWayBoth).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := f.push.clientService.UpdateSyncStatus(f.subscriptionID, nil); err != nil {
+	if err := f.push.clientService.UpdateSyncStatus(&models.AddressBookSubscription{ID: f.subscriptionID}, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := f.push.vcardService.ExportContactToVCard(id, f.vaultID)

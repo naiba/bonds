@@ -128,6 +128,7 @@ export default function ImportantDatesModule({
   }
 
   const { saveMutation, deleteMutation } = useImportantDateMutations({
+    scope,
     closeSaveForm: editor.closeSaved,
   });
 

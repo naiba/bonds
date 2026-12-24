@@ -14,6 +14,7 @@ import {
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
+import { contactCalendarMutationOptions } from "../useContactEditSession";
 import type { ContactSaveMutationOperation } from "./contactSaveMutationOperation";
 
 type ImportantDateMutationContext = {
@@ -35,10 +36,12 @@ export type ImportantDateDeleteMutationOperation =
   };
 
 type ImportantDateMutationConfig = {
+  readonly scope: ContactQueryScope;
   readonly closeSaveForm: (source: ContactQueryScope) => void;
 };
 
 export function useImportantDateMutations({
+  scope,
   closeSaveForm,
 }: ImportantDateMutationConfig) {
   const queryClient = useQueryClient();
@@ -46,6 +49,7 @@ export function useImportantDateMutations({
   const { t } = useTranslation();
 
   const saveMutation = useMutation({
+    ...contactCalendarMutationOptions(scope),
     mutationFn: (operation: ImportantDateSaveMutationOperation) => {
       switch (operation.kind) {
         case "create":
@@ -82,6 +86,7 @@ export function useImportantDateMutations({
   });
 
   const deleteMutation = useMutation({
+    ...contactCalendarMutationOptions(scope),
     mutationFn: (operation: ImportantDateDeleteMutationOperation) =>
       api.importantDates.contactsDatesDelete(
         operation.source.vaultId,

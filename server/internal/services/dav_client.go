@@ -12,9 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -186,7 +188,11 @@ func (s *DavClientService) Update(id, vaultID string, req dto.UpdateDavSubscript
 	if req.AddressBookPath != "" {
 		sub.AddressBookPath = req.AddressBookPath
 	}
-	if err := s.db.Save(&sub).Error; err != nil {
+	// A settings edit cancels pulls started with the old settings. Never
+	// restore an older checkpoint read before a concurrent pull finished.
+	sub.LastBatch = nil
+	if err := s.db.Model(&sub).Select("URI", "Username", "Password", "SyncWay", "Frequency", "Active",
+		"CustomCAPEM", "SkipTLSVerify", "AddressBookPath", "LastBatch").Updates(&sub).Error; err != nil {
 		return nil, err
 	}
 	resp := toDavSubscriptionResponse(&sub)
@@ -205,8 +211,12 @@ func (s *DavClientService) Delete(id, vaultID string) error {
 }
 
 func (s *DavClientService) GetDecryptedPassword(id, vaultID string) (sub *models.AddressBookSubscription, password string, err error) {
+	return s.readSubscription(s.db, id, vaultID)
+}
+
+func (s *DavClientService) readSubscription(db *gorm.DB, id, vaultID string) (sub *models.AddressBookSubscription, password string, err error) {
 	sub = &models.AddressBookSubscription{}
-	if err = s.db.Where("id = ? AND vault_id = ?", id, vaultID).First(sub).Error; err != nil {
+	if err = db.Where("id = ? AND vault_id = ?", id, vaultID).First(sub).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, "", ErrSubscriptionNotFound
 		}
@@ -239,15 +249,36 @@ func (s *DavClientService) ListDue() ([]models.AddressBookSubscription, error) {
 	return due, nil
 }
 
-func (s *DavClientService) UpdateSyncStatus(id string, syncToken *string) error {
-	now := time.Now()
-	updates := map[string]interface{}{
-		"last_synchronized_at": now,
-	}
-	if syncToken != nil {
-		updates["distant_sync_token"] = *syncToken
-	}
-	return s.db.Model(&models.AddressBookSubscription{}).Where("id = ?", id).Updates(updates).Error
+// Claim the subscription and read the corresponding checkpoint together.
+// A new pull replaces even an interrupted batch. No locks span remote I/O.
+func (s *DavClientService) beginPull(id, vaultID string) (*models.AddressBookSubscription, string, error) {
+	var sub *models.AddressBookSubscription
+	var password string
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		var err error
+		sub, password, err = s.readSubscription(tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}), id, vaultID)
+		if err != nil || sub.SyncWay&SyncWayPull == 0 {
+			return err
+		}
+		sub.LastBatch = new(uuid.NewString())
+		return tx.Model(sub).UpdateColumn("last_batch", sub.LastBatch).Error
+	})
+	return sub, password, err
+}
+
+func currentPull(db *gorm.DB, sub *models.AddressBookSubscription) *gorm.DB {
+	return db.Model(&models.AddressBookSubscription{}).Where("id = ?", sub.ID).
+		Where(map[string]any{"last_batch": sub.LastBatch})
+}
+
+func (s *DavClientService) UpdateSyncStatus(sub *models.AddressBookSubscription, syncToken *string, startedAt time.Time) error {
+	// Query fallback has no token. Clear the expired one atomically with
+	// the checkpoint, only if this batch still owns the subscription.
+	return currentPull(s.db, sub).Updates(map[string]any{
+		"last_synchronized_at": startedAt,
+		"distant_sync_token":   syncToken,
+		"last_batch":           nil,
+	}).Error
 }
 
 func toDavSubscriptionResponse(sub *models.AddressBookSubscription) dto.DavSubscriptionResponse {

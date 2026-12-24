@@ -1,4 +1,5 @@
 import dayjs from "dayjs";
+import { viewerToday } from "@/utils/dateFormat";
 import { describe, expect, it, vi } from "vitest";
 import {
   computeAgeAtImportantDate,
@@ -18,7 +19,10 @@ const formats = {
 };
 
 describe("lunar date precision", () => {
-  it.each([{ year: 2025, month: 7 }, { year: 2025, day: 9 }])(
+  it.each([
+    { year: 2025, month: 7 },
+    { year: 2025, day: 9 },
+  ])(
     "preserves the source year only in full views with projection %o",
     (projection) => {
       const date = {
@@ -28,14 +32,20 @@ describe("lunar date precision", () => {
         original_month: -6,
         original_day: 15,
       };
-      expect(formatImportantDateDisplay(date, formats)).toBe("2025年闰六月十五");
+      expect(formatImportantDateDisplay(date, formats)).toBe(
+        "2025年闰六月十五",
+      );
       expect(formatReminderDate(date, formats)).toBe("2025年闰六月十五");
       expect(formatImportantMonthDay(date, formats)).toBe("闰六月十五");
     },
   );
 
   it("distinguishes a known lunar year from the legacy reference year", () => {
-    const date = { calendar_type: "lunar", original_month: 8, original_day: 15 };
+    const date = {
+      calendar_type: "lunar",
+      original_month: 8,
+      original_day: 15,
+    };
     const known = { ...date, original_year: 2000 };
     const yearless = { ...date, year: 2000, month: 9, day: 12 };
     for (const display of [formatImportantDateDisplay, formatReminderDate]) {
@@ -45,7 +55,10 @@ describe("lunar date precision", () => {
     expect(formatImportantMonthDay(known, formats)).toBe("八月十五");
   });
 
-  it.each([{ year: 2026, month: 9 }, { year: 2026, day: 25 }])(
+  it.each([
+    { year: 2026, month: 9 },
+    { year: 2026, day: 25 },
+  ])(
     "keeps a yearless lunar day with incomplete projection %o",
     (projection) => {
       const date = {
@@ -173,9 +186,13 @@ describe("Gregorian calendar bounds", () => {
   });
 
   it("preserves valid boundary years and yearless leap days", () => {
-    expect(formatImportantDateDisplay({ year: 1, month: 1 }, formats)).toBe("0001-01");
+    expect(formatImportantDateDisplay({ year: 1, month: 1 }, formats)).toBe(
+      "0001-01",
+    );
     expect(formatImportantDateDisplay({ year: 9999 }, formats)).toBe("9999");
-    expect(formatImportantDateDisplay({ month: 2, day: 29 }, formats)).toBe("02-29");
+    expect(formatImportantDateDisplay({ month: 2, day: 29 }, formats)).toBe(
+      "02-29",
+    );
   });
 });
 
@@ -299,4 +316,30 @@ describe("legacy lunar birthday projections", () => {
       ),
     ).toBe(0);
   });
+});
+
+it("uses the viewer day for current age without moving the birth or death date", () => {
+  const birthday = { year: 2001, month: 12, day: 24 };
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-12-23T16:00:00Z"));
+    for (const [tz, age] of [
+      ["Asia/Shanghai", 25],
+      ["America/New_York", 24],
+      ["UTC", 24],
+      ["Invalid/Zone", 24],
+    ] as const) {
+      const today = viewerToday({ ...formats, tz });
+      expect(computeImportantDateAge(birthday, today)).toBe(age);
+      expect(computeImportantDateAge({ month: 12, day: 24 }, today)).toBeNull();
+      expect(formatImportantDateDisplay(birthday, { ...formats, tz })).toBe(
+        "2001-12-24",
+      );
+    }
+    expect(
+      computeAgeAtImportantDate(birthday, { year: 2021, month: 12, day: 23 }),
+    ).toBe(19);
+  } finally {
+    vi.useRealTimers();
+  }
 });

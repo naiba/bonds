@@ -44,7 +44,7 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 	if err := upsertContactSubscriptionState(syncer.db, contact.ID, sub.ID, path, "initial-remote"); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients.UpdateSyncStatus(sub.ID, nil); err != nil {
+	if err := clients.UpdateSyncStatus(&models.AddressBookSubscription{ID: sub.ID}, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := cards.ExportContactToVCard(contact.ID, vault)
@@ -64,7 +64,7 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 	token := ""
 	if mode == "incremental" {
 		token = "initial-token"
-		if err := clients.UpdateSyncStatus(sub.ID, &token); err != nil {
+		if err := clients.UpdateSyncStatus(&models.AddressBookSubscription{ID: sub.ID}, &token, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		// Set the checkpoint before the deletion, as it would be in an existing subscription.
@@ -284,7 +284,7 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 	if err := f.push.db.Model(&models.AddressBookSubscription{}).Where("id = ?", f.subscriptionID).Update("sync_way", SyncWayBoth).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := f.push.clientService.UpdateSyncStatus(f.subscriptionID, nil); err != nil {
+	if err := f.push.clientService.UpdateSyncStatus(&models.AddressBookSubscription{ID: f.subscriptionID}, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := f.push.vcardService.ExportContactToVCard(id, f.vaultID)

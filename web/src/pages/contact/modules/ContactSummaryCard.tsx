@@ -13,7 +13,7 @@ import { useTranslation } from "react-i18next";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
 import { getReadableLabelTagColors } from "@/utils/labelColor";
 import type { ImportantDate, ImportantDateTypeResponse } from "@/api";
-import { useDateFormat } from "@/utils/dateFormat";
+import { useDateFormat, viewerToday } from "@/utils/dateFormat";
 import {
   computeAgeAtImportantDate,
   computeImportantDateAge,
@@ -317,7 +317,9 @@ export default function ContactSummaryCard({
   const birthDate = getImportantDateByInternalType("birthdate");
   const deceasedDate = getImportantDateByInternalType("deceased_date");
   const birthDateAge =
-    birthDate && !deceasedDate ? computeImportantDateAge(birthDate) : null;
+    birthDate && !deceasedDate
+      ? computeImportantDateAge(birthDate, viewerToday(dateFormats))
+      : null;
   const deceasedDateAge = computeAgeAtImportantDate(birthDate, deceasedDate);
   const hasImportantSummaryDates = !!birthDate || !!deceasedDate;
   const hasSummaryData =

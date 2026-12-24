@@ -133,3 +133,96 @@ func TestDAVPartialSyncRetryDistinguishesRemoteAndLocalEdits(t *testing.T) {
 		}
 	}
 }
+
+func TestDavSyncLateResponsePreservesNewerCheckpoint(t *testing.T) {
+	for _, late := range []string{"empty", "update", "delete", "query", "settings"} {
+		t.Run(late, func(t *testing.T) {
+			syncer, subscriptions, _, vault, user, _ := setupDavSyncTest(t)
+			sub := createPushSubscription(t, subscriptions, vault, user, SyncWayBoth)
+			const path = "/contacts/reader.vcf"
+			object := func(etag string, day int) carddav.AddressObject {
+				card := makeVCard("Calendar", "Reader", "person")
+				card.SetValue(vcard.FieldBirthday, fmt.Sprintf("1990-01-%02d", day))
+				return carddav.AddressObject{Path: path, ETag: etag, Card: card}
+			}
+			client := &mockCardDAVClient{}
+			syncer.SetClientFactory(&mockCardDAVClientFactory{client: client})
+			pull := func() {
+				t.Helper()
+				result, err := syncer.SyncSubscription(context.Background(), sub.ID, vault)
+				if err != nil || result.Errors != 0 {
+					t.Fatalf("sync: %+v, %v", result, err)
+				}
+			}
+			applyRevision := func(revision carddav.AddressObject) {
+				client.syncCollFn = func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+					return &carddav.SyncResponse{SyncToken: revision.ETag, Updated: []carddav.AddressObject{revision}}, nil
+				}
+				client.multiGetFn = func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+					return []carddav.AddressObject{revision}, nil
+				}
+				pull()
+			}
+			applyRevision(object("initial", 10))
+			var contact models.Contact
+			if err := syncer.db.First(&contact, "vault_id = ? AND distant_uri = ?", vault, path).Error; err != nil {
+				t.Fatal(err)
+			}
+			wantRevision, wantDay := "newer", 12
+			// A second pull commits a different birthday after our snapshot but
+			// before its contents (or a removal of this path) reach the database.
+			previous := object("late", 11)
+			finishNewer := func() { applyRevision(object("newer", 12)) }
+			client.syncCollFn = func(_ context.Context, _ string, _ *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+				response := &carddav.SyncResponse{SyncToken: "late"}
+				switch late {
+				case "query":
+					return nil, fmt.Errorf("sync collection unsupported")
+				case "update":
+					response.Updated = []carddav.AddressObject{previous}
+				case "settings":
+					// Changing to push-only cancels the outstanding pull and
+					// retains the last acknowledged version.
+					wantRevision, wantDay = "initial", 10
+					response.Deleted = []string{path}
+					if _, err := subscriptions.Update(sub.ID, vault, dto.UpdateDavSubscriptionRequest{SyncWay: SyncWayPush}); err != nil {
+						t.Fatal(err)
+					}
+				case "delete":
+					response.Deleted = []string{path}
+					finishNewer()
+				case "empty":
+					finishNewer()
+				}
+				return response, nil
+			}
+			client.multiGetFn = func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+				finishNewer()
+				return []carddav.AddressObject{previous}, nil
+			}
+			client.queryFn = func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+				finishNewer()
+				return []carddav.AddressObject{previous}, nil
+			}
+			pull()
+			var saved models.AddressBookSubscription
+			if err := syncer.db.First(&saved, "id = ?", sub.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if saved.LastBatch != nil || saved.LastSynchronizedAt == nil || ptrToStr(saved.DistantSyncToken) != wantRevision {
+				t.Fatalf("unexpected final checkpoint %v token %q", saved.LastSynchronizedAt, ptrToStr(saved.DistantSyncToken))
+			}
+			var owner models.Contact
+			if err := syncer.db.First(&owner, "id = ?", contact.ID).Error; err != nil {
+				t.Fatalf("newer contact missing: %v", err)
+			}
+			var dates []models.ContactImportantDate
+			if err := syncer.db.Where("contact_id = ?", contact.ID).Find(&dates).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(dates) != 1 || dates[0].Day == nil || *dates[0].Day != wantDay || ptrToStr(owner.DistantEtag) != wantRevision {
+				t.Fatalf("newer checkpoint but contact revision %q, %d birthdays", ptrToStr(owner.DistantEtag), len(dates))
+			}
+		})
+	}
+}

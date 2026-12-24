@@ -98,7 +98,10 @@ import { refreshMostConsultedProjections } from "@/utils/mostConsultedProjection
 import { sortLabelsByName } from "@/utils/labelSort";
 import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManager";
 
-import { useContactEditSession } from "./useContactEditSession";
+import {
+  contactCalendarMutationOptions,
+  useContactEditSession,
+} from "./useContactEditSession";
 import NotesModule from "./modules/NotesModule";
 import RemindersModule from "./modules/RemindersModule";
 import ImportantDatesModule from "./modules/ImportantDatesModule";
@@ -758,10 +761,10 @@ export default function ContactDetail() {
   const detailScreens = Grid.useBreakpoint();
   const nameOrder = useNameOrder();
   const dateFormats = useDateFormat();
-  const editor = useContactEditSession<NonNullable<Contact["important_dates"]>>({
-    vaultId,
-    contactId: cId,
-  });
+  const contactScope = createContactQueryScope(vaultId, cId);
+  const editor = useContactEditSession<NonNullable<Contact["important_dates"]>>(
+    contactScope,
+  );
   const editSession = editor.session;
   const [isMoveModalOpen, setIsMoveModalOpen] = useState(false);
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
@@ -775,7 +778,6 @@ export default function ContactDetail() {
   const { data: contact, isLoading } = useQuery({
     queryKey: ["vaults", vaultId, "contacts", cId],
     queryFn: async () => {
-      const contactScope = createContactQueryScope(vaultId, cId);
       const res = await api.contacts.contactsDetail(
         contactScope.vaultId,
         contactScope.contactId,
@@ -851,6 +853,7 @@ export default function ContactDetail() {
   });
 
   const updateContactMutation = useMutation({
+    ...contactCalendarMutationOptions(contactScope),
     mutationFn: async (operation: UpdateContactMutationOperation) => {
       const response = await api.contacts.contactsUpdate(
         operation.contact.vaultId,
@@ -925,6 +928,7 @@ export default function ContactDetail() {
   });
 
   const promoteRelationshipContactMutation = useMutation({
+    ...contactCalendarMutationOptions(contactScope),
     mutationFn: (operation: UpdateContactMutationOperation) =>
       api.contacts.contactsUpdate(
         operation.contact.vaultId,
@@ -984,6 +988,7 @@ export default function ContactDetail() {
   });
 
   const deleteMutation = useMutation({
+    ...contactCalendarMutationOptions(contactScope),
     mutationFn: (operation: DeleteContactMutationOperation) =>
       api.contacts.contactsDelete(
         operation.contact.vaultId,
@@ -1117,6 +1122,7 @@ export default function ContactDetail() {
   });
 
   const moveContactMutation = useMutation({
+    ...contactCalendarMutationOptions(contactScope),
     mutationFn: (operation: MoveContactMutationOperation) =>
       api.contacts.contactsMoveCreate(
         operation.source.vaultId,

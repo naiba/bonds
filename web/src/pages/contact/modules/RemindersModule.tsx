@@ -116,6 +116,7 @@ export default function RemindersModule({
   }
 
   const { saveMutation, deleteMutation } = useReminderMutations({
+    scope,
     closeSaveForm: editor.closeSaved,
   });
 

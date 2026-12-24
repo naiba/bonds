@@ -129,6 +129,12 @@ function applyTz(d: dayjs.Dayjs, tz?: string): dayjs.Dayjs {
   }
 }
 
+// Only the reference day for age changes with the viewer's zone. The
+// birthday itself stays a calendar date, including in zones west of UTC.
+export function viewerToday(variants: DateFormatVariants): Dayjs {
+  return applyTz(dayjs(), variants.tz);
+}
+
 /**
  * Format a value that is a pure calendar date — stored as its date at UTC
  * midnight, with no instant attached. Converting one into the reader's

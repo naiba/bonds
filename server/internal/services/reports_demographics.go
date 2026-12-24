@@ -44,7 +44,7 @@ var ageBands = []struct {
 // dimension totals always reconcile with the "Total contacts" stat card. A
 // dimension nothing in the vault carries is still returned, because "nobody has
 // a religion recorded" is itself the answer to a coverage question.
-func (s *ReportService) DemographicsReport(vaultID, locale string) (*dto.DemographicsReportResponse, error) {
+func (s *ReportService) DemographicsReport(vaultID, userID, locale string) (*dto.DemographicsReportResponse, error) {
 	var contacts []models.Contact
 	if err := s.db.
 		Select("id, gender_id, pronoun_id, religion_id").
@@ -95,7 +95,12 @@ func (s *ReportService) DemographicsReport(vaultID, locale string) (*dto.Demogra
 		buildDimension(demographicReligion, total, religionCounts, religions),
 	)
 
-	ageDimension, err := s.ageDimension(contactIDs, total)
+	// Keep the age bands on the same local day as the contact list.
+	viewer, err := GetCalendarViewer(s.db, userID)
+	if err != nil {
+		return nil, err
+	}
+	ageDimension, err := s.ageDimension(contactIDs, total, viewer.Now)
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +202,7 @@ func (s *ReportService) religionLabels(contacts []models.Contact, locale string)
 // birthday at all. A year alone, though, is enough: ages here only need to
 // land in a ~decade band, so the "year" and "month" precisions the date model
 // explicitly supports must not be discarded for lacking a day.
-func (s *ReportService) ageDimension(contactIDs []string, total int) (*dto.DemographicDimension, error) {
+func (s *ReportService) ageDimension(contactIDs []string, total int, today time.Time) (*dto.DemographicDimension, error) {
 	var dates []models.ContactImportantDate
 	if err := s.db.
 		Joins("JOIN contact_important_date_types ON contact_important_date_types.id = contact_important_dates.contact_important_date_type_id").
@@ -216,7 +221,7 @@ func (s *ReportService) ageDimension(contactIDs []string, total int) (*dto.Demog
 		if _, done := seen[date.ContactID]; done {
 			continue
 		}
-		age := ageFromPartialBirthdate(&date, time.Now())
+		age := ageFromPartialBirthdate(&date, today)
 		if age == nil {
 			continue
 		}

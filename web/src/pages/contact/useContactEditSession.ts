@@ -1,5 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { ContactQueryScope } from "@/utils/queryInvalidation";
+import { queryKeyPrefixes, type ContactQueryScope } from "@/utils/queryInvalidation";
+
+// Profile, date and reminder writes can all change the same schedule.
+// The QueryClient outlives the editor. A distinct key also detaches its
+// observer on navigation so a pending write keeps its original scope.
+export function contactCalendarMutationOptions(contact: ContactQueryScope) {
+  const mutationKey = queryKeyPrefixes.calendar.contact(contact);
+  return { mutationKey, scope: { id: JSON.stringify(mutationKey) } };
+}
 
 export function useContactEditSession<T>(
   scope: ContactQueryScope,

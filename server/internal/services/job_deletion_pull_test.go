@@ -82,7 +82,7 @@ func TestJobDeletionDuringSubscriptionPull(t *testing.T) {
 			}
 			go func() {
 				result := dto.TriggerSyncResponse{}
-				syncSvc.upsertFromObject(carddav.AddressObject{Path: path, ETag: "accepted-pull", Card: original}, subscription.ID, vault, user, account, nil, &result)
+				syncSvc.upsertFromObject(carddav.AddressObject{Path: path, ETag: "accepted-pull", Card: original}, &subscription, account, &result)
 				if result.Errors != 0 || result.Updated != 1 {
 					putDone <- fmt.Errorf("pull result: %+v", result)
 				} else {

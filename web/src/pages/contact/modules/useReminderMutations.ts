@@ -16,6 +16,7 @@ import {
   type ContactQueryScope,
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
+import { contactCalendarMutationOptions } from "../useContactEditSession";
 import type { ContactSaveMutationOperation } from "./contactSaveMutationOperation";
 
 export type ReminderSaveFormValues = {
@@ -40,6 +41,7 @@ export type ReminderDeleteMutationOperation = ReminderMutationContext & {
 };
 
 type ReminderMutationConfig = {
+  readonly scope: ContactQueryScope;
   readonly closeSaveForm: (source: ContactQueryScope) => void;
 };
 
@@ -66,6 +68,7 @@ function buildReminderRequest(
 }
 
 export function useReminderMutations({
+  scope,
   closeSaveForm,
 }: ReminderMutationConfig) {
   const queryClient = useQueryClient();
@@ -73,6 +76,7 @@ export function useReminderMutations({
   const { t } = useTranslation();
 
   const saveMutation = useMutation({
+    ...contactCalendarMutationOptions(scope),
     mutationFn: (operation: ReminderSaveMutationOperation) => {
       const request = buildReminderRequest(operation);
       switch (operation.kind) {
@@ -116,6 +120,7 @@ export function useReminderMutations({
   });
 
   const deleteMutation = useMutation({
+    ...contactCalendarMutationOptions(scope),
     mutationFn: (operation: ReminderDeleteMutationOperation) =>
       api.reminders.contactsRemindersDelete(
         operation.source.vaultId,

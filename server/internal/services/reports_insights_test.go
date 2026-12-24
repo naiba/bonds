@@ -90,7 +90,7 @@ func TestDemographicsReportCountsAndUnset(t *testing.T) {
 		t.Fatalf("updating Bob: %v", err)
 	}
 
-	report, err := f.service.DemographicsReport(f.vaultID, "en")
+	report, err := f.service.DemographicsReport(f.vaultID, f.userID, "en")
 	if err != nil {
 		t.Fatalf("DemographicsReport failed: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestDemographicsReportUsesRequestLocale(t *testing.T) {
 		t.Fatalf("updating Alice: %v", err)
 	}
 
-	report, err := f.service.DemographicsReport(f.vaultID, "fr")
+	report, err := f.service.DemographicsReport(f.vaultID, f.userID, "fr")
 	if err != nil {
 		t.Fatalf("DemographicsReport failed: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestDemographicsReportAgeBands(t *testing.T) {
 	// No year: the model supports it and no age can be derived from it.
 	addBirthdate(yearless, nil, 5, 5)
 
-	report, err := f.service.DemographicsReport(f.vaultID, "en")
+	report, err := f.service.DemographicsReport(f.vaultID, f.userID, "en")
 	if err != nil {
 		t.Fatalf("DemographicsReport failed: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestDemographicsReportExcludesArchivedContacts(t *testing.T) {
 		t.Fatalf("archiving: %v", err)
 	}
 
-	report, err := f.service.DemographicsReport(f.vaultID, "en")
+	report, err := f.service.DemographicsReport(f.vaultID, f.userID, "en")
 	if err != nil {
 		t.Fatalf("DemographicsReport failed: %v", err)
 	}
@@ -740,12 +740,65 @@ func TestDemographicsReportAgeBandsAcceptPartialBirthdates(t *testing.T) {
 		}
 	}
 
-	report, err := f.service.DemographicsReport(f.vaultID, "en")
+	report, err := f.service.DemographicsReport(f.vaultID, f.userID, "en")
 	if err != nil {
 		t.Fatalf("DemographicsReport failed: %v", err)
 	}
 	age := f.dimension(t, report, demographicAge)
 	if age.Known != 2 {
 		t.Fatalf("year-only and year-month birthdays both yield an age, got known=%d unset=%d", age.Known, age.Unset)
+	}
+}
+
+func TestBirthdayAgeUsesViewerDay(t *testing.T) {
+	f := setupInsightsTest(t, "viewer-day@example.com")
+	id := f.contact(t, "Orchid")
+	birth := f.lookupID(t, "contact_important_date_types", "internal_type", "birthdate")
+	_, err := NewImportantDateService(f.db).Create(id, f.vaultID, dto.CreateImportantDateRequest{Label: "Birthday", ContactImportantDateTypeID: &birth, Year: new(2001), Month: new(12), Day: new(24), DatePrecision: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contacts := NewContactService(f.db)
+	for _, tc := range []struct {
+		zone, instant string
+		age           int
+		band          string
+	}{
+		{"America/New_York", "2026-12-24 02:00", 24, "18_24"},
+		{"UTC", "2026-12-24 02:00", 25, "25_34"},
+		{"Asia/Shanghai", "2026-12-23 16:00", 25, "25_34"},
+		{"Asia/Shanghai", "2026-12-23 15:59", 24, "18_24"},
+	} {
+		t.Run(tc.zone+"/"+tc.instant, func(t *testing.T) {
+			if err := f.db.Model(&models.User{}).Where("id = ?", f.userID).Update("timezone", tc.zone).Error; err != nil {
+				t.Fatal(err)
+			}
+			atReminderTime(t, tc.instant, func(t *testing.T) {
+				list, _, err := contacts.ListContacts(f.vaultID, f.userID, 1, 10, "", "", "all")
+				if err != nil || len(list) != 1 {
+					t.Fatalf("contacts: %+v %v", list, err)
+				}
+				detail, err := contacts.GetContact(id, f.userID, f.vaultID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for source, contact := range map[string]dto.ContactResponse{"list": list[0], "detail": *detail} {
+					if contact.Age == nil {
+						t.Fatalf("%s age is missing", source)
+					}
+					if *contact.Age != tc.age {
+						t.Errorf("%s age should be %d, got %+v", source, tc.age, *contact.Age)
+					}
+				}
+				report, err := f.service.DemographicsReport(f.vaultID, f.userID, "en")
+				if err != nil {
+					t.Fatal(err)
+				}
+				ages := f.dimension(t, report, demographicAge)
+				if ages.Known != 1 || ages.Unset != 0 || len(ages.Buckets) != 1 || ages.Buckets[0].Value != tc.band || ages.Buckets[0].Count != 1 {
+					t.Errorf("want %s, got %+v", tc.band, ages)
+				}
+			})
+		})
 	}
 }

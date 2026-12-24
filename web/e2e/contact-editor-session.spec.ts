@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { pickCalendarOption } from "./calendar-picker";
 
 test.afterEach(async ({ page }) => {
   expect(await page.pageErrors()).toEqual([]);
@@ -80,7 +81,19 @@ async function setupEditor(page: Page) {
     await expect(yearly).toBeChecked();
   }
   const save = modal.getByRole("button", { name: "Save", exact: true });
-  return { api, contacts, createContact, modal, firstName, yearly, open, save };
+  return {
+    api,
+    token,
+    vault,
+    birthdate,
+    contacts,
+    createContact,
+    modal,
+    firstName,
+    yearly,
+    open,
+    save,
+  };
 }
 
 test("history navigation discards each contact's unsaved birthday draft", async ({
@@ -286,4 +299,219 @@ test("deleting the last linked reminder stays effective through reload and renam
   const restored = await api(path + "/reminders");
   expect(restored).toMatchObject([{ label: "Renamed anniversary" }]);
   expect(restored[0].id).not.toBe(before[0].id);
+});
+
+for (const entry of ["profile", "dates", "reminders"] as const) {
+  test(
+    "orders writes before dispatch across editor sessions: " + entry,
+    async ({ page }, info) => {
+      const editor = await setupEditor(page);
+      const { api, createContact } = editor;
+      const contact = await createContact("Orchid", 1);
+      const other = await createContact("Juniper", 11, contact.id);
+      const { path } = contact;
+      const profile = entry === "profile";
+      const reminders = entry === "reminders";
+      const endpoint = profile
+        ? path
+        : path + "/" + entry + "/" + (await api(path + "/" + entry))[0].id;
+      const modal = page.locator(".ant-modal:visible");
+      const section = page
+        .getByRole("navigation", { name: "Contact sections" })
+        .getByRole("button", {
+          name: reminders ? "Notes and records" : "Profile and contact",
+          exact: true,
+        });
+      const card = page
+        .locator(".ant-card")
+        .filter({
+          has: page
+            .locator(".ant-card-head-title")
+            .filter({
+              hasText: reminders ? /^Reminders$/ : /^Important Dates$/,
+            }),
+        });
+      const birthday = modal
+        .locator(".ant-form-item")
+        .filter({
+          has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+        })
+        .last();
+      const fields = (profile ? birthday : modal).locator(
+        ".ant-space-compact .ant-select",
+      );
+      async function change(day: number) {
+        if (profile) await editor.open(contact);
+        else await card.locator('[aria-label="edit"]').click();
+        await expect(fields).toHaveText(["2025", "January", "1"]);
+        await pickCalendarOption(
+          page,
+          fields.nth(2),
+          new RegExp("^" + day + "$"),
+        );
+        await modal
+          .getByRole("button", { name: profile ? /^Save$/ : /^OK$/i })
+          .click();
+      }
+      await page.goto(other.path);
+      await page
+        .getByRole("button", { name: "Profile and contact", exact: true })
+        .click();
+      await page
+        .locator('a[href="' + path + '"]')
+        .first()
+        .click();
+      await expect(page).toHaveURL(path);
+      await section.click();
+
+      // Hold the request before it reaches the server, not just the response.
+      const arrived = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const submitted: number[] = [];
+      const completed: number[] = [];
+      await page.route("**/api" + endpoint, async (route) => {
+        if (route.request().method() !== "PUT") return route.continue();
+        const body = route.request().postDataJSON();
+        const day = profile
+          ? body.important_date_changes.update[0].important_date.day
+          : body.day;
+        submitted.push(day);
+        if (day === 2) {
+          arrived.resolve();
+          await release.promise;
+        }
+        await route.continue();
+      });
+      page.on("response", (response) => {
+        if (
+          response.url().endsWith(endpoint) &&
+          response.request().method() === "PUT"
+        )
+          completed.push(response.status());
+      });
+      try {
+        await change(2);
+        await arrived.promise;
+        if (profile) {
+          await modal
+            .getByRole("button", { name: "Cancel", exact: true })
+            .click();
+        } else {
+          await page.goBack();
+          await expect(page).toHaveURL(other.path);
+          await expect(modal).toBeHidden();
+          // Unrelated contacts must still be editable while this one waits.
+          await editor.open(other);
+          await editor.firstName.fill("Jasmine");
+          await editor.save.click();
+          await expect(editor.modal).toBeHidden();
+          expect((await api(other.path)).first_name).toBe("Jasmine");
+          await page.goForward();
+          await expect(page).toHaveURL(path);
+          await expect(
+            page.getByText("Orchid Garden", { exact: true }).first(),
+          ).toBeVisible();
+          await section.click();
+        }
+        await expect(modal).toBeHidden();
+        await change(3);
+        await expect(modal.locator(".ant-btn-loading")).toBeVisible();
+        expect(submitted).toEqual([2]);
+      } finally {
+        release.resolve();
+      }
+      await expect.poll(() => completed).toEqual([200, 200]);
+      expect(submitted).toEqual([2, 3]);
+      await expect(modal).toBeHidden();
+      await page.reload();
+      await section.click();
+      await expect(card.locator('[aria-label="edit"]')).toBeVisible();
+      expect(await api(path + "/dates")).toMatchObject([
+        { day: reminders ? 1 : 3, remind_me: true },
+      ]);
+      expect(await api(path + "/reminders")).toMatchObject([{ day: 3 }]);
+      expect(await api(other.path + "/reminders")).toMatchObject([{ day: 11 }]);
+      await page.screenshot({
+        path: info.outputPath("reloaded-" + entry + ".png"),
+        animations: "disabled",
+        fullPage: true,
+      });
+    },
+  );
+}
+
+test("list, profile and demographics follow the viewer's birthday boundary", async ({
+  page,
+}, info) => {
+  const { contacts, api, token, vault, birthdate } = await setupEditor(page);
+  // These two viewer days are always distinct, even with the same browser clock.
+  const east = "Pacific/Kiritimati";
+  const west = "Pacific/Pago_Pago";
+  const now = new Date();
+  const [month, day, year] = new Intl.DateTimeFormat("en-US", {
+    timeZone: east,
+  })
+    .format(now)
+    .split("/")
+    .map(Number);
+  const age = month === 2 && day === 29 ? 24 : 25;
+  const birthday = { year: year - age, month, day };
+  const { id } = await api(contacts, {
+    first_name: "Orchid",
+    last_name: "Garden",
+  });
+  const path = contacts + "/" + id;
+  expect(
+    await api(path + "/dates", {
+      ...birthday,
+      label: "Birthdate",
+      calendar_type: "gregorian",
+      date_precision: "full",
+      contact_important_date_type_id: birthdate.id,
+    }),
+  ).toMatchObject(birthday);
+  for (const [timezone, expected] of [
+    [west, age - 1],
+    [east, age],
+  ] as const) {
+    const preferences = await page.request.put("/api/settings/preferences", {
+      headers: { Authorization: "Bearer " + token },
+      data: { timezone, contact_list_columns: ["name", "birthday", "age"] },
+    });
+    expect(preferences.status()).toBe(200);
+    expect((await preferences.json()).data.timezone).toBe(timezone);
+    await page.goto(contacts);
+    const row = page.locator("tr").filter({ hasText: "Orchid" });
+    await expect(
+      row.getByRole("cell", { name: String(expected), exact: true }),
+    ).toBeVisible();
+    expect((await api(path)).age).toBe(expected);
+    expect(
+      (await api(contacts)).find((c: { id: string }) => c.id === id).age,
+    ).toBe(expected);
+    const report = await api(vault + "/reports/demographics");
+    expect(
+      report.dimensions.find((d: { key: string }) => d.key === "age"),
+    ).toMatchObject({
+      known: 1,
+      unset: 0,
+      buckets: [{ value: expected === 25 ? "25_34" : "18_24", count: 1 }],
+    });
+    await page.goto(path);
+    await page
+      .getByRole("button", { name: "Profile and contact", exact: true })
+      .click();
+    const dates = page
+      .locator(".ant-card")
+      .filter({ hasText: "Important Dates" });
+    await expect(page.getByTestId("contact-summary-card")).toContainText(
+      expected + " years old",
+    );
+    await expect(dates).toContainText(expected + " years old");
+    await page.screenshot({
+      path: info.outputPath("age-" + expected + ".png"),
+      fullPage: true,
+      animations: "disabled",
+    });
+  }
 });

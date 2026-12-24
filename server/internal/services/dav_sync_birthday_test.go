@@ -20,7 +20,7 @@ func TestDavSyncBirthdayChanges(t *testing.T) {
 		"module_create", "module_update", "module_delete", "profile_create", "profile_update", "profile_delete",
 		"calendar_update", "calendar_delete", "reclassify", "anniversary_create", "remote_update",
 	} {
-		t.Run(edit, func(t *testing.T) {
+		checkSnapshot := func(t *testing.T, snapshot string) {
 			svc, subscriptions, _, vault, user, _ := setupDavSyncTest(t)
 			db := svc.db
 			check := func(err error) {
@@ -73,43 +73,70 @@ func TestDavSyncBirthdayChanges(t *testing.T) {
 				check(err)
 				check(db.First(&date, date.ID).Error)
 			}
-			var changes dto.ImportantDateChangesRequest
-			switch edit {
-			case "module_create", "anniversary_create":
-				if edit == "anniversary_create" {
-					req.Label = "Anniversary"
-					req.ContactImportantDateTypeID = nil
-				}
-				_, err = dates.Create(c.ID, vault, req)
-			case "module_update", "reclassify":
-				if edit == "reclassify" {
-					req.ContactImportantDateTypeID = nil
-					req.Day = new(10)
-				}
-				_, err = dates.Update(date.ID, c.ID, vault, dto.UpdateImportantDateRequest(req))
-			case "module_delete":
-				err = dates.Delete(date.ID, c.ID, vault)
-			case "profile_create":
-				changes.Create = []dto.CreateImportantDateRequest{req}
-			case "profile_update":
-				changes.Update = []dto.UpdateImportantDateWithIDRequest{{ID: date.ID, ImportantDate: dto.UpdateImportantDateRequest(req)}}
-			case "profile_delete":
-				changes.Delete = []uint{date.ID}
-			case "calendar_update", "calendar_delete":
-				err = CalendarWriteTransaction(db, func(tx *gorm.DB) error {
-					if err := lockContactsBelongToVault(tx, []string{c.ID}, vault); err != nil {
-						return err
+			applyEdit := func() {
+				var changes dto.ImportantDateChangesRequest
+				switch edit {
+				case "module_create", "anniversary_create":
+					if edit == "anniversary_create" {
+						req.Label = "Anniversary"
+						req.ContactImportantDateTypeID = nil
 					}
-					if edit == "calendar_delete" {
-						return NewImportantDateService(tx).DeleteCalendarEvent(&date, vault)
+					_, err = dates.Create(c.ID, vault, req)
+				case "module_update", "reclassify":
+					if edit == "reclassify" {
+						req.ContactImportantDateTypeID = nil
+						req.Day = new(10)
 					}
-					return NewImportantDateService(tx).UpdateCalendarFields(&date, vault, date.Label, time.Date(1990, 1, 11, 0, 0, 0, 0, time.UTC))
-				})
+					_, err = dates.Update(date.ID, c.ID, vault, dto.UpdateImportantDateRequest(req))
+				case "module_delete":
+					err = dates.Delete(date.ID, c.ID, vault)
+				case "profile_create":
+					changes.Create = []dto.CreateImportantDateRequest{req}
+				case "profile_update":
+					changes.Update = []dto.UpdateImportantDateWithIDRequest{{ID: date.ID, ImportantDate: dto.UpdateImportantDateRequest(req)}}
+				case "profile_delete":
+					changes.Delete = []uint{date.ID}
+				case "calendar_update", "calendar_delete":
+					err = CalendarWriteTransaction(db, func(tx *gorm.DB) error {
+						if err := lockContactsBelongToVault(tx, []string{c.ID}, vault); err != nil {
+							return err
+						}
+						if edit == "calendar_delete" {
+							return NewImportantDateService(tx).DeleteCalendarEvent(&date, vault)
+						}
+						return NewImportantDateService(tx).UpdateCalendarFields(&date, vault, date.Label, time.Date(1990, 1, 11, 0, 0, 0, 0, time.UTC))
+					})
+				}
+				if strings.HasPrefix(edit, "profile_") {
+					_, err = NewContactService(db).UpdateContact(c.ID, vault, user, dto.UpdateContactRequest{FirstName: "Calendar", LastName: "Reader", ImportantDateChanges: &changes})
+				}
+				check(err)
 			}
-			if strings.HasPrefix(edit, "profile_") {
-				_, err = NewContactService(db).UpdateContact(c.ID, vault, user, dto.UpdateContactRequest{FirstName: "Calendar", LastName: "Reader", ImportantDateChanges: &changes})
+			if snapshot == "direct" {
+				applyEdit()
+			} else {
+				// The remote response is already fixed when the local writer commits.
+				original := *client
+				*client = birthdaySnapshotClient(snapshot, obj, applyEdit)
+				switch snapshot {
+				case "empty":
+					pull(0, 0, 0)
+				case "other":
+					pull(1, 0, 0)
+				default:
+					pull(0, 0, 1)
+				}
+				*client = original
+				var checkpoint models.AddressBookSubscription
+				check(db.First(&checkpoint, "id = ?", sub.ID).Error)
+				if snapshot == "query" {
+					if checkpoint.DistantSyncToken != nil {
+						t.Fatal("query fallback retained expired token")
+					}
+				} else if ptrToStr(checkpoint.DistantSyncToken) != "snapshot" {
+					t.Fatal("missing snapshot token")
+				}
 			}
-			check(err)
 			var dateID, reminderID uint
 			verify := func(name string, day int) {
 				t.Helper()
@@ -169,13 +196,52 @@ func TestDavSyncBirthdayChanges(t *testing.T) {
 			verify(name, day)
 			pull(0, 0, 1)
 			verify(name, day)
+			if edit == "module_update" {
+				// A rejected ETag must not prevent a distinct subsequent revision.
+				obj.ETag = "later"
+				obj.Card.SetValue(vcard.FieldBirthday, "1990-01-12")
+				pull(0, 1, 0)
+				verify("Remote", 12)
+			}
 			if edit == "remote_update" {
 				obj.ETag = "removed"
 				obj.Card = makeVCard("Remote", "Reader", "person")
 				pull(0, 1, 0)
 				verify(name, 0)
 			}
-		})
+		}
+		for _, snapshot := range []string{"direct", "empty", "other", "full", "query"} {
+			t.Run(edit+"/"+snapshot, func(t *testing.T) { checkSnapshot(t, snapshot) })
+		}
+	}
+}
+
+func birthdaySnapshotClient(mode string, current carddav.AddressObject, edit func()) mockCardDAVClient {
+	if mode == "other" {
+		current = carddav.AddressObject{Path: "/contacts/other.vcf", ETag: "other", Card: makeVCard("Another", "Person", "other")}
+	}
+	objects := []carddav.AddressObject{current}
+	return mockCardDAVClient{
+		syncCollFn: func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+			if mode == "query" || mode == "full" && q.SyncToken != "" {
+				return nil, errors.New("unsupported sync or expired token")
+			}
+			response := &carddav.SyncResponse{SyncToken: "snapshot"}
+			if mode == "empty" {
+				edit()
+			} else {
+				response.Updated = objects
+			}
+			return response, nil
+		},
+		multiGetFn: func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+			edit()
+			return objects, nil
+		},
+		queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+			edit()
+			return objects, nil
+		},
 	}
 }
 
