@@ -51,12 +51,42 @@ func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantD
 	return result, nil
 }
 
-func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {
-	var result *dto.ImportantDateResponse
+// Commit the date, its reminder and each book's request together. Waiting
+// until an asynchronous worker acquires the process lock can lose the edit.
+// Lock the contact before any date or reminder rows, matching merge order.
+func (s *ImportantDateService) writeDate(contactID, vaultID string, write func(*gorm.DB) error) error {
+	var requests map[string]uint
 	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		var books []models.AddressBookSubscription
+		var err error
+		if s.davPushService != nil {
+			books, err = lockPushSubscriptions(tx, vaultID)
+			if err != nil {
+				return err
+			}
+		}
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
+		if err := write(tx); err != nil || len(books) == 0 {
+			return err
+		}
+		var contact models.Contact
+		if err := tx.Take(&contact, "id = ? AND vault_id = ?", contactID, vaultID).Error; err != nil {
+			return err
+		}
+		requests, err = queueDavPushes(tx, &contact, books)
+		return err
+	})
+	if err == nil && len(requests) > 0 {
+		s.davPushService.publishRequestedAsync(vaultID, []davPublicationRequest{{contactID, requests}})
+	}
+	return err
+}
+
+func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {
+	var result *dto.ImportantDateResponse
+	err := s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
 		var err error
 		dates := NewImportantDateService(tx)
 		result, err = dates.create(contactID, vaultID, req)
@@ -69,7 +99,6 @@ func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateI
 	if err != nil {
 		return nil, err
 	}
-	pushContactDetailChange(s.davPushService, vaultID, contactID)
 	return result, nil
 }
 
@@ -134,13 +163,7 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 
 func (s *ImportantDateService) Update(id uint, contactID, vaultID string, req dto.UpdateImportantDateRequest) (*dto.ImportantDateResponse, error) {
 	var result *dto.ImportantDateResponse
-	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
-		// Reminder creation takes a contact FK lock. Acquire the parent before
-		// the date row, matching merge order instead of forming a lock cycle.
-		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
-			return err
-		}
-
+	err := s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
 		var err error
 		result, err = NewImportantDateService(tx).update(id, contactID, vaultID, req)
 		return err
@@ -148,7 +171,6 @@ func (s *ImportantDateService) Update(id uint, contactID, vaultID string, req dt
 	if err != nil {
 		return nil, err
 	}
-	pushContactDetailChange(s.davPushService, vaultID, contactID)
 	return result, nil
 }
 
@@ -238,12 +260,7 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 }
 
 func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error {
-	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
-		// Deleting reminders before their date must not race a merge that moves
-		// the date before its reminders; both operations lock the parent first.
-		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
-			return err
-		}
+	return s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
 		var date models.ContactImportantDate
 		if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(&date).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -254,10 +271,6 @@ func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error 
 		_, err := NewImportantDateService(tx).DeleteCalendarEvent(&date, vaultID)
 		return err
 	})
-	if err == nil {
-		pushContactDetailChange(s.davPushService, vaultID, contactID)
-	}
-	return err
 }
 
 func (s *ImportantDateService) delete(id uint, contactID, vaultID string) error {

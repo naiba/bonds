@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav/carddav"
@@ -145,7 +146,7 @@ func TestDavBirthdayConflictOrder(t *testing.T) {
 // the next edit requires a GET, the two versions have different lifetimes.
 func TestDavBirthdayVerificationRecovery(t *testing.T) {
 	for _, way := range []uint8{SyncWayPush, SyncWayBoth} {
-		for _, mode := range []string{"recover", "outage", "independent", "rejected"} {
+		for _, mode := range []string{"recover", "outage", "interrupted", "tag_late", "weak", "independent", "rejected", "invalid_card"} {
 			t.Run(fmt.Sprintf("%d/%s", way, mode), func(t *testing.T) {
 				pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 				db := pull.db
@@ -170,6 +171,10 @@ func TestDavBirthdayVerificationRecovery(t *testing.T) {
 						remote = carddav.AddressObject{Path: path, ETag: "original", Card: card}
 						return &carddav.AddressObject{Path: path}, nil
 					}
+					if mode == "invalid_card" {
+						c.status = http.StatusBadRequest
+						return nil, errors.New("invalid card")
+					}
 					if mode == "rejected" {
 						c.status = http.StatusPreconditionFailed
 						return nil, errors.New("independent change")
@@ -182,6 +187,18 @@ func TestDavBirthdayVerificationRecovery(t *testing.T) {
 					if uri != path {
 						t.Fatal(uri)
 					}
+					if mode == "weak" || reads == 1 && (mode == "interrupted" || mode == "tag_late") {
+						ctx.Value(davConditionKey{}).(*davWriteCondition).status = http.StatusOK
+						if mode == "interrupted" {
+							return nil, errors.New("response body interrupted")
+						}
+						copy := remote
+						copy.ETag = ""
+						if mode == "weak" {
+							copy.ETag = `W/"original"`
+						}
+						return &copy, nil
+					}
 					if reads == 1 || mode == "outage" {
 						ctx.Value(davConditionKey{}).(*davWriteCondition).status = http.StatusServiceUnavailable
 						return nil, errors.New("verification temporarily unavailable")
@@ -192,7 +209,7 @@ func TestDavBirthdayVerificationRecovery(t *testing.T) {
 					if way == SyncWayPush {
 						t.Fatal("push-only book imported cards")
 					}
-					if mode == "outage" {
+					if mode == "outage" || mode == "weak" {
 						return nil, nil
 					}
 					return []carddav.AddressObject{remote}, nil
@@ -225,19 +242,19 @@ func TestDavBirthdayVerificationRecovery(t *testing.T) {
 				checkDavPublication(t, db.First(&state, pending.ID).Error)
 				wantReads, wantWrites, day := 2, 1, 9
 				switch mode {
-				case "recover":
+				case "recover", "interrupted", "tag_late":
 					wantWrites, day = 2, 10
-				case "outage":
+				case "outage", "weak":
 					wantReads = 4
 				case "independent":
 					day = 12
-				case "rejected":
+				case "rejected", "invalid_card":
 					wantWrites = 2
 				}
-				if reads != wantReads || writes != wantWrites || state.PushLeaseUntil != nil || state.PushRequested != (mode == "outage") || strings.ReplaceAll(remote.Card.Value("BDAY"), "-", "") != fmt.Sprintf("199204%02d", day) {
+				if reads != wantReads || writes != wantWrites || state.PushLeaseUntil != nil || state.PushRequested != (mode == "outage" || mode == "weak") || strings.ReplaceAll(remote.Card.Value("BDAY"), "-", "") != fmt.Sprintf("199204%02d", day) {
 					t.Fatalf("reads=%d writes=%d pending=%t birthday=%s", reads, writes, state.PushRequested, remote.Card.Value("BDAY"))
 				}
-				if mode == "recover" {
+				if day == 10 {
 					assertMappedBirthday(t, pull, id, book.ID, path, reminder.ID, 10, 1)
 				}
 			})
@@ -330,4 +347,283 @@ func TestDavBirthdayEditBeforePublisherExit(t *testing.T) {
 			assertBirthdayPublicationState(t, pull, id, book.ID, path, reminder.ID, day, 1, dates, false)
 		})
 	}
+}
+
+// Hold the process lock across the edit. A new instance must be able to
+// publish every book without help from the waiting notification.
+func TestDavBirthdayPublicationAcrossBooks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		editAt   int
+		existing bool
+	}{
+		{"first", 1, false}, {"last", 2, false}, {"established_first", 1, true}, {"established_last", 2, true},
+		{"same_day", 1, false}, {"normal", 1, false}, {"move", 1, false}, {"delete", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pull, books, cards, vault, user, account := setupDavSyncTest(t)
+			db := pull.db
+			id := createPublishedBirthday(t, db, vault, user)
+			var date models.ContactImportantDate
+			var reminder models.ContactReminder
+			checkDavPublication(t, db.First(&date).Error)
+			checkDavPublication(t, db.First(&reminder).Error)
+			paths, tags, remote := map[string]string{}, map[string]string{}, map[string]string{}
+			for _, prefix := range []string{"/birch/", "/pine/"} {
+				book, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: "https://dav.example.test/", AddressBookPath: prefix, Username: "reader", Password: "synthetic", SyncWay: SyncWayPush})
+				checkDavPublication(t, err)
+				path := prefix + id + ".vcf"
+				paths[book.ID] = path
+				if tc.existing {
+					tags[path], remote[path] = "original", "19920408"
+					checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, path, tags[path]))
+				}
+			}
+			pub := NewDavPushService(db, books, cards)
+			editor := NewImportantDateService(db)
+			editor.SetDavPushService(pub)
+			puts := 0
+			day, wantPuts := 10, tc.editAt+2
+			if tc.name == "same_day" {
+				// The waiting editor saves the birthday already on the wire.
+				// Its receipt proves completion for this book alone.
+				day, wantPuts = 9, 2
+			}
+			client := &mockCardDAVClient{}
+			factory := &mockCardDAVClientFactory{client: client}
+			pub.SetClientFactory(factory)
+			client.putAddrObjFn = func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
+				c := ctx.Value(davConditionKey{}).(*davWriteCondition)
+				c.sent = true
+				puts++
+				value := strings.ReplaceAll(card.Value("BDAY"), "-", "")
+				if card.Value("UID") != id || c.etag != tags[path] || value == remote[path] {
+					t.Errorf("duplicate or incorrect PUT %d %s %q %s", puts, path, c.etag, value)
+				}
+				remote[path], tags[path] = value, fmt.Sprintf("revision-%d", puts)
+				if puts == tc.editAt {
+					_, err := editor.Update(date.ID, id, vault, dto.UpdateImportantDateRequest{Label: date.Label, ContactImportantDateTypeID: date.ContactImportantDateTypeID, DatePrecision: "full", CalendarType: "gregorian", Year: date.Year, Month: date.Month, Day: &day, RemindMe: new(true)})
+					checkDavPublication(t, err)
+					waitForContactDAVLockReferences(t, &pub.operationLocks, id, 2)
+				}
+				return &carddav.AddressObject{Card: card, Path: path, ETag: tags[path]}, nil
+			}
+			client.removeAllFn = func(ctx context.Context, path string) error {
+				if tags[path] == "" || ctx.Value(davConditionKey{}).(*davWriteCondition).etag != tags[path] {
+					t.Errorf("unconfirmed deletion %s", path)
+				}
+				delete(remote, path)
+				return nil
+			}
+			release := pub.operationLocks.lock(id)
+			drain := func() {
+				if release != nil {
+					release()
+					release = nil
+					waitForContactDAVLockRemoval(t, &pub.operationLocks, id)
+				}
+			}
+			defer drain()
+			pub.pushContactChange(id, vault)
+			if puts < tc.editAt {
+				t.Fatal("edit not reached")
+			}
+			switch tc.name {
+			case "normal":
+				drain()
+			case "move", "delete":
+				other := NewDavPushService(db, books, cards)
+				other.SetClientFactory(factory)
+				if tc.name == "move" {
+					dest, err := NewVaultService(db).CreateVault(account, user, dto.CreateVaultRequest{Name: "Destination"}, "en")
+					checkDavPublication(t, err)
+					mover := NewContactMoveService(db)
+					mover.SetDavPushService(other)
+					_, err = mover.Move(id, vault, dest.ID, user)
+					checkDavPublication(t, err)
+				} else {
+					contacts := NewContactService(db)
+					contacts.SetDavPushService(other)
+					checkDavPublication(t, contacts.DeleteContact(id, vault))
+					other.operationLocks.lock(id)()
+				}
+			}
+			for range 2 {
+				worker := NewDavSyncService(db, books, cards)
+				worker.SetClientFactory(factory)
+				for sub := range paths {
+					_, err := worker.SyncSubscription(context.Background(), sub, vault)
+					checkDavPublication(t, err)
+				}
+			}
+			if tc.name == "move" || tc.name == "delete" {
+				drain()
+				var count int64
+				checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("contact_id = ?", id).Count(&count).Error)
+				if count != 0 || len(remote) != 0 {
+					t.Fatalf("stale publication count=%d remote=%v", count, remote)
+				}
+				return
+			}
+			for sub, path := range paths {
+				if remote[path] != fmt.Sprintf("199204%02d", day) {
+					t.Fatalf("before waiter resumes: %v", remote)
+				}
+				assertBirthdayPublicationState(t, pull, id, sub, path, reminder.ID, day, 1, 1, false)
+			}
+			drain()
+			if puts != wantPuts {
+				t.Fatalf("got %d PUTs, want %d", puts, wantPuts)
+			}
+		})
+	}
+}
+
+// The destination is a publisher too. Let another instance take over
+// between the two books, before the move worker can send its second PUT.
+func TestDavMovedBirthdayPublicationAcrossBooks(t *testing.T) {
+	pull, books, cards, source, user, account := setupDavSyncTest(t)
+	db := pull.db
+	id := createPublishedBirthday(t, db, source, user)
+	target, err := NewVaultService(db).CreateVault(account, user, dto.CreateVaultRequest{Name: "Destination"}, "en")
+	checkDavPublication(t, err)
+	var reminder models.ContactReminder
+	checkDavPublication(t, db.First(&reminder).Error)
+	paths := map[string]string{}
+	for _, prefix := range []string{"/birch/", "/pine/"} {
+		b, err := books.Create(target.ID, user, dto.CreateDavSubscriptionRequest{URI: "https://dav.example.test/", AddressBookPath: prefix, Username: "reader", Password: "synthetic", SyncWay: SyncWayPush})
+		checkDavPublication(t, err)
+		paths[b.ID] = prefix + id + ".vcf"
+	}
+	written := map[string]bool{}
+	push := NewDavPushService(db, books, cards)
+	client := &mockCardDAVClient{}
+	factory := &mockCardDAVClientFactory{client: client}
+	push.SetClientFactory(factory)
+	client.putAddrObjFn = func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
+		if written[path] || ctx.Value(davConditionKey{}).(*davWriteCondition).etag != "" || card.Value("UID") != id || strings.ReplaceAll(card.Value("BDAY"), "-", "") != "19920409" {
+			t.Fatalf("incorrect or repeated creation at %s", path)
+		}
+		written[path] = true
+		if len(written) == 1 {
+			worker := NewDavSyncService(db, books, cards)
+			worker.SetClientFactory(factory)
+			for book, uri := range paths {
+				if uri != path {
+					_, err := worker.SyncSubscription(context.Background(), book, target.ID)
+					checkDavPublication(t, err)
+					if !written[uri] {
+						t.Errorf("missing destination birthday after takeover of %s", uri)
+					}
+				}
+			}
+		}
+		return &carddav.AddressObject{Path: path, ETag: "created", Card: card}, nil
+	}
+	mover := NewContactMoveService(db)
+	mover.SetDavPushService(push)
+	_, err = mover.Move(id, source, target.ID, user)
+	checkDavPublication(t, err)
+	for book, path := range paths {
+		assertBirthdayPublicationState(t, pull, id, book, path, reminder.ID, 9, 1, 1, false)
+	}
+}
+
+// Two pre-migration contacts can refer to the same remote object. Decline
+// that book without blocking the local edit or an unrelated publication.
+func TestDavBirthdayWithAmbiguousLegacyOwner(t *testing.T) {
+	pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+	db := pull.db
+	id := createPublishedBirthday(t, db, vault, user)
+	path := "/contacts/legacy.vcf"
+	checkDavPublication(t, db.Model(&models.Contact{}).Where("id = ?", id).Update("distant_uri", path).Error)
+	checkDavPublication(t, db.Create(&models.Contact{VaultID: vault, FirstName: new("Oak"), DistantURI: &path}).Error)
+	legacy := createPushSubscription(t, books, vault, user, SyncWayPush)
+	other, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: "https://dav.example.test/", AddressBookPath: "/pine/", Username: "reader", Password: "synthetic", SyncWay: SyncWayPush})
+	checkDavPublication(t, err)
+	var date models.ContactImportantDate
+	checkDavPublication(t, db.First(&date).Error)
+	pub := NewDavPushService(db, books, cards)
+	editor := NewImportantDateService(db)
+	editor.SetDavPushService(pub)
+	var written []string
+	pub.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{putAddrObjFn: func(ctx context.Context, uri string, card vcard.Card) (*carddav.AddressObject, error) {
+		written = append(written, uri)
+		if ctx.Value(davConditionKey{}).(*davWriteCondition).etag != "" || strings.ReplaceAll(card.Value("BDAY"), "-", "") != "19920410" {
+			t.Error("invalid creation")
+		}
+		return &carddav.AddressObject{Path: uri, ETag: "confirmed", Card: card}, nil
+	}}})
+	release := pub.operationLocks.lock(id)
+	_, err = editor.Update(date.ID, id, vault, dto.UpdateImportantDateRequest{Label: date.Label, ContactImportantDateTypeID: date.ContactImportantDateTypeID, DatePrecision: "full", CalendarType: "gregorian", Year: date.Year, Month: date.Month, Day: new(10), RemindMe: new(true)})
+	if err != nil {
+		release()
+		t.Fatalf("local edit: %v", err)
+	}
+	waitForContactDAVLockReferences(t, &pub.operationLocks, id, 2)
+	release()
+	waitForContactDAVLockRemoval(t, &pub.operationLocks, id)
+	var state []models.ContactSubscriptionState
+	var pending []models.ContactReminderScheduled
+	checkDavPublication(t, db.Find(&state).Error)
+	checkDavPublication(t, db.Where("triggered_at IS NULL").Find(&pending).Error)
+	var refusal models.DavSyncLog
+	checkDavPublication(t, db.Where("address_book_subscription_id = ? AND contact_id = ? AND action = ?", legacy.ID, id, "error").First(&refusal).Error)
+	if ptrToStr(refusal.ErrorMessage) != errDavObjectChanged.Error() || len(written) != 1 || written[0] != "/pine/"+id+".vcf" ||
+		len(state) != 1 || state[0].AddressBookSubscriptionID != other.ID || state[0].DistantEtag != "confirmed" || state[0].PushRequested ||
+		len(pending) != 1 || !strings.HasSuffix(ptrToStr(pending[0].StartDate), "-04-10") {
+		t.Fatalf("ambiguous book %s, writes %v mappings %+v pending %+v", legacy.ID, written, state, pending)
+	}
+}
+
+// A worker may disappear as soon as the receipt commits. Expire any
+// remaining lease before the publisher can finish its post-commit logging.
+func TestDavBirthdayRestartAfterReceipt(t *testing.T) {
+	pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+	db := pull.db
+	id := createPublishedBirthday(t, db, vault, user)
+	book := createPushSubscription(t, books, vault, user, SyncWayPush)
+	path := book.URI + id + ".vcf"
+	writes := 0
+	client := &mockCardDAVClient{putAddrObjFn: func(ctx context.Context, uri string, card vcard.Card) (*carddav.AddressObject, error) {
+		writes++
+		condition := ctx.Value(davConditionKey{}).(*davWriteCondition)
+		condition.sent = true
+		if uri != path || card.Value("UID") != id || strings.ReplaceAll(card.Value("BDAY"), "-", "") != "19920409" || condition.etag != "" {
+			t.Errorf("unexpected PUT %d at %s with %q", writes, uri, condition.etag)
+		}
+		return &carddav.AddressObject{Path: uri, Card: card, ETag: "confirmed"}, nil
+	}}
+	factory := &mockCardDAVClientFactory{client: client}
+	push := NewDavPushService(db, books, cards)
+	push.SetClientFactory(factory)
+	restart := func() {
+		worker := NewDavSyncService(db, books, cards)
+		worker.SetClientFactory(factory)
+		_, err := worker.SyncSubscription(context.Background(), book.ID, vault)
+		checkDavPublication(t, err)
+	}
+	observed := false
+	checkDavPublication(t, db.Callback().Create().Before("gorm:begin_transaction").Register("birthday:restart_after_receipt", func(tx *gorm.DB) {
+		entry, ok := tx.Statement.Dest.(*models.DavSyncLog)
+		if observed || !ok || entry.Action != "pushed" {
+			return
+		}
+		observed = true
+		var state models.ContactSubscriptionState
+		checkDavPublication(t, db.Take(&state, "contact_id=? AND address_book_subscription_id=?", id, book.ID).Error)
+		if state.DistantEtag != "confirmed" {
+			t.Fatal("receipt not recorded")
+		}
+		if state.PushLeaseUntil != nil {
+			checkDavPublication(t, db.Model(&state).UpdateColumn("push_lease_until", state.PushLeaseUntil.Add(-time.Minute)).Error)
+		}
+		restart()
+	}))
+	push.PushContactChange(id, vault)
+	restart()
+	if !observed || writes != 1 {
+		t.Fatalf("observed receipt=%t PUTs=%d", observed, writes)
+	}
+	assertPublishedBirthday(t, db, id, book.ID, path, "confirmed")
 }

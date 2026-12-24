@@ -596,3 +596,45 @@ func TestCalendarLeapReminderDefinitions(t *testing.T) {
 		})
 	}
 }
+
+func TestCalendarImportedReminderDefinitions(t *testing.T) {
+	for _, source := range []string{"unknown", "2027-01-01"} {
+		t.Run(source, func(t *testing.T) {
+			cal, vault, user, _ := setupCalendarTest(t)
+			data := strings.Replace(string(monicaScheduledReminderFixture), "2027-01-01", source, 1)
+			result, err := NewMonicaImportService(cal.db, "").Import(vault, user, []byte(data))
+			if err != nil || result.ImportedReminders != 1 || len(result.Errors) != 0 {
+				t.Fatalf("import: %+v %v", result, err)
+			}
+			var row models.ContactReminder
+			if err := cal.db.First(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, query := range []struct{ month, year int }{{}, {1, 0}, {2, 0}, {0, 2027}, {1, 2027}} {
+				got, err := cal.GetCalendar(vault, user, query.month, query.year, "en")
+				if err != nil {
+					t.Fatal(err)
+				}
+				undated := source == "unknown"
+				want := 1
+				if query.month == 2 || undated && (query.month != 0 || query.year != 0) {
+					want = 0
+				}
+				if len(got.Reminders) != want || len(got.ImportantDates) != 0 {
+					t.Fatalf("query %+v got %+v, want %d reminders", query, got, want)
+				}
+				if want == 0 {
+					continue
+				}
+				r := got.Reminders[0]
+				if r.ID != row.ID || r.ContactID != row.ContactID || r.Label != "Call annually" || r.Type != "recurring_year" {
+					t.Fatalf("wrong definition: %+v", r)
+				}
+				if undated && (r.Year != nil || r.Month != nil || r.Day != nil) ||
+					!undated && (r.Year == nil || *r.Year != 2027 || r.Month == nil || *r.Month != 1 || r.Day == nil || *r.Day != 1) {
+					t.Fatalf("incorrect date: %+v", r)
+				}
+			}
+		})
+	}
+}

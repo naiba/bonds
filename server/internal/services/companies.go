@@ -177,7 +177,7 @@ func (s *CompanyService) pushContactChanges(contactIDs []string, vaultID string)
 	}
 	// Capture IDs before deletion, but export fresh cards only after commit. One
 	// worker per company change avoids spawning a goroutine for every employee.
-	s.davPushService.PushContactChangesAsync(contactIDs, vaultID)
+	s.davPushService.notifyEmploymentChanges(contactIDs, vaultID)
 }
 
 func (s *CompanyService) Update(id uint, vaultID string, req dto.UpdateCompanyRequest) (*dto.CompanyResponse, error) {

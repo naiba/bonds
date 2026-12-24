@@ -287,7 +287,7 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 			return nil, errors.New("not created")
 		},
 		putAddrObjFn: func(ctx context.Context, uri string, c vcard.Card) (*carddav.AddressObject, error) {
-			queued, retiring, err := finishDavPush(push.db, previous, davCreateRejected, &exported, davCardDigest(c))
+			queued, retiring, err := finishDavPush(push.db, previous, davCreateRejected, &exported, davCardDigest(c), nil)
 			checkDavPublication(t, err)
 			if queued || retiring != nil {
 				t.Fatal("late publisher consumed another claim")

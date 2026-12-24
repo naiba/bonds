@@ -75,6 +75,7 @@ func strongDavRevision(tag string) bool {
 	return isBareDAVETag(tag) && !strings.ContainsAny(tag, "\x00\x7f")
 }
 
+var errDavRevisionIncomplete = fmt.Errorf("%w: incomplete revision", errDavObjectChanged)
 var errDavIndependentRevision = fmt.Errorf("%w: independent revision", errDavObjectChanged)
 
 // A missing response can mean either the previous revision survived, or
@@ -111,7 +112,12 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 		}
 		return err
 	}
-	if obj == nil || uid == "" || obj.Card.Value(vcard.FieldUID) != uid || !strongDavRevision(obj.ETag) {
+	// A successful status can still lack the card or a usable version.
+	// This cannot prove a conflict or acknowledge the outgoing change.
+	if obj == nil || obj.Card.Value(vcard.FieldUID) == "" || !strongDavRevision(obj.ETag) {
+		return errDavRevisionIncomplete
+	}
+	if uid == "" || obj.Card.Value(vcard.FieldUID) != uid {
 		return errDavObjectChanged
 	}
 	if obj.Path != "" && obj.Path != state.DistantURI {

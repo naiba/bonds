@@ -17,12 +17,12 @@ func lockMovedContactDAVOperations(registry *contactDAVOperationLockRegistry, co
 	}
 }
 
-func (s *ContactMoveService) runMovedContactDAVLifecycle(contactIDs []string, sourceTargets []contactRemoteDeletionTarget, targetVaultID string) {
+func (s *ContactMoveService) runMovedContactDAVLifecycle(requests []davPublicationRequest, sourceTargets []contactRemoteDeletionTarget, targetVaultID string) {
 	if s.davPushService == nil {
 		return
 	}
 	s.davPushService.pushCapturedContactDelete(sourceTargets)
-	for _, contactID := range contactIDs {
-		s.davPushService.pushContactChange(contactID, targetVaultID)
+	for _, request := range requests {
+		s.davPushService.pushContactRevisions(request.contactID, targetVaultID, request.mappings)
 	}
 }

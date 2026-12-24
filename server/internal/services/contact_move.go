@@ -63,6 +63,7 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 	var movedContacts []models.Contact
 	var quickFactFilesToDelete []models.File
 	var sourceDAVDeleteTargets []contactRemoteDeletionTarget
+	var destinationRequests []davPublicationRequest
 	var responses []dto.ContactResponse
 	var reindexedContacts []models.Contact
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -74,6 +75,14 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 		}
 		if err := validateMoveVaultsAndTargetAccess(tx, currentVaultID, targetVaultID, userID); err != nil {
 			return err
+		}
+		var destinationBooks []models.AddressBookSubscription
+		if s.davPushService != nil && currentVaultID != targetVaultID {
+			var err error
+			destinationBooks, err = lockPushSubscriptions(tx, targetVaultID)
+			if err != nil {
+				return err
+			}
 		}
 		contacts, err := loadMovableContacts(tx, uniqueContactIDs, currentVaultID)
 		if err != nil {
@@ -147,6 +156,17 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 			if err != nil {
 				return err
 			}
+			// A worker can stop during source withdrawal or between target
+			// books. Commit the target requests with the new ownership.
+			if len(destinationBooks) > 0 {
+				mappings, err := queueDavPushes(tx, &contact, destinationBooks)
+				if err != nil {
+					return err
+				}
+				if len(mappings) > 0 {
+					destinationRequests = append(destinationRequests, davPublicationRequest{contact.ID, mappings})
+				}
+			}
 			responses = append(responses, resp)
 			reindexedContacts = append(reindexedContacts, contact)
 		}
@@ -167,7 +187,7 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 	}
 
 	if currentVaultID != targetVaultID {
-		s.runMovedContactDAVLifecycle(uniqueContactIDs, sourceDAVDeleteTargets, targetVaultID)
+		s.runMovedContactDAVLifecycle(destinationRequests, sourceDAVDeleteTargets, targetVaultID)
 		if err := s.reindexMovedSearchDocuments(uniqueContactIDs, reindexedContacts, targetVaultID); err != nil {
 			log.Printf("[contact-move] failed to reindex moved search documents for target vault %s contacts %v: %v", targetVaultID, uniqueContactIDs, err)
 		}

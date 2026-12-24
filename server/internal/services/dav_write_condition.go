@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/emersion/go-vcard"
@@ -69,10 +70,27 @@ func withPushOwner(db *gorm.DB, sub *models.AddressBookSubscription, id string, 
 // The card is exported once for all subscribers. While another PUT is
 // in flight a pull can replace the birthday and advance its mapping. Never
 // pair that newer ETag with the old export, even if the UID did not change.
-func sameDavExport(current, exported *models.Contact) bool {
-	return current.UpdatedAt.Equal(exported.UpdatedAt) &&
-		ptrToStr(current.DistantUUID) == ptrToStr(exported.DistantUUID) &&
-		ptrToStr(current.DistantEtag) == ptrToStr(exported.DistantEtag)
+var errDavExportOutdated = errors.New("contact edited since vCard export")
+
+func localDavEdit(current, exported *models.Contact) bool {
+	return current.LastUpdatedAt != nil && (exported.LastUpdatedAt == nil || !current.LastUpdatedAt.Equal(*exported.LastUpdatedAt))
+}
+
+func checkDavExport(current, exported *models.Contact) error {
+	if ptrToStr(current.DistantUUID) != ptrToStr(exported.DistantUUID) ||
+		ptrToStr(current.DistantEtag) != ptrToStr(exported.DistantEtag) {
+		return errDavObjectChanged
+	}
+	// A committed job edit can change the projection between export
+	// and claim, even when it only advances the local edit marker.
+	// Allow the same queued mapping to reload it before any PUT.
+	if localDavEdit(current, exported) {
+		return errDavExportOutdated
+	}
+	if !current.UpdatedAt.Equal(exported.UpdatedAt) {
+		return errDavObjectChanged
+	}
+	return nil
 }
 
 func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time) (models.ContactSubscriptionState, bool, error) {
@@ -85,8 +103,8 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 	var state models.ContactSubscriptionState
 	var create bool
 	err := withPushOwner(db, sub, contact.ID, func(tx *gorm.DB, current *models.Contact) error {
-		if !sameDavExport(current, contact) {
-			return errDavObjectChanged
+		if err := checkDavExport(current, contact); err != nil {
+			return err
 		}
 		target, path, err := davPushTarget(tx, current, sub)
 		if err != nil {
@@ -162,12 +180,24 @@ func davExportChanged(tx *gorm.DB, id, vault, uid, digest string) (bool, error) 
 	return davCardDigest(card) != digest, nil
 }
 
-// Free the lease independently of the revision. A pull can confirm a PUT
-// before its publisher receives the response. A later lease must survive.
-func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome davPushOutcome, exported *models.Contact, digest string) (bool, *models.ContactSubscriptionState, error) {
+type davPushReceipt struct {
+	book       *models.AddressBookSubscription
+	path, etag string
+	recovered  bool
+}
+
+// Commit a receipt and release its lease together. A crash between the
+// two would turn a confirmed PUT into another write on the next sync.
+// A failed attempt can still release its lease after ownership changes.
+func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome davPushOutcome, exported *models.Contact, digest string, receipt *davPushReceipt) (bool, *models.ContactSubscriptionState, error) {
 	var requested bool
 	var retiring *models.ContactSubscriptionState
 	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
+		if receipt != nil {
+			if err := checkPushBook(tx, receipt.book); err != nil {
+				return err
+			}
+		}
 		rejected := outcome == davCreateRejected || outcome == davCreateDeferred
 		var owner models.Contact
 		found := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).
@@ -176,6 +206,14 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 			return found.Error
 		}
 		owned := found.RowsAffected == 1
+		if receipt != nil {
+			if !owned {
+				return errDavObjectChanged
+			}
+			if err := receipt.save(tx, state); err != nil {
+				return err
+			}
+		}
 		var row models.ContactSubscriptionState
 		result := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 			Where("id = ? AND push_lease_until = ?", state.ID, state.PushLeaseUntil).Limit(1).Find(&row)
@@ -187,12 +225,16 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// Check the actual projection before consuming its predecessor's
 		// lease. A remote import changes the profile but not the local
 		// edit marker and must not be echoed back as a new edit.
-		localEdit := owner.LastUpdatedAt != nil && (exported.LastUpdatedAt == nil || !owner.LastUpdatedAt.Equal(*exported.LastUpdatedAt))
-		if owned && row.RetiringUID == nil && !row.PushRequested && (localEdit || sameDavExport(&owner, exported)) {
+		if owned && row.RetiringUID == nil && (localDavEdit(&owner, exported) || checkDavExport(&owner, exported) == nil) && (!row.PushRequested || receipt != nil) {
 			var err error
 			newer, err = davExportChanged(tx, owner.ID, owner.VaultID, ptrToStr(owner.DistantUUID), digest)
 			if err != nil {
 				return err
+			}
+			// A waiting editor may have saved the same card. Only a
+			// confirmed matching export satisfies that request.
+			if receipt != nil && digest != "" && !newer {
+				row.PushRequested = false
 			}
 		}
 		if rejected {
@@ -218,8 +260,8 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// A pull may already have confirmed or superseded this digest
 		// before the publisher learns that its response was lost.
 		retry := outcome == davPushDeferred || outcome == davPushUnconfirmed && row.CardDigest == state.CardDigest
-		// A local waiter will acquire the lock next. Persist its work for
-		// restart without also sending it from the old worker.
+		// Only an explicit request prompts an immediate retry. Also
+		// persist changes detected before their notification arrives.
 		pending := newer || requested || retiring == nil && retry
 		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_requested = ? WHERE id = ?", pending, state.ID).Error
 	})
@@ -301,47 +343,46 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 
 // A response can race with a pull of the exact same revision, an unlink,
 // or a change to the subscription. Only the first case is idempotent.
-func saveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, before models.ContactSubscriptionState, path, etag string) error {
-	return withPushOwner(db, sub, before.ContactID, func(tx *gorm.DB, _ *models.Contact) error {
-		if taken, err := davPathOccupied(tx, sub, path, before.ContactID); err != nil {
+func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionState) error {
+	sub, path, etag := r.book, r.path, r.etag
+	if taken, err := davPathOccupied(tx, sub, path, before.ContactID); err != nil {
+		return err
+	} else if taken {
+		return errDavObjectChanged
+	}
+	digest := before.CardDigest
+	if strongDavRevision(etag) {
+		digest = ""
+	} else {
+		etag = ""
+	}
+	// A server can also assign a new Location on an update. A rejected
+	// ETag protects against replay only at its original resource.
+	moved := !sameDavObjectURI(sub, before.DistantURI, path)
+	updates := map[string]any{
+		"distant_uri": path, "distant_etag": etag, "pending_create": false,
+		"card_digest": digest,
+	}
+	if moved {
+		updates["rejected_etag"] = ""
+		before.RejectedEtag = ""
+	}
+	changed := matchingDavWrite(tx, before).Updates(updates)
+	if changed.Error != nil {
+		return changed.Error
+	}
+	if changed.RowsAffected == 1 {
+		// A new pull may have started during the PUT. Its response
+		// cannot supersede this receipt, even for a tagless server.
+		if err := supersedeDavPull(tx, sub); err != nil {
 			return err
-		} else if taken {
-			return errDavObjectChanged
-		}
-		digest := before.CardDigest
-		if strongDavRevision(etag) {
-			digest = ""
-		} else {
-			etag = ""
-		}
-		// A server can also assign a new Location on an update. A rejected
-		// ETag protects against replay only at its original resource.
-		moved := !sameDavObjectURI(sub, before.DistantURI, path)
-		updates := map[string]any{
-			"distant_uri": path, "distant_etag": etag, "pending_create": false,
-			"card_digest": digest,
 		}
 		if moved {
-			updates["rejected_etag"] = ""
-			before.RejectedEtag = ""
+			return moveLegacyDavPath(tx, sub, &before, path)
 		}
-		changed := matchingDavWrite(tx, before).Updates(updates)
-		if changed.Error != nil {
-			return changed.Error
-		}
-		if changed.RowsAffected == 1 {
-			// A new pull may have started during the PUT. Its response
-			// cannot supersede this receipt, even for a tagless server.
-			if err := supersedeDavPull(tx, sub); err != nil {
-				return err
-			}
-			if moved {
-				return moveLegacyDavPath(tx, sub, &before, path)
-			}
-			return nil
-		}
-		before.DistantURI, before.DistantEtag, before.PendingCreate = path, etag, false
-		before.CardDigest = digest
-		return checkPushMapping(tx, sub, before)
-	})
+		return nil
+	}
+	before.DistantURI, before.DistantEtag, before.PendingCreate = path, etag, false
+	before.CardDigest = digest
+	return checkPushMapping(tx, sub, before)
 }

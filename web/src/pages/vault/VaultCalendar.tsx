@@ -65,7 +65,7 @@ export default function VaultCalendar() {
   const panelYear = panelDate.year();
   const panelMonth = panelDate.month() + 1;
 
-  type MonthPayload =
+  type CalendarPayload =
     | {
         important_dates?: CalendarDateItem[];
         reminders?: CalendarReminderItem[];
@@ -85,7 +85,7 @@ export default function VaultCalendar() {
         panelYear,
         panelMonth,
       );
-      return res.data as MonthPayload;
+      return res.data as CalendarPayload;
     },
     enabled: !!vaultId && calendarMode === "month",
   });
@@ -93,16 +93,10 @@ export default function VaultCalendar() {
   const { data: yearData } = useQuery({
     queryKey: [...queryKeyPrefixes.calendar.vault(vaultId), "year", panelYear],
     queryFn: async () => {
-      const results = await Promise.all(
-        Array.from({ length: 12 }, (_, i) =>
-          api.calendar.calendarYearsMonthsDetail(
-            String(vaultId),
-            panelYear,
-            i + 1,
-          ),
-        ),
-      );
-      return results.map((r) => r.data as MonthPayload);
+      // Read all occurrences from one snapshot. A cross-month edit can
+      // otherwise appear twice or disappear between monthly requests.
+      const res = await api.calendar.calendarList(vaultId, { year: panelYear });
+      return res.data as CalendarPayload;
     },
     enabled: !!vaultId && calendarMode === "year",
   });
@@ -121,12 +115,7 @@ export default function VaultCalendar() {
         m,
         d,
       );
-      return res.data as
-        | {
-            important_dates?: CalendarDateItem[];
-            reminders?: CalendarReminderItem[];
-          }
-        | undefined;
+      return res.data as CalendarPayload;
     },
     enabled: selectedDate !== null,
   });
@@ -147,47 +136,38 @@ export default function VaultCalendar() {
       );
     }
 
-    const sources: MonthPayload[] =
-      calendarMode === "year" && yearData
-        ? yearData
-        : monthData
-          ? [monthData]
-          : [];
-
-    for (const src of sources) {
-      const dates = src?.important_dates ?? [];
-      const reminders = src?.reminders ?? [];
-
-      for (const d of dates) {
-        const key = dateKey(null, d.month ?? null, d.day ?? null);
-        if (!key) continue;
-        if (!map.has(key)) map.set(key, []);
-        map.get(key)!.push({
-          type: "date",
-          label: d.label ?? "",
-          contactName: d.contact_name ?? "",
-          contactId: d.contact_id ?? "",
-          dateStr: key,
-          calendarType: d.calendar_type,
-        });
-      }
-      for (const r of reminders) {
-        const key = dateKey(
-          r.type === "recurring_year" ? null : (r.year ?? null),
-          r.month ?? null,
-          r.day ?? null,
-        );
-        if (!key) continue;
-        if (!map.has(key)) map.set(key, []);
-        map.get(key)!.push({
-          type: "reminder",
-          label: r.label ?? "",
-          contactName: r.contact_name ?? "",
-          contactId: r.contact_id ?? "",
-          dateStr: key,
-          calendarType: r.calendar_type,
-        });
-      }
+    const src = calendarMode === "year" ? yearData : monthData;
+    const dates = src?.important_dates ?? [];
+    const reminders = src?.reminders ?? [];
+    for (const d of dates) {
+      const key = dateKey(null, d.month ?? null, d.day ?? null);
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push({
+        type: "date",
+        label: d.label ?? "",
+        contactName: d.contact_name ?? "",
+        contactId: d.contact_id ?? "",
+        dateStr: key,
+        calendarType: d.calendar_type,
+      });
+    }
+    for (const r of reminders) {
+      const key = dateKey(
+        r.type === "recurring_year" ? null : (r.year ?? null),
+        r.month ?? null,
+        r.day ?? null,
+      );
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push({
+        type: "reminder",
+        label: r.label ?? "",
+        contactName: r.contact_name ?? "",
+        contactId: r.contact_id ?? "",
+        dateStr: key,
+        calendarType: r.calendar_type,
+      });
     }
     return map;
   }, [calendarMode, monthData, yearData, panelYear]);

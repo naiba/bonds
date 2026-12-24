@@ -64,33 +64,55 @@ func (s *DavPushService) SetClientFactory(factory CardDAVClientFactory) {
 	s.clientFactory = factory
 }
 
-func (s *DavPushService) findPushSubscriptions(vaultID string) ([]models.AddressBookSubscription, error) {
+func pushSubscriptions(db *gorm.DB, vaultID string) ([]models.AddressBookSubscription, error) {
 	var subs []models.AddressBookSubscription
-	err := s.db.Where("vault_id = ? AND active = ? AND (sync_way & ?) != 0", vaultID, true, SyncWayPush).Find(&subs).Error
+	err := db.Where("vault_id = ? AND active = ? AND (sync_way & ?) != 0", vaultID, true, SyncWayPush).Find(&subs).Error
 	return subs, err
 }
 
-// PushContactChangesAsync starts one best-effort worker only when the vault has
-// push subscribers. Check before spawning: unsubscribed writes otherwise leave
-// needless database work running after the caller's lifecycle has ended.
-// Call after commit; each push reloads current data and rechecks subscriptions.
-func (s *DavPushService) PushContactChangesAsync(contactIDs []string, vaultID string) {
-	if len(contactIDs) == 0 {
-		return
-	}
-	subscriptions, err := s.findPushSubscriptions(vaultID)
+func (s *DavPushService) hasPushSubscribers(vaultID string) bool {
+	subs, err := pushSubscriptions(s.db, vaultID)
 	if err != nil {
-		log.Printf("[dav-push] failed to find push subscriptions for vault %s: %v", vaultID, err)
-		return
+		log.Printf("[dav-push] failed to find subscriptions for vault %s: %v", vaultID, err)
+		return false
 	}
-	if len(subscriptions) == 0 {
+	return len(subs) > 0
+}
+
+// Each job and company commit has its own subscriber notification and log.
+// Two commits may export the same final card after waiting for the contact.
+// Queue each event under the contact lock so one receipt cannot consume
+// both. Birthday changes are already durable before this lock is taken.
+func (s *DavPushService) notifyEmploymentChanges(ids []string, vaultID string) {
+	if len(ids) == 0 || !s.hasPushSubscribers(vaultID) {
 		return
 	}
 	go func() {
-		for _, id := range contactIDs {
-			s.PushContactChange(id, vaultID)
+		for _, id := range ids {
+			release := s.operationLocks.lock(id)
+			requests, err := s.requestDavPushes([]string{id}, vaultID)
+			if err != nil {
+				log.Printf("[dav-push] failed to queue employment change: %v", err)
+			} else if len(requests) > 0 {
+				s.pushContactRevisions(id, vaultID, requests[0].mappings)
+			}
+			release()
 		}
 	}()
+}
+
+// PushContactChangesAsync records the work before waiting on an in-process
+// lock. Each subscription can then recover independently after a restart.
+func (s *DavPushService) PushContactChangesAsync(contactIDs []string, vaultID string) {
+	if len(contactIDs) == 0 || !s.hasPushSubscribers(vaultID) {
+		return
+	}
+	requests, err := s.requestDavPushes(contactIDs, vaultID)
+	if err != nil {
+		log.Printf("[dav-push] failed to queue changes for vault %s: %v", vaultID, err)
+		return
+	}
+	s.publishRequestedAsync(vaultID, requests)
 }
 
 // pushContactDetailChange pushes a contact after a committed change to data
@@ -128,7 +150,7 @@ func (s *DavPushService) pushContactRevisions(contactID, vaultID string, retry m
 // Only subscriptions that received another edit during this PUT need
 // another export. Always reload both the card and the current subscriptions.
 func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map[string]uint) (retry map[string]uint) {
-	subs, err := s.findPushSubscriptions(vaultID)
+	subs, err := pushSubscriptions(s.db, vaultID)
 	if err != nil {
 		log.Printf("[dav-push] failed to find push subscriptions for vault %s: %v", vaultID, err)
 		return
@@ -154,6 +176,12 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 	}
 
 	digest := davCardDigest(card)
+	requeue := func(book string, id uint) {
+		if retry == nil {
+			retry = make(map[string]uint)
+		}
+		retry[book] = id
+	}
 	for _, sub := range subs {
 		if only != nil && only[sub.ID] == 0 {
 			continue
@@ -182,6 +210,10 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 
 			deadline, _ := ctx.Deadline()
 			state, create, err := claimDavPush(s.db, &sub, &contact, digest, deadline, only[sub.ID])
+			if errors.Is(err, errDavExportOutdated) && only[sub.ID] != 0 {
+				requeue(sub.ID, only[sub.ID])
+				return
+			}
 			if err != nil {
 				s.logPushAction(sub.ID, &contactID, "", "", "error", fmt.Sprintf("load subscription state failed: %v", err))
 				return
@@ -196,17 +228,23 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 					outcome = davPushUnconfirmed
 				}
 			}
+			var receipt *davPushReceipt
 			defer func() {
-				queued, retiring, err := finishDavPush(s.db, state, outcome, &contact, digest)
+				queued, retiring, err := finishDavPush(s.db, state, outcome, &contact, digest, receipt)
+				if err != nil && receipt != nil {
+					// A rolled-back confirmation still needs verification, or
+					// withdrawal if the contact left while the PUT was in flight.
+					s.logPushAction(sub.ID, &contactID, receipt.path, receipt.etag, "error", fmt.Sprintf("save subscription state failed: %v", err))
+					queued, retiring, err = finishDavPush(s.db, state, davPushUnconfirmed, &contact, digest, nil)
+				} else if receipt != nil && !receipt.recovered {
+					s.logPushAction(sub.ID, &contactID, receipt.path, receipt.etag, "pushed", "")
+				}
 				if err != nil {
 					log.Printf("[dav-push] failed to release publication for mapping %d: %v", state.ID, err)
 				} else if retiring != nil {
 					s.withdrawPublication(&sub, *retiring)
 				} else if queued {
-					if retry == nil {
-						retry = make(map[string]uint)
-					}
-					retry[sub.ID] = state.ID
+					requeue(sub.ID, state.ID)
 				}
 			}()
 			putPath := state.DistantURI
@@ -214,18 +252,15 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			// A transient lookup failure says nothing about the latest
 			// edit. Keep the earlier digest for verification on the next
 			// sync, even when this was the first attempt at the new edit.
-			if err != nil && !errors.Is(err, errDavObjectChanged) &&
-				(condition.status == 0 || condition.status == http.StatusRequestTimeout ||
+			if errors.Is(err, errDavRevisionIncomplete) || err != nil && !errors.Is(err, errDavObjectChanged) &&
+				(condition.status < http.StatusBadRequest || condition.status == http.StatusRequestTimeout ||
 					condition.status == http.StatusTooManyRequests || condition.status >= http.StatusInternalServerError) {
 				outcome = davPushDeferred
 			}
 			// A takeover may be reading the result of a successful write
 			// whose response was lost. A newer export still needs its own PUT.
 			if err == nil && only[sub.ID] != 0 && condition.confirmed && state.CardDigest == digest {
-				if err := saveDavPush(s.db, &sub, state, condition.path, condition.etag); err != nil {
-					s.logPushAction(sub.ID, &contactID, condition.path, condition.etag, "error", err.Error())
-					return
-				}
+				receipt = &davPushReceipt{book: &sub, path: condition.path, etag: condition.etag, recovered: true}
 				outcome = davPushFinished
 				return
 			}
@@ -233,13 +268,18 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				// A client lookup or an earlier subscriber can yield to an
 				// administrator changing the destination or withdrawing push.
 				err = withPushOwner(s.db, &sub, contactID, func(tx *gorm.DB, current *models.Contact) error {
-					if !sameDavExport(current, &contact) {
-						return errDavObjectChanged
+					if err := checkDavExport(current, &contact); err != nil {
+						return err
 					}
 					return stageDavWrite(tx, &sub, &state, condition, digest)
 				})
 			}
 			if err != nil {
+				if errors.Is(err, errDavExportOutdated) && only[sub.ID] != 0 {
+					outcome = davPushDeferred
+					requeue(sub.ID, state.ID)
+					return
+				}
 				if errors.Is(err, errDavIndependentRevision) {
 					// A verified independent revision ends this attempt just like a 412.
 					outcome = davPushFinished
@@ -265,9 +305,11 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 					outcome = davPushUnconfirmed
 				} else {
 					switch condition.status {
-					case http.StatusPreconditionFailed:
-						// This version or create condition is obsolete. The
-						// completion transaction still honors a later edit.
+					case http.StatusPreconditionFailed, http.StatusBadRequest, http.StatusRequestEntityTooLarge,
+						http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+						// The server definitively rejected this version or
+						// representation. Retrying the same card on every
+						// sync cannot fix it. A later edit stays queued.
 						outcome = davPushFinished
 					case http.StatusTooManyRequests:
 						outcome = davPushDeferred
@@ -296,14 +338,8 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				resultPath = putPath
 			}
 
-			if err := saveDavPush(s.db, &sub, state, resultPath, resultEtag); err != nil {
-				outcome = davPushUnconfirmed
-				s.logPushAction(sub.ID, &contactID, resultPath, resultEtag, "error", fmt.Sprintf("save subscription state failed: %v", err))
-				return
-			}
-
+			receipt = &davPushReceipt{book: &sub, path: resultPath, etag: resultEtag}
 			outcome = davPushFinished
-			s.logPushAction(sub.ID, &contactID, resultPath, resultEtag, "pushed", "")
 		}()
 	}
 	return retry
@@ -326,20 +362,28 @@ func davPathOccupied(db *gorm.DB, sub *models.AddressBookSubscription, path, con
 	return legacy.ContactID != "" && legacy.ContactID != contactID, err
 }
 
-func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBookSubscription) (models.ContactSubscriptionState, string, error) {
+func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBookSubscription) (models.ContactSubscriptionState, error) {
 	var state models.ContactSubscriptionState
 	err := db.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("contact_id = ? AND address_book_subscription_id = ?", contact.ID, sub.ID).Take(&state).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return state, "", err
+		return state, err
 	}
 	if state.ID == 0 && contact.DistantURI != nil && matchesDavBook(*contact.DistantURI, sub) {
 		origin, err := resolveLegacyDavObject(db, sub, davObjectURIs(sub, *contact.DistantURI))
 		if err != nil {
-			return state, "", err
+			return state, err
 		}
 		if origin.ContactID == contact.ID {
 			state = origin
 		}
+	}
+	return state, nil
+}
+
+func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBookSubscription) (models.ContactSubscriptionState, string, error) {
+	state, err := davPushMapping(db, contact, sub)
+	if err != nil {
+		return state, "", err
 	}
 	path := state.DistantURI
 	base := strings.TrimRight(sub.AddressBookPath, "/")

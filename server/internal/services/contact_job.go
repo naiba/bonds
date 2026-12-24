@@ -27,7 +27,7 @@ func (s *ContactJobService) SetDavPushService(push *DavPushService) {
 // notify DAV subscribers too. Call only after the owning transaction commits.
 func (s *ContactJobService) pushContactChange(contactID, vaultID string) {
 	if s.davPushService != nil {
-		s.davPushService.PushContactChangesAsync([]string{contactID}, vaultID)
+		s.davPushService.notifyEmploymentChanges([]string{contactID}, vaultID)
 	}
 }
 
