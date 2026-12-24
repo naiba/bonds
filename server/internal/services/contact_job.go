@@ -451,7 +451,7 @@ func (s *ContactJobService) withLocalEmploymentChange(contactID, vaultID string,
 		if err := change(tx); err != nil {
 			return err
 		}
-		return markLocalEmploymentChanged(tx, contactID, vaultID)
+		return markLocalVCardChanged(tx, contactID, vaultID)
 	})
 	if err == nil {
 		s.pushContactChange(contactID, vaultID)
@@ -487,12 +487,4 @@ func (s *ContactJobService) LegacyDelete(contactID, vaultID, userID string) (*dt
 		return err
 	})
 	return result, err
-}
-
-// Company-side deletion and contact-side edits share the same local-wins marker.
-// Call only for local mutations, inside their parent-locked transaction.
-func markLocalEmploymentChanged(tx *gorm.DB, contactID, vaultID string) error {
-	now := tx.NowFunc()
-	contact := models.Contact{ID: contactID, LastUpdatedAt: &now}
-	return updateContactProfile(tx, &contact, vaultID, "last_updated_at")
 }

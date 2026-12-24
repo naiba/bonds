@@ -432,9 +432,12 @@ for (const sample of [
     // Simulate only the old GET response. Profile and correction requests
     // must reach the server, which no longer creates these legacy rows.
     const legacy = { ...saved, ...sample, calendar_type: 'lunar', original_year: null };
+    let detailReads = 0;
     await page.route(path, async route => {
       if (route.request().method() !== 'GET') return route.continue();
+      detailReads++;
       const response = await route.fetch();
+      expect(response.status()).toBe(200);
       const json = await response.json();
       json.data.important_dates = [legacy];
       json.data.birthdate = legacy;
@@ -458,6 +461,7 @@ for (const sample of [
     const modal = page.locator('.ant-modal:visible');
     await expect(modal.getByText('Edit Contact')).toBeVisible();
     await modal.locator('#first_name').fill('Renamed');
+    const beforeSave = detailReads;
     const [response] = await Promise.all([
       page.waitForResponse(response =>
         response.url().endsWith(path) && response.request().method() === 'PUT',
@@ -466,6 +470,7 @@ for (const sample of [
       expect(modal).toBeHidden(),
     ]);
     expect(response.status()).toBe(200);
+    expect(detailReads - beforeSave).toBe(1);
     expect(response.request().postDataJSON().important_date_changes).toEqual({ create: [], update: [], delete: [] });
     await page.reload();
     await expect(page.getByText('Renamed Test', { exact: true }).first()).toBeVisible();

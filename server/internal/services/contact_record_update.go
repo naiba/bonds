@@ -36,3 +36,11 @@ func updateContactProfile(db *gorm.DB, contact *models.Contact, vaultID string, 
 	}
 	return nil
 }
+
+// Mark local changes to fields projected by CardDAV under the contact lock.
+// Subscription pulls must not mark their own imported data as a local edit.
+func markLocalVCardChanged(tx *gorm.DB, contactID, vaultID string) error {
+	now := tx.NowFunc()
+	contact := models.Contact{ID: contactID, LastUpdatedAt: &now}
+	return updateContactProfile(tx, &contact, vaultID, "last_updated_at")
+}

@@ -897,26 +897,20 @@ export default function ContactDetail() {
     },
     onSuccess: async (_, operation) => {
       await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: [
-            "vaults",
-            operation.contact.vaultId,
-            "contacts",
-            operation.contact.contactId,
-          ],
-        }),
+        // The vault contacts prefix already refreshes the profile and its
+        // modules. A second invalidation restarts their in-flight requests.
         invalidateContactQueries(queryClient, [operation.contact.vaultId]),
         invalidateFeedQueries(queryClient, {
           vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
+          contacts: [],
         }),
         invalidateCalendarQueries(queryClient, {
           vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
+          contacts: [],
         }),
         invalidateReminderQueries(queryClient, {
           vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
+          contacts: [],
         }),
         refreshMostConsultedProjections(queryClient, [
           { vaultId: operation.contact.vaultId },
@@ -939,18 +933,10 @@ export default function ContactDetail() {
       ),
     onSuccess: async (_, operation) => {
       await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: [
-            "vaults",
-            operation.contact.vaultId,
-            "contacts",
-            operation.contact.contactId,
-          ],
-        }),
         invalidateContactQueries(queryClient, [operation.contact.vaultId]),
         invalidateFeedQueries(queryClient, {
           vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
+          contacts: [],
         }),
         refreshMostConsultedProjections(queryClient, [
           { vaultId: operation.contact.vaultId },
@@ -967,9 +953,6 @@ export default function ContactDetail() {
     mutationFn: () =>
       api.contacts.contactsCatchUpCreate(String(vaultId), String(cId)),
     onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["vaults", vaultId, "contacts", cId],
-      });
       queryClient.invalidateQueries({
         queryKey: ["vaults", vaultId, "contacts"],
       });
@@ -1068,14 +1051,6 @@ export default function ContactDetail() {
         : { vaultId: operation.contact.vaultId };
 
       await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: [
-            "vaults",
-            operation.contact.vaultId,
-            "contacts",
-            operation.contact.contactId,
-          ],
-        }),
         invalidateContactQueries(queryClient, [operation.contact.vaultId]),
         refreshMostConsultedProjections(queryClient, [projectionChange]),
       ]);
@@ -1104,7 +1079,7 @@ export default function ContactDetail() {
         }),
         invalidateFeedQueries(queryClient, {
           vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
+          contacts: [],
         }),
         refreshMostConsultedProjections(queryClient, [
           { vaultId: operation.contact.vaultId },

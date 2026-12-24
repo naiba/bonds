@@ -1535,43 +1535,33 @@ describe("ContactDetail", () => {
       target: { value: "Unsubmitted" },
     });
     updateRequest.resolve({ data: mockContact });
-    await waitFor(() => expect(mockInvalidateQueries).toHaveBeenCalledTimes(9));
+    await waitFor(() => expect(mockInvalidateQueries).toHaveBeenCalledTimes(5));
 
     expect(invalidatedQueryFilters()).toEqual([
-      { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts"] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "feed"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "feed",
-        ],
-      },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "calendar"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "important-dates",
-        ],
-      },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "reminders"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "reminders",
-        ],
-      },
       { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
     ]);
+    const { QueryClient: ActualQueryClient } = await vi.importActual<
+      typeof import("@tanstack/react-query")
+    >("@tanstack/react-query");
+    const client = new ActualQueryClient();
+    const detail = ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID];
+    const keys = [
+      detail,
+      ...["feed", "important-dates", "reminders"].map((key) => [...detail, key]),
+    ];
+    for (const key of keys) client.setQueryData(key, {});
+    const matches = invalidatedQueryFilters().flatMap((filter) =>
+      client.getQueryCache().findAll(filter),
+    );
+    for (const key of keys) {
+      const query = client.getQueryCache().find({ queryKey: key });
+      expect(matches.filter((match) => match === query)).toHaveLength(1);
+    }
+    client.clear();
     expect(appMessageMock.success).not.toHaveBeenCalled();
     expect(
       screen.getByRole("dialog", { name: "Edit Contact" }),
@@ -1630,18 +1620,8 @@ describe("ContactDetail", () => {
       ),
     );
     expect(invalidatedQueryFilters()).toEqual([
-      { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts"] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "feed"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "feed",
-        ],
-      },
       { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
     ]);
   });
@@ -1746,9 +1726,6 @@ describe("ContactDetail", () => {
         ),
       );
       expect(invalidatedQueryFilters()).toEqual([
-        {
-          queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID],
-        },
         { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts"] },
         { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
       ]);
@@ -1800,15 +1777,6 @@ describe("ContactDetail", () => {
     expect(invalidatedQueryFilters()).toEqual([
       { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "feed"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "feed",
-        ],
-      },
       { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
     ]);
     await waitFor(() =>

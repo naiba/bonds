@@ -485,3 +485,115 @@ func TestReminderDeliveryContentAtClaim(t *testing.T) {
 		})
 	}
 }
+
+func TestReminderDeliveryContactChanges(t *testing.T) {
+	for _, mode := range []string{
+		"rename_before_claim", "rename_before_dispatch", "rename_during_send",
+		"merge_before_claim", "merge_before_dispatch", "merge_during_send",
+		"template_before_dispatch",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+				id := decemberBirthdayReminder(t, ctx)
+				svc := NewContactService(ctx.db)
+				target := ctx.contactID
+				var req dto.MergeContactsRequest
+				if strings.HasPrefix(mode, "merge") {
+					c, err := svc.CreateContact(ctx.vaultID, ctx.userID, dto.CreateContactRequest{FirstName: "Revised"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					target = c.ID
+					req = reviewedContactMerge(t, svc, ctx.vaultID, ctx.userID, target, ctx.contactID)
+					for k := range req.FieldChoices {
+						req.FieldChoices[k] = target
+					}
+				}
+				time.Sleep(time.Hour)
+				mail := &mockMailer{}
+				edited := false
+				change := func() {
+					edited = true
+					if mode == "template_before_dispatch" {
+						if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).Update("name_order", "Revised %first_name%").Error; err != nil {
+							t.Fatal(err)
+						}
+					} else if target == ctx.contactID {
+						if _, err := svc.UpdateContact(ctx.contactID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{FirstName: "Revised"}); err != nil {
+							t.Fatal(err)
+						}
+					} else if _, err := svc.MergeContacts(ctx.vaultID, ctx.userID, req); err != nil {
+						t.Fatal(err)
+					}
+					var rem models.ContactReminder
+					if err := ctx.db.Preload("Contact").First(&rem, id).Error; err != nil || rem.ContactID != target || (mode != "template_before_dispatch" && ptrToStr(rem.Contact.FirstName) != "Revised") || rem.ImportantDateID == nil {
+						t.Fatalf("incomplete edit %v %s", err, ptrToStr(rem.Contact.FirstName))
+					}
+					var claims int64
+					if err := ctx.db.Model(&models.ContactReminderDeliveryClaim{}).Count(&claims).Error; err != nil {
+						t.Fatal(err)
+					}
+					wantClaims := int64(1)
+					if strings.HasSuffix(mode, "claim") {
+						wantClaims = 0
+					}
+					if claims != wantClaims || len(mail.calls) != 0 {
+						t.Fatalf("expected change with %d claims before mail sent, got %d claims and %d calls", wantClaims, claims, len(mail.calls))
+					}
+				}
+				var sender Mailer = mail
+				duringSend := strings.HasSuffix(mode, "during_send")
+				if duringSend {
+					provider := &preferenceChangeMailer{change: change}
+					sender, mail = provider, &provider.mockMailer
+				} else if strings.HasSuffix(mode, "claim") {
+					if err := ctx.db.Callback().Create().Before("gorm:begin_transaction").Register("calendar:contact_before_claim", func(tx *gorm.DB) {
+						if tx.Statement.Table == "contact_reminder_delivery_claims" && !edited {
+							change()
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := ctx.db.Callback().Update().Before("gorm:begin_transaction").Register("calendar:contact_before_dispatch", func(tx *gorm.DB) {
+						m, _ := tx.Statement.Dest.(map[string]any)
+						if _, ok := m["due_since"]; ok && !edited {
+							change()
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s := NewReminderSchedulerService(ctx.db, sender, nil)
+				s.ProcessDueReminders()
+				wantFirst := 1
+				if strings.HasSuffix(mode, "before_dispatch") {
+					wantFirst = 0
+				}
+				if !edited || len(mail.calls) != wantFirst {
+					t.Fatalf("edited=%t, first scan sent %d, want %d", edited, len(mail.calls), wantFirst)
+				}
+				s.ProcessDueReminders()
+				var history []models.UserNotificationSent
+				if err := ctx.db.Find(&history).Error; err != nil || len(history) != 1 || len(mail.calls) != 1 || !edited {
+					t.Fatalf("history=%d sends=%d edit=%t err=%v", len(history), len(mail.calls), edited, err)
+				}
+				sent := mail.calls[0]
+				next := onlyPendingReminder(t, ctx, id)
+				name := "Revised"
+				if duringSend {
+					name = "John"
+				}
+				if !strings.Contains(sent.Subject, name) || !strings.Contains(sent.Body, name) || sent.Subject != history[0].SubjectLine || sent.Body != ptrToStr(history[0].Payload) || history[0].Error != nil || ptrToStr(next.StartDate) != "2027-12-19" {
+					t.Fatalf("expected %q and one successor: %+v, %+v, %+v", name, sent, history, next)
+				}
+				time.Sleep(next.ScheduledAt.Sub(time.Now()))
+				s.ProcessDueReminders()
+				if len(mail.calls) != 2 || !strings.Contains(mail.calls[1].Subject, "Revised") || !strings.Contains(mail.calls[1].Body, "2027-12-19") {
+					t.Fatalf("wrong successor: %+v", mail.calls)
+				}
+			})
+		})
+	}
+}

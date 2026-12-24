@@ -10,6 +10,7 @@ import (
 	calendarPkg "github.com/naiba/bonds/internal/calendar"
 	"github.com/naiba/bonds/internal/i18n"
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/utils"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -60,11 +61,12 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	channel := &current.UserNotificationChannel
 	reminder := &current.ContactReminder
 	locale, enableAltCalendar := reminderDeliveryLocale(channel.User)
-	contactName, err := s.reminderContactName(reminder, channel.UserID, locale)
-	if err != nil {
-		log.Printf("[reminder-scheduler] Format contact name for reminder %d: %v", reminder.ID, err)
+	user := channel.User
+	if user == nil {
 		return
 	}
+	contact := &reminder.Contact
+	contactName := utils.FormatContactName(user.NameOrder, contact, i18n.T(locale, "reminder.unknown_contact"))
 	// A gap can push the send past midnight without moving the event.
 	localDelivery := scheduledReminderDay(current, userLocation(channel.User))
 	subject, htmlBody := reminderDeliveryContent(reminder, localDelivery, locale, enableAltCalendar, contactName)
@@ -74,12 +76,21 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	// dispatch. A conditional write serializes with both SQLite and Postgres
 	// editors without holding their locks across external I/O.
 	// A channel can be paused or its owner removed after the preload.
-	// Verify the destination, audience and label in the attempt itself.
-	// A rename during formatting leaves the row due for the next scan.
+	// A merge may keep the same schedule and label but change its owner.
+	// Match all FormatContactName inputs, including NULL parts and the
+	// recipient template, so a rename leaves the row due for a fresh scan.
 	eligibleChannels := reminderRecipients(s.db).Select("ch.id").
 		Joins("JOIN user_notification_channels ch ON ch.user_id = v.user_id").
 		Where("r.id = ? AND ch.id = ? AND ch.user_id = ? AND ch.active = ?", reminder.ID, channel.ID, channel.UserID, true).
-		Where("r.label = ? AND ch.type = ? AND ch.content = ?", reminder.Label, channel.Type, channel.Content)
+		Where("r.label = ? AND ch.type = ? AND ch.content = ?", reminder.Label, channel.Type, channel.Content).
+		Joins("JOIN users u ON u.id = ch.user_id").
+		Where("COALESCE(u.name_order, '') = ? AND COALESCE(u.locale, '') = ? AND COALESCE(u.enable_alternative_calendar, false) = ?", user.NameOrder, user.Locale, user.EnableAlternativeCalendar).
+		Where(map[string]any{
+			"c.id": contact.ID, "c.vault_id": contact.VaultID,
+			"c.first_name": contact.FirstName, "c.middle_name": contact.MiddleName, "c.last_name": contact.LastName,
+			"c.maiden_name": contact.MaidenName, "c.nickname": contact.Nickname,
+			"c.prefix": contact.Prefix, "c.suffix": contact.Suffix,
+		})
 	if current.DueSince == nil {
 		current.DueSince = &current.ScheduledAt
 	}
@@ -187,22 +198,6 @@ func reminderDeliveryLocale(user *models.User) (string, bool) {
 		locale = i18n.Default
 	}
 	return locale, user.EnableAlternativeCalendar
-}
-
-func (s *ReminderSchedulerService) reminderContactName(reminder *models.ContactReminder, userID *string, locale string) (string, error) {
-	contactName := buildContactName(&reminder.Contact, locale)
-	if userID == nil {
-		return contactName, nil
-	}
-	formatter, err := newContactNameFormatter(s.db, *userID)
-	if err != nil {
-		return "", fmt.Errorf("load formatter: %w", err)
-	}
-	contactName, err = formatter.format(&reminder.Contact, i18n.T(locale, "reminder.unknown_contact"))
-	if err != nil {
-		return "", fmt.Errorf("format contact: %w", err)
-	}
-	return contactName, nil
 }
 
 func reminderDeliveryContent(reminder *models.ContactReminder, scheduledAt time.Time, locale string, enableAltCalendar bool, contactName string) (string, string) {
