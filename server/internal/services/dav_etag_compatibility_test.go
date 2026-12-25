@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -287,6 +288,11 @@ func TestDavWriteResponseEvidence(t *testing.T) {
 		reject     bool
 	}{
 		{"conflicting UID", valid, true},
+		{"valid address", start + "<c:valid-address-data/></d:error>", true},
+		{"UTF-8 signature", "\uFEFF" + xml.Header + valid, true},
+		{"misplaced signature", " \uFEFF" + valid, false},
+		{"second signature", "\uFEFF\uFEFF" + valid, false},
+		{"leading data", "invalid" + valid, false},
 		{"resource size", start + "<c:max-resource-size/></d:error>", true},
 		{"other namespace", start + "<d:no-uid-conflict/></d:error>", false},
 		{"nested", start + "<d:detail>" + conflict + "</d:detail></d:error>", false},
@@ -328,6 +334,10 @@ func TestDavWriteResponseEvidence(t *testing.T) {
 			reply("GET", "", "text/plain", 404)
 			if c.status != 403 || c.cardRejected != tc.reject {
 				t.Error("later read changed PUT evidence")
+			}
+			reply("PUT", tc.body, "application/xml", 409)
+			if c.cardRejected != tc.reject || (c.putFailure() == davPushRejected) != tc.reject {
+				t.Fatalf("incorrect conflict evidence %+v", c)
 			}
 			reply("PUT", valid, "text/plain", 403)
 			if c.cardRejected || c.putFailure() != davPushDeferred {

@@ -263,12 +263,8 @@ func (s *DavClientService) Delete(id, vaultID string) error {
 }
 
 func (s *DavClientService) GetDecryptedPassword(id, vaultID string) (sub *models.AddressBookSubscription, password string, err error) {
-	return s.readSubscription(s.db, id, vaultID)
-}
-
-func (s *DavClientService) readSubscription(db *gorm.DB, id, vaultID string) (sub *models.AddressBookSubscription, password string, err error) {
 	sub = &models.AddressBookSubscription{}
-	if err = db.Where("id = ? AND vault_id = ?", id, vaultID).First(sub).Error; err != nil {
+	if err = s.db.Where("id = ? AND vault_id = ?", id, vaultID).First(sub).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, "", ErrSubscriptionNotFound
 		}
@@ -307,9 +303,15 @@ func (s *DavClientService) beginPull(id, vaultID string) (*models.AddressBookSub
 	var sub *models.AddressBookSubscription
 	var password string
 	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		// A push-only book has already handled preparation under the
+		// publication lease. Do not retry it here after the budget expires.
+		sub = &models.AddressBookSubscription{}
+		if err := lockDavBook(tx, id, vaultID, sub); err != nil || sub.SyncWay&SyncWayPull == 0 {
+			return err
+		}
 		var err error
-		sub, password, err = s.readSubscription(tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}), id, vaultID)
-		if err != nil || sub.SyncWay&SyncWayPull == 0 {
+		password, err = s.decryptPassword(sub.Password)
+		if err != nil {
 			return err
 		}
 		sub.LastBatch = new(uuid.NewString())

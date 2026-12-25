@@ -62,8 +62,8 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	// Authentication negotiation takes place inside the base transport.
 	// Only the final PUT can reject this card. A conflict href never
 	// supplies a path or a version for another write.
-	if condition != nil && request.Method == http.MethodPut && response.StatusCode == http.StatusForbidden {
-		condition.cardRejected = rejectsDavCard(body)
+	if condition != nil && request.Method == http.MethodPut {
+		condition.cardRejected = rejectsDavCard(response.StatusCode, body)
 	}
 	normalizedBody := normalizeDAVETags(body)
 	response.Body = io.NopCloser(bytes.NewReader(normalizedBody))
@@ -75,9 +75,15 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	return response, nil
 }
 
-// A plain 403 can be temporary. Require a complete DAV:error document
+// A plain 403 or 409 can be temporary. Require a complete DAV:error document
 // with a CardDAV precondition as a direct child, not text in a diagnostic.
-func rejectsDavCard(body []byte) bool {
+func rejectsDavCard(status int, body []byte) bool {
+	if status != http.StatusForbidden && status != http.StatusConflict {
+		return false
+	}
+	// encoding/xml exposes the UTF-8 signature as text. Strip exactly
+	// one leading signature from the parser's view, never from the reply.
+	body = bytes.TrimPrefix(body, []byte("\uFEFF"))
 	decoder := xml.NewDecoder(bytes.NewReader(body))
 	depth := 0
 	root, rejected := false, false
@@ -99,7 +105,7 @@ func rejectsDavCard(body []byte) bool {
 			}
 			if depth == 1 && item.Name.Space == "urn:ietf:params:xml:ns:carddav" {
 				switch item.Name.Local {
-				case "no-uid-conflict", "supported-address-data", "valid-address-object-resource", "max-resource-size":
+				case "no-uid-conflict", "supported-address-data", "valid-address-data", "valid-address-object-resource", "max-resource-size":
 					rejected = true
 				}
 			}
@@ -107,7 +113,7 @@ func rejectsDavCard(body []byte) bool {
 		case xml.EndElement:
 			depth--
 		case xml.CharData:
-			if depth == 0 && len(bytes.TrimSpace(item)) != 0 {
+			if depth == 0 && len(bytes.Trim(item, " \t\r\n")) != 0 {
 				return false
 			}
 		}

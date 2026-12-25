@@ -22,7 +22,8 @@ import (
 // "sync now" may turn a previously rejected version into a publication.
 func TestDavBirthdayProtocolRejection(t *testing.T) {
 	for _, existing := range []bool{false, true} {
-		for _, reason := range []string{"no-uid-conflict", "supported-address-data", "valid-address-object-resource", "settlement_rollback", "permission", "outage", "rate_limit", "precondition"} {
+		for _, reason := range []string{"no-uid-conflict", "supported-address-data", "valid-address-object-resource",
+			"valid-address-data", "max-resource-size", "conflict_status", "byte_order_mark", "conflict_without_condition", "settlement_rollback", "permission", "outage", "rate_limit", "precondition"} {
 			t.Run(fmt.Sprintf("existing_%t/%s", existing, reason), func(t *testing.T) {
 				pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 				db := pull.db
@@ -46,7 +47,7 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 				var days []string
 				var remote string
 				attempted := make(chan string, 16)
-				persistent := reason == "permission" || reason == "outage"
+				persistent := reason == "permission" || reason == "outage" || reason == "conflict_without_condition"
 				transient := persistent || reason == "rate_limit"
 				lookups := 0
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,6 +95,8 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 						switch reason {
 						case "outage":
 							w.WriteHeader(503)
+						case "conflict_without_condition":
+							w.WriteHeader(409)
 						case "permission":
 							w.WriteHeader(403)
 						case "precondition":
@@ -107,7 +110,15 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 								name = "no-uid-conflict"
 							}
 							w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-							w.WriteHeader(403)
+							status := http.StatusForbidden
+							if reason == "conflict_status" {
+								status, name = http.StatusConflict, "no-uid-conflict"
+							}
+							w.WriteHeader(status)
+							if reason == "byte_order_mark" {
+								name = "no-uid-conflict"
+								fmt.Fprint(w, "\uFEFF")
+							}
 							condition := "<card:" + name + "/>"
 							if name == "no-uid-conflict" {
 								condition = "<card:no-uid-conflict><href>/people/independent.vcf</href></card:no-uid-conflict>"
@@ -170,7 +181,11 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 				mu.Lock()
 				count := len(days)
 				t.Logf("six scheduled scans %v, after manual sync %v remote=%q errors=%d", counts, days, remote, logged)
-				if !transient && (count-offset != 1 || remote == "19920411" || logged != 1 || rollback.Load()) {
+				prior := ""
+				if existing {
+					prior = "19920410"
+				}
+				if !transient && (count-offset != 1 || remote != prior || logged != 1 || rollback.Load()) {
 					t.Error("definitive rejection replayed or lost")
 				}
 				if persistent && (counts[5] != 4 || count-offset != 5 || logged != 5 || remote == "19920411") {

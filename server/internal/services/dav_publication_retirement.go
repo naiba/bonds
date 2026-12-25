@@ -45,21 +45,17 @@ func retireDavPublications(tx *gorm.DB, ids []string, vaultID string) ([]contact
 
 // Multiple sync workers can see the same withdrawal, including a pull
 // started while the original DELETE is still waiting for its response.
-func claimDavWithdrawal(db *gorm.DB, state *models.ContactSubscriptionState, deadline time.Time, scheduled bool) (bool, error) {
-	until := deadline.UTC().Truncate(time.Microsecond)
-	claim := matchingDavState(db, *state).
-		Where("push_lease_until IS NULL OR push_lease_until <= ?", time.Now().UTC())
-	updates := map[string]any{"push_lease_until": until}
-	if scheduled {
-		claim = claim.Where("scheduled_attempts < ?", maxScheduledDavAttempts)
-		updates["scheduled_attempts"] = gorm.Expr("scheduled_attempts + 1")
-	}
-	result := claim.UpdateColumns(updates)
-	if result.Error != nil || result.RowsAffected != 1 {
-		return false, result.Error
-	}
-	state.PushLeaseUntil = &until
-	return true, nil
+func claimDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, deadline time.Time, scheduled bool) (bool, error) {
+	var claimed bool
+	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
+		if err := checkPushBook(tx, sub); err != nil {
+			return err
+		}
+		var err error
+		claimed, err = claimDavLease(tx, state, deadline, scheduled)
+		return err
+	})
+	return claimed && err == nil, err
 }
 
 func (s *DavPushService) withdrawPublication(sub *models.AddressBookSubscription, state models.ContactSubscriptionState) {

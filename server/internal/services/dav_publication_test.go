@@ -188,6 +188,22 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 				if !pending.PendingCreate || pending.DistantEtag != "" || pending.DistantURI != "/contacts/"+id+".vcf" || !pending.PushRequested || pending.PushLeaseUntil != nil || pending.CardDigest == "" || pending.CardDigest != davCardDigest(remote.Card) {
 					t.Fatalf("lost claim %+v", pending)
 				}
+				if scenario == "lost_response_assigned" {
+					// The takeover never reached a second PUT. Preserve the
+					// evidence of the previous one, including its original href.
+					checkDavPublication(t, db.Model(&pending).UpdateColumns(map[string]any{
+						"push_requested": false, "push_lease_until": time.Now().Add(-time.Minute),
+					}).Error)
+					recovery := NewDavPushService(db, books, cards)
+					recovery.scheduled = true
+					recovery.SetClientFactory(&mockCardDAVClientFactory{err: errors.New("client preparation unavailable")})
+					checkDavPublication(t, recovery.resumeDavPushes(context.Background(), book.ID, vault))
+					var retained models.ContactSubscriptionState
+					checkDavPublication(t, db.First(&retained, pending.ID).Error)
+					if !retained.PushRequested || retained.PushLeaseUntil != nil || retained.ScheduledAttempts != 1 || retained.DistantURI != pending.DistantURI || retained.CardDigest != pending.CardDigest || !retained.PendingCreate || retained.DistantEtag != "" || calls != 1 {
+						t.Errorf("lost evidence after takeover %+v", retained)
+					}
+				}
 				if scenario == "lost_response_retry" {
 					publish()
 					if calls != 2 {

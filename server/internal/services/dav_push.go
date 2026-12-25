@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/emersion/go-vcard"
 	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
@@ -152,6 +153,18 @@ func (s *DavPushService) pushContactRevisions(contactID, vaultID string, retry m
 	}
 }
 
+func (s *DavPushService) publicationClient(sub *models.AddressBookSubscription) (CardDAVClient, error) {
+	password, err := s.clientService.decryptPassword(sub.Password)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt password failed: %w", err)
+	}
+	client, err := s.clientFactory.NewClient(sub.URI, sub.Username, password, DavTLSConfig{CustomCAPEM: sub.CustomCAPEM, SkipTLSVerify: sub.SkipTLSVerify})
+	if err != nil {
+		return nil, fmt.Errorf("create client failed: %w", err)
+	}
+	return client, nil
+}
+
 // Only subscriptions that received another edit during this PUT need
 // another export. Always reload both the card and the current subscriptions.
 func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map[string]uint) (retry map[string]uint) {
@@ -170,17 +183,33 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 		return
 	}
 
-	card, err := s.vcardService.ExportContactToVCard(contactID, vaultID)
-	if err != nil {
-		log.Printf("[dav-push] failed to export contact %s to vCard: %v", contactID, err)
-		return
+	// Reuse a single projection across books. For a durable request,
+	// defer even the export until a worker has claimed this attempt.
+	var card vcard.Card
+	var digest string
+	export := func() error {
+		if card != nil {
+			return nil
+		}
+		var err error
+		card, err = s.vcardService.ExportContactToVCard(contactID, vaultID)
+		if err != nil {
+			return fmt.Errorf("export contact to vCard: %w", err)
+		}
+		if contact.DistantUUID != nil && strings.TrimSpace(*contact.DistantUUID) != "" {
+			card.SetValue("UID", *contact.DistantUUID)
+		}
+		digest = davCardDigest(card)
+		return nil
 	}
-	if contact.DistantUUID != nil && strings.TrimSpace(*contact.DistantUUID) != "" {
-		// A CardDAV UID is stable even when the object is updated in place.
-		card.SetValue("UID", *contact.DistantUUID)
+	if only == nil {
+		// An unqueued notification needs the digest to compare with an
+		// active publisher. Failed preparation must not create a request.
+		if err := export(); err != nil {
+			log.Printf("[dav-push] %v", err)
+			return
+		}
 	}
-
-	digest := davCardDigest(card)
 	requeue := func(book string, id uint) {
 		if retry == nil {
 			retry = make(map[string]uint)
@@ -198,16 +227,14 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				}
 			}()
 
-			password, err := s.clientService.decryptPassword(sub.Password)
-			if err != nil {
-				s.logPushAction(sub.ID, &contactID, "", "", "error", fmt.Sprintf("decrypt password failed: %v", err))
-				return
-			}
-
-			client, err := s.clientFactory.NewClient(sub.URI, sub.Username, password, DavTLSConfig{CustomCAPEM: sub.CustomCAPEM, SkipTLSVerify: sub.SkipTLSVerify})
-			if err != nil {
-				s.logPushAction(sub.ID, &contactID, "", "", "error", fmt.Sprintf("create client failed: %v", err))
-				return
+			var client CardDAVClient
+			if only == nil {
+				var err error
+				client, err = s.publicationClient(&sub)
+				if err != nil {
+					s.logPushAction(sub.ID, &contactID, "", "", "error", err.Error())
+					return
+				}
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -220,7 +247,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				return
 			}
 			if err != nil {
-				s.logPushAction(sub.ID, &contactID, "", "", "error", fmt.Sprintf("load subscription state failed: %v", err))
+				log.Printf("[dav-push] cannot claim publication for contact %s: %v", contactID, err)
 				return
 			}
 			if state.ID == 0 {
@@ -228,7 +255,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}
 			// Until staging succeeds, a failed lookup or transaction must
 			// leave the previous attempt available for verification.
-			outcome := davPushUnconfirmed
+			outcome := davPushPreparationFailed
 			var receipt *davPushReceipt
 			defer func() {
 				queued, retiring, err := finishDavPush(s.db, state, outcome, &contact, digest, receipt)
@@ -254,9 +281,24 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 					requeue(sub.ID, state.ID)
 				}
 			}()
-			putPath := state.DistantURI
+			if only != nil {
+				if err = export(); err == nil {
+					client, err = s.publicationClient(&sub)
+				}
+				if err != nil {
+					s.logPushAction(sub.ID, &contactID, "", "", "error", err.Error())
+					return
+				}
+			}
+			putPath, err := davPushPath(s.db, &sub, state, contactID)
+			if err != nil {
+				s.logPushAction(sub.ID, &contactID, state.DistantURI, "", "error", err.Error())
+				return
+			}
+			outcome = davPushUnconfirmed
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
 			if err == nil && create {
+				condition.path = putPath
 				err = condition.checkCreationPath(ctx, s.db, client, &sub, state, card.Value("UID"))
 			}
 			// A takeover may be reading the result of a successful write
@@ -367,24 +409,20 @@ func davCreatePath(sub *models.AddressBookSubscription, name string) string {
 	return base + "/" + name + ".vcf"
 }
 
-func davPushTarget(db *gorm.DB, contact *models.Contact, sub *models.AddressBookSubscription) (models.ContactSubscriptionState, string, error) {
-	state, err := davPushMapping(db, contact, sub)
-	if err != nil {
-		return state, "", err
-	}
+func davPushPath(db *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, contactID string) (string, error) {
 	path := state.DistantURI
 	if path == "" {
-		path = davCreatePath(sub, contact.ID)
+		path = davCreatePath(sub, contactID)
 	}
-	occupied, err := davPathOccupied(db, sub, path, contact.ID)
+	occupied, err := davPathOccupied(db, sub, path, contactID)
 	if occupied {
 		if state.DistantURI != "" && !unsentDavCreate(state) {
-			return state, "", errDavObjectChanged
+			return "", errDavObjectChanged
 		}
 		// A server can already have a different card at our preferred filename.
 		path = davCreatePath(sub, uuid.NewString())
 	}
-	return state, path, err
+	return path, err
 }
 
 func davURIHasBase(rawURI, rawBase string) bool {
@@ -462,24 +500,12 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 			if !sameDavBook(&sub, &models.AddressBookSubscription{URI: target.URI, Username: target.Username, AddressBookPath: target.AddressBookPath}) {
 				return
 			}
-			password, err := s.clientService.decryptPassword(sub.Password)
-			if err != nil {
-				s.logPushAction(sub.ID, &target.ContactID, target.DistantURI, "", "error", fmt.Sprintf("decrypt password failed: %v", err))
-				return
-			}
-
-			client, err := s.clientFactory.NewClient(sub.URI, sub.Username, password, DavTLSConfig{CustomCAPEM: sub.CustomCAPEM, SkipTLSVerify: sub.SkipTLSVerify})
-			if err != nil {
-				s.logPushAction(sub.ID, &target.ContactID, target.DistantURI, "", "error", fmt.Sprintf("create client failed: %v", err))
-				return
-			}
-
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
 			if target.RetiringUID != nil {
 				deadline, _ := ctx.Deadline()
-				claimed, err := claimDavWithdrawal(s.db, &target.ContactSubscriptionState, deadline, s.scheduled)
+				claimed, err := claimDavWithdrawal(s.db, &sub, &target.ContactSubscriptionState, deadline, s.scheduled)
 				if err != nil {
 					log.Printf("[dav-push] cannot claim withdrawal %d: %v", target.ID, err)
 				}
@@ -494,6 +520,11 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 					}
 				}()
 			}
+			client, err := s.publicationClient(&sub)
+			if err != nil {
+				s.logPushAction(sub.ID, &target.ContactID, target.DistantURI, "", "error", err.Error())
+				return
+			}
 			uid := target.DistantUUID
 			if uid == "" {
 				uid = target.ContactID
@@ -506,11 +537,12 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 					}
 					if tracked {
 						if sameDavObjectURI(&sub, condition.path, target.DistantURI) {
-							return checkPushMapping(tx, &sub, target.ContactSubscriptionState)
+							_, err := checkPushMapping(tx, &sub, target.ContactSubscriptionState)
+							return err
 						}
 						// The old href may already belong to another UID.
 						// Verify the queued revision and only the new target.
-						if err := checkDavRevision(tx, target.ContactSubscriptionState); err != nil {
+						if _, err := checkDavRevision(tx, target.ContactSubscriptionState); err != nil {
 							return err
 						}
 					}
