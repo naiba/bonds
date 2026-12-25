@@ -539,19 +539,25 @@ for (const change of [
     await page.clock.setFixedTime(new Date("2025-01-03T12:00:00Z"));
     await page.goto(path);
     await open(contact);
-    await modal
+    const labels = modal
       .locator(".ant-select")
-      .filter({ has: page.locator("#label_ids") })
-      .click();
-    await page
-      .locator(".ant-select-dropdown:visible .ant-select-item-option")
-      .filter({ hasText: "Gardeners" })
-      .click();
-    if (extraLabel) {
-      await page
-        .locator(".ant-select-dropdown:visible .ant-select-item-option")
-        .filter({ hasText: "Neighbors" })
+      .filter({ has: page.locator("#label_ids") });
+    const dropdown = page.locator(".ant-select-dropdown:visible");
+    const selectedLabels = extraLabel
+      ? ["Gardeners", "Neighbors"]
+      : ["Gardeners"];
+    await expect(modal).toHaveCSS("transform", "none");
+    await labels.click();
+    // A mounted option can still move as the popup opens. Confirm the
+    // selection before editing dates or waiting for the injected POST failure.
+    await expect(dropdown).toHaveCSS("transform", "none");
+    await expect(dropdown).toHaveCSS("opacity", "1");
+    for (const name of selectedLabels) {
+      await dropdown
+        .locator(".ant-select-item-option")
+        .filter({ hasText: name })
         .click();
+      await expect(labels).toContainText(name);
     }
     await firstName.click();
 
@@ -623,6 +629,9 @@ for (const change of [
         profileStatuses.push(response.status());
       }
     });
+    for (const name of selectedLabels) {
+      await expect(labels).toContainText(name);
+    }
     try {
       await save.click();
       if (inFlight) {

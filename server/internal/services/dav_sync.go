@@ -456,7 +456,7 @@ var errPullSuperseded = errors.New("subscription pull superseded")
 // Checking the token only at completion is too late: an older response
 // could already have replaced a birthday or deleted the newer contact.
 func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, change func(*gorm.DB) error) error {
-	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var owner models.AddressBookSubscription
 		err := currentPull(tx, sub).Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Take(&owner).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -467,6 +467,15 @@ func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, ch
 		}
 		return change(tx)
 	})
+	if errors.Is(err, errAwaitDavPublication) {
+		// Roll back any partial ownership changes before giving up this
+		// batch. A concurrent pull may already own a newer checkpoint.
+		if err := currentPull(s.db, sub).UpdateColumn("last_batch", nil).Error; err != nil {
+			return err
+		}
+		return errPullSuperseded
+	}
+	return err
 }
 
 // A local edit made during the first pull has no prior checkpoint. If we
@@ -708,7 +717,15 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 				return unlinkDavObject(tx, sub, state)
 			}
 			if sub.SyncWay == SyncWayPull {
-				return unlinkDavObject(tx, sub, state)
+				if err := unlinkDavObject(tx, sub, state); err != nil {
+					return err
+				}
+				// This entry informs future pushes. It must not arrive after
+				// a concurrent change of address book has closed this one.
+				return tx.Create(&models.DavSyncLog{
+					AddressBookSubscriptionID: sub.ID, ContactID: &contactID,
+					DistantURI: path, Action: "unlinked",
+				}).Error
 			}
 			// The local deletion transaction also retires pending deliveries and
 			// mappings. Do not echo a remote delete to the other subscriptions.
@@ -728,7 +745,6 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 		case contactID == "":
 			continue
 		case sub.SyncWay == SyncWayPull:
-			s.logSyncAction(sub.ID, &contactID, path, "", "unlinked", "")
 			result.Skipped++
 		default:
 			s.logSyncAction(sub.ID, &contactID, path, "", "deleted", "")

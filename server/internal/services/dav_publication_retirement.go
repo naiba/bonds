@@ -1,9 +1,7 @@
 package services
 
 import (
-	"context"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/emersion/go-vcard"
@@ -184,36 +182,4 @@ func finishDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state
 		}
 		return invalidateDavPull(tx, sub)
 	})
-}
-
-// An unlink is only a hint to recheck the name, never authority to write
-// an existing card. A later edit may arrive after the old mapping is gone.
-// Stage a fresh path only for a verified different UID. Incomplete lookups
-// leave the unsent creation queued without replaying the old DELETE.
-func (c *davWriteCondition) checkUnlinkedPath(ctx context.Context, db *gorm.DB, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string) error {
-	if !sameDavObjectURI(sub, c.path, davCreatePath(sub, state.ContactID)) {
-		return nil
-	}
-	var previous models.DavSyncLog
-	found := db.Select("distant_etag").Where("address_book_subscription_id = ? AND action = ? AND distant_uri IN ?",
-		sub.ID, "unlinked", davObjectURIs(sub, c.path)).
-		Where("contact_id IS NULL OR contact_id = ?", state.ContactID).Order("id DESC").Limit(1).Find(&previous)
-	if found.Error != nil || found.RowsAffected == 0 {
-		return found.Error
-	}
-	obj, err := client.GetAddressObject(ctx, c.path)
-	if err != nil {
-		if c.status == http.StatusNotFound {
-			return nil
-		}
-		return err
-	}
-	if obj == nil || !sameDavObjectURI(sub, c.path, obj.Path) || !strongDavRevision(obj.ETag) || obj.ETag == previous.DistantEtag || obj.Card.Value(vcard.FieldUID) == "" {
-		return errDavRevisionIncomplete
-	}
-	if obj.Card.Value(vcard.FieldUID) == uid {
-		return errDavIndependentRevision
-	}
-	c.path = davCreatePath(sub, uuid.NewString())
-	return nil
 }

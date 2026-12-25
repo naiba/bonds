@@ -193,6 +193,15 @@ func (s *DavClientService) Update(id, vaultID string, req dto.UpdateDavSubscript
 			if err := unlinkDavBook(tx, &original); err != nil {
 				return err
 			}
+			// Keep the audit history, but fence off the old book's unlink
+			// hints. Even unrelated accounts can use the same relative href.
+			// Both withdrawal and pull record unlinks under this book lock.
+			var lastLog uint64
+			if err := tx.Model(&models.DavSyncLog{}).Where("address_book_subscription_id = ?", sub.ID).
+				Select("COALESCE(MAX(id), 0)").Scan(&lastLog).Error; err != nil {
+				return err
+			}
+			sub.CurrentLogID = &lastLog
 			sub.LastSynchronizedAt = nil
 			sub.DistantSyncToken = nil
 		}
@@ -200,7 +209,7 @@ func (s *DavClientService) Update(id, vaultID string, req dto.UpdateDavSubscript
 		// lock also preserves a completed checkpoint for non-identity changes.
 		sub.LastBatch = nil
 		return tx.Model(&sub).Select("URI", "Username", "Password", "SyncWay", "Frequency", "Active",
-			"CustomCAPEM", "SkipTLSVerify", "AddressBookPath", "LastBatch", "LastSynchronizedAt", "DistantSyncToken").Updates(&sub).Error
+			"CustomCAPEM", "SkipTLSVerify", "AddressBookPath", "CurrentLogID", "LastBatch", "LastSynchronizedAt", "DistantSyncToken").Updates(&sub).Error
 	})
 	if err != nil {
 		return nil, err

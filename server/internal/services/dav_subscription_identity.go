@@ -175,6 +175,9 @@ func unlinkDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, state mod
 // Retire the old book before changing its endpoint or deleting the subscription.
 // Keep the local contacts, including their birthdays and pending deliveries.
 func unlinkDavBook(tx *gorm.DB, sub *models.AddressBookSubscription) error {
+	if err := tx.Where("address_book_subscription_id = ?", sub.ID).Delete(&models.DavDisplacedPath{}).Error; err != nil {
+		return err
+	}
 	var legacy []models.Contact
 	if err := legacyDavContacts(tx, sub).Select("id", "distant_uri").Find(&legacy).Error; err != nil {
 		return err
@@ -205,6 +208,8 @@ func unlinkDavBook(tx *gorm.DB, sub *models.AddressBookSubscription) error {
 // Defer only ambiguous cards, keeping ordinary batches streaming.
 var errAwaitDavCollection = errors.New("waiting for CardDAV replacement identities")
 
+var errAwaitDavPublication = errors.New("waiting for CardDAV publication verification")
+
 type davCollectionPaths struct {
 	full     bool
 	paths    map[string]bool
@@ -234,11 +239,11 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
 		Where("state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
 		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
-	// A server-assigned first Location has no deleted href in the delta.
-	// Only unconfirmed creates can move without evidence of removal.
+	// Without a deletion or a second changed href, only unfinished
+	// publications can explain a new Location in this delta.
 	onlyPending := !p.full && len(p.paths) == 0 && len(p.updated) <= 1
 	if onlyPending {
-		query = query.Where("state.pending_create = ?", true)
+		query = query.Where("state.pending_create OR (state.card_digest <> '' AND (state.push_requested OR state.push_lease_until IS NOT NULL))")
 	}
 	if err := query.Limit(2).Find(&candidates).Error; err != nil {
 		return match, err
@@ -263,19 +268,37 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 			return match, errAwaitDavCollection
 		}
 	}
-	if candidates[0].PendingCreate || p.removed(sub, candidates[0].DistantURI) {
-		match = candidates[0]
+	source := candidates[0]
+	if source.PendingCreate || p.removed(sub, source.DistantURI) {
+		match = source
+	} else if !p.full && sub.SyncWay&SyncWayPush != 0 && source.CardDigest != "" &&
+		(source.PushRequested || source.PushLeaseUntil != nil) {
+		// A location assigned and replaced between checkpoints may never
+		// appear in a delta. Neither import a duplicate nor infer a move
+		// from the UID alone. Let the publisher check the original href.
+		return match, errAwaitDavPublication
 	}
 	return match, nil
 }
 
-func moveLegacyDavPath(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, path string) error {
+// Staging, a server-assigned Location and a REPORT rename all leave
+// the same name behind. Remember it in the transaction that changes
+// the href, even if a subsequent rejection or withdrawal removes the
+// mapping. An unsent reservation has no remote history of its own.
+func recordDavPathChange(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, path string) error {
+	if !unsentDavCreate(*state) && sameDavObjectURI(sub, state.DistantURI, davCreatePath(sub, state.ContactID)) && !sameDavObjectURI(sub, state.DistantURI, path) {
+		name := preferredDavFilename(sub, state.ContactID)
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&name).Error; err != nil {
+			return err
+		}
+	}
+
 	return tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ? AND distant_uri IN ?", state.ContactID, sub.VaultID, davObjectURIs(sub, state.DistantURI)).
 		UpdateColumns(map[string]any{"distant_uri": path, "distant_etag": nil}).Error
 }
 
 func moveDavMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, path string) error {
-	if err := moveLegacyDavPath(tx, sub, state, path); err != nil {
+	if err := recordDavPathChange(tx, sub, state, path); err != nil {
 		return err
 	}
 	// The destination may reuse the old ETag for different content.

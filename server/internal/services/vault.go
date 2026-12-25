@@ -411,7 +411,7 @@ func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 		}
 	}
 
-	// AddressBookSubscription cascade: DavSyncLog + ContactSubscriptionState → AddressBookSubscription
+	// Remove the subscription history, displaced filenames and live mappings together.
 	var subIDs []string
 	if err := tx.Model(&models.AddressBookSubscription{}).Where("vault_id = ?", vaultID).Pluck("id", &subIDs).Error; err != nil {
 		return fmt.Errorf("pluck AddressBookSubscription ids: %w", err)
@@ -422,6 +422,9 @@ func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 		}
 		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
 			return fmt.Errorf("delete ContactSubscriptionState by address_book_subscription_id: %w", err)
+		}
+		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.DavDisplacedPath{}).Error; err != nil {
+			return fmt.Errorf("delete DavDisplacedPath by address_book_subscription_id: %w", err)
 		}
 		if err := tx.Where("id IN ?", subIDs).Delete(&models.AddressBookSubscription{}).Error; err != nil {
 			return fmt.Errorf("delete AddressBookSubscription: %w", err)

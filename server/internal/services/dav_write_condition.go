@@ -433,7 +433,7 @@ func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionStat
 			return err
 		}
 		if moved {
-			return moveLegacyDavPath(tx, sub, &before, path)
+			return recordDavPathChange(tx, sub, &before, path)
 		}
 		return nil
 	}

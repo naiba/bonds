@@ -27,3 +27,10 @@ type ContactSubscriptionState struct {
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
+
+// DavDisplacedPath marks a preferred filename that a publication left
+// behind. It may outlive the mapping, but confers no ownership or ETag.
+type DavDisplacedPath struct {
+	AddressBookSubscriptionID string `gorm:"primaryKey;type:text"`
+	Filename                  string `gorm:"primaryKey;type:text"`
+}

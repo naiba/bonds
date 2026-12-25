@@ -250,7 +250,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			putPath := state.DistantURI
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
 			if err == nil && create {
-				err = condition.checkUnlinkedPath(ctx, s.db, client, &sub, state, card.Value("UID"))
+				err = condition.checkCreationPath(ctx, s.db, client, &sub, state, card.Value("UID"))
 			}
 			// A transient lookup failure says nothing about the latest
 			// edit. Keep the earlier digest for verification on the next
@@ -270,12 +270,18 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			if err == nil {
 				// A client lookup or an earlier subscriber can yield to an
 				// administrator changing the destination or withdrawing push.
+				// A failure after moving the href or staging the digest rolls
+				// both back. Complete the lease against the committed attempt.
+				staged := state
 				err = withPushOwner(s.db, &sub, contactID, func(tx *gorm.DB, current *models.Contact) error {
 					if err := checkDavExport(current, &contact); err != nil {
 						return err
 					}
-					return stageDavWrite(tx, &sub, &state, condition, digest)
+					return stageDavWrite(tx, &sub, &staged, condition, digest)
 				})
+				if err == nil {
+					state = staged
+				}
 			}
 			if err != nil {
 				if errors.Is(err, errDavExportOutdated) && only[sub.ID] != 0 {
