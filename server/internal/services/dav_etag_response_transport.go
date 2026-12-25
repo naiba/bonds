@@ -2,14 +2,17 @@ package services
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 )
 
 type davETagCompatibilityTransport struct {
@@ -63,7 +66,7 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	// Only the final PUT can reject this card. A conflict href never
 	// supplies a path or a version for another write.
 	if condition != nil && request.Method == http.MethodPut {
-		condition.cardRejected = rejectsDavCard(response.StatusCode, body)
+		condition.cardRejected = rejectsDavCard(response.StatusCode, response.Header.Get("Content-Type"), body)
 	}
 	normalizedBody := normalizeDAVETags(body)
 	response.Body = io.NopCloser(bytes.NewReader(normalizedBody))
@@ -77,13 +80,29 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 
 // A plain 403 or 409 can be temporary. Require a complete DAV:error document
 // with a CardDAV precondition as a direct child, not text in a diagnostic.
-func rejectsDavCard(status int, body []byte) bool {
+func rejectsDavCard(status int, contentType string, body []byte) bool {
 	if status != http.StatusForbidden && status != http.StatusConflict {
 		return false
 	}
-	// encoding/xml exposes the UTF-8 signature as text. Strip exactly
-	// one leading signature from the parser's view, never from the reply.
-	body = bytes.TrimPrefix(body, []byte("\uFEFF"))
+	_, params, err := mime.ParseMediaType(contentType)
+	charset := strings.ToLower(params["charset"])
+	body, encoding, signed := davXMLText(body, charset)
+	if err != nil || encoding == "" {
+		return false
+	}
+	// Only strip a matching XML declaration from the decoded view. Letting
+	// the decoder apply its encoding again would corrupt UTF-16 responses.
+	var declared string
+	if match := davXMLDeclaration.FindSubmatch(body); match != nil {
+		declared = strings.ToLower(string(match[1]) + string(match[2]))
+		if !matchesDavEncoding(encoding, declared) || declared == "utf-16" && !signed {
+			return false
+		}
+		body = body[len(match[0]):]
+	}
+	if !signed && charset == "" && encoding != "utf-8" && declared != encoding {
+		return false
+	}
 	decoder := xml.NewDecoder(bytes.NewReader(body))
 	depth := 0
 	root, rejected := false, false
@@ -96,6 +115,10 @@ func rejectsDavCard(status int, body []byte) bool {
 			return false
 		}
 		switch item := token.(type) {
+		case xml.ProcInst:
+			if strings.EqualFold(item.Target, "xml") {
+				return false
+			}
 		case xml.StartElement:
 			if depth == 0 {
 				if root || item.Name.Space != "DAV:" || item.Name.Local != "error" {
@@ -118,6 +141,62 @@ func rejectsDavCard(status int, body []byte) bool {
 			}
 		}
 	}
+}
+
+var davXMLDeclaration = regexp.MustCompile(`^<\?xml\s+version\s*=\s*(?:"1\.0"|'1\.0')(?:\s+encoding\s*=\s*(?:"([a-zA-Z][a-zA-Z0-9._-]*)"|'([a-zA-Z][a-zA-Z0-9._-]*)'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>`)
+
+func matchesDavEncoding(actual, declared string) bool {
+	return declared == "" || actual == declared || declared == "utf-16" && strings.HasPrefix(actual, "utf-16")
+}
+
+// XML processors must accept UTF-8 and UTF-16. A generic UTF-16 label
+// requires a signature. An explicit byte order can also come from MIME.
+// Never repair conflicting or truncated evidence into a terminal refusal.
+func davXMLText(data []byte, charset string) ([]byte, string, bool) {
+	signed := false
+	encoding := "utf-8"
+	switch {
+	case bytes.HasPrefix(data, []byte("\xff\xfe")):
+		data, signed, encoding = data[2:], true, "utf-16le"
+	case bytes.HasPrefix(data, []byte("\xfe\xff")):
+		data, signed, encoding = data[2:], true, "utf-16be"
+	case charset == "utf-16le" || charset == "utf-16be":
+		encoding = charset
+	case charset == "" && bytes.HasPrefix(data, []byte("<\x00?\x00")):
+		encoding = "utf-16le"
+	case charset == "" && bytes.HasPrefix(data, []byte("\x00<\x00?")):
+		encoding = "utf-16be"
+	}
+	if !matchesDavEncoding(encoding, charset) {
+		return nil, "", false
+	}
+	if encoding == "utf-8" {
+		return bytes.TrimPrefix(data, []byte("\uFEFF")), encoding, false
+	}
+	if len(data)%2 != 0 {
+		return nil, "", false
+	}
+	var order binary.ByteOrder = binary.BigEndian
+	if encoding == "utf-16le" {
+		order = binary.LittleEndian
+	}
+	var text bytes.Buffer
+	for len(data) > 0 {
+		r := rune(order.Uint16(data))
+		data = data[2:]
+		if utf16.IsSurrogate(r) {
+			if len(data) == 0 {
+				return nil, "", false
+			}
+			r = utf16.DecodeRune(r, rune(order.Uint16(data)))
+			if r == unicode.ReplacementChar {
+				return nil, "", false
+			}
+			data = data[2:]
+		}
+		text.WriteRune(r)
+	}
+	return text.Bytes(), encoding, signed
 }
 
 func isXMLContentType(contentType string) bool {

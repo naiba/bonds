@@ -16,7 +16,7 @@ import (
 // Place the second instance's transaction inside the first client's PUT.
 // Its post-commit worker finishes before the server makes the card visible.
 func TestDavRetireBirthdayPublication(t *testing.T) {
-	for _, mode := range []string{"move", "delete", "assigned", "lost_response", "independent_edit", "retry_delete", "restart", "pull_during_delete", "early_confirmation", "early_confirmation_delete", "late_report", "legacy_without_uid"} {
+	for _, mode := range []string{"move", "delete", "assigned", "lost_response", "independent_edit", "retry_delete", "restart", "pull_during_delete", "early_confirmation", "early_confirmation_delete", "late_report", "legacy_without_uid", "rejected_update"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, cards, src, user, account := setupDavSyncTest(t)
 			db := pull.db
@@ -35,7 +35,7 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 			first, second := NewDavPushService(db, books, cards), NewDavPushService(db, books, cards)
 			var remote *carddav.AddressObject
 			var puts, deletes int
-			publishedBeforeMove := mode == "pull_during_delete" || mode == "legacy_without_uid" || mode == "late_report"
+			publishedBeforeMove := mode == "rejected_update" || mode == "pull_during_delete" || mode == "legacy_without_uid" || mode == "late_report"
 			client := &mockCardDAVClient{}
 			first.SetClientFactory(&mockCardDAVClientFactory{client: client})
 			second.SetClientFactory(&mockCardDAVClientFactory{client: client})
@@ -143,7 +143,36 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 			} else {
 				first.PushContactChange(id, src)
 			}
+			// A later sync can hide a stale PUT attempt ID on the handoff.
+			// Check the immediate withdrawal before a worker reads the row again.
+			switch mode {
+			case "move", "delete", "lost_response", "assigned":
+				if deletes != 1 || remote != nil {
+					t.Errorf("withdrawal after PUT: deletes=%d, remote retained=%t", deletes, remote != nil)
+				}
+			}
 			if publishedBeforeMove {
+				if mode == "rejected_update" {
+					// A worker saved the refusal but stopped before it
+					// could release the mapping. Moving after lease expiry
+					// must withdraw the previously confirmed revision.
+					var sub models.AddressBookSubscription
+					var contact models.Contact
+					checkDavPublication(t, db.First(&sub, "id = ?", book.ID).Error)
+					checkDavPublication(t, db.First(&contact, "id = ?", id).Error)
+					card, err := cards.ExportContactToVCard(id, src)
+					checkDavPublication(t, err)
+					card.SetValue("BDAY", "19920411")
+					digest := davCardDigest(card)
+					state, create, err := reserveDavPush(db, &sub, &contact, digest, time.Now().Add(-time.Second))
+					checkDavPublication(t, err)
+					if create {
+						t.Fatal("expected existing publication")
+					}
+					condition := &davWriteCondition{path: state.DistantURI, etag: state.DistantEtag}
+					checkDavPublication(t, stageDavWrite(db, &sub, &state, condition, digest))
+					checkDavPublication(t, recordDavRejection(db, state))
+				}
 				move := func() {
 					mover := NewContactMoveService(db)
 					mover.SetDavPushService(second)

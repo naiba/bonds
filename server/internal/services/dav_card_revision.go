@@ -33,19 +33,54 @@ func davCardDigest(card vcard.Card) string {
 	if normalized.Get(vcard.FieldName) == nil {
 		normalized.SetName(&vcard.Name{GivenName: card.Value(vcard.FieldFormattedName)})
 	}
-	if y, m, d, err := parseVCardBirthday(card); err == nil && m != 0 && d != 0 {
-		// A reduced date has no year. Zero is not a valid vCard birth year.
-		value := fmt.Sprintf("--%02d%02d", m, d)
-		if y != 0 {
-			value = fmt.Sprintf("%04d%02d%02d", y, m, d)
+	for _, key := range []string{vcard.FieldBirthday, vcard.FieldAnniversary} {
+		if fields := card[key]; len(fields) == 1 && fields[0] != nil {
+			normalized[key] = []*vcard.Field{davCalendarField(key, fields[0])}
 		}
-		normalized.SetValue(vcard.FieldBirthday, value)
 	}
 	digest := sha256.New()
 	if err := vcard.NewEncoder(digest).Encode(normalized); err != nil {
 		return ""
 	}
 	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// Preserve groups and independent parameters. Replacing the whole field
+// with SetValue would grant ownership of revisions edited by somebody else.
+// Keep the historical digest of our own exports (basic BDAY, extended
+// ANNIVERSARY) so a PUT staged before upgrade can still be acknowledged.
+func davCalendarField(key string, field *vcard.Field) *vcard.Field {
+	if values, ok := field.Params["VALUE"]; ok && (len(values) != 1 || !strings.EqualFold(values[0], "date-and-or-time")) {
+		return field
+	}
+	y, m, d := parseBirthdayString(field.Value)
+	if m == 0 || d == 0 {
+		return field
+	}
+	full := fmt.Sprintf("%04d-%02d-%02d", y, m, d)
+	if y == 0 {
+		full = fmt.Sprintf("--%02d-%02d", m, d)
+	}
+	basic := strings.ReplaceAll(full, "-", "")
+	if y == 0 {
+		basic = "--" + basic
+	}
+	if field.Value != full && field.Value != basic {
+		return field
+	}
+	copy := *field
+	copy.Params = maps.Clone(field.Params)
+	delete(copy.Params, "VALUE")
+	if marker := copy.Params[vcardParamAppleOmitYear]; y != 0 && len(marker) == 1 && marker[0] == full[:4] {
+		delete(copy.Params, vcardParamAppleOmitYear)
+		y, basic = 0, basic[4:]
+		basic = "--" + basic
+	}
+	copy.Value = basic
+	if key == vcard.FieldAnniversary && y != 0 {
+		copy.Value = full
+	}
+	return &copy
 }
 
 // A server can choose a different Location and lose the PUT response.
@@ -168,7 +203,8 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	} else if !known && state.DistantEtag == "" && outgoing != nil {
 		// Pre-migration rows have no digest. A legacy write may populate
 		// an empty shell or confirm an identical card, never replace data.
-		known = len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 || davCardDigest(outgoing) == davCardDigest(obj.Card)
+		digest := davCardDigest(outgoing)
+		known = len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 || digest != "" && digest == davCardDigest(obj.Card)
 	}
 	if !known {
 		// A unique strong revision with different content is now an

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-vcard"
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -121,7 +122,7 @@ func claimDavLease(tx *gorm.DB, state *models.ContactSubscriptionState, deadline
 	until := deadline.UTC().Truncate(time.Microsecond)
 	claim := matchingDavState(tx, *state).
 		Where("push_lease_until IS NULL OR push_lease_until <= ?", time.Now().UTC())
-	updates := map[string]any{"push_lease_until": until}
+	updates := map[string]any{"push_lease_until": until, "push_attempt_id": ""}
 	if state.RetiringUID == nil {
 		// A crash before staging must not make the previous strong
 		// receipt look like an acknowledgement of the new intent.
@@ -135,7 +136,7 @@ func claimDavLease(tx *gorm.DB, state *models.ContactSubscriptionState, deadline
 	if result.Error != nil || result.RowsAffected != 1 {
 		return false, result.Error
 	}
-	state.PushLeaseUntil = &until
+	state.PushLeaseUntil, state.PushAttemptID = &until, ""
 	return true, nil
 }
 
@@ -146,6 +147,9 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 	var create bool
 	err := withPushOwner(db, sub, contact.ID, func(tx *gorm.DB, current *models.Contact) error {
 		if err := checkDavExport(current, contact); err != nil {
+			return err
+		}
+		if err := recoverDavRejections(tx, sub.ID, current.ID); err != nil {
 			return err
 		}
 		target, err := davPushMapping(tx, current, sub)
@@ -165,7 +169,8 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 			if !target.PushRequested && confirmedDavVersion(target) {
 				// This is the last fence of an acknowledged PUT. A different
 				// claimant or a new request must not be cleared by a stale scan.
-				return matchingDavState(tx, target).Where("push_requested = ?", false).UpdateColumn("push_lease_until", nil).Error
+				return matchingDavState(tx, target).Where("push_requested = ?", false).
+					UpdateColumns(map[string]any{"push_lease_until": nil, "push_attempt_id": ""}).Error
 			}
 		}
 		state = target
@@ -295,7 +300,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		}
 		var row models.ContactSubscriptionState
 		result := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
-			Where("id = ? AND push_lease_until = ?", state.ID, state.PushLeaseUntil).Limit(1).Find(&row)
+			Where("id = ? AND push_lease_until = ? AND push_attempt_id = ?", state.ID, state.PushLeaseUntil, state.PushAttemptID).Limit(1).Find(&row)
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
@@ -333,6 +338,17 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 				row.PushRequested = false
 			}
 		}
+		if outcome == davPushRejected && sameDavAttempt(row, state) {
+			row.PushRequested = row.PushRequested || newer
+			if err := settleDavRejection(tx, &row, owned); err != nil {
+				return err
+			}
+			if row.RetiringUID != nil {
+				retiring = &row
+			}
+			requested = row.PushRequested
+			return nil
+		}
 		if clearAttempt && state.PendingCreate {
 			// The rejection only covers the staged card. Removing its
 			// mapping would also discard an edit queued by another server.
@@ -364,7 +380,9 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		}
 		requested = row.PushRequested
 		if row.RetiringUID != nil {
-			row.PushLeaseUntil, row.PushRequested = nil, false
+			// The next claim compares both fences with the committed row.
+			// Keeping the old attempt ID would defer withdrawal until a sync.
+			row.PushLeaseUntil, row.PushAttemptID, row.PushRequested = nil, "", false
 			retiring, requested = &row, false
 		}
 		// A failed takeover stays queued for the next sync. Only a new
@@ -375,7 +393,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// Only an explicit request prompts an immediate retry. Also
 		// persist changes detected before their notification arrives.
 		pending := newer || requested || retiring == nil && retry
-		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_requested = ? WHERE id = ?", pending, state.ID).Error
+		return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = NULL, push_attempt_id = '', push_requested = ? WHERE id = ?", pending, state.ID).Error
 	})
 	return requested, retiring, err
 }
@@ -390,7 +408,7 @@ func matchingDavState(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.
 // revision is independent of the lease, base ETag and staged payload.
 func matchingDavWrite(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.DB {
 	return matchingDavResource(tx, state).
-		Where(map[string]any{"push_lease_until": state.PushLeaseUntil, "card_digest": state.CardDigest})
+		Where(map[string]any{"push_lease_until": state.PushLeaseUntil, "card_digest": state.CardDigest, "push_attempt_id": state.PushAttemptID})
 }
 
 func matchingDavResource(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.DB {
@@ -455,7 +473,8 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 	// The ownership transaction holds the subscription and contact locks.
 	// Staging is conditional on the version observed before the lookup.
 	pending := condition.etag == ""
-	updates := map[string]any{"distant_etag": condition.etag, "pending_create": pending, "card_digest": digest}
+	attemptID := uuid.NewString()
+	updates := map[string]any{"distant_etag": condition.etag, "pending_create": pending, "card_digest": digest, "push_attempt_id": attemptID}
 	if requested {
 		// Even a first PUT may already include a second edit, such as
 		// an anniversary added before export. Consume it at staging or
@@ -473,6 +492,7 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 	if changed.RowsAffected != 1 {
 		return errDavObjectChanged
 	}
+	state.PushAttemptID = attemptID
 	state.DistantEtag, state.PendingCreate, state.CardDigest = condition.etag, pending, digest
 	// An older delta can arrive before the network write even returns.
 	return supersedeDavPull(tx, sub)

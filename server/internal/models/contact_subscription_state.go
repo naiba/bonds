@@ -15,6 +15,8 @@ type ContactSubscriptionState struct {
 	PendingCreate bool `json:"-" gorm:"not null;default:false"`
 	// CardDigest binds an unconfirmed PUT or a tagless pull to its content.
 	CardDigest string `json:"-" gorm:"size:64;not null;default:''"`
+	// Identifies the staged PUT even if consecutive exports are identical.
+	PushAttemptID string `json:"-" gorm:"size:36;not null;default:''"`
 	// The request deadline bounds a publisher that exits before releasing
 	// its claim. A concurrent edit requests a new export after confirmation.
 	PushLeaseUntil *time.Time `json:"-"`
@@ -36,4 +38,12 @@ type ContactSubscriptionState struct {
 type DavDisplacedPath struct {
 	AddressBookSubscriptionID string `gorm:"primaryKey;type:text"`
 	Filename                  string `gorm:"primaryKey;type:text"`
+}
+
+// DavPutRejection exists only between a definite refusal and settlement.
+// Its attempt ID binds the staged path, base version and digest on the
+// mapping. No contact data or history of previous attempts is needed.
+type DavPutRejection struct {
+	StateID   uint   `gorm:"primaryKey;autoIncrement:false"`
+	AttemptID string `gorm:"size:36;not null"`
 }

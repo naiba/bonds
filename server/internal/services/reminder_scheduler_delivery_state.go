@@ -50,7 +50,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	if current == nil {
 		return
 	}
-	if !eligible {
+	if !eligible || hasLunarReminderSource(&current.ContactReminder) && !hasReminderDate(&current.ContactReminder) {
 		// Materialized schedules are not authorization: membership and audience may change after scheduling.
 		if err := s.discardIneligibleSchedule(current); err != nil {
 			log.Printf("[reminder-scheduler] Discard ineligible scheduled reminder %d: %v", current.ID, err)

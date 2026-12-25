@@ -420,7 +420,7 @@ func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.DavSyncLog{}).Error; err != nil {
 			return fmt.Errorf("delete DavSyncLog by address_book_subscription_id: %w", err)
 		}
-		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+		if err := removeDavMappings(tx, tx.Where("address_book_subscription_id IN ?", subIDs)); err != nil {
 			return fmt.Errorf("delete ContactSubscriptionState by address_book_subscription_id: %w", err)
 		}
 		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.DavDisplacedPath{}).Error; err != nil {

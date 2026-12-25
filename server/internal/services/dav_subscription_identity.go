@@ -109,7 +109,7 @@ func resolveDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path str
 			return match, err
 		}
 		if count == 0 {
-			if err := tx.Delete(&state).Error; err != nil {
+			if err := removeDavMappings(tx, tx.Where("id = ?", state.ID)); err != nil {
 				return match, err
 			}
 			continue
@@ -169,7 +169,7 @@ func unlinkDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, state mod
 	if removed.RowsAffected != 1 {
 		return errDavObjectChanged
 	}
-	return nil
+	return tx.Where("state_id = ?", state.ID).Delete(&models.DavPutRejection{}).Error
 }
 
 // Retire the old book before changing its endpoint or deleting the subscription.

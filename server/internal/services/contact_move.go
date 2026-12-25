@@ -572,7 +572,7 @@ func cleanSourceScopedMovePivots(tx *gorm.DB, contactIDs []string, currentVaultI
 
 func cleanMovedContactDavState(tx *gorm.DB, contactIDs []string, currentVaultID string) error {
 	sourceSubscriptionIDs := tx.Model(&models.AddressBookSubscription{}).Select("id").Where("vault_id = ?", currentVaultID)
-	if err := tx.Where("contact_id IN ? AND address_book_subscription_id IN (?)", contactIDs, sourceSubscriptionIDs).Where("retiring_uid IS NULL").Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+	if err := removeDavMappings(tx, tx.Where("contact_id IN ? AND address_book_subscription_id IN (?)", contactIDs, sourceSubscriptionIDs).Where("retiring_uid IS NULL")); err != nil {
 		return err
 	}
 	if err := tx.Where("contact_id IN ? AND address_book_subscription_id IN (?)", contactIDs, sourceSubscriptionIDs).Delete(&models.DavSyncLog{}).Error; err != nil {

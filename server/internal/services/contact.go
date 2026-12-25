@@ -946,7 +946,7 @@ func calculateAgeFromDate(d *models.ContactImportantDate, today time.Time) *int 
 func ageFromPartialBirthdate(date *models.ContactImportantDate, now time.Time) *int {
 	// A plausible Gregorian projection does not validate the lunar source,
 	// even when the original year is known.
-	if !validCalendarSource(date.CalendarType, date.OriginalMonth, date.OriginalDay) {
+	if !validCalendarSource(date.CalendarType, date.OriginalMonth, date.OriginalDay) || date.CalendarType == "lunar" && date.OriginalYear != nil && !ValidCalendarYear(*date.OriginalYear) {
 		return nil
 	}
 	year := importantDateYear(date)

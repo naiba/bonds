@@ -214,15 +214,7 @@ func hasReminderDate(r *models.ContactReminder) bool {
 		// including for historical copies on linked reminders.
 		return r.Month != nil && r.Day != nil && validCalendarParts(r.Year, r.Month, r.Day)
 	}
-	if !calendarPkg.ValidLunarMonthDay(*r.OriginalMonth, *r.OriginalDay) {
-		return false
-	}
-	if r.OriginalYear == nil || (r.Year != nil && r.Month != nil && r.Day != nil) {
-		return true
-	}
-	// Without a complete Gregorian fallback the source must convert.
-	_, ok := projectedLunarReminderDate(r)
-	return ok
+	return validLunarCalendarDay(r.Year, r.Month, r.Day, r.OriginalYear, r.OriginalMonth, r.OriginalDay)
 }
 
 func reminderInterval(r *models.ContactReminder) int {
@@ -323,6 +315,7 @@ func reminderSeriesStart(r *models.ContactReminder, fallback time.Time) time.Tim
 				return calendarDay(first)
 			}
 		}
+		return time.Time{}
 	}
 	year, month, day := dateParts(r.Year, r.Month, r.Day, origin.Year())
 	start := gregorianDay(year, month, day)
@@ -351,7 +344,7 @@ func civilDay(local time.Time) time.Time {
 // A label or notification preference change keeps the original series.
 // Only reuse a stored start if it still matches the source calendar date.
 func storedSeriesStart(r *models.ContactReminder, saved *string, fallback time.Time) time.Time {
-	if saved != nil && reminderSeriesYear(r) == nil {
+	if saved != nil && reminderSeriesYear(r) == nil && hasReminderDate(r) {
 		if start, err := time.Parse(time.DateOnly, *saved); err == nil && matchesReminderDate(r, start) {
 			return start
 		}
@@ -360,6 +353,15 @@ func storedSeriesStart(r *models.ContactReminder, saved *string, fallback time.T
 }
 
 func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
+	if !ValidCalendarYear(day.Year()) {
+		return false
+	}
+	// A partial upgrade may already have saved the old year-zero
+	// projection (including a late lunar month in Gregorian year 1).
+	if day.Year() == 1 && r.Year != nil && *r.Year == 1 && isYearlessLunarReminder(r) &&
+		r.Month != nil && r.Day != nil && int(day.Month()) == *r.Month && day.Day() == *r.Day {
+		return false
+	}
 	// A new one-off can reuse an older series' month and day. Reject
 	// anchors predating the edit even in the westernmost time zone.
 	if r.Type == "one_time" && r.DateChangedAt != nil && day.Before(civilDay(r.DateChangedAt.UTC().Add(-12*time.Hour))) {

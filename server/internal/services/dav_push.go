@@ -345,6 +345,12 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			result, err := client.PutAddressObject(ctx, putPath, card)
 			if err != nil {
 				outcome = condition.putFailure()
+				if outcome == davPushRejected {
+					if saveErr := recordDavRejection(s.db, state); saveErr != nil {
+						// The deferred settlement still has the in-memory result.
+						log.Printf("[dav-push] cannot record refusal for mapping %d: %v", state.ID, saveErr)
+					}
+				}
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", fmt.Sprintf("PUT failed: %v", err))
 				return
 			}

@@ -387,3 +387,44 @@ func TestDavWriteAfterAuthenticationChallenge(t *testing.T) {
 		t.Fatalf("lost final response %+v", c)
 	}
 }
+
+func TestDavRefusalEncoding(t *testing.T) {
+	le, be := encodedDavRejection(true, "UTF-16"), encodedDavRejection(false, "utf-16")
+	for _, tc := range []struct {
+		name, charset string
+		data          []byte
+		reject        bool
+	}{
+		{"unspecified MIME", "", le, true},
+		{"explicit byte order", "; charset=utf-16be", be, true},
+		{"MIME only", "; charset=utf-16le", encodedDavRejection(true, "utf-16le")[2:], true},
+		{"byte order from declaration", "", encodedDavRejection(false, "utf-16be")[2:], true},
+		{"unsigned generic declaration", "", le[2:], false},
+		{"conflicting order", "; charset=utf-16be", le, false},
+		{"wrong charset", "; charset=utf-8", be, false},
+		{"wrong declaration", "", encodedDavRejection(true, "UTF-8"), false},
+		{"opposite declaration", "", encodedDavRejection(false, "UTF-16LE"), false},
+		{"missing signature", "; charset=utf-16", le[2:], false},
+		{"second signature", "", append([]byte{0xfe, 0xff}, be...), false},
+		{"odd length", "", append(le, 0), false},
+		{"unpaired surrogate", "", append(be, 0xd8, 0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			condition := &davWriteCondition{}
+			ctx := context.WithValue(t.Context(), davConditionKey{}, condition)
+			req, err := http.NewRequestWithContext(ctx, "PUT", "https://calendar.example/people/member.vcf", nil)
+			checkDavPublication(t, err)
+			transport := davETagCompatibilityTransport{base: davETagTestTransport{response: &http.Response{
+				StatusCode: 409, Body: io.NopCloser(strings.NewReader(string(tc.data))), Header: http.Header{"Content-Type": {"application/xml" + tc.charset}},
+			}}}
+			response, err := transport.RoundTrip(req)
+			checkDavPublication(t, err)
+			defer response.Body.Close()
+			reply, err := io.ReadAll(response.Body)
+			checkDavPublication(t, err)
+			if string(reply) != string(tc.data) || (condition.putFailure() == davPushRejected) != tc.reject {
+				t.Fatalf("response changed or misclassified: rejected=%t", condition.cardRejected)
+			}
+		})
+	}
+}

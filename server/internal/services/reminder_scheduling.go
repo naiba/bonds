@@ -27,6 +27,9 @@ func BackfillImportantDateReminderSchedules(db *gorm.DB) {
 	if err := reconcileReminderSchedules(db, startedAt); err != nil {
 		log.Printf("[reminder-backfill] reconcile schedules: %v", err)
 	}
+	if err := repairLunarProjections(db, startedAt); err != nil {
+		log.Printf("[reminder-backfill] legacy lunar projections: %v", err)
+	}
 	var ids []uint
 	err := db.Model(&models.ContactReminder{}).Where("important_date_id IS NOT NULL").
 		Where("NOT EXISTS (?)", db.Model(&models.ContactReminderScheduled{}).Select("1").Where("contact_reminder_id = contact_reminders.id")).
@@ -403,7 +406,12 @@ func ensureReminderStart(db *gorm.DB, r *models.ContactReminder, user *models.Us
 		return time.Time{}, result.Error
 	}
 	if result.RowsAffected > 0 {
-		return storedSeriesStart(r, &saved.StartDate, local), nil
+		start := storedSeriesStart(r, &saved.StartDate, local)
+		if legacyLunarProjection(r) && ValidCalendarYear(start.Year()) && saved.StartDate != start.Format(time.DateOnly) {
+			// Preserve delivery history and any valid recipient-specific anchor.
+			return start, db.Model(&saved).Where("start_date = ?", saved.StartDate).UpdateColumn("start_date", start.Format(time.DateOnly)).Error
+		}
+		return start, nil
 	}
 	start := reminderSeriesStart(r, local)
 	if r.Type == "one_time" && r.DateChangedAt == nil {

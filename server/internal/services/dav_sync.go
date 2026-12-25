@@ -261,6 +261,15 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	push := NewDavPushService(s.db, s.clientService, s.vcardService)
 	push.SetClientFactory(s.clientFactory)
 	push.scheduled = scheduled
+	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		var sub models.AddressBookSubscription
+		if err := lockDavBook(tx, subID, vaultID, &sub); err != nil {
+			return err
+		}
+		return recoverDavRejections(tx, subID, "")
+	}); err != nil {
+		return nil, err
+	}
 	if err := push.resumeDavWithdrawals(subID, vaultID); err != nil {
 		return nil, err
 	}
@@ -474,6 +483,9 @@ func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, ch
 		if err != nil {
 			return err
 		}
+		if err := recoverDavRejections(tx, sub.ID, ""); err != nil {
+			return err
+		}
 		return change(tx)
 	})
 	if errors.Is(err, errAwaitDavPublication) {
@@ -498,7 +510,10 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 	var rejected string
 	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var book models.AddressBookSubscription
-		locked := tx.Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+		// This acknowledgement does not own the book checkpoint. An
+		// exclusive lock here would block a concurrent PUT refusal from
+		// settling between the owner read and the conditional update.
+		locked := tx.Select("id").Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).
 			Where("id = ? AND last_batch = ?", sub.ID, publishedDavBatch+*sub.LastBatch).Limit(1).Find(&book)
 		if locked.Error != nil || locked.RowsAffected == 0 {
 			return locked.Error

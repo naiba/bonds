@@ -51,6 +51,15 @@ func claimDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state 
 		if err := checkPushBook(tx, sub); err != nil {
 			return err
 		}
+		if state.PushAttemptID != "" {
+			if err := recoverDavRejection(tx, state); err != nil {
+				return err
+			}
+			if state.RetiringUID == nil {
+				// A rejected create has no previous revision to withdraw.
+				return nil
+			}
+		}
 		var err error
 		claimed, err = claimDavLease(tx, state, deadline, scheduled)
 		return err
@@ -132,7 +141,7 @@ func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publi
 		return mapping.Delete(&models.ContactSubscriptionState{})
 	}
 	updates := map[string]any{
-		"retiring_uid": nil, "push_lease_until": nil, "push_requested": true, "pending_create": true,
+		"retiring_uid": nil, "push_lease_until": nil, "push_attempt_id": "", "push_requested": true, "pending_create": true,
 		"distant_uri": reservation, "distant_etag": "", "rejected_etag": "", "card_digest": "",
 	}
 	if state.RetiringUID != nil {

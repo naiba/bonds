@@ -93,6 +93,7 @@ func AllModels() []interface{} {
 		&AddressBookSubscription{},
 		&ContactSubscriptionState{},
 		&DavDisplacedPath{},
+		&DavPutRejection{},
 		&DavSyncLog{},
 		&Cron{},
 		&Log{},

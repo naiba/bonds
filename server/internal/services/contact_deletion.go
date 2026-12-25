@@ -190,7 +190,7 @@ func (s *ContactService) deleteContactInTransaction(tx *gorm.DB, contact *models
 	if err := tx.Where("contact_reminder_id IN (?) AND triggered_at IS NULL", reminderIDs).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 		return work, err
 	}
-	if err := tx.Where("contact_id = ?", contact.ID).Where("retiring_uid IS NULL").Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+	if err := removeDavMappings(tx, tx.Where("contact_id = ?", contact.ID).Where("retiring_uid IS NULL")); err != nil {
 		return work, err
 	}
 	deleteResult := tx.Delete(contact)

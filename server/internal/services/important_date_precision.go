@@ -98,6 +98,16 @@ func calendarSourceYear(year, month, day *int, kind string, originalYear, origin
 	if year == nil || month == nil || day == nil {
 		return nil
 	}
+	// The original converter received zero for an absent lunar year.
+	// Late months can project into Gregorian year 1, which is also a
+	// valid known year. Require the exact projection, never just the year.
+	if *year == 0 || *year == 1 {
+		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+		legacy, err := converter.ToGregorian(calendarPkg.DateInfo{Year: 0, Month: *originalMonth, Day: *originalDay})
+		if err == nil && legacy.Year == *year && legacy.Month == *month && legacy.Day == *day {
+			return nil
+		}
+	}
 	if *year == calendarProjectionReferenceYear {
 		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
 		reference, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Month: *originalMonth, Day: *originalDay}, calendarProjectionReferenceYear)
@@ -108,6 +118,25 @@ func calendarSourceYear(year, month, day *int, kind string, originalYear, origin
 		}
 	}
 	return year
+}
+
+// Validate a full historical fallback before any recurrence code can
+// clamp it to month end. A complete lunar source takes precedence over
+// stale cache fields. An explicit zero source year is never yearless.
+func validLunarCalendarDay(year, month, day, originalYear, originalMonth, originalDay *int) bool {
+	if !calendarPkg.ValidLunarMonthDay(*originalMonth, *originalDay) {
+		return false
+	}
+	if originalYear != nil {
+		if !ValidCalendarYear(*originalYear) {
+			return false
+		}
+		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+		projected, err := converter.ToGregorian(calendarPkg.DateInfo{Year: *originalYear, Month: *originalMonth, Day: *originalDay})
+		return err == nil && validCalendarParts(&projected.Year, &projected.Month, &projected.Day)
+	}
+	source := calendarSourceYear(year, month, day, "lunar", nil, originalMonth, originalDay)
+	return source == nil || validCalendarParts(source, month, day)
 }
 
 // NormalizeImportantDateResponse restores the source precision of a model
@@ -159,7 +188,7 @@ func ImportantDateHasCalendarDay(date *models.ContactImportantDate) bool {
 		return false
 	}
 	if date.CalendarType == "lunar" && date.OriginalMonth != nil && date.OriginalDay != nil {
-		return calendarPkg.ValidLunarMonthDay(*date.OriginalMonth, *date.OriginalDay)
+		return validLunarCalendarDay(date.Year, date.Month, date.Day, date.OriginalYear, date.OriginalMonth, date.OriginalDay)
 	}
 	return date.Day != nil && date.Month != nil && validCalendarParts(date.Year, date.Month, date.Day)
 }
