@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/emersion/go-vcard"
@@ -14,12 +15,13 @@ import (
 
 type davConditionKey struct{}
 type davWriteCondition struct {
-	path       string
-	etag       string
-	sent       bool
-	status     int
-	confirmed  bool
-	withdrawal davWithdrawalResult
+	path         string
+	etag         string
+	sent         bool
+	status       int
+	cardRejected bool
+	confirmed    bool
+	withdrawal   davWithdrawalResult
 }
 
 func needsDavRevisionLookup(state models.ContactSubscriptionState) bool {
@@ -100,7 +102,7 @@ func checkDavExport(current, exported *models.Contact) error {
 }
 
 func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time) (models.ContactSubscriptionState, bool, error) {
-	return claimDavPush(db, sub, contact, digest, deadline, 0)
+	return claimDavPush(db, sub, contact, digest, deadline, 0, false)
 }
 
 // A strong receipt can arrive through REPORT while the original HTTP
@@ -112,7 +114,7 @@ func confirmedDavVersion(state models.ContactSubscriptionState) bool {
 
 // A queued edit belongs to one mapping. Recheck its identity and request
 // under the book lock so a competing worker cannot replay it after success.
-func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time, queuedID uint) (models.ContactSubscriptionState, bool, error) {
+func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time, queuedID uint, scheduled bool) (models.ContactSubscriptionState, bool, error) {
 	var state models.ContactSubscriptionState
 	var create bool
 	err := withPushOwner(db, sub, contact.ID, func(tx *gorm.DB, current *models.Contact) error {
@@ -139,19 +141,26 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 				return matchingDavState(tx, target).Where("push_requested = ?", false).UpdateColumn("push_lease_until", nil).Error
 			}
 		}
+		if scheduled && target.ScheduledAttempts >= maxScheduledDavAttempts {
+			return nil
+		}
 		state = target
 		// The per-service contact lock cannot coordinate different servers.
 		// Claim this mapping only for the duration of the bounded request.
 		// A second publisher must not replace its digest or release it on 412.
 		if active {
 			if !state.PushRequested && (state.CardDigest == "" || state.CardDigest != digest) {
-				if err := tx.Exec("UPDATE contact_subscription_states SET push_requested = ? WHERE id = ?", true, state.ID).Error; err != nil {
+				if err := tx.Exec("UPDATE contact_subscription_states SET push_requested = ?, scheduled_attempts = 0 WHERE id = ?", true, state.ID).Error; err != nil {
 					return err
 				}
 			}
 			state = models.ContactSubscriptionState{}
 			return nil
 		}
+		// Keep the prior intent in the claim snapshot. An expired lease
+		// may be its only evidence if the first worker stopped before
+		// staging. An unsent takeover must not discard that reservation.
+		state.PushRequested = state.PushRequested || state.PushLeaseUntil != nil
 		// PostgreSQL stores microseconds. Use the same value to fence late
 		// responses on both engines, including after a process restart.
 		until := deadline.UTC().Truncate(time.Microsecond)
@@ -164,7 +173,13 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 			if unsentDavCreate(state) {
 				create, state.DistantURI = true, path
 			}
-			return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = ?, push_requested = ?, distant_uri = ? WHERE id = ?", until, confirmedDavVersion(state), state.DistantURI, state.ID).Error
+			if scheduled {
+				state.ScheduledAttempts++
+			} else if queuedID == 0 {
+				state.ScheduledAttempts = 0
+			}
+			return tx.Exec("UPDATE contact_subscription_states SET push_lease_until = ?, push_requested = ?, distant_uri = ?, scheduled_attempts = ? WHERE id = ?",
+				until, confirmedDavVersion(state), state.DistantURI, state.ScheduledAttempts, state.ID).Error
 		}
 		create = state.ContactID == ""
 		state.ContactID, state.AddressBookSubscriptionID = contact.ID, sub.ID
@@ -180,13 +195,33 @@ type davPushOutcome uint8
 
 const (
 	davPushFinished davPushOutcome = iota
-	davCreateRejected
-	davCreateDeferred
-	davUpdateRejected
-	davUpdateDeferred
+	davPushRejected
 	davPushDeferred
 	davPushUnconfirmed
+	davPushNotSent
 )
+
+// Classify the actual request independently of the worker that sent it.
+// Only an unconfirmed write might already exist on the server. Its digest
+// must survive until a lookup or REPORT establishes what happened.
+func (c davWriteCondition) putFailure() davPushOutcome {
+	if !c.sent && c.status == 0 {
+		return davPushNotSent
+	}
+	switch c.status {
+	case http.StatusBadRequest, http.StatusPreconditionFailed, http.StatusRequestEntityTooLarge,
+		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return davPushRejected
+	case http.StatusForbidden:
+		if c.cardRejected {
+			return davPushRejected
+		}
+	}
+	if c.status < http.StatusBadRequest || c.status >= http.StatusInternalServerError {
+		return davPushUnconfirmed
+	}
+	return davPushDeferred
+}
 
 // A contact timestamp alone cannot tell whether the exported card
 // changed. For example an anniversary lives only in important dates.
@@ -220,7 +255,10 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 				return err
 			}
 		}
-		rejected := outcome == davCreateRejected || outcome == davCreateDeferred
+		// An unsent one-off reservation has no durable request to retry.
+		// A queued edit, however, must survive the same client failure.
+		clearAttempt := outcome == davPushRejected || outcome == davPushDeferred || outcome == davPushNotSent
+		deferWrite := outcome == davPushDeferred || outcome == davPushNotSent && state.PushRequested
 		var owner models.Contact
 		found := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).
 			Where("id = ? AND vault_id = ?", state.ContactID, exported.VaultID).Limit(1).Find(&owner)
@@ -265,16 +303,16 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 				row.PushRequested = false
 			}
 		}
-		if rejected {
+		if clearAttempt && state.PendingCreate {
 			// The rejection only covers the staged card. Removing its
 			// mapping would also discard an edit queued by another server.
 			// Leave retries to the next sync, especially after a 429.
 			state.RetiringUID = row.RetiringUID
-			publish := owned && (newer || row.PushRequested || row.RetiringUID != nil || outcome == davCreateDeferred)
+			publish := owned && (newer || row.PushRequested || row.RetiringUID != nil || deferWrite)
 			// A deferred create can have reserved an alternative name
 			// because the preferred path belongs to another UID.
 			var reservation string
-			if outcome == davCreateDeferred {
+			if deferWrite {
 				reservation = state.DistantURI
 			}
 			finished := endDavPublication(tx, state, publish, reservation)
@@ -288,7 +326,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// update. A REPORT may already have confirmed it. Decide whether
 		// to retry before clearing the digest, under the same row lock.
 		sameAttempt := row.CardDigest == state.CardDigest
-		if sameAttempt && (outcome == davUpdateDeferred || outcome == davUpdateRejected) {
+		if sameAttempt && clearAttempt {
 			if err := tx.Model(&row).UpdateColumn("card_digest", "").Error; err != nil {
 				return err
 			}
@@ -303,7 +341,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// edit should cause an immediate export, or an outage loops here.
 		// A pull may already have confirmed or superseded this digest
 		// before the publisher learns that its response was lost.
-		retry := sameAttempt && (outcome == davPushDeferred || outcome == davUpdateDeferred || outcome == davPushUnconfirmed)
+		retry := sameAttempt && (deferWrite || outcome == davPushUnconfirmed)
 		// Only an explicit request prompts an immediate retry. Also
 		// persist changes detected before their notification arrives.
 		pending := newer || requested || retiring == nil && retry

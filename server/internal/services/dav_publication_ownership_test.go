@@ -287,7 +287,7 @@ func TestDavExpiredBirthdayPublication(t *testing.T) {
 			return nil, errors.New("not created")
 		},
 		putAddrObjFn: func(ctx context.Context, uri string, c vcard.Card) (*carddav.AddressObject, error) {
-			queued, retiring, err := finishDavPush(push.db, previous, davCreateRejected, &exported, davCardDigest(c), nil)
+			queued, retiring, err := finishDavPush(push.db, previous, davPushRejected, &exported, davCardDigest(c), nil)
 			checkDavPublication(t, err)
 			if queued || retiring != nil {
 				t.Fatal("late publisher consumed another claim")
@@ -403,4 +403,44 @@ func TestDavResumeQueuedBirthday(t *testing.T) {
 			assertMappedBirthday(t, pull, id, book.ID, remote.Path, rem.ID, 10, 1)
 		})
 	}
+}
+
+// A publisher can stop after claiming a first creation but before staging
+// its digest. Its expired lease is then the only evidence of the request.
+func TestDavUnsentPublicationAfterTakeover(t *testing.T) {
+	pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+	db := pull.db
+	id := createPublishedBirthday(t, db, vault, user)
+	book := createPushSubscription(t, books, vault, user, SyncWayPush)
+	var owner models.Contact
+	var subscription models.AddressBookSubscription
+	var reminder models.ContactReminder
+	checkDavPublication(t, db.First(&owner, "id=?", id).Error)
+	checkDavPublication(t, db.First(&subscription, "id=?", book.ID).Error)
+	checkDavPublication(t, db.First(&reminder).Error)
+	state, create, err := reserveDavPush(db, &subscription, &owner, "", time.Now().Add(-time.Minute))
+	checkDavPublication(t, err)
+	if !create || state.ID == 0 {
+		t.Fatal("missing first reservation")
+	}
+	attempts := 0
+	client := &mockCardDAVClient{putAddrObjFn: func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, errors.New("client stopped before request")
+		}
+		if path != state.DistantURI || ctx.Value(davConditionKey{}).(*davWriteCondition).etag != "" || card.Value("UID") != id || card.Value("BDAY") != "1992-04-09" {
+			t.Fatal("wrong conditional creation")
+		}
+		return &carddav.AddressObject{Path: path, Card: card, ETag: "created"}, nil
+	}}
+	for range 4 {
+		syncer := NewDavSyncService(db, books, cards)
+		syncer.SetClientFactory(&mockCardDAVClientFactory{client: client})
+		checkDavPublication(t, syncer.SyncAllDue(context.Background()))
+	}
+	if attempts != 2 {
+		t.Fatalf("got %d attempts, want one unsent and one confirmed", attempts)
+	}
+	assertMappedBirthday(t, pull, id, book.ID, state.DistantURI, reminder.ID, 9, 1)
 }

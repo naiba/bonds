@@ -25,7 +25,8 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	// go-webdav exposes no conditional headers on PUT or DELETE. Apply
 	// them to this request only, including authentication retries.
 	condition, _ := request.Context().Value(davConditionKey{}).(*davWriteCondition)
-	if condition != nil && (request.Method == http.MethodPut || request.Method == http.MethodDelete) {
+	write := request.Method == http.MethodPut || request.Method == http.MethodDelete
+	if condition != nil && write {
 		request = request.Clone(request.Context())
 		if condition.etag == "" {
 			if request.Method != http.MethodPut {
@@ -38,10 +39,11 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		// A failed write may have no HTTP response. Do not mistake a
 		// preceding lookup's 404 for a rejection of the PUT itself.
 		condition.status = 0
+		condition.cardRejected = false
 		condition.sent = true
 	}
 	response, err := transport.RoundTrip(request)
-	if condition != nil && response != nil {
+	if condition != nil && response != nil && (!condition.sent || write) {
 		condition.status = response.StatusCode
 	}
 	if err != nil || response == nil || response.Body == nil || !isXMLContentType(response.Header.Get("Content-Type")) {
@@ -57,6 +59,12 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		return nil, fmt.Errorf("close DAV XML response body: %w", closeErr)
 	}
 
+	// Authentication negotiation takes place inside the base transport.
+	// Only the final PUT can reject this card. A conflict href never
+	// supplies a path or a version for another write.
+	if condition != nil && request.Method == http.MethodPut && response.StatusCode == http.StatusForbidden {
+		condition.cardRejected = rejectsDavCard(body)
+	}
 	normalizedBody := normalizeDAVETags(body)
 	response.Body = io.NopCloser(bytes.NewReader(normalizedBody))
 	if !bytes.Equal(body, normalizedBody) {
@@ -65,6 +73,45 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	}
 
 	return response, nil
+}
+
+// A plain 403 can be temporary. Require a complete DAV:error document
+// with a CardDAV precondition as a direct child, not text in a diagnostic.
+func rejectsDavCard(body []byte) bool {
+	decoder := xml.NewDecoder(bytes.NewReader(body))
+	depth := 0
+	root, rejected := false, false
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return rejected && depth == 0
+		}
+		if err != nil {
+			return false
+		}
+		switch item := token.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				if root || item.Name.Space != "DAV:" || item.Name.Local != "error" {
+					return false
+				}
+				root = true
+			}
+			if depth == 1 && item.Name.Space == "urn:ietf:params:xml:ns:carddav" {
+				switch item.Name.Local {
+				case "no-uid-conflict", "supported-address-data", "valid-address-object-resource", "max-resource-size":
+					rejected = true
+				}
+			}
+			depth++
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace(item)) != 0 {
+				return false
+			}
+		}
+	}
 }
 
 func isXMLContentType(contentType string) bool {

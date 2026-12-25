@@ -229,33 +229,42 @@ func (s *DavSyncService) discoverAddressBookPath(ctx context.Context, client Car
 // If the publisher stopped before draining a concurrent edit, the next
 // sync takes over. An expired lease can also be a stopped retry. Scope the
 // export to this book and never use the queued content as a new revision.
-func (s *DavSyncService) resumeDavPushes(ctx context.Context, subID, vaultID string) error {
+func (s *DavPushService) resumeDavPushes(ctx context.Context, subID, vaultID string) error {
 	var pending []models.ContactSubscriptionState
-	err := s.db.Table("contact_subscription_states AS state").Select("state.id, state.contact_id").
+	query := s.db.Table("contact_subscription_states AS state").Select("state.id, state.contact_id").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
 		Joins("JOIN contacts ON contacts.id = state.contact_id AND contacts.vault_id = book.vault_id AND contacts.deleted_at IS NULL").
 		Where("book.id = ? AND book.vault_id = ? AND book.active = ? AND (book.sync_way & ?) != 0", subID, vaultID, true, SyncWayPush).
-		Where("state.retiring_uid IS NULL AND ((state.push_requested = ? AND state.push_lease_until IS NULL) OR state.push_lease_until <= ?)", true, time.Now().UTC()).
-		Find(&pending).Error
+		Where("state.retiring_uid IS NULL AND ((state.push_requested = ? AND state.push_lease_until IS NULL) OR state.push_lease_until <= ?)", true, time.Now().UTC())
+	if s.scheduled {
+		// Still clear an expired fence after a REPORT confirmed the PUT.
+		query = query.Where("state.scheduled_attempts < ? OR state.push_lease_until IS NOT NULL", maxScheduledDavAttempts)
+	}
+	err := query.Find(&pending).Error
 	if err != nil || len(pending) == 0 {
 		return err
 	}
-	push := NewDavPushService(s.db, s.clientService, s.vcardService)
-	push.SetClientFactory(s.clientFactory)
 	for _, state := range pending {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		push.pushContactRevisions(state.ContactID, vaultID, map[string]uint{subID: state.ID})
+		s.pushContactRevisions(state.ContactID, vaultID, map[string]uint{subID: state.ID})
 	}
 	return nil
 }
 
 func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID string) (*dto.TriggerSyncResponse, error) {
-	if err := s.resumeDavWithdrawals(subID, vaultID); err != nil {
+	return s.syncSubscription(ctx, subID, vaultID, false)
+}
+
+func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID string, scheduled bool) (*dto.TriggerSyncResponse, error) {
+	push := NewDavPushService(s.db, s.clientService, s.vcardService)
+	push.SetClientFactory(s.clientFactory)
+	push.scheduled = scheduled
+	if err := push.resumeDavWithdrawals(subID, vaultID); err != nil {
 		return nil, err
 	}
-	if err := s.resumeDavPushes(ctx, subID, vaultID); err != nil {
+	if err := push.resumeDavPushes(ctx, subID, vaultID); err != nil {
 		return nil, err
 	}
 	sub, password, err := s.clientService.beginPull(subID, vaultID)
@@ -779,7 +788,7 @@ func (s *DavSyncService) SyncAllDue(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, err := s.SyncSubscription(ctx, sub.ID, sub.VaultID); err != nil {
+		if _, err := s.syncSubscription(ctx, sub.ID, sub.VaultID, true); err != nil {
 			log.Printf("[dav-sync] sync failed for subscription %s: %v", sub.ID, err)
 		}
 	}

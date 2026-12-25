@@ -80,7 +80,11 @@ async function setupEditor(page: Page) {
     );
     await expect(yearly).toBeChecked();
   }
-  const save = modal.getByRole("button", { name: "Save", exact: true });
+  // The exiting spinner can still contribute "loading" to the accessible
+  // name after the form has enabled its Save button again.
+  const save = modal
+    .locator('button[type="submit"]')
+    .filter({ hasText: /^Save$/ });
   return {
     api,
     token,
@@ -322,15 +326,11 @@ for (const entry of ["profile", "dates", "reminders"] as const) {
           name: reminders ? "Notes and records" : "Profile and contact",
           exact: true,
         });
-      const card = page
-        .locator(".ant-card")
-        .filter({
-          has: page
-            .locator(".ant-card-head-title")
-            .filter({
-              hasText: reminders ? /^Reminders$/ : /^Important Dates$/,
-            }),
-        });
+      const card = page.locator(".ant-card").filter({
+        has: page.locator(".ant-card-head-title").filter({
+          hasText: reminders ? /^Reminders$/ : /^Important Dates$/,
+        }),
+      });
       const birthday = modal
         .locator(".ant-form-item")
         .filter({
@@ -516,15 +516,18 @@ test("list, profile and demographics follow the viewer's birthday boundary", asy
   }
 });
 
-for (const change of [
+for (const scenario of [
   "create",
   "delete",
+  "delete after loading",
   "revert",
   "edit pending",
   "edit during success",
   "success",
 ]) {
-  test("profile date after label save: " + change, async ({ page }, info) => {
+  test("profile date after label save: " + scenario, async ({ page }, info) => {
+    const afterLoading = scenario === "delete after loading";
+    const change = afterLoading ? "delete" : scenario;
     const { api, vault, createContact, modal, open, save, firstName } =
       await setupEditor(page);
     const label = await api(vault + "/settings/labels", { name: "Gardeners" });
@@ -602,6 +605,13 @@ for (const change of [
         return route.continue();
       }
       if (++attempts === 1 && failLabel) {
+        if (afterLoading) {
+          await expect(save).toHaveClass(/ant-btn-loading( |$)/);
+          await expect(save.locator(".ant-btn-loading-icon")).toHaveCSS(
+            "opacity",
+            "1",
+          );
+        }
         return route.fulfill({
           status: 503,
           json: { success: false, error: { message: "Label unavailable" } },
@@ -620,8 +630,15 @@ for (const change of [
         await route.fulfill({ response });
       });
     }
+    const labelStatuses: number[] = [];
     const profileStatuses: number[] = [];
     page.on("response", (response) => {
+      if (
+        response.url().endsWith(path + "/labels") &&
+        response.request().method() === "POST" &&
+        response.request().postDataJSON().label_id === label.id
+      )
+        labelStatuses.push(response.status());
       if (
         response.url().endsWith(path) &&
         response.request().method() === "PUT"
@@ -643,6 +660,7 @@ for (const change of [
     }
     await expect.poll(() => profileStatuses).toEqual([200]);
     await expect.poll(() => attempts).toBe(1);
+    if (failLabel) await expect.poll(() => labelStatuses).toEqual([503]);
     const committed = await api(path + "/dates");
     const linked = await api(path + "/reminders");
     expect(committed).toHaveLength(adding ? 2 : change === "delete" ? 0 : 1);
@@ -677,6 +695,13 @@ for (const change of [
         expect(committed).toMatchObject([{ id: birthday.id, day: 2 }]);
         await pickCalendarOption(page, day, /^1$/);
       }
+      await expect(modal.locator('button[type="submit"]')).toHaveCount(1);
+      await expect(save).toBeVisible();
+      await expect(save).toHaveText("Save");
+      await expect(save).toBeEnabled();
+      await expect(save).not.toHaveClass(/ant-btn-loading( |$)/);
+      if (afterLoading)
+        await expect(save.locator(".ant-btn-loading-icon")).toHaveCount(0);
       await save.click();
     }
     await expect(modal).toBeHidden();
@@ -749,6 +774,97 @@ for (const change of [
     await card.screenshot({
       path: info.outputPath("profile-dates.png"),
       animations: "disabled",
+    });
+  });
+}
+
+// Nuuk skips 23:00 on March 27. That hour still exists in Cape Verde.
+for (const timezoneId of ["America/Nuuk", "UTC"]) {
+  test.describe(timezoneId, () => {
+    test.use({ timezoneId });
+    test("viewer birthday and call times across a browser clock gap", async ({
+      page,
+    }, info) => {
+      const { contacts, birthdate, token, api } = await setupEditor(page);
+      const timezone = "Atlantic/Cape_Verde";
+      const pref = await page.request.put("/api/settings/preferences", {
+        headers: { Authorization: "Bearer " + token },
+        data: { timezone, date_format: "YYYY-MM-DD" },
+      });
+      expect(pref.status()).toBe(200);
+      expect((await api("/settings/preferences")).timezone).toBe(timezone);
+      const path =
+        contacts +
+        "/" +
+        (await api(contacts, { first_name: "Violet", last_name: "Garden" })).id;
+      const birthday = { year: 2002, month: 3, day: 28 };
+      expect(
+        await api(path + "/dates", {
+          ...birthday,
+          label: "Birthdate",
+          calendar_type: "gregorian",
+          date_precision: "full",
+          contact_important_date_type_id: birthdate.id,
+          remind_me: true,
+        }),
+      ).toMatchObject(birthday);
+      const times = [
+        ["2027-03-27T23:30:00Z", "2027-03-27 22:30", 24],
+        ["2027-03-28T00:30:00Z", "2027-03-27 23:30", 24],
+        ["2027-03-28T01:30:00Z", "2027-03-28 00:30", 25],
+      ] as const;
+      for (const [instant, wall, age] of times) {
+        const call = await api(path + "/calls", {
+          called_at: instant,
+          type: "phone",
+          who_initiated: "me",
+          duration: 60,
+        });
+        expect(Date.parse(call.called_at)).toEqual(Date.parse(instant));
+        await page.clock.setFixedTime(new Date(instant));
+        await page.goto(path);
+        await page
+          .getByRole("button", { name: "Profile and contact", exact: true })
+          .click();
+        const summary = page.getByTestId("contact-summary-card");
+        const dates = page
+          .locator(".ant-card")
+          .filter({ hasText: "Important Dates" });
+        await expect(dates).toContainText("2002-03-28");
+        for (const section of [summary, dates]) {
+          await expect(section).toContainText("years old");
+          expect
+            .soft(await section.innerText(), wall)
+            .toContain(age + " years old");
+        }
+        await dates.screenshot({
+          path: info.outputPath("birthday-" + instant.slice(11, 13) + ".png"),
+          animations: "disabled",
+        });
+      }
+      await page
+        .getByRole("button", { name: "Notes and records", exact: true })
+        .click();
+      const calls = page
+        .locator(".ant-card")
+        .filter({
+          has: page.locator(".ant-card-head-title", { hasText: "Calls" }),
+        })
+        .locator(".ant-list-item");
+      await expect(calls).toHaveCount(times.length);
+      for (const [, wall] of times)
+        expect
+          .soft(
+            (await calls.allInnerTexts()).filter((text) => text.includes(wall)),
+            wall,
+          )
+          .toHaveLength(1);
+      await calls
+        .first()
+        .screenshot({
+          path: info.outputPath("call.png"),
+          animations: "disabled",
+        });
     });
   });
 }

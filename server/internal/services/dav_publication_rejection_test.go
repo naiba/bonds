@@ -1,0 +1,197 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/emersion/go-vcard"
+	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
+	"gorm.io/gorm"
+)
+
+// A conflict can clear without a new edit. Neither the scheduler nor
+// "sync now" may turn a previously rejected version into a publication.
+func TestDavBirthdayProtocolRejection(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		for _, reason := range []string{"no-uid-conflict", "supported-address-data", "valid-address-object-resource", "settlement_rollback", "permission", "outage", "rate_limit", "precondition"} {
+			t.Run(fmt.Sprintf("existing_%t/%s", existing, reason), func(t *testing.T) {
+				pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+				db := pull.db
+				id := createPublishedBirthday(t, db, vault, user)
+				var d models.ContactImportantDate
+				var reminder models.ContactReminder
+				checkDavPublication(t, db.First(&d).Error)
+				checkDavPublication(t, db.First(&reminder).Error)
+				path := "/people/" + id + ".vcf"
+				var rollback atomic.Bool
+				failOnce := func(tx *gorm.DB) {
+					if tx.Statement.Table == "contact_subscription_states" && rollback.Swap(false) {
+						tx.AddError(errors.New("interrupted rejection settlement"))
+					}
+				}
+				if reason == "settlement_rollback" {
+					checkDavPublication(t, db.Callback().Delete().After("gorm:delete").Register("test:rollback_rejection", failOnce))
+					checkDavPublication(t, db.Callback().Update().After("gorm:update").Register("test:rollback_rejection", failOnce))
+				}
+				var mu sync.Mutex
+				var days []string
+				var remote string
+				attempted := make(chan string, 16)
+				persistent := reason == "permission" || reason == "outage"
+				transient := persistent || reason == "rate_limit"
+				lookups := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					if reason == "outage" && r.Method == "GET" && r.URL.Path == path {
+						lookups++
+						if remote == "" {
+							w.WriteHeader(404)
+						} else {
+							w.Header().Set("Content-Type", "text/vcard")
+							w.Header().Set("ETag", `"`+remote+`"`)
+							fmt.Fprintf(w, "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:%s\r\nFN:Iris\r\nBDAY:%s\r\nEND:VCARD\r\n", id, remote)
+						}
+						return
+					}
+					if reason == "outage" && !existing && r.Method == "REPORT" && r.URL.Path == "/people/" {
+						w.Header().Set("Content-Type", "application/xml")
+						w.WriteHeader(207)
+						fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:"/>`)
+						return
+					}
+					if r.Method != "PUT" || r.URL.Path != path {
+						t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(400)
+						return
+					}
+					card, err := vcard.NewDecoder(r.Body).Decode()
+					if err != nil || card.Value("UID") != id {
+						t.Error("wrong contact")
+						w.WriteHeader(400)
+						return
+					}
+					match, create := "", "*"
+					if remote != "" {
+						match, create = `"`+remote+`"`, ""
+					}
+					if r.Header.Get("If-Match") != match || r.Header.Get("If-None-Match") != create {
+						t.Error("wrong conditional write")
+					}
+					day := strings.ReplaceAll(card.Value("BDAY"), "-", "")
+					days = append(days, day)
+					attempted <- day
+					if day == "19920411" && (len(days) == 1 || days[len(days)-2] != day || persistent) {
+						switch reason {
+						case "outage":
+							w.WriteHeader(503)
+						case "permission":
+							w.WriteHeader(403)
+						case "precondition":
+							w.WriteHeader(412)
+						case "rate_limit":
+							w.WriteHeader(429)
+						default:
+							name := reason
+							if reason == "settlement_rollback" {
+								rollback.Store(true)
+								name = "no-uid-conflict"
+							}
+							w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+							w.WriteHeader(403)
+							condition := "<card:" + name + "/>"
+							if name == "no-uid-conflict" {
+								condition = "<card:no-uid-conflict><href>/people/independent.vcf</href></card:no-uid-conflict>"
+							}
+							fmt.Fprintf(w, `<error xmlns="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">%s</error>`, condition)
+						}
+						return
+					}
+					remote = day
+					w.Header().Set("ETag", `"`+day+`"`)
+					if create != "" {
+						w.WriteHeader(201)
+					} else {
+						w.WriteHeader(204)
+					}
+				}))
+				defer server.Close()
+				sub, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: server.URL + "/", AddressBookPath: "/people/", Username: "calendar", Password: "synthetic", SyncWay: SyncWayPush})
+				checkDavPublication(t, err)
+				push := NewDavPushService(db, books, cards)
+				dates := NewImportantDateService(db)
+				dates.SetDavPushService(push)
+				edit := func(day int) {
+					t.Helper()
+					_, err := dates.Update(d.ID, id, vault, dto.UpdateImportantDateRequest{
+						Label: d.Label, ContactImportantDateTypeID: d.ContactImportantDateTypeID, DatePrecision: "full",
+						CalendarType: "gregorian", Year: d.Year, Month: d.Month, Day: &day, RemindMe: new(true),
+					})
+					checkDavPublication(t, err)
+					deadline := time.After(5 * time.Second)
+					for {
+						select {
+						case got := <-attempted:
+							if got == fmt.Sprintf("199204%02d", day) {
+								push.operationLocks.lock(id)()
+								return
+							}
+						case <-deadline:
+							t.Fatalf("no PUT for day %d", day)
+						}
+					}
+				}
+				offset := 0
+				if existing {
+					edit(10)
+					offset++
+				}
+				edit(11)
+				var counts []int
+				for range 6 {
+					checkDavPublication(t, NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))
+					mu.Lock()
+					counts = append(counts, len(days)-offset)
+					mu.Unlock()
+				}
+				_, err = NewDavSyncService(db, books, cards).SyncSubscription(context.Background(), sub.ID, vault)
+				checkDavPublication(t, err)
+				var logged int64
+				checkDavPublication(t, db.Model(&models.DavSyncLog{}).Where("action=?", "error").Count(&logged).Error)
+				mu.Lock()
+				count := len(days)
+				t.Logf("six scheduled scans %v, after manual sync %v remote=%q errors=%d", counts, days, remote, logged)
+				if !transient && (count-offset != 1 || remote == "19920411" || logged != 1 || rollback.Load()) {
+					t.Error("definitive rejection replayed or lost")
+				}
+				if persistent && (counts[5] != 4 || count-offset != 5 || logged != 5 || remote == "19920411") {
+					t.Error("manual takeover or automatic limit failed")
+				}
+				if reason == "outage" && lookups != 4 {
+					t.Errorf("expected verification before each retry, got %d", lookups)
+				}
+				if reason == "rate_limit" && (count-offset != 2 || remote != "19920411" || logged != 1) {
+					t.Error("throttled request not recovered exactly once")
+				}
+				mu.Unlock()
+				edit(12)
+				checkDavPublication(t, NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))
+				mu.Lock()
+				defer mu.Unlock()
+				if len(days) != count+1 || remote != "19920412" {
+					t.Errorf("later birthday lost or repeated %v", days)
+				}
+				assertMappedBirthday(t, pull, id, sub.ID, path, reminder.ID, 12, 1)
+			})
+		}
+	}
+}

@@ -23,7 +23,7 @@ import (
 // The lifetime of that conflict can exceed both a rejected attempt and the
 // mapping of a contact who has left the vault. Exercise real HTTP statuses.
 func TestDavDisplacedBirthdayPublication(t *testing.T) {
-	for _, action := range []string{"restart", "immediate_edit", "edit_after_rejection", "return", "return_while_withdrawing", "rate_limit", "rejected", "release"} {
+	for _, action := range []string{"restart", "forbidden", "return_after_outage", "immediate_edit", "edit_after_rejection", "return", "return_while_withdrawing", "rate_limit", "rejected", "release"} {
 		for _, occupied := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/occupied_%t", action, occupied), func(t *testing.T) {
 				testDisplacedBirthday(t, action, occupied)
@@ -85,7 +85,11 @@ func testDisplacedBirthday(t *testing.T, action string, occupied bool) {
 				case <-r.Context().Done():
 					return
 				}
-				if action == "rate_limit" {
+				if action == "forbidden" {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(403)
+					fmt.Fprint(w, `<d:error xmlns:d="DAV:"><no-uid-conflict xmlns="urn:ietf:params:xml:ns:carddav"/></d:error>`)
+				} else if action == "rate_limit" {
 					w.WriteHeader(http.StatusTooManyRequests)
 				} else {
 					w.WriteHeader(http.StatusUnprocessableEntity)
@@ -107,7 +111,7 @@ func testDisplacedBirthday(t *testing.T, action string, occupied bool) {
 				return
 			}
 			deletes++
-			if action == "return_while_withdrawing" && deletes == 1 {
+			if action == "return_while_withdrawing" && deletes == 1 || action == "return_after_outage" && deletes <= 4 {
 				w.WriteHeader(503)
 				return
 			}
@@ -208,6 +212,17 @@ func testDisplacedBirthday(t *testing.T, action string, occupied bool) {
 		wantDeletes = 1
 		if action == "return" {
 			assertRetired()
+		} else if action == "return_after_outage" {
+			for range 6 {
+				checkDavPublication(t, NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))
+			}
+			mu.Lock()
+			attempts := deletes
+			mu.Unlock()
+			if attempts != 4 {
+				t.Errorf("unbounded automatic withdrawal: %d", attempts)
+			}
+			wantDeletes = 5
 		} else {
 			wantDeletes = 2
 		}
@@ -221,7 +236,7 @@ func testDisplacedBirthday(t *testing.T, action string, occupied bool) {
 		case <-inFlight:
 			func() {
 				defer close(reply)
-				if action == "immediate_edit" || action == "restart" || action == "rate_limit" {
+				if action == "immediate_edit" || action == "restart" || action == "forbidden" || action == "rate_limit" {
 					edit(12)
 				}
 			}()

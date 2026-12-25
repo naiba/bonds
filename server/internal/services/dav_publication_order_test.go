@@ -139,7 +139,7 @@ func TestDavRecoverUncertainBirthdayWrite(t *testing.T) {
 	for _, way := range []uint8{SyncWayPush, SyncWayBoth} {
 		modes := []string{"create", "update", "created", "updated", "new_edit", "lost_response", "pull_echo", "pull_echo_newer", "early_echo", "conflict", "throttled", "independent", "pull_independent", "outage"}
 		if way == SyncWayBoth {
-			modes = append(modes, "early_echo_throttled", "early_echo_rejected")
+			modes = append(modes, "early_echo_forbidden", "early_echo_throttled", "early_echo_rejected")
 		}
 		for _, mode := range modes {
 			t.Run(fmt.Sprintf("%d/%s", way, mode), func(t *testing.T) {
@@ -179,12 +179,14 @@ func TestDavRecoverUncertainBirthdayWrite(t *testing.T) {
 							cond.status = http.StatusTooManyRequests
 						case "conflict":
 							cond.status = http.StatusPreconditionFailed
-						case "created", "updated", "pull_echo", "pull_echo_newer", "early_echo", "early_echo_throttled", "early_echo_rejected", "new_edit", "independent", "pull_independent":
+						case "created", "updated", "pull_echo", "pull_echo_newer", "early_echo", "early_echo_forbidden", "early_echo_throttled", "early_echo_rejected", "new_edit", "independent", "pull_independent":
 							remote = &carddav.AddressObject{Path: path, ETag: "accepted", Card: c}
 							if strings.HasPrefix(mode, "early_echo") && way == SyncWayBoth {
 								switch mode {
 								case "early_echo_throttled":
 									cond.status = http.StatusTooManyRequests
+								case "early_echo_forbidden":
+									cond.status, cond.cardRejected = http.StatusForbidden, true
 								case "early_echo_rejected":
 									cond.status = http.StatusPreconditionFailed
 								}
@@ -240,7 +242,7 @@ func TestDavRecoverUncertainBirthdayWrite(t *testing.T) {
 				case "new_edit", "pull_echo_newer":
 					day = 11
 					editPublishedBirthday(t, db, id, vault, day)
-				case "created", "updated", "pull_echo", "early_echo", "early_echo_throttled", "early_echo_rejected", "independent", "pull_independent", "conflict":
+				case "created", "updated", "pull_echo", "early_echo", "early_echo_forbidden", "early_echo_throttled", "early_echo_rejected", "independent", "pull_independent", "conflict":
 					want = 1
 				case "outage":
 					want = 4

@@ -16,7 +16,12 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// Bound background work per mapping even when each scan runs on a
+// different server. A new edit or change of owner starts a fresh budget.
+const maxScheduledDavAttempts = 3
+
 type DavPushService struct {
+	scheduled      bool
 	db             *gorm.DB
 	clientService  *DavClientService
 	vcardService   *VCardService
@@ -209,7 +214,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			defer cancel()
 
 			deadline, _ := ctx.Deadline()
-			state, create, err := claimDavPush(s.db, &sub, &contact, digest, deadline, only[sub.ID])
+			state, create, err := claimDavPush(s.db, &sub, &contact, digest, deadline, only[sub.ID], s.scheduled)
 			if errors.Is(err, errDavExportOutdated) && only[sub.ID] != 0 {
 				requeue(sub.ID, only[sub.ID])
 				return
@@ -221,16 +226,18 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			if state.ID == 0 {
 				return
 			}
-			outcome := davPushFinished
-			if only[sub.ID] != 0 || state.PushRequested {
-				outcome = davPushDeferred
-				if state.CardDigest != "" && state.CardDigest == digest {
-					outcome = davPushUnconfirmed
-				}
-			}
+			// Until staging succeeds, a failed lookup or transaction must
+			// leave the previous attempt available for verification.
+			outcome := davPushUnconfirmed
 			var receipt *davPushReceipt
 			defer func() {
 				queued, retiring, err := finishDavPush(s.db, state, outcome, &contact, digest, receipt)
+				if err != nil && outcome == davPushRejected {
+					// Retry only the local settlement under the same lease.
+					// A failed commit must never trigger another network PUT.
+					log.Printf("[dav-push] retrying rejected publication settlement for mapping %d: %v", state.ID, err)
+					queued, retiring, err = finishDavPush(s.db, state, outcome, &contact, digest, nil)
+				}
 				if err != nil && receipt != nil {
 					// A rolled-back confirmation still needs verification, or
 					// withdrawal if the contact left while the PUT was in flight.
@@ -251,14 +258,6 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
 			if err == nil && create {
 				err = condition.checkCreationPath(ctx, s.db, client, &sub, state, card.Value("UID"))
-			}
-			// A transient lookup failure says nothing about the latest
-			// edit. Keep the earlier digest for verification on the next
-			// sync, even when this was the first attempt at the new edit.
-			if errors.Is(err, errDavRevisionIncomplete) || err != nil && !errors.Is(err, errDavObjectChanged) &&
-				(condition.status < http.StatusBadRequest || condition.status == http.StatusRequestTimeout ||
-					condition.status == http.StatusTooManyRequests || condition.status >= http.StatusInternalServerError) {
-				outcome = davPushDeferred
 			}
 			// A takeover may be reading the result of a successful write
 			// whose response was lost. A newer export still needs its own PUT.
@@ -285,7 +284,6 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}
 			if err != nil {
 				if errors.Is(err, errDavExportOutdated) && only[sub.ID] != 0 {
-					outcome = davPushDeferred
 					requeue(sub.ID, state.ID)
 					return
 				}
@@ -293,51 +291,18 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 					// A verified independent revision ends this attempt just like a 412.
 					outcome = davPushFinished
 					if create {
-						outcome = davCreateRejected
+						outcome = davPushRejected
 					}
-				} else if create {
-					outcome = davCreateDeferred
 				}
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", err.Error())
 				return
 			}
-			// After staging even a recovered attempt is a new conditional
-			// request. Definite rejections follow the normal retry policy.
-			if outcome == davPushUnconfirmed {
-				outcome = davPushDeferred
-			}
+			// A GET or REPORT status is not evidence about the PUT.
+			condition.status = 0
 			putPath = condition.path
 			result, err := client.PutAddressObject(ctx, putPath, card)
 			if err != nil {
-				// A lost response is not proof of failure. Retain the digest
-				// unless this attempt was never sent or definitely rejected.
-				if condition.sent && (condition.status < http.StatusBadRequest || condition.status >= http.StatusInternalServerError) {
-					// The first attempt can be the only publisher. Leave the
-					// staged digest and a durable request for the next sync.
-					outcome = davPushUnconfirmed
-				} else {
-					switch condition.status {
-					case http.StatusPreconditionFailed, http.StatusBadRequest, http.StatusRequestEntityTooLarge,
-						http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
-						// The server definitively rejected this version or
-						// representation. Retrying the same card on every
-						// sync cannot fix it. A later edit stays queued.
-						outcome = davPushFinished
-					case http.StatusTooManyRequests:
-						outcome = davPushDeferred
-					}
-					if state.PendingCreate {
-						if outcome == davPushDeferred {
-							outcome = davCreateDeferred
-						} else {
-							outcome = davCreateRejected
-						}
-					} else if outcome == davPushDeferred {
-						outcome = davUpdateDeferred
-					} else {
-						outcome = davUpdateRejected
-					}
-				}
+				outcome = condition.putFailure()
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", fmt.Sprintf("PUT failed: %v", err))
 				return
 			}
@@ -514,7 +479,7 @@ func (s *DavPushService) pushContactDeleteTargets(targets []contactRemoteDeletio
 
 			if target.RetiringUID != nil {
 				deadline, _ := ctx.Deadline()
-				claimed, err := claimDavWithdrawal(s.db, &target.ContactSubscriptionState, deadline)
+				claimed, err := claimDavWithdrawal(s.db, &target.ContactSubscriptionState, deadline, s.scheduled)
 				if err != nil {
 					log.Printf("[dav-push] cannot claim withdrawal %d: %v", target.ID, err)
 				}

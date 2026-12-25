@@ -38,7 +38,13 @@ func queueDavPushes(tx *gorm.DB, contact *models.Contact, books []models.Address
 			return nil, err
 		}
 		if state.RetiringUID != nil {
-			// Withdrawal completion checks whether the contact returned.
+			// A returning owner may have to resume a paused withdrawal
+			// before the new publication can acquire the mapping.
+			if state.ScheduledAttempts != 0 {
+				if err := tx.Model(&state).UpdateColumn("scheduled_attempts", 0).Error; err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		if state.ID == 0 {
@@ -48,8 +54,8 @@ func queueDavPushes(tx *gorm.DB, contact *models.Contact, books []models.Address
 			if err := tx.Create(&state).Error; err != nil {
 				return nil, err
 			}
-		} else if !state.PushRequested {
-			if err := tx.Model(&state).UpdateColumn("push_requested", true).Error; err != nil {
+		} else if !state.PushRequested || state.ScheduledAttempts != 0 {
+			if err := tx.Model(&state).UpdateColumns(map[string]any{"push_requested": true, "scheduled_attempts": 0}).Error; err != nil {
 				return nil, err
 			}
 		}

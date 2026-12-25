@@ -19,6 +19,9 @@ type ContactSubscriptionState struct {
 	// its claim. A concurrent edit requests a new export after confirmation.
 	PushLeaseUntil *time.Time `json:"-"`
 	PushRequested  bool       `json:"-" gorm:"not null;default:false"`
+	// Scheduled attempts belong to the current intent, across restarts.
+	// Manual sync remains available when automatic recovery is paused.
+	ScheduledAttempts uint8 `json:"-" gorm:"not null;default:0"`
 	// A move clears the contact's remote UID. Keep it on the in-flight
 	// publication until its exact revision can be withdrawn from this book.
 	RetiringUID *string `json:"-"`

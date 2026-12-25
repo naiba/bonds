@@ -32,7 +32,7 @@ func retireDavPublications(tx *gorm.DB, ids []string, vaultID string) ([]contact
 		if uid == "" {
 			uid = target.ContactID
 		}
-		if err := tx.Model(&models.ContactSubscriptionState{}).Where("id = ?", target.ID).UpdateColumn("retiring_uid", uid).Error; err != nil {
+		if err := tx.Model(&models.ContactSubscriptionState{}).Where("id = ?", target.ID).UpdateColumns(map[string]any{"retiring_uid": uid, "scheduled_attempts": 0}).Error; err != nil {
 			return nil, err
 		}
 		if target.PushLeaseUntil == nil || !target.PushLeaseUntil.After(time.Now()) {
@@ -45,11 +45,16 @@ func retireDavPublications(tx *gorm.DB, ids []string, vaultID string) ([]contact
 
 // Multiple sync workers can see the same withdrawal, including a pull
 // started while the original DELETE is still waiting for its response.
-func claimDavWithdrawal(db *gorm.DB, state *models.ContactSubscriptionState, deadline time.Time) (bool, error) {
+func claimDavWithdrawal(db *gorm.DB, state *models.ContactSubscriptionState, deadline time.Time, scheduled bool) (bool, error) {
 	until := deadline.UTC().Truncate(time.Microsecond)
-	result := matchingDavState(db, *state).
-		Where("push_lease_until IS NULL OR push_lease_until <= ?", time.Now().UTC()).
-		UpdateColumn("push_lease_until", until)
+	claim := matchingDavState(db, *state).
+		Where("push_lease_until IS NULL OR push_lease_until <= ?", time.Now().UTC())
+	updates := map[string]any{"push_lease_until": until}
+	if scheduled {
+		claim = claim.Where("scheduled_attempts < ?", maxScheduledDavAttempts)
+		updates["scheduled_attempts"] = gorm.Expr("scheduled_attempts + 1")
+	}
+	result := claim.UpdateColumns(updates)
 	if result.Error != nil || result.RowsAffected != 1 {
 		return false, result.Error
 	}
@@ -67,22 +72,23 @@ func (s *DavPushService) withdrawPublication(sub *models.AddressBookSubscription
 
 // Recover a stopped publisher or an interrupted DELETE before starting
 // the next pull. Push-only books can finish their writes without importing.
-func (s *DavSyncService) resumeDavWithdrawals(subID, vaultID string) error {
+func (s *DavPushService) resumeDavWithdrawals(subID, vaultID string) error {
 	var pending []contactRemoteDeletionTarget
 	// Capture endpoint and mapping together. A change of address book
 	// between this read and a retry must not redirect a queued DELETE.
-	err := s.db.Table("contact_subscription_states AS state").
+	query := s.db.Table("contact_subscription_states AS state").
 		Select("state.*, state.retiring_uid AS distant_uuid, book.uri, book.username, book.address_book_path").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
 		Where("book.id = ? AND book.vault_id = ? AND book.active = ? AND (book.sync_way & ?) != 0", subID, vaultID, true, SyncWayPush).
-		Where("state.retiring_uid IS NOT NULL AND (state.push_lease_until IS NULL OR state.push_lease_until <= ?)", time.Now().UTC()).
-		Find(&pending).Error
+		Where("state.retiring_uid IS NOT NULL AND (state.push_lease_until IS NULL OR state.push_lease_until <= ?)", time.Now().UTC())
+	if s.scheduled {
+		query = query.Where("state.scheduled_attempts < ?", maxScheduledDavAttempts)
+	}
+	err := query.Find(&pending).Error
 	if err != nil || len(pending) == 0 {
 		return err
 	}
-	push := NewDavPushService(s.db, s.clientService, s.vcardService)
-	push.SetClientFactory(s.clientFactory)
-	push.pushContactDeleteTargets(pending, true)
+	s.pushContactDeleteTargets(pending, true)
 	return nil
 }
 
@@ -129,10 +135,14 @@ func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publi
 	if !publish {
 		return mapping.Delete(&models.ContactSubscriptionState{})
 	}
-	return mapping.UpdateColumns(map[string]any{
+	updates := map[string]any{
 		"retiring_uid": nil, "push_lease_until": nil, "push_requested": true, "pending_create": true,
 		"distant_uri": reservation, "distant_etag": "", "rejected_etag": "", "card_digest": "",
-	})
+	}
+	if state.RetiringUID != nil {
+		updates["scheduled_attempts"] = 0
+	}
+	return mapping.UpdateColumns(updates)
 }
 
 type davWithdrawalResult uint8

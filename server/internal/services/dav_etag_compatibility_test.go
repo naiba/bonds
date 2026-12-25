@@ -277,3 +277,103 @@ func TestDAVETagCompatibilityTransport_ResponseBodySemantics(t *testing.T) {
 		})
 	}
 }
+
+func TestDavWriteResponseEvidence(t *testing.T) {
+	const start = `<d:error xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">`
+	const conflict = `<c:no-uid-conflict><d:href>/unrelated.vcf</d:href></c:no-uid-conflict>`
+	const valid = start + conflict + "</d:error>"
+	for _, tc := range []struct {
+		name, body string
+		reject     bool
+	}{
+		{"conflicting UID", valid, true},
+		{"resource size", start + "<c:max-resource-size/></d:error>", true},
+		{"other namespace", start + "<d:no-uid-conflict/></d:error>", false},
+		{"nested", start + "<d:detail>" + conflict + "</d:detail></d:error>", false},
+		{"truncated", start + conflict, false},
+		{"two documents", valid + valid, false},
+		{"trailing data", valid + "unknown", false},
+		{"wrong root", strings.ReplaceAll(valid, "d:error", "d:response"), false},
+		{"permission", start + "<d:need-privileges/></d:error>", false},
+		{"text", "no-uid-conflict", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &davWriteCondition{}
+			ctx := context.WithValue(t.Context(), davConditionKey{}, c)
+			reply := func(method, body, contentType string, status int) {
+				t.Helper()
+				request, err := http.NewRequestWithContext(ctx, method, "https://calendar.example/people/contact.vcf", nil)
+				checkDavPublication(t, err)
+				transport := davETagCompatibilityTransport{base: davETagTestTransport{response: &http.Response{
+					StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": {contentType}},
+				}}}
+				response, err := transport.RoundTrip(request)
+				checkDavPublication(t, err)
+				defer response.Body.Close()
+				data, err := io.ReadAll(response.Body)
+				checkDavPublication(t, err)
+				if string(data) != body {
+					t.Error("consumed DAV response")
+				}
+			}
+			reply("GET", valid, "text/xml", 403)
+			reply("REPORT", valid, "application/xml", 403)
+			if c.sent || c.cardRejected {
+				t.Fatal("lookup counted as a rejected PUT")
+			}
+			reply("PUT", tc.body, "application/xml", 403)
+			if !c.sent || c.cardRejected != tc.reject || (c.putFailure() == davPushRejected) != tc.reject {
+				t.Fatalf("incorrect protocol evidence %+v", c)
+			}
+			reply("GET", "", "text/plain", 404)
+			if c.status != 403 || c.cardRejected != tc.reject {
+				t.Error("later read changed PUT evidence")
+			}
+			reply("PUT", valid, "text/plain", 403)
+			if c.cardRejected || c.putFailure() != davPushDeferred {
+				t.Fatal("stale XML evidence")
+			}
+			for _, status := range []int{400, 412, 413, 415, 422, 429, 503} {
+				reply("PUT", valid, "text/xml", status)
+				want := davPushRejected
+				switch status {
+				case 429:
+					want = davPushDeferred
+				case 503:
+					want = davPushUnconfirmed
+				}
+				if c.cardRejected || c.putFailure() != want {
+					t.Errorf("incorrect decision for %d", status)
+				}
+			}
+		})
+	}
+}
+
+func TestDavWriteAfterAuthenticationChallenge(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "*" {
+			t.Error("missing create condition")
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Digest ") {
+			w.Header().Set("Www-Authenticate", `Digest realm="test", nonce="abc123", qop="auth"`)
+			w.WriteHeader(401)
+			return
+		}
+		w.WriteHeader(403)
+		fmt.Fprint(w, `<error xmlns="DAV:"><valid-address-object-resource xmlns="urn:ietf:params:xml:ns:carddav"/></error>`)
+	}))
+	defer server.Close()
+	c := &davWriteCondition{}
+	ctx := context.WithValue(t.Context(), davConditionKey{}, c)
+	request, err := http.NewRequestWithContext(ctx, "PUT", server.URL+"/card.vcf", nil)
+	checkDavPublication(t, err)
+	transport := davETagCompatibilityTransport{base: &fallbackAuthTransport{username: "calendar", password: "synthetic"}}
+	response, err := transport.RoundTrip(request)
+	checkDavPublication(t, err)
+	defer response.Body.Close()
+	if !c.sent || c.status != 403 || c.putFailure() != davPushRejected {
+		t.Fatalf("lost final response %+v", c)
+	}
+}

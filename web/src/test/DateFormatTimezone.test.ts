@@ -2,6 +2,9 @@ import { describe, it, expect } from "vitest";
 import {
   formatCalendarDate,
   formatDateTime,
+  formatDateTimeFull,
+  formatShortDate,
+  formatMonthYear,
   formatDate,
   type DateFormatVariants,
 } from "@/utils/dateFormat";
@@ -63,11 +66,35 @@ describe("formatCalendarDate", () => {
     // reader viewing "2026-08-19T00:00:00Z" spoke to that person on the 19th,
     // not the 18th — the date has no instant to convert.
     const formats = { full: "YYYY-MM-DD", tz: "America/New_York" };
-    expect(formatCalendarDate("2026-08-19T00:00:00Z", formats as never)).toBe("2026-08-19");
+    expect(formatCalendarDate("2026-08-19T00:00:00Z", formats as never)).toBe(
+      "2026-08-19",
+    );
   });
 
   it("is equally indifferent to timezones ahead of UTC", () => {
     const formats = { full: "YYYY-MM-DD", tz: "Pacific/Kiritimati" };
-    expect(formatCalendarDate("2026-08-19T00:00:00Z", formats as never)).toBe("2026-08-19");
+    expect(formatCalendarDate("2026-08-19T00:00:00Z", formats as never)).toBe(
+      "2026-08-19",
+    );
+  });
+});
+
+describe("viewer time across civil clock changes", () => {
+  it.each([
+    ["Atlantic/Cape_Verde", "2027-03-28T00:30:27Z", "2027-03-27 23:30:27"],
+    ["Asia/Kathmandu", "2026-10-31T18:15:00Z", "2026-11-01 00:00:00"],
+    ["America/New_York", "2026-11-01T05:30:00Z", "2026-11-01 01:30:00"],
+    ["America/New_York", "2026-11-01T06:30:00Z", "2026-11-01 01:30:00"],
+    ["Pacific/Apia", "2011-12-30T10:00:00Z", "2011-12-31 00:00:00"],
+    ["Etc/GMT-1", "0096-02-28T23:00:00Z", "0096-02-29 00:00:00"],
+  ])("renders %s at %s", (tz, instant, expected) => {
+    const input = new Date(instant);
+    const original = input.valueOf();
+    const variants = { ...baseFmt, tz };
+    expect(formatDateTimeFull(input, variants)).toBe(expected);
+    expect(formatDate(input, variants)).toBe(expected.slice(0, 10));
+    expect(formatShortDate(input, variants)).toBe(expected.slice(5, 10));
+    expect(formatMonthYear(input, variants)).toBe(expected.slice(0, 7));
+    expect(input.valueOf()).toBe(original);
   });
 });
