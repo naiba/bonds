@@ -333,14 +333,16 @@ func TestReminderConcurrentBackfill(t *testing.T) {
 }
 
 func TestReminderBatchImportantDateEditDuringDelete(t *testing.T) {
-	testConcurrentBatchDateEdit(t, true)
+	testConcurrentBatchDateEdit(t, "delete")
 }
 
 func TestReminderBatchImportantDateEditDuringReschedule(t *testing.T) {
-	testConcurrentBatchDateEdit(t, false)
+	t.Run("editor", func(t *testing.T) { testConcurrentBatchDateEdit(t, "editor") })
+	t.Run("scheduler", func(t *testing.T) { testConcurrentBatchDateEdit(t, "scheduler") })
 }
 
-func testConcurrentBatchDateEdit(t *testing.T, deleting bool) {
+func testConcurrentBatchDateEdit(t *testing.T, operation string) {
+	deleting := operation == "delete"
 	ctx := setupImportantDateTest(t)
 	if ctx.db.Dialector.Name() != "postgres" {
 		t.Skip("requires PostgreSQL row locks")
@@ -386,29 +388,40 @@ func testConcurrentBatchDateEdit(t *testing.T, deleting bool) {
 		if err := tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
 			return err
 		}
-		if deleting {
-			// Leave the real deletion uncommitted. Pre-locking the reminder
-			// before Delete would invert its contact-first lock order.
+		// Both editor operations lock the owner before the reminder. Leave
+		// the actual edit uncommitted instead of taking the locks in reverse.
+		var scheduled models.ContactReminder
+		switch operation {
+		case "delete":
 			if err := NewReminderService(tx).Delete(lastID, ctx.contactID, ctx.vaultID); err != nil {
 				return err
 			}
-		} else if err := reminderWrite(tx).First(&models.ContactReminder{}, lastID).Error; err != nil {
-			return err
+		case "editor":
+			updated, err := NewReminderService(tx).Update(lastID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+				Label: "Visit", Type: "recurring_year", Year: new(2099), Month: new(5), Day: new(3),
+			})
+			if err != nil {
+				return err
+			}
+			if updated.ID != lastID || updated.Day == nil || *updated.Day != 3 {
+				return errors.New("uncommitted reschedule missing")
+			}
+		case "scheduler":
+			if err := reminderWrite(tx).First(&scheduled, lastID).Error; err != nil {
+				return err
+			}
 		}
 		edited = make(chan error, 1)
 		go func() {
 			_, err := NewContactService(ctx.db).UpdateContact(ctx.contactID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{FirstName: "John", ImportantDateChanges: changes})
 			edited <- err
 		}()
-		if err := waitForReminderLockConflict(ctx.db, pid); err != nil || deleting {
+		if err := waitForReminderLockConflict(ctx.db, pid); err != nil || operation != "scheduler" {
 			return err
 		}
-		// A direct reschedule owns the second reminder before it needs
-		// recipients. The batch must wait without holding those users.
-		_, err := NewReminderService(tx).Update(lastID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
-			Label: "Visit", Type: "recurring_year", Year: new(2099), Month: new(5), Day: new(3),
-		})
-		return err
+		// Scheduling still starts at the second reminder, without the
+		// contact lock. The waiting batch must not hold its recipients.
+		return rescheduleEditedReminder(tx, &scheduled, nil)
 	})
 	if edited == nil {
 		t.Fatalf("lock setup: %v", err)

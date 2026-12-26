@@ -26,6 +26,16 @@ func davCardDigest(card vcard.Card) string {
 	normalized := maps.Clone(card)
 	delete(normalized, vcard.FieldRevision)
 	delete(normalized, vcard.FieldProductID)
+	// BuildContactCardDAVV3 renames this property. Inspect the original
+	// version before normalizing it and never choose between aliases.
+	versions, extensions := card[vcard.FieldVersion], card["X-ANNIVERSARY"]
+	if len(versions) == 1 && versions[0] != nil && versions[0].Value == "3.0" && versions[0].Group == "" && len(versions[0].Params) == 0 &&
+		len(card[vcard.FieldAnniversary]) == 0 && len(extensions) == 1 && extensions[0] != nil {
+		if field := davCalendarField(vcard.FieldAnniversary, extensions[0]); field != extensions[0] {
+			normalized[vcard.FieldAnniversary] = []*vcard.Field{field}
+			delete(normalized, "X-ANNIVERSARY")
+		}
+	}
 	normalized.SetValue(vcard.FieldVersion, "4.0")
 	if normalized.Get(vcard.FieldKind) == nil {
 		normalized.SetKind(vcard.KindIndividual)

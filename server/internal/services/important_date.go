@@ -64,18 +64,49 @@ func (s *ImportantDateService) writeDate(contactID, vaultID string, write func(*
 }
 
 func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {
+	return s.submitDate(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, 0, req, func(dates *ImportantDateService) (*dto.ImportantDateResponse, error) {
+		result, err := dates.create(contactID, vaultID, req)
+		if err != nil {
+			return nil, err
+		}
+		_, err = dates.markBirthdayChange(contactID, vaultID, req.ContactImportantDateTypeID)
+		return result, err
+	})
+}
+
+func (s *ImportantDateService) submitDate(contactID, vaultID, userID, key string, id uint, req any, write func(*ImportantDateService) (*dto.ImportantDateResponse, error)) (*dto.ImportantDateResponse, error) {
 	var result *dto.ImportantDateResponse
 	err := s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
-		var err error
-		dates := NewImportantDateService(tx)
-		result, err = dates.create(contactID, vaultID, req)
+		row, err := beginContactEdit(tx, contactID, vaultID, userID, key, "date", id, req)
+		if errors.Is(err, errProfileAlreadySaved) {
+			var current models.ContactImportantDate
+			if readErr := tx.Where("contact_id = ? AND id = ?", contactID, max(id, row.CreatedID)).Take(&current).Error; readErr != nil {
+				if errors.Is(readErr, gorm.ErrRecordNotFound) {
+					return ErrImportantDateNotFound
+				}
+				return readErr
+			}
+			result = new(toImportantDateResponse(&current))
+			return err // Skip the publication request as well as the date mutation.
+		}
 		if err != nil {
 			return err
 		}
-		_, err = dates.markBirthdayChange(contactID, vaultID, req.ContactImportantDateTypeID)
-		return err
+		if id != 0 {
+			if err := orderContactEdit(tx, contactID, row, []string{dateResource(id)}); err != nil {
+				return err
+			}
+		}
+		result, err = write(NewImportantDateService(tx))
+		if err != nil {
+			return err
+		}
+		if id == 0 {
+			return commitContactEdit(tx, row, result.ID)
+		}
+		return commitContactEdit(tx, row, 0)
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errProfileAlreadySaved) {
 		return nil, err
 	}
 	return result, nil
@@ -141,16 +172,12 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 }
 
 func (s *ImportantDateService) Update(id uint, contactID, vaultID string, req dto.UpdateImportantDateRequest) (*dto.ImportantDateResponse, error) {
-	var result *dto.ImportantDateResponse
-	err := s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
-		var err error
-		result, err = NewImportantDateService(tx).update(id, contactID, vaultID, req)
-		return err
-	})
-	if err != nil {
-		return nil, err
+	if id == 0 {
+		return nil, ErrImportantDateNotFound
 	}
-	return result, nil
+	return s.submitDate(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, id, req, func(dates *ImportantDateService) (*dto.ImportantDateResponse, error) {
+		return dates.update(id, contactID, vaultID, req)
+	})
 }
 
 func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dto.UpdateImportantDateRequest) (*dto.ImportantDateResponse, error) {
@@ -429,6 +456,9 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 // DeleteCalendarEvent cascades from the same locked row whose projection
 // and version the DAV writer just validated in this transaction.
 func (s *ImportantDateService) DeleteCalendarEvent(date *models.ContactImportantDate, vaultID string) (bool, error) {
+	if err := orderContactEdit(s.db, date.ContactID, nil, []string{dateResource(date.ID)}); err != nil {
+		return false, err
+	}
 	if err := s.delete(date.ID, date.ContactID, vaultID); err != nil {
 		return false, err
 	}
@@ -455,6 +485,9 @@ func (s *ImportantDateService) UpdateCalendarFields(date *models.ContactImportan
 		columns = append(columns, "day", "month", "year")
 	} else if date.Label == label {
 		return false, nil
+	}
+	if err := orderContactEdit(s.db, date.ContactID, nil, []string{dateResource(date.ID)}); err != nil {
+		return false, err
 	}
 	date.Label = label
 	if err := updateContactRecord(s.db, date, date.ContactID, vaultID, ErrImportantDateNotFound, columns...); err != nil {

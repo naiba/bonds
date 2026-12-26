@@ -84,6 +84,7 @@ vi.mock("@/api", () => ({
   api: {
     contacts: {
       contactsDetail: vi.fn(),
+      contactsEditSnapshotList: vi.fn(),
       contactsProfileSubmissionsCreate: vi.fn().mockResolvedValue({
         data: { submission_id: "calendar-profile-submission" },
       }),
@@ -153,8 +154,8 @@ describe("ContactEdit Validation", () => {
     vi.mocked(api.contacts.contactsTabsList).mockResolvedValue({
       data: { pages: [] },
     });
-    vi.mocked(api.importantDates.contactsDatesList).mockResolvedValue({
-      data: [],
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValue({
+      data: { id: "c1", first_name: "John", nickname: "Johnny" },
     });
     vi.mocked(api.contacts.contactsList).mockResolvedValue({ data: [] });
     vi.mocked(api.contacts.contactsUpdate).mockResolvedValue({
@@ -202,10 +203,16 @@ describe("ContactEdit Validation", () => {
           ],
         },
       });
-      vi.mocked(api.importantDates.contactsDatesList).mockResolvedValue({
-        data: [
-          { id: 2, label: "New anniversary", year: 2024, month: 1, day: 2 },
-        ],
+      vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValue({
+        data: {
+          id: "c1",
+          first_name: "John",
+          first_met_date_precision: "year",
+          first_met_year: year,
+          important_dates: [
+            { id: 2, label: "New anniversary", year: 2024, month: 1, day: 2 },
+          ],
+        },
       });
       renderWithProviders();
       await screen.findByRole("heading", { name: "John", level: 2 });
@@ -234,7 +241,7 @@ describe("ContactEdit Validation", () => {
   );
 
   it("keeps the editor closed if the current dates cannot be read", async () => {
-    vi.mocked(api.importantDates.contactsDatesList).mockRejectedValueOnce(
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockRejectedValueOnce(
       new Error("Dates unavailable"),
     );
     renderWithProviders();
@@ -243,6 +250,8 @@ describe("ContactEdit Validation", () => {
     await screen.findByText("Dates unavailable");
     expect(screen.queryByLabelText("First name")).toBeNull();
     expect(api.contacts.contactsUpdate).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+    expect(await screen.findByLabelText("First name")).toHaveValue("John");
   });
 
   it(

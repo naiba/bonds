@@ -81,6 +81,11 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 	if (birthday.CalendarType != "" && birthday.CalendarType != "gregorian") || birthday.IsAgeBased || birthday.DistantURI != nil || birthday.Vcalendar != nil {
 		return fmt.Errorf("%w: edit this birthday's calendar data in Bonds", ErrVCardUnsafeReplacement)
 	}
+	// Both device PUT and subscription pull can supersede an editor
+	// request still in transit. A mere echo above must not do so.
+	if err := orderContactEdit(db, current.ID, nil, []string{dateResource(birthday.ID)}); err != nil {
+		return err
+	}
 	if incoming == "" {
 		return NewImportantDateService(db).delete(birthday.ID, current.ID, current.VaultID)
 	}

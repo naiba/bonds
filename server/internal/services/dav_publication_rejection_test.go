@@ -27,7 +27,7 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		for _, reason := range []string{"no-uid-conflict", "supported-address-data", "valid-address-object-resource",
 			"valid-address-data", "max-resource-size", "conflict_status", "byte_order_mark", "conflict_without_condition", "settlement_rollback",
-			"utf16le", "utf16be", "conflict_utf16le", "conflict_utf16be", "rejection_outage", "precondition_outage", "receipt_rejection_outage", "receipt_precondition_outage", "receipt_rollback", "permission", "outage", "rate_limit", "precondition"} {
+			"utf16le", "utf16be", "conflict_utf16le", "conflict_utf16be", "rejection_outage", "precondition_outage", "receipt_utf16be_outage", "receipt_rejection_outage", "receipt_precondition_outage", "receipt_rollback", "permission", "outage", "rate_limit", "precondition"} {
 			t.Run(fmt.Sprintf("existing_%t/%s", existing, reason), func(t *testing.T) {
 				pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 				db := pull.db

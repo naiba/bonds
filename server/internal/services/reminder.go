@@ -61,33 +61,27 @@ func (s *ReminderService) List(contactID, vaultID string) ([]dto.ReminderRespons
 }
 
 func (s *ReminderService) Create(contactID, vaultID string, req dto.CreateReminderRequest) (*dto.ReminderResponse, error) {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
-	}
-	req.FrequencyNumber = normalizeReminderFrequency(req.FrequencyNumber)
-	reminder := models.ContactReminder{
-		ContactID:       contactID,
-		Label:           req.Label,
-		Day:             req.Day,
-		Month:           req.Month,
-		Year:            req.Year,
-		Type:            req.Type,
-		FrequencyNumber: req.FrequencyNumber,
-	}
-	audience, selectedUserIDs, err := normalizeReminderAudience(req.Audience, req.SelectedUserIDs)
-	if err != nil {
-		return nil, err
-	}
-	reminder.Audience = audience
-	if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
-		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {
-		return nil, err
-	}
-	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
-		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
+	return s.submitReminder(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, 0, req, func(tx *gorm.DB, reminder *models.ContactReminder) error {
+		req.FrequencyNumber = normalizeReminderFrequency(req.FrequencyNumber)
+		*reminder = models.ContactReminder{
+			ContactID:       contactID,
+			Label:           req.Label,
+			Day:             req.Day,
+			Month:           req.Month,
+			Year:            req.Year,
+			Type:            req.Type,
+			FrequencyNumber: req.FrequencyNumber,
+		}
+		audience, selectedUserIDs, err := normalizeReminderAudience(req.Audience, req.SelectedUserIDs)
+		if err != nil {
 			return err
 		}
-		if err := createScheduledReminder(tx, vaultID, &reminder, selectedUserIDs); err != nil {
+		reminder.Audience = audience
+		if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
+			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear); err != nil {
+			return err
+		}
+		if err := createScheduledReminder(tx, vaultID, reminder, selectedUserIDs); err != nil {
 			return err
 		}
 		if s.feedRecorder != nil {
@@ -96,23 +90,57 @@ func (s *ReminderService) Create(contactID, vaultID string, req dto.CreateRemind
 				return err
 			}
 		}
+
+		for _, user := range selectedUserIDs {
+			reminder.SelectedUsers = append(reminder.SelectedUsers, models.ContactReminderSelectedUser{UserID: user})
+		}
 		return nil
-	}); err != nil {
+	})
+}
+
+func (s *ReminderService) submitReminder(contactID, vaultID, userID, key string, id uint, req any, write func(*gorm.DB, *models.ContactReminder) error) (*dto.ReminderResponse, error) {
+	var reminder models.ContactReminder
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		if err := LockContactForWrite(tx, contactID, vaultID); err != nil {
+			return err
+		}
+		row, err := beginContactEdit(tx, contactID, vaultID, userID, key, "reminder", id, req)
+		if errors.Is(err, errProfileAlreadySaved) {
+			err := tx.Preload("SelectedUsers").Where("contact_id = ? AND id = ?", contactID, max(id, row.CreatedID)).Take(&reminder).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReminderNotFound
+			}
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		if id != 0 {
+			if err := orderReminderEdit(tx, contactID, id, row); err != nil {
+				return err
+			}
+		}
+		if err := write(tx, &reminder); err != nil {
+			return err
+		}
+		if id == 0 {
+			return commitContactEdit(tx, row, reminder.ID)
+		}
+		return commitContactEdit(tx, row, 0)
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	resp := toReminderResponse(&reminder)
-	resp.SelectedUserIDs = selectedUserIDs
-	return &resp, nil
+	return new(toReminderResponse(&reminder)), nil
 }
 
 func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.UpdateReminderRequest) (*dto.ReminderResponse, error) {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
+	if id == 0 {
+		return nil, ErrReminderNotFound
 	}
-	var reminder models.ContactReminder
-	var selectedUserIDs []string
-	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+	return s.submitReminder(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, id, req, func(tx *gorm.DB, result *models.ContactReminder) error {
+		var reminder models.ContactReminder
+		var selectedUserIDs []string
 		// As on creation, serialize selection with membership changes. An
 		// uncommitted removal can otherwise pass validation and leave a
 		// deleted user in the audience after the recipient lock is released.
@@ -191,7 +219,12 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 		); err != nil {
 			return err
 		}
+		*result = reminder
 		if audienceChanged {
+			result.SelectedUsers = nil
+			for _, user := range selectedUserIDs {
+				result.SelectedUsers = append(result.SelectedUsers, models.ContactReminderSelectedUser{UserID: user})
+			}
 			if err := replaceReminderSelectedUsers(tx, reminder.ID, selectedUserIDs); err != nil {
 				return err
 			}
@@ -217,12 +250,7 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			return reconcileReminderAudience(tx, &reminder, reminderRecipients(tx), now)
 		}
 		return nil
-	}); err != nil {
-		return nil, err
-	}
-	resp := toReminderResponse(&reminder)
-	resp.SelectedUserIDs = selectedUserIDs
-	return &resp, nil
+	})
 }
 
 func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
@@ -230,6 +258,9 @@ func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
 		// A move can change vaults before deletion starts. Keep the contact
 		// locked through both dependent cleanup and the scoped parent delete.
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
+			return err
+		}
+		if err := orderReminderEdit(tx, contactID, id, nil); err != nil {
 			return err
 		}
 		reminder := tx.Where("id = ? AND contact_id = ?", id, contactID).Session(&gorm.Session{})

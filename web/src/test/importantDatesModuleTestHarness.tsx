@@ -115,6 +115,11 @@ beforeAll(() => {
 
 vi.mock("@/api", () => ({
   api: {
+    contacts: {
+      contactsProfileSubmissionsCreate: vi
+        .fn()
+        .mockResolvedValue({ data: { submission_id: "calendar-save" } }),
+    },
     importantDates: {
       contactsDatesList: vi.fn(),
       contactsDatesCreate: hoistedMocks.apiMock.contactsDatesCreate,

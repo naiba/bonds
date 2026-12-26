@@ -46,6 +46,7 @@ describe("RemindersModule save mutations", () => {
           "c1",
           reminder.id,
           {
+            submission_id: "calendar-save",
             type,
             label: reminder.label,
             calendar_type: "gregorian",
@@ -83,6 +84,7 @@ describe("RemindersModule save mutations", () => {
           "c1",
           reminder.id,
           {
+            submission_id: "calendar-save",
             label: "Visit",
             type: "recurring_week",
             ...(picked && {
@@ -115,6 +117,7 @@ describe("RemindersModule save mutations", () => {
       expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalledWith(
         "v1", "c1", reminder.id,
         {
+          submission_id: "calendar-save",
           calendar_type: "lunar",
           original_year: 2025,
           original_month: 12,
@@ -151,6 +154,7 @@ describe("RemindersModule save mutations", () => {
           "c1",
           reminder.id,
           {
+            submission_id: "calendar-save",
             calendar_type: "lunar",
             original_month: month,
             original_day: 15,

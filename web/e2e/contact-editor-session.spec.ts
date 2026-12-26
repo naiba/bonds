@@ -36,9 +36,15 @@ async function setupEditor(page: Page) {
     (type: { internal_type: string }) => type.internal_type === "birthdate",
   );
   const contacts = vault + "/contacts";
-  async function createContact(name: string, day: number, introducer?: string) {
+  async function createContact(
+    name: string,
+    day: number,
+    introducer?: string,
+    firstMet?: string,
+  ) {
     const { id } = await api(contacts, {
       first_name: name,
+      first_met_at: firstMet,
       last_name: "Garden",
       first_met_through_contact_id: introducer,
     });
@@ -141,6 +147,35 @@ test("history navigation discards each contact's unsaved birthday draft", async 
       { day: contact.day, remind_me: true },
     ]);
   }
+});
+
+test("snapshot failure leaves the stale editor closed until a fresh read", async ({
+  page,
+}) => {
+  const { createContact, open, modal } = await setupEditor(page);
+  const contact = await createContact("Cedar", 1);
+  await page.goto(contact.path);
+  const endpoint = "**/api" + contact.path + "/edit-snapshot";
+  await page.route(
+    endpoint,
+    (route) =>
+      route.fulfill({
+        status: 502,
+        json: { success: false, error: { message: "Snapshot failed" } },
+      }),
+    { times: 1 },
+  );
+  const failed = page.waitForResponse(
+    (r) => r.url().endsWith("/edit-snapshot") && r.status() === 502,
+  );
+  await page
+    .getByRole("button", { name: "edit Edit", exact: true })
+    .first()
+    .click();
+  await failed;
+  await expect(page.locator(".ant-message-error")).toBeVisible();
+  await expect(modal).toBeHidden();
+  await open(contact);
 });
 
 for (const stage of ["PUT", "GET"]) {
@@ -340,10 +375,10 @@ for (const entry of ["profile", "dates", "reminders"] as const) {
       const fields = (profile ? birthday : modal).locator(
         ".ant-space-compact .ant-select",
       );
-      async function change(day: number) {
-        if (profile) await editor.open(contact);
+      async function change(day: number, current = 1) {
+        if (profile) await editor.open({ ...contact, day: current });
         else await card.locator('[aria-label="edit"]').click();
-        await expect(fields).toHaveText(["2025", "January", "1"]);
+        await expect(fields).toHaveText(["2025", "January", String(current)]);
         await pickCalendarOption(
           page,
           fields.nth(2),
@@ -436,6 +471,15 @@ for (const entry of ["profile", "dates", "reminders"] as const) {
         animations: "disabled",
         fullPage: true,
       });
+      // Returning to an older value is a new intent, not a replay.
+      await change(2, 3);
+      await expect.poll(() => completed).toEqual([200, 200, 200]);
+      await expect(modal).toBeHidden();
+      expect(await api(path + "/dates")).toMatchObject([
+        { day: reminders ? 1 : 2 },
+      ]);
+      expect(await api(path + "/reminders")).toMatchObject([{ day: 2 }]);
+      console.log(entry, "intentional change back", submitted, completed);
     },
   );
 }
@@ -859,12 +903,10 @@ for (const timezoneId of ["America/Nuuk", "UTC"]) {
             wall,
           )
           .toHaveLength(1);
-      await calls
-        .first()
-        .screenshot({
-          path: info.outputPath("call.png"),
-          animations: "disabled",
-        });
+      await calls.first().screenshot({
+        path: info.outputPath("call.png"),
+        animations: "disabled",
+      });
     });
   });
 }
@@ -1068,3 +1110,393 @@ test("recover two equal profile rows after lost receipt and partial label failur
     { next_occurrence: expect.stringMatching(/-04-10$/) },
   ]);
 });
+
+async function failOnce(
+  page: Page,
+  path: string,
+  method: string,
+  delivered: boolean,
+) {
+  let attempt = 0;
+  await page.route("**/api" + path, async (route) => {
+    if (route.request().method() !== method) return route.continue();
+    const body = route.request().postDataJSON();
+    console.log(
+      "request",
+      ++attempt,
+      method,
+      path.split("/").at(-1),
+      body.first_name,
+      body.first_met_at,
+      body.label,
+      body.month,
+      body.day,
+    );
+    if (attempt !== 1) return route.continue();
+    if (delivered) {
+      const response = await route.fetch();
+      console.log("upstream", response.status());
+      expect(response.status()).toBe(method === "POST" ? 201 : 200);
+    }
+    await route.fulfill({
+      status: 502,
+      json: { success: false, error: { message: "Upstream unavailable" } },
+    });
+  });
+  return page.waitForResponse(
+    (r) => r.url().endsWith(path) && r.status() === 502,
+  );
+}
+for (const delivered of [true, false]) {
+  test(
+    "renew profile after lost acknowledgement delivered=" + delivered,
+    async ({ page }, info) => {
+      const { api, createContact, open, modal, save, firstName } =
+        await setupEditor(page);
+      const contact = await createContact(
+          "Maple",
+          1,
+          undefined,
+          "2025-01-01T00:00:00Z",
+        ),
+        path = contact.path;
+      await page.goto(path);
+      await open(contact);
+      const fields = (label: RegExp) =>
+        modal
+          .locator(".ant-form-item")
+          .filter({ has: page.locator("label").filter({ hasText: label }) })
+          .last()
+          .locator(".ant-space-compact .ant-select");
+      const met = fields(/^First met$/);
+      await expect(met).toHaveText(["2025", "January", "1"]);
+      async function selectJanuaryDay(
+        select: ReturnType<typeof fields>,
+        day: number,
+      ) {
+        await expect(select).toHaveText("1");
+        await select.click();
+        const active = page.locator(
+          ".ant-select-dropdown:visible .ant-select-item-option-active",
+        );
+        await expect(active).toHaveText("1");
+        for (let current = 2; current <= day; current++) {
+          await page.keyboard.press("ArrowDown");
+          await expect(active).toHaveText(String(current));
+        }
+        await page.keyboard.press("Enter");
+        await expect(select).toHaveText(String(day));
+        await expect(active).toBeHidden();
+      }
+      await selectJanuaryDay(met.nth(2), 2);
+      await firstName.fill("Blossom");
+      const failure = failOnce(page, path, "PUT", delivered);
+      await save.click();
+      await failure;
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      const before = await api(path);
+      console.log("committed", before.first_name, before.first_met_at);
+      expect(before.first_name).toBe(delivered ? "Blossom" : "Maple");
+      expect(before.first_met_at).toContain(
+        delivered ? "2025-01-02" : "2025-01-01",
+      );
+      await modal.getByRole("button", { name: /cancel/i }).click();
+      await expect(modal).toBeHidden();
+      await page
+        .getByRole("button", { name: "edit Edit", exact: true })
+        .first()
+        .click();
+      await expect(met).toHaveCount(3);
+      await expect(firstName).toHaveValue(before.first_name);
+      await expect(met).toHaveText(["2025", "January", delivered ? "2" : "1"]);
+      console.log(
+        "reopened",
+        await firstName.inputValue(),
+        await met.allTextContents(),
+      );
+      await page.screenshot({ path: info.outputPath("reopened.png") });
+      await selectJanuaryDay(fields(/^Birthdate$/).nth(2), 3);
+      await save.click();
+      await expect(modal).toBeHidden();
+      const after = await api(path),
+        dates = await api(path + "/dates"),
+        reminders = await api(path + "/reminders");
+      console.log(
+        "resaved",
+        after.first_name,
+        after.first_met_at,
+        dates.map(
+          (d: {
+            id: number;
+            month: number;
+            day: number;
+            next_occurrence: string;
+          }) => [d.id, d.day],
+        ),
+        reminders.map(
+          (d: {
+            id: number;
+            month: number;
+            day: number;
+            next_occurrence: string;
+          }) => [d.id, d.day],
+        ),
+      );
+      expect(dates).toMatchObject([{ day: 3 }]);
+      expect(reminders).toMatchObject([{ day: 3 }]);
+      expect([after.first_name, after.first_met_at]).toEqual([
+        before.first_name,
+        before.first_met_at,
+      ]);
+    },
+  );
+  for (const item of ["dates", "reminders"])
+    for (const change of [false, true]) {
+      test(
+        "same " + item + " draft delivered=" + delivered + " changed=" + change,
+        async ({ page }, info) => {
+          const { api, createContact, vault, token } = await setupEditor(page);
+          const { path } = await createContact("Cedar", 1);
+          const date = item === "dates",
+            label =
+              (date ? "Garden" : "Walk") +
+              (delivered ? "Lost" : "Unsent") +
+              (change ? "Edit" : "Repeat");
+          await page.goto(path);
+          await page
+            .getByRole("navigation", { name: "Contact sections" })
+            .getByRole("button", {
+              name: date ? "Profile and contact" : "Notes and records",
+              exact: true,
+            })
+            .click();
+          const card = page
+            .locator(".ant-card")
+            .filter({ hasText: date ? "Important Dates" : /^Reminders/ });
+
+          await card.getByRole("button", { name: /add/i }).click();
+          const dialog = page.locator(".ant-modal:visible");
+          await expect(dialog).toHaveCSS("transform", "none");
+          await dialog.locator("input.ant-input").first().fill(label);
+          const fields = dialog.locator(".ant-space-compact .ant-select");
+          if (date) {
+            await dialog.getByRole("switch").click();
+            await expect(dialog.getByRole("switch")).toBeChecked();
+          } else {
+            await dialog
+              .locator(".ant-form-item")
+              .filter({ hasText: /frequency/i })
+              .locator(".ant-select")
+              .click();
+            await page
+              .locator(".ant-select-dropdown:visible .ant-select-item-option")
+              .filter({ hasText: /yearly/i })
+              .click();
+            await dialog.locator(".ant-modal-header").click();
+          }
+          await dialog.getByText("Month & day", { exact: true }).click();
+          await expect(fields).toHaveCount(2);
+          await pickCalendarOption(page, fields.nth(0), /^April$/);
+          await pickCalendarOption(page, fields.nth(1), /^9$/);
+          await expect(fields).toHaveText(["April", "9"]);
+          const submit = dialog.locator(".ant-modal-footer .ant-btn-primary");
+          const failed = failOnce(page, path + "/" + item, "POST", delivered);
+          await submit.click();
+          await page.mouse.move(0, 0);
+          const failedResponse = await failed;
+          await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+          const rows = async (url: string) =>
+            (await api(url))
+              .filter((d: { label: string }) => d.label === label)
+              .map(
+                (d: {
+                  id: number;
+                  month: number;
+                  day: number;
+                  next_occurrence: string;
+                }) => [d.id, d.month, d.day, d.next_occurrence],
+              );
+          const original = await rows(path + "/" + item);
+          console.log(label, "committed", JSON.stringify(original));
+          expect(original).toHaveLength(delivered ? 1 : 0);
+          if (change) await pickCalendarOption(page, fields.nth(1), /^10$/);
+          if (!delivered && change) {
+            const resolve = path + "/profile-submissions";
+            await page.route(
+              "**/api" + resolve,
+              async (route) => {
+                const response = await route.fetch();
+                expect(response.status()).toBe(200);
+                expect(
+                  (await response.json()).data.previous_committed,
+                ).toBeFalsy();
+                await route.fulfill({ status: 502, json: { success: false } });
+              },
+              { times: 1 },
+            );
+            const lost = page.waitForResponse(
+              (r) => r.url().endsWith(resolve) && r.status() === 502,
+            );
+            await submit.click();
+            await lost;
+            await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+          }
+          await submit.click();
+          await expect(dialog).toBeHidden();
+          await page.reload();
+          await expect(
+            card
+              .or(page.getByRole("navigation", { name: "Contact sections" }))
+              .first(),
+          ).toBeVisible();
+          await page.screenshot({ path: info.outputPath("reloaded.png") });
+          if (!delivered && change) {
+            const late = await page.request.post("/api" + path + "/" + item, {
+              headers: { Authorization: "Bearer " + token },
+              data: failedResponse.request().postDataJSON(),
+            });
+            expect(late.status()).toBe(409);
+            console.log(label, "sealed late create", late.status());
+          }
+          const final = await rows(path + "/" + item),
+            linked = await rows(path + "/reminders"),
+            pending = await rows(vault + "/reminders");
+          console.log(
+            label,
+            "final",
+            JSON.stringify({ final, linked, pending }),
+          );
+          expect(final.map((r: number[]) => r[2])).toEqual([change ? 10 : 9]);
+          expect(linked).toHaveLength(1);
+          expect(pending).toHaveLength(1);
+          if (delivered) expect(final[0][0]).toEqual(original[0][0]);
+        },
+      );
+    }
+}
+
+for (const entry of ["profile", "dates", "reminders"]) {
+  test(
+    "delayed " + entry + " request cannot revert a later session",
+    async ({ page }, info) => {
+      const editor = await setupEditor(page);
+      const { api, createContact, token, vault } = editor;
+      const contact = await createContact("Orchid", 1);
+      const path = contact.path;
+      const profile = entry === "profile",
+        rem = entry === "reminders";
+      const endpoint = profile
+        ? path
+        : path + "/" + entry + "/" + (await api(path + "/" + entry))[0].id;
+      let original: object | undefined;
+      await page.route("**/api" + endpoint, async (route) => {
+        if (route.request().method() !== "PUT" || original)
+          return route.continue();
+        original = route.request().postDataJSON();
+        await route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "Gateway lost" } },
+        });
+      });
+      await page.goto(path);
+      const modal = page.locator(".ant-modal:visible");
+      const card = page.locator(".ant-card").filter({
+        has: page
+          .locator(".ant-card-head-title")
+          .filter({ hasText: rem ? /^Reminders$/ : /^Important Dates$/ }),
+      });
+      if (!profile)
+        await page
+          .getByRole("navigation", { name: "Contact sections" })
+          .getByRole("button", {
+            name: rem ? "Notes and records" : "Profile and contact",
+            exact: true,
+          })
+          .click();
+      const picker = (
+        profile
+          ? modal
+              .locator(".ant-form-item")
+              .filter({
+                has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+              })
+              .last()
+          : modal
+      ).locator(".ant-space-compact .ant-select");
+      async function change(day: number) {
+        if (profile) await editor.open(contact);
+        else await card.locator('[aria-label="edit"]').click();
+        await expect(modal).toHaveCSS("transform", "none");
+        await expect(picker).toHaveText(["2025", "January", "1"]);
+        await pickCalendarOption(
+          page,
+          picker.nth(2),
+          new RegExp("^" + day + "$"),
+        );
+        const response = page.waitForResponse(
+          (r) => r.url().endsWith(endpoint) && r.request().method() === "PUT",
+        );
+        await modal
+          .getByRole("button", { name: profile ? /^Save$/ : /^OK$/i })
+          .click();
+        await page.mouse.move(0, 0);
+        return (await response).status();
+      }
+      expect(await change(2)).toBe(502);
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      await modal.getByRole("button", { name: /cancel/i }).click();
+      await expect(modal).toBeHidden();
+      expect(await change(3)).toBe(200);
+      await expect(modal).toBeHidden();
+      async function read() {
+        const result = [];
+        for (const p of [
+          path + "/dates",
+          path + "/reminders",
+          vault + "/reminders",
+        ]) {
+          const rows = await api(p);
+          result.push(
+            rows.map(
+              (d: {
+                id: number;
+                month: number;
+                day: number;
+                next_occurrence: string;
+              }) => [d.id, d.day, d.next_occurrence],
+            ),
+          );
+        }
+        return result;
+      }
+      const before = await read();
+      console.log("new session", entry, JSON.stringify(before));
+      expect(before[1][0][1]).toBe(3);
+      expect(before[2][0][1]).toBe(3);
+      expect(original).toBeDefined();
+      const late = await page.request.put("/api" + endpoint, {
+        headers: { Authorization: "Bearer " + token },
+        data: original,
+      });
+      const after = await read();
+      console.log(
+        "after delayed",
+        entry,
+        "status",
+        late.status(),
+        JSON.stringify(after),
+      );
+      await page.reload();
+      await expect(
+        page.getByRole("navigation", { name: "Contact sections" }),
+      ).toBeVisible();
+      await page.screenshot({
+        path: info.outputPath("after-delayed-request.png"),
+      });
+      expect(after).toEqual(before);
+      expect(late.status()).toBe(409);
+      expect(after[0][0][1]).toBe(rem ? 1 : 3);
+      expect(after[2][0][2]).toContain("2027-01-03");
+    },
+  );
+}

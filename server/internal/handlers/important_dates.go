@@ -6,6 +6,7 @@ import (
 
 	"github.com/labstack/echo/v5"
 	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/middleware"
 	"github.com/naiba/bonds/internal/services"
 	"github.com/naiba/bonds/pkg/response"
 )
@@ -76,7 +77,11 @@ func (h *ImportantDateHandler) Create(c *echo.Context) error {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
 	}
 
+	req.SubmissionUserID = middleware.GetUserID(c)
 	date, err := h.importantDateService.Create(contactID, vaultID, req)
+	if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+		return profileSubmissionError(c, err)
+	}
 	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
@@ -134,7 +139,11 @@ func (h *ImportantDateHandler) Update(c *echo.Context) error {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
 	}
 
+	req.SubmissionUserID = middleware.GetUserID(c)
 	date, err := h.importantDateService.Update(uint(id), contactID, vaultID, req)
+	if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+		return profileSubmissionError(c, err)
+	}
 	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")

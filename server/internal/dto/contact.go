@@ -29,16 +29,21 @@ type CreateContactRequest struct {
 }
 
 type PrepareProfileSubmissionRequest struct {
+	Kind                 string `json:"kind,omitempty" validate:"omitempty,oneof=profile date reminder"`
+	TargetID             uint   `json:"target_id,omitempty"`
 	PreviousSubmissionID string `json:"previous_submission_id,omitempty" validate:"omitempty,uuid"`
 }
 
 type ProfileSubmissionResponse struct {
+	TargetID                uint   `json:"target_id,omitempty"`
 	SubmissionID            string `json:"submission_id"`
 	PreviousCommitted       bool   `json:"previous_committed"`
 	CreatedImportantDateIDs []uint `json:"created_important_date_ids,omitempty"`
 }
 
 type UpdateContactRequest struct {
+	// Omitted by older clients that replace the whole profile.
+	ChangedFields            *[]string                    `json:"changed_fields,omitempty"`
 	SubmissionID             string                       `json:"submission_id,omitempty" validate:"omitempty,uuid"`
 	FirstName                string                       `json:"first_name" validate:"max=255" example:"John"`
 	LastName                 string                       `json:"last_name" validate:"max=255" example:"Doe"`

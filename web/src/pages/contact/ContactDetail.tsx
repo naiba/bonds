@@ -126,7 +126,6 @@ import GroupsModule from "./modules/GroupsModule";
 import ContactSummaryModule from "./modules/ContactSummaryModule";
 import RelationshipNetworkModule from "./modules/RelationshipNetworkModule";
 import { buildContactLabelSyncPlan } from "./modules/contactLabelSync";
-import { contactImportantDatesQuery } from "./contactImportantDatesQuery";
 import ContactImportantDatesEditor from "./ContactImportantDatesEditor";
 import {
   areImportantDateDraftsValid,
@@ -177,6 +176,7 @@ type ContactEditFormValues = Omit<
   | "first_met_month"
   | "first_met_day"
   | "submission_id"
+  | "changed_fields"
   | "important_date_changes"
 > & {
   last_talked_to?: string;
@@ -199,6 +199,7 @@ type UpdateContactMutationOperation = ContactMutationOperation & {
 };
 
 type ProfileBaseline = {
+  readonly profile: UpdateContactRequest;
   readonly dates: readonly ContactImportantDateDraft[];
   readonly savedRevision?: number;
 };
@@ -212,6 +213,7 @@ type SaveProfileOperation = ContactMutationOperation & {
 };
 
 type PendingProfileSave = SaveProfileOperation & {
+  resolving?: boolean;
   readonly request: UpdateContactRequest & { submission_id: string };
 };
 
@@ -262,6 +264,42 @@ function buildUpdateContactRequest(
   if (request.stay_in_touch_frequency_days == null)
     delete request.stay_in_touch_frequency_days;
   return request;
+}
+
+// A profile PUT also contains fields the user never edited. Do not send
+// those back as writes when another window has already changed them.
+function changedProfileFields(
+  before: UpdateContactRequest,
+  after: UpdateContactRequest,
+) {
+  const fields = [
+    "prefix",
+    "first_name",
+    "middle_name",
+    "last_name",
+    "suffix",
+    "nickname",
+    "maiden_name",
+    "gender_id",
+    "pronoun_id",
+    "first_met_through_contact_id",
+    "last_talked_to",
+    "stay_in_touch_frequency_days",
+    "needs_verification",
+  ] as const;
+  const changed: string[] = fields.filter(
+    (field) => (before[field] ?? "") !== (after[field] ?? ""),
+  );
+  const meeting = [
+    "first_met_at",
+    "first_met_date_precision",
+    "first_met_year",
+    "first_met_month",
+    "first_met_day",
+  ] as const;
+  if (meeting.some((field) => before[field] !== after[field]))
+    changed.push("first_met_at");
+  return changed;
 }
 
 function contactLabelAssignmentsQuery({
@@ -539,12 +577,11 @@ function ContactSectionLayout({
             visibleSections.delete(entry.target);
           }
         }
-        const visible = Array.from(visibleSections.values())
-          .sort(
-            (left, right) =>
-              Math.abs(left.boundingClientRect.top - 132) -
-              Math.abs(right.boundingClientRect.top - 132),
-          );
+        const visible = Array.from(visibleSections.values()).sort(
+          (left, right) =>
+            Math.abs(left.boundingClientRect.top - 132) -
+            Math.abs(right.boundingClientRect.top - 132),
+        );
         const key = (visible[0]?.target as HTMLElement | undefined)?.dataset
           .contactSectionKey;
         if (key) setActiveSectionKey(key);
@@ -837,7 +874,12 @@ export default function ContactDetail() {
   const { data: contactActionLinks = [] } = useQuery<ContactActionLink[]>({
     queryKey: ["vaults", vaultId, "contacts", cId, "actions"],
     queryFn: async () =>
-      (await api.contactActions.contactsActionsList(String(vaultId), String(cId))).data ?? [],
+      (
+        await api.contactActions.contactsActionsList(
+          String(vaultId),
+          String(cId),
+        )
+      ).data ?? [],
     enabled: !!vaultId && !!cId,
   });
 
@@ -917,7 +959,10 @@ export default function ContactDetail() {
       throw new Error(t("common.error"));
     const dates = committedImportantDateDrafts(save.dates, ids);
     if (editor.isCurrent(save.contact)) {
-      editor.open({ dates, savedRevision: save.profileRevision }, save.contact);
+      editor.open(
+        { dates, profile: save.request, savedRevision: save.profileRevision },
+        save.contact,
+      );
       if (ids.length) {
         editForm.setFieldValue(
           "important_dates",
@@ -937,7 +982,8 @@ export default function ContactDetail() {
     const { contact, profileRevision } = operation;
     const { vaultId, contactId } = contact;
     let save = pendingSaves.current.get(contact);
-    if (!save || save.profileRevision !== profileRevision) {
+    if (!save || save.resolving || save.profileRevision !== profileRevision) {
+      if (save) save.resolving = true;
       // A changed draft cannot blindly replay the old request. Resolve it
       // under the contact lock before deciding which rows still need inserts.
       const { data } = await api.contacts.contactsProfileSubmissionsCreate(
@@ -952,6 +998,7 @@ export default function ContactDetail() {
       };
       let dates = operation.dates;
       if (save && data.previous_committed) {
+        request.changed_fields = changedProfileFields(save.request, request);
         const baseline = acceptProfileSave(
           save,
           data.created_important_date_ids ?? [],
@@ -1009,7 +1056,29 @@ export default function ContactDetail() {
   const updateContactMutation = useMutation({
     ...contactCalendarMutationOptions(contactScope),
     mutationFn: async (operation: SaveProfileOperation) => {
-      await saveProfile(operation);
+      try {
+        await saveProfile(operation);
+      } catch (error) {
+        // Network failures and unstructured gateway responses can hide a
+        // commit. Mark just the source detail stale, without recording a
+        // visit. Local validation and explicit API denials leave it alone.
+        const failure = error as APIError | undefined;
+        if (
+          failure &&
+          !(failure instanceof Error) &&
+          (!failure.code ||
+            failure.code === "NETWORK_ERROR" ||
+            failure.code === "INTERNAL_ERROR")
+        ) {
+          const { vaultId, contactId } = operation.contact;
+          await queryClient.invalidateQueries({
+            queryKey: ["vaults", vaultId, "contacts", contactId],
+            exact: true,
+            refetchType: "none",
+          });
+        }
+        throw error;
+      }
       try {
         await saveLabels(operation);
       } finally {
@@ -1324,14 +1393,17 @@ export default function ContactDetail() {
   async function openEditContactModal(): Promise<void> {
     const source = editor.begin();
     let assignedLabels: ContactLabel[];
-    let dates: NonNullable<Contact["important_dates"]>;
+    let snapshot: Contact;
     try {
-      // Module edits refresh the dates query independently of the profile.
-      // Use one snapshot for the form, validation and the eventual diff.
-      [assignedLabels, dates] = await Promise.all([
+      // A query already in flight can predate a committed save whose
+      // response was lost. Each opening gets its own non-viewing read.
+      const [labels, detail] = await Promise.all([
         queryClient.fetchQuery(contactLabelAssignmentsQuery(source)),
-        queryClient.fetchQuery(contactImportantDatesQuery(source)),
+        api.contacts.contactsEditSnapshotList(source.vaultId, source.contactId),
       ]);
+      if (!detail.data) throw new Error(t("common.error"));
+      assignedLabels = labels;
+      snapshot = detail.data;
     } catch (error) {
       if (!editor.isCurrent(source)) return;
       message.error(
@@ -1343,28 +1415,32 @@ export default function ContactDetail() {
     }
 
     if (!editor.isCurrent(source)) return;
-    const drafts = importantDatesToDrafts(dates);
-    editForm.setFieldsValue({
-      prefix: contact.prefix,
-      first_name: contact.first_name,
-      middle_name: contact.middle_name,
-      last_name: contact.last_name,
-      suffix: contact.suffix,
-      nickname: contact.nickname,
-      maiden_name: contact.maiden_name,
-      gender_id: contact.gender_id,
-      pronoun_id: contact.pronoun_id,
-      first_met: contactFirstMetToCalendarDate(contact),
-      first_met_through_contact_id: contact.first_met_through_contact_id,
-      last_talked_to: timestampToDateInput(contact.last_talked_to),
-      stay_in_touch_frequency_days: contact.stay_in_touch_frequency_days,
-      needs_verification: contact.needs_verification,
+    const drafts = importantDatesToDrafts(snapshot.important_dates ?? []);
+    const values: ContactEditFormValues = {
+      prefix: snapshot.prefix,
+      first_name: snapshot.first_name,
+      middle_name: snapshot.middle_name,
+      last_name: snapshot.last_name,
+      suffix: snapshot.suffix,
+      nickname: snapshot.nickname,
+      maiden_name: snapshot.maiden_name,
+      gender_id: snapshot.gender_id,
+      pronoun_id: snapshot.pronoun_id,
+      first_met: contactFirstMetToCalendarDate(snapshot),
+      first_met_through_contact_id: snapshot.first_met_through_contact_id,
+      last_talked_to: timestampToDateInput(snapshot.last_talked_to),
+      stay_in_touch_frequency_days: snapshot.stay_in_touch_frequency_days,
+      needs_verification: snapshot.needs_verification,
       important_dates: drafts,
       label_ids: assignedLabels.flatMap((label) =>
         label.label_id === undefined ? [] : [label.label_id],
       ),
-    });
-    editor.open({ dates: drafts }, source);
+    };
+    editForm.setFieldsValue(values);
+    editor.open(
+      { dates: drafts, profile: buildUpdateContactRequest(values, drafts) },
+      source,
+    );
   }
 
   const initials = formatContactInitials(nameOrder, contact);
@@ -2027,12 +2103,17 @@ export default function ContactDetail() {
             )
               return;
             const baseline = editSession.value;
+            const draft = buildUpdateContactRequest(values, baseline.dates);
             const request =
               baseline.savedRevision === profileRevision.current
                 ? undefined
-                : Object.freeze(
-                    buildUpdateContactRequest(values, baseline.dates),
-                  );
+                : Object.freeze({
+                    ...draft,
+                    changed_fields: changedProfileFields(
+                      baseline.profile,
+                      draft,
+                    ),
+                  });
             saving.current = editSession.contact;
             updateContactMutation.mutate(
               Object.freeze({
@@ -2279,7 +2360,8 @@ export default function ContactDetail() {
               htmlType="submit"
               loading={
                 updateContactMutation.isPending &&
-                updateContactMutation.variables?.contact === editSession?.contact
+                updateContactMutation.variables?.contact ===
+                  editSession?.contact
               }
             >
               {t("common.save")}
@@ -2554,7 +2636,10 @@ function GenderPronounSelect({
   const { data: items = [], isLoading } = useQuery<PersonalizeItem[]>({
     queryKey: ["vaults", vaultId, "personalize", entity],
     queryFn: async () => {
-      const res = await api.personalize.personalizeDetail2(String(vaultId), entity);
+      const res = await api.personalize.personalizeDetail2(
+        String(vaultId),
+        entity,
+      );
       return res.data ?? [];
     },
   });

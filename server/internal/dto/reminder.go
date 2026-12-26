@@ -3,33 +3,37 @@ package dto
 import "time"
 
 type CreateReminderRequest struct {
-	Label           string   `json:"label" validate:"required" example:"Call Mom"`
-	Day             *int     `json:"day" example:"15"`
-	Month           *int     `json:"month" example:"6"`
-	Year            *int     `json:"year" example:"1990"`
-	CalendarType    string   `json:"calendar_type" example:"gregorian"`
-	OriginalDay     *int     `json:"original_day" example:"15"`
-	OriginalMonth   *int     `json:"original_month" example:"6"`
-	OriginalYear    *int     `json:"original_year" example:"1990"`
-	Type            string   `json:"type" validate:"required" example:"one_time"`
-	FrequencyNumber *int     `json:"frequency_number" example:"1"`
-	Audience        string   `json:"audience" example:"all_vault_users"`
-	SelectedUserIDs []string `json:"selected_user_ids"`
+	SubmissionID     string   `json:"submission_id,omitempty" validate:"omitempty,uuid"`
+	SubmissionUserID string   `json:"-"`
+	Label            string   `json:"label" validate:"required" example:"Call Mom"`
+	Day              *int     `json:"day" example:"15"`
+	Month            *int     `json:"month" example:"6"`
+	Year             *int     `json:"year" example:"1990"`
+	CalendarType     string   `json:"calendar_type" example:"gregorian"`
+	OriginalDay      *int     `json:"original_day" example:"15"`
+	OriginalMonth    *int     `json:"original_month" example:"6"`
+	OriginalYear     *int     `json:"original_year" example:"1990"`
+	Type             string   `json:"type" validate:"required" example:"one_time"`
+	FrequencyNumber  *int     `json:"frequency_number" example:"1"`
+	Audience         string   `json:"audience" example:"all_vault_users"`
+	SelectedUserIDs  []string `json:"selected_user_ids"`
 }
 
 type UpdateReminderRequest struct {
-	Label           string    `json:"label" validate:"required" example:"Call Mom"`
-	Day             *int      `json:"day" example:"15"`
-	Month           *int      `json:"month" example:"6"`
-	Year            *int      `json:"year" example:"1990"`
-	CalendarType    string    `json:"calendar_type" example:"gregorian"`
-	OriginalDay     *int      `json:"original_day" example:"15"`
-	OriginalMonth   *int      `json:"original_month" example:"6"`
-	OriginalYear    *int      `json:"original_year" example:"1990"`
-	Type            string    `json:"type" validate:"required" example:"one_time"`
-	FrequencyNumber *int      `json:"frequency_number" example:"1"`
-	Audience        *string   `json:"audience" example:"all_vault_users"`
-	SelectedUserIDs *[]string `json:"selected_user_ids"`
+	SubmissionID     string    `json:"submission_id,omitempty" validate:"omitempty,uuid"`
+	SubmissionUserID string    `json:"-"`
+	Label            string    `json:"label" validate:"required" example:"Call Mom"`
+	Day              *int      `json:"day" example:"15"`
+	Month            *int      `json:"month" example:"6"`
+	Year             *int      `json:"year" example:"1990"`
+	CalendarType     string    `json:"calendar_type" example:"gregorian"`
+	OriginalDay      *int      `json:"original_day" example:"15"`
+	OriginalMonth    *int      `json:"original_month" example:"6"`
+	OriginalYear     *int      `json:"original_year" example:"1990"`
+	Type             string    `json:"type" validate:"required" example:"one_time"`
+	FrequencyNumber  *int      `json:"frequency_number" example:"1"`
+	Audience         *string   `json:"audience" example:"all_vault_users"`
+	SelectedUserIDs  *[]string `json:"selected_user_ids"`
 }
 
 type ReminderResponse struct {

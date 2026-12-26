@@ -76,6 +76,11 @@ function isDeleteOperation(
 
 const hoistedMocks = vi.hoisted(() => ({
   apiMock: {
+    contacts: {
+      contactsProfileSubmissionsCreate: vi
+        .fn()
+        .mockResolvedValue({ data: { submission_id: "calendar-save" } }),
+    },
     reminders: {
       contactsRemindersList: vi.fn(),
       contactsRemindersCreate: vi.fn(),

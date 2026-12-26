@@ -10,8 +10,14 @@ export async function pickCalendarOption(
   const dropdown = page.locator(".ant-select-dropdown:visible");
   await expect(dropdown).toBeHidden();
   await select.click();
+  // The list is mounted before the opening animation finishes. A click
+  // during that transition can leave the old day selected and the list open.
+  const option = dropdown.getByRole("option").filter({ hasText: label });
+  await expect(option).toBeVisible();
+  await expect(dropdown).toHaveCSS("opacity", "1");
   await expect(dropdown).toHaveCSS("transform", "none");
-  await dropdown.getByRole("option").filter({ hasText: label }).click();
+  await option.hover();
+  await option.click();
   await expect(select).toHaveText(label);
   await expect(dropdown).toBeHidden();
 }

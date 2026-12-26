@@ -1,3 +1,4 @@
+import { useCalendarSubmission } from "./useCalendarSubmission";
 import { App } from "antd";
 import {
   useMutation,
@@ -48,24 +49,30 @@ export function useImportantDateMutations({
   const { message } = App.useApp();
   const { t } = useTranslation();
 
+  const reserve = useCalendarSubmission("date");
   const saveMutation = useMutation({
     ...contactCalendarMutationOptions(scope),
-    mutationFn: (operation: ImportantDateSaveMutationOperation) => {
-      switch (operation.kind) {
-        case "create":
-          return api.importantDates.contactsDatesCreate(
-            operation.source.vaultId,
-            operation.source.contactId,
-            operation.request,
+    mutationFn: async (operation: ImportantDateSaveMutationOperation) => {
+      const { source } = operation;
+      const payload = operation.request;
+      const edit = await reserve(
+        source,
+        operation.kind === "update" ? operation.id : undefined,
+        payload,
+      );
+      const request = { ...payload, submission_id: edit.key };
+      return edit.target === undefined
+        ? api.importantDates.contactsDatesCreate(
+            source.vaultId,
+            source.contactId,
+            request,
+          )
+        : api.importantDates.contactsDatesUpdate(
+            source.vaultId,
+            source.contactId,
+            edit.target,
+            request,
           );
-        case "update":
-          return api.importantDates.contactsDatesUpdate(
-            operation.source.vaultId,
-            operation.source.contactId,
-            operation.id,
-            operation.request,
-          );
-      }
     },
     onSuccess: async (_data, operation) => {
       await Promise.all([

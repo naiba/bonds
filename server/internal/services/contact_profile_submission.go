@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,24 +43,48 @@ func profileSubmission(tx *gorm.DB, contactID, vaultID, userID, id string) (*mod
 }
 
 func (s *ContactService) PrepareProfileSubmission(contactID, vaultID, userID, previousID string) (*dto.ProfileSubmissionResponse, error) {
-	var response dto.ProfileSubmissionResponse
+	return s.PrepareContactEdit(contactID, vaultID, userID, dto.PrepareProfileSubmissionRequest{PreviousSubmissionID: previousID})
+}
+
+// Reserve only when a save leaves the contact queue. Opening a window or
+// abandoning an unsent edit cannot supersede another writer.
+func (s *ContactService) PrepareContactEdit(contactID, vaultID, userID string, req dto.PrepareProfileSubmissionRequest) (*dto.ProfileSubmissionResponse, error) {
+	if req.Kind == "" {
+		req.Kind = "profile"
+	}
+	switch req.Kind {
+	case "profile":
+		if req.TargetID != 0 {
+			return nil, ErrProfileSubmissionConflict
+		}
+	case "date", "reminder":
+	default:
+		return nil, ErrProfileSubmissionConflict
+	}
+	response := dto.ProfileSubmissionResponse{TargetID: req.TargetID}
 	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		if err := LockContactForWrite(tx, contactID, vaultID); err != nil {
 			return err
 		}
 		// Keep the cleanup cutoff before any receipt locked for resolution.
 		now := time.Now().UTC()
-		previous, err := profileSubmission(tx, contactID, vaultID, userID, previousID)
+		previous, err := profileSubmission(tx, contactID, vaultID, userID, req.PreviousSubmissionID)
 		if err != nil {
 			return err
 		}
 		if previous != nil {
+			if previous.Kind != req.Kind || previous.TargetID != req.TargetID {
+				return ErrProfileSubmissionConflict
+			}
 			if previous.RequestDigest == nil {
 				if err := tx.Model(previous).UpdateColumn("request_digest", "").Error; err != nil {
 					return err
 				}
 			} else if *previous.RequestDigest != "" {
 				response.PreviousCommitted = true
+				if previous.CreatedID != 0 {
+					response.TargetID = previous.CreatedID
+				}
 				response.CreatedImportantDateIDs = previous.CreatedImportantDateIDs
 			}
 		}
@@ -67,9 +92,24 @@ func (s *ContactService) PrepareProfileSubmission(contactID, vaultID, userID, pr
 		if err := tx.Where("expires_at <= ?", now).Delete(&models.ContactProfileSubmission{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("expires_at <= ?", now).Delete(&models.ContactEditOrder{}).Error; err != nil {
+			return err
+		}
+		latest, err := latestContactReservation(tx, contactID)
+		if err != nil {
+			return err
+		}
+		// A receipt may be cleaned up before a resource order (for
+		// example after a clock correction). Never reuse a live order.
+		var accepted int64
+		if err := tx.Model(&models.ContactEditOrder{}).Where("contact_id = ?", contactID).
+			Select("COALESCE(MAX(sequence), 0)").Scan(&accepted).Error; err != nil {
+			return err
+		}
 		response.SubmissionID = uuid.NewString()
 		return tx.Create(&models.ContactProfileSubmission{
 			ID: response.SubmissionID, ContactID: contactID, VaultID: vaultID, UserID: userID,
+			Kind: req.Kind, TargetID: response.TargetID, Sequence: max(accepted, latest.Sequence) + 1,
 			ExpiresAt: now.Add(7 * 24 * time.Hour),
 		}).Error
 	})
@@ -81,7 +121,7 @@ func (s *ContactService) PrepareProfileSubmission(contactID, vaultID, userID, pr
 
 // Hash the bound request, independent of JSON field order. Keep only the
 // digest and the identity of newly inserted rows, not another profile copy.
-func matchProfileSubmission(row *models.ContactProfileSubmission, req dto.UpdateContactRequest) error {
+func matchProfileSubmission(row *models.ContactProfileSubmission, req any) error {
 	data, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -96,4 +136,102 @@ func matchProfileSubmission(row *models.ContactProfileSubmission, req dto.Update
 	}
 	row.RequestDigest = &digest
 	return nil
+}
+
+func latestContactReservation(tx *gorm.DB, contactID string) (models.ContactProfileSubmission, error) {
+	var latest models.ContactProfileSubmission
+	// Writers' clocks may differ. A later sequence can expire before
+	// an older key, so keep the fence until the last reservation expires.
+	err := tx.Select("MAX(sequence) OVER () AS sequence, expires_at").
+		Where("contact_id = ?", contactID).Order("expires_at DESC").Limit(1).Find(&latest).Error
+	return latest, err
+}
+
+// The caller holds the contact lock. Resolve a committed receipt before
+// checking edit order: a replay only reads, even after a later successful edit.
+func beginContactEdit(tx *gorm.DB, contactID, vaultID, userID, id, kind string, target uint, req any) (*models.ContactProfileSubmission, error) {
+	if id == "" {
+		return nil, nil
+	}
+	row, err := profileSubmission(tx, contactID, vaultID, userID, id)
+	if err != nil {
+		return nil, err
+	}
+	if row.Kind != kind || row.TargetID != target {
+		return nil, ErrProfileSubmissionConflict
+	}
+	return row, matchProfileSubmission(row, req)
+}
+
+func commitContactEdit(tx *gorm.DB, row *models.ContactProfileSubmission, created uint) error {
+	if row == nil {
+		return nil
+	}
+	row.CreatedID = created
+	result := tx.Model(row).Where("request_digest IS NULL").Select("RequestDigest", "CreatedID", "CreatedImportantDateIDs").Updates(row)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrProfileSubmissionConflict
+	}
+	return nil
+}
+
+func dateResource(id uint) string { return fmt.Sprintf("date:%d", id) }
+
+// The date editor can reschedule or delete a linked reminder. Use its
+// parent's order for both paths, without changing the birthday when only
+// the reminder is rescheduled.
+func orderReminderEdit(tx *gorm.DB, contactID string, id uint, row *models.ContactProfileSubmission) error {
+	var reminder models.ContactReminder
+	if err := tx.Select("important_date_id").Where("id = ? AND contact_id = ?", id, contactID).Limit(1).Find(&reminder).Error; err != nil {
+		return err
+	}
+	resource := fmt.Sprintf("reminder:%d", id)
+	if reminder.ImportantDateID != nil {
+		resource = dateResource(*reminder.ImportantDateID)
+	}
+	return orderContactEdit(tx, contactID, row, []string{resource})
+}
+
+// Record acceptance in the business transaction, never on reservation.
+// A legacy write fences every reservation already issued, but cannot
+// invalidate a subsequent save. Nothing is kept without a live reservation.
+func orderContactEdit(tx *gorm.DB, contactID string, row *models.ContactProfileSubmission, resources []string) error {
+	if len(resources) == 0 {
+		return nil
+	}
+	latest, err := latestContactReservation(tx, contactID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if row != nil && !row.ExpiresAt.After(now) {
+		return ErrProfileSubmissionConflict
+	}
+	if !latest.ExpiresAt.After(now) {
+		return nil
+	}
+	sequence := latest.Sequence
+	if row != nil {
+		sequence = row.Sequence
+		var newer int64
+		if err := tx.Model(&models.ContactEditOrder{}).Where("contact_id = ? AND resource IN ? AND sequence >= ? AND expires_at > ?", contactID, resources, sequence, now).Count(&newer).Error; err != nil {
+			return err
+		}
+		if newer != 0 {
+			return ErrProfileSubmissionConflict
+		}
+	}
+	orders := make([]models.ContactEditOrder, 0, len(resources))
+	seen := make(map[string]bool, len(resources))
+	for _, resource := range resources {
+		if seen[resource] {
+			continue
+		}
+		seen[resource] = true
+		orders = append(orders, models.ContactEditOrder{ContactID: contactID, Resource: resource, Sequence: sequence, ExpiresAt: latest.ExpiresAt})
+	}
+	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "contact_id"}, {Name: "resource"}}, DoUpdates: clause.AssignmentColumns([]string{"sequence", "expires_at"})}).CreateInBatches(orders, 100).Error
 }

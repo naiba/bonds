@@ -3,6 +3,8 @@ package dto
 import "time"
 
 type CreateImportantDateRequest struct {
+	SubmissionID               string `json:"submission_id,omitempty" validate:"omitempty,uuid"`
+	SubmissionUserID           string `json:"-"`
 	Label                      string `json:"label" example:"Birthday"`
 	DatePrecision              string `json:"date_precision" example:"full"`
 	Day                        *int   `json:"day" example:"15"`
@@ -17,6 +19,8 @@ type CreateImportantDateRequest struct {
 }
 
 type UpdateImportantDateRequest struct {
+	SubmissionID               string `json:"submission_id,omitempty" validate:"omitempty,uuid"`
+	SubmissionUserID           string `json:"-"`
 	Label                      string `json:"label" example:"Birthday"`
 	DatePrecision              string `json:"date_precision" example:"full"`
 	Day                        *int   `json:"day" example:"15"`

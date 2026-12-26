@@ -18,7 +18,11 @@ import (
 func TestDavRecoveredCalendarRevision(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		for _, withdraw := range []bool{false, true} {
-			for _, mode := range []string{"gregorian", "report_gregorian", "anniversary-default", "report_anniversary-default", "explicit-default", "anniversary", "report_anniversary", "changed-calendar", "changed-note", "changed-kind", "changed-group", "changed-day", "changed-precision", "changed-duplicate", "changed-anniversary-param", "report_changed-calendar"} {
+			for _, mode := range []string{"v3", "report_v3", "confirm_v3", "changed-v3-scale", "changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat", "changed-v3-language", "changed-v3-duplicate", "changed-v3-anniversary", "gregorian", "report_gregorian", "anniversary-default", "report_anniversary-default", "explicit-default", "anniversary", "report_anniversary", "changed-calendar", "changed-note", "changed-kind", "changed-group", "changed-day", "changed-precision", "changed-duplicate", "changed-anniversary-param", "report_changed-calendar"} {
+				confirm := mode == "confirm_v3"
+				if confirm && withdraw {
+					continue
+				}
 				independent := strings.Contains(mode, "changed-")
 				lookup := strings.HasPrefix(mode, "report_")
 				t.Run(fmt.Sprintf("existing_%t/withdraw_%t/%s", existing, withdraw, mode), func(t *testing.T) {
@@ -120,6 +124,35 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 								field := remote.Get("BDAY")
 								field.Value = day
 								switch mode {
+								case "v3", "report_v3", "confirm_v3", "changed-v3-scale", "changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat", "changed-v3-language", "changed-v3-duplicate", "changed-v3-anniversary":
+									var snapshot models.Contact
+									if err := preloadContactVCardRelations(db).First(&snapshot, "id = ?", c.ID).Error; err != nil {
+										t.Error(err)
+										w.WriteHeader(500)
+										return
+									}
+									remote = BuildContactCardDAVV3(&snapshot)
+									if remote.Value("X-ANNIVERSARY") != "2010-05-14" || remote.Value("UID") != c.ID || clean(remote.Value("BDAY")) != day {
+										t.Error("incorrect v3 projection")
+									}
+									switch mode {
+									case "changed-v3-group":
+										remote.Get("X-ANNIVERSARY").Group = "home"
+									case "changed-v3-scale":
+										remote.Get("X-ANNIVERSARY").Params.Set("CALSCALE", "chinese")
+									case "changed-v3-invalid":
+										remote.SetValue("X-ANNIVERSARY", "2010-02-30")
+									case "changed-v3-extension":
+										remote.SetValue("VERSION", "4.0")
+									case "changed-v3-repeat":
+										remote.AddValue("X-ANNIVERSARY", "2010-05-14")
+									case "changed-v3-language":
+										remote.Get("X-ANNIVERSARY").Params.Set("LANGUAGE", "fr")
+									case "changed-v3-duplicate":
+										remote.SetValue("ANNIVERSARY", "2010-05-14")
+									case "changed-v3-anniversary":
+										remote.SetValue("X-ANNIVERSARY", "2010-05-15")
+									}
 								case "gregorian", "report_gregorian":
 									field.Value = "1992-04-11"
 									field.Params = vcard.Params{"CALSCALE": {"Gregorian"}, "VALUE": {"date-and-or-time"}}
@@ -196,7 +229,9 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						update(11)
 					}
 					wantDay := 12
-					if withdraw {
+					if confirm {
+						wantDay = 11
+					} else if withdraw {
 						wantDay = 11
 						target, err := NewVaultService(db).CreateVault(account, user, dto.CreateVaultRequest{Name: "Destination"}, "en")
 						check(err)
@@ -240,7 +275,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						want = "19920410," + want
 					}
 
-					if !withdraw && !independent {
+					if !withdraw && !independent && !confirm {
 						want += ",19920412"
 					}
 					if strings.Join(writes, ",") != want {
@@ -257,7 +292,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						if !independent && (deletes != 1 || remote != nil) {
 							t.Error("equivalent revision not withdrawn")
 						}
-					} else if !independent && (len(state) != 1 || revision != "date19920412" || clean(remote.Value("BDAY")) != "19920412") {
+					} else if !independent && (len(state) != 1 || revision != fmt.Sprintf("date199204%d", wantDay) || clean(remote.Value("BDAY")) != fmt.Sprintf("199204%d", wantDay)) {
 						t.Error("new birthday not confirmed")
 					}
 					if independent && (remote == nil || deletes != 0 || revision == "date19920411") {
@@ -285,6 +320,49 @@ func TestDavCalendarDigestPreservesSource(t *testing.T) {
 			if digest == davCardDigest(vcard.Card{key: {other}}) {
 				t.Errorf("%s independent date was collapsed: %+v", key, other)
 			}
+		}
+	}
+}
+
+// The extension has the meaning of ANNIVERSARY only in our unambiguous
+// 3.0 projection. Compare against the pre-upgrade standard card.
+func TestDavCalendarDigestAnniversaryProjection(t *testing.T) {
+	standard := func(value string) string {
+		return davCardDigest(vcard.Card{"VERSION": {{Value: "4.0"}}, "ANNIVERSARY": {{Value: value}}})
+	}
+	makeCard := func() vcard.Card {
+		return vcard.Card{"VERSION": {{Value: "3.0"}}, "X-ANNIVERSARY": {{Value: "2010-05-14"}}}
+	}
+	for _, value := range []string{"20100514", "2010-05-14", "1604-05-14"} {
+		card := makeCard()
+		field := card.Get("X-ANNIVERSARY")
+		field.Value = value
+		field.Params = vcard.Params{"CALSCALE": {"Gregorian"}}
+		expected := standard("2010-05-14")
+		if value == "1604-05-14" {
+			field.Params[vcardParamAppleOmitYear] = []string{"1604"}
+			expected = standard("--0514")
+		}
+		if expected == "" || davCardDigest(card) != expected || card.Value("VERSION") != "3.0" || card.Value("X-ANNIVERSARY") != value || card.Get("ANNIVERSARY") != nil || field.Params.Get("CALSCALE") != "Gregorian" {
+			t.Errorf("lost projection or mutated %s", value)
+		}
+	}
+	for name, change := range map[string]func(vcard.Card){
+		"different":   func(c vcard.Card) { c.SetValue("X-ANNIVERSARY", "2010-05-15") },
+		"invalid":     func(c vcard.Card) { c.SetValue("X-ANNIVERSARY", "2010-02-30") },
+		"language":    func(c vcard.Card) { c.Get("X-ANNIVERSARY").Params = vcard.Params{"LANGUAGE": {"fr"}} },
+		"group":       func(c vcard.Card) { c.Get("X-ANNIVERSARY").Group = "home" },
+		"calendar":    func(c vcard.Card) { c.Get("X-ANNIVERSARY").Params = vcard.Params{"CALSCALE": {"chinese"}} },
+		"duplicate":   func(c vcard.Card) { c.AddValue("X-ANNIVERSARY", "2010-05-14") },
+		"aliases":     func(c vcard.Card) { c.SetValue("ANNIVERSARY", "2010-05-14") },
+		"extension":   func(c vcard.Card) { c.SetValue("VERSION", "4.0") },
+		"ambiguous":   func(c vcard.Card) { c.AddValue("VERSION", "3.0") },
+		"unversioned": func(c vcard.Card) { delete(c, "VERSION") },
+	} {
+		card := makeCard()
+		change(card)
+		if davCardDigest(card) == standard("2010-05-14") {
+			t.Errorf("%s accepted as original", name)
 		}
 	}
 }

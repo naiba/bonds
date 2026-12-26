@@ -1,3 +1,4 @@
+import { useCalendarSubmission } from "./useCalendarSubmission";
 import { App } from "antd";
 import {
   useMutation,
@@ -75,25 +76,30 @@ export function useReminderMutations({
   const { message } = App.useApp();
   const { t } = useTranslation();
 
+  const reserve = useCalendarSubmission("reminder");
   const saveMutation = useMutation({
     ...contactCalendarMutationOptions(scope),
-    mutationFn: (operation: ReminderSaveMutationOperation) => {
-      const request = buildReminderRequest(operation);
-      switch (operation.kind) {
-        case "create":
-          return api.reminders.contactsRemindersCreate(
-            operation.source.vaultId,
-            operation.source.contactId,
+    mutationFn: async (operation: ReminderSaveMutationOperation) => {
+      const { source } = operation;
+      const payload = buildReminderRequest(operation);
+      const edit = await reserve(
+        source,
+        operation.kind === "update" ? operation.id : undefined,
+        payload,
+      );
+      const request = { ...payload, submission_id: edit.key };
+      return edit.target === undefined
+        ? api.reminders.contactsRemindersCreate(
+            source.vaultId,
+            source.contactId,
+            request,
+          )
+        : api.reminders.contactsRemindersUpdate(
+            source.vaultId,
+            source.contactId,
+            edit.target,
             request,
           );
-        case "update":
-          return api.reminders.contactsRemindersUpdate(
-            operation.source.vaultId,
-            operation.source.contactId,
-            operation.id,
-            request,
-          );
-      }
     },
     onSuccess: async (_data, operation) => {
       const invalidations = [

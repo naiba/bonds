@@ -230,6 +230,23 @@ func (h *ContactHandler) Get(c *echo.Context) error {
 	return response.OK(c, contact)
 }
 
+// EditSnapshot godoc
+// @Summary Read current contact and dates without recording a visit
+// @Tags contacts
+// @Produce json
+// @Security BearerAuth
+// @Param vault_id path string true "Vault ID"
+// @Param id path string true "Contact ID"
+// @Success 200 {object} response.APIResponse{data=dto.ContactResponse}
+// @Router /vaults/{vault_id}/contacts/{id}/edit-snapshot [get]
+func (h *ContactHandler) EditSnapshot(c *echo.Context) error {
+	detail, err := h.contactService.EditSnapshot(c.Param("id"), middleware.GetUserID(c), c.Param("vault_id"))
+	if err != nil {
+		return profileSubmissionError(c, err)
+	}
+	return response.OK(c, detail)
+}
+
 // PrepareProfileSubmission godoc
 //
 // @Summary Reserve a profile save for seven days and resolve any previous save
@@ -254,7 +271,7 @@ func (h *ContactHandler) PrepareProfileSubmission(c *echo.Context) error {
 	if err := validateRequest(req); err != nil {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
 	}
-	result, err := h.contactService.PrepareProfileSubmission(c.Param("id"), c.Param("vault_id"), middleware.GetUserID(c), req.PreviousSubmissionID)
+	result, err := h.contactService.PrepareContactEdit(c.Param("id"), c.Param("vault_id"), middleware.GetUserID(c), req)
 	if err != nil {
 		return profileSubmissionError(c, err)
 	}

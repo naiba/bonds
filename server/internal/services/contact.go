@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -304,6 +305,21 @@ func (s *ContactService) GetContact(contactID, userID, vaultID string) (*dto.Con
 	return resp, nil
 }
 
+// EditSnapshot reads the whole form from a fresh snapshot. Opening an
+// editor must not increment the contact's visit count.
+func (s *ContactService) EditSnapshot(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
+	var resp *dto.ContactResponse
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		if err := NewVaultService(tx).CheckUserVaultAccess(userID, vaultID, models.PermissionEditor); err != nil {
+			return err
+		}
+		var err error
+		resp, err = readContactDetail(tx, &models.Contact{}, contactID, userID, vaultID, false)
+		return err
+	})
+	return resp, err
+}
+
 func readContactDetail(tx *gorm.DB, contact *models.Contact, contactID, userID, vaultID string, isFav bool) (*dto.ContactResponse, error) {
 	if err := tx.Preload("FirstMetThrough", "vault_id = ?", vaultID).Where("id = ? AND vault_id = ?", contactID, vaultID).First(contact).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -325,6 +341,26 @@ func readContactDetail(tx *gorm.DB, contact *models.Contact, contactID, userID, 
 	return &resp, nil
 }
 
+func editsProfileField(req dto.UpdateContactRequest, field string) bool {
+	return req.ChangedFields == nil || slices.Contains(*req.ChangedFields, field)
+}
+
+func orderProfileEdit(tx *gorm.DB, contactID string, row *models.ContactProfileSubmission, req dto.UpdateContactRequest) error {
+	var resources []string
+	if req.ChangedFields == nil || len(*req.ChangedFields) > 0 {
+		resources = append(resources, "profile")
+	}
+	if changes := req.ImportantDateChanges; changes != nil {
+		for _, update := range changes.Update {
+			resources = append(resources, dateResource(update.ID))
+		}
+		for _, id := range changes.Delete {
+			resources = append(resources, dateResource(id))
+		}
+	}
+	return orderContactEdit(tx, contactID, row, resources)
+}
+
 func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dto.UpdateContactRequest) (*dto.UpdateContactResponse, error) {
 	if err := validateContactName(req.FirstName, req.Nickname); err != nil {
 		return nil, err
@@ -343,7 +379,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	var createdIDs []uint
 	detail, err := s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB) error {
 		owners := []string{contactID}
-		if req.FirstMetThroughContactID != nil {
+		if editsProfileField(req, "first_met_through_contact_id") && req.FirstMetThroughContactID != nil {
 			owners = append(owners, *req.FirstMetThroughContactID)
 		}
 		// Lock all available owners in ID order. A former introducer may
@@ -353,20 +389,51 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		if ownerErr != nil && !errors.Is(ownerErr, ErrContactNotFound) {
 			return ownerErr
 		}
-		var submission *models.ContactProfileSubmission
-		if req.SubmissionID != "" {
-			var err error
-			submission, err = profileSubmission(tx, contactID, vaultID, userID, req.SubmissionID)
-			if err != nil {
-				return err
-			}
-			if err := matchProfileSubmission(submission, req); err != nil {
+		submission, err := beginContactEdit(tx, contactID, vaultID, userID, req.SubmissionID, "profile", 0, req)
+		if err != nil {
+			if errors.Is(err, errProfileAlreadySaved) {
 				createdIDs = submission.CreatedImportantDateIDs
-				return err
 			}
+			return err
 		}
 		if ownerErr != nil {
 			return ownerErr
+		}
+		// A save may wait for another edit. Partial forms must use current
+		// values for untouched fields, including derived scheduling data.
+		contact = models.Contact{}
+		if err := tx.Where("id = ? AND vault_id = ?", contactID, vaultID).Take(&contact).Error; err != nil {
+			return err
+		}
+		if err := orderProfileEdit(tx, contactID, submission, req); err != nil {
+			return err
+		}
+		if !editsProfileField(req, "first_name") {
+			req.FirstName = ptrToStr(contact.FirstName)
+		}
+		if !editsProfileField(req, "nickname") {
+			req.Nickname = ptrToStr(contact.Nickname)
+		}
+		if err := validateContactName(req.FirstName, req.Nickname); err != nil {
+			return err
+		}
+		if !editsProfileField(req, "last_talked_to") {
+			req.LastTalkedTo = contact.LastTalkedTo
+		}
+		if !editsProfileField(req, "stay_in_touch_frequency_days") {
+			req.StayInTouchFrequencyDays = contact.StayInTouchFrequencyDays
+		}
+		if !editsProfileField(req, "first_met_through_contact_id") {
+			req.FirstMetThroughContactID = nil
+		}
+		if !editsProfileField(req, "template_id") {
+			req.TemplateID = nil
+		}
+		if !editsProfileField(req, "listed") {
+			req.Listed = nil
+		}
+		if !editsProfileField(req, "needs_verification") {
+			req.NeedsVerification = nil
 		}
 		// The batch lock normalizes its input. The stored reference must
 		// match a live contact exactly, including for legacy clients.
@@ -404,7 +471,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		contact.LastUpdatedAt = &now
 		// The profile form echoes historical dates, including years no longer
 		// accepted on write. An unrelated edit must leave those columns alone.
-		changeFirstMet := !matchesContactFirstMet(&contact, req)
+		changeFirstMet := editsProfileField(req, "first_met_at") && !matchesContactFirstMet(&contact, req)
 		if changeFirstMet {
 			if err := applyContactFirstMet(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay, &contact); err != nil {
 				return err
@@ -424,13 +491,23 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			"stay_in_touch_frequency_days", "stay_in_touch_trigger_date", "last_updated_at",
 			"listed", "needs_verification",
 		}
+		if req.ChangedFields != nil {
+			columns = slices.DeleteFunc(columns, func(name string) bool {
+				if name == "last_updated_at" {
+					return false
+				}
+				if name == "stay_in_touch_trigger_date" {
+					return !editsProfileField(req, "last_talked_to") && !editsProfileField(req, "stay_in_touch_frequency_days")
+				}
+				return !editsProfileField(req, name)
+			})
+		}
 		if changeFirstMet {
 			columns = append(columns, "first_met_at", "first_met_date_precision", "first_met_year", "first_met_month", "first_met_day")
 		}
 		if err := updateContactProfile(tx, &contact, vaultID, columns...); err != nil {
 			return err
 		}
-		var err error
 		createdIDs, err = applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges)
 		if err != nil {
 			return err
@@ -444,7 +521,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		}
 		if submission != nil {
 			submission.CreatedImportantDateIDs = createdIDs
-			return tx.Model(submission).Select("RequestDigest", "CreatedImportantDateIDs").Updates(submission).Error
+			return commitContactEdit(tx, submission, 0)
 		}
 		return nil
 	})

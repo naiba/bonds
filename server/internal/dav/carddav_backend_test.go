@@ -836,3 +836,52 @@ func TestVCardBirthdaySyncReplacesLinkedLunarSchedule(t *testing.T) {
 		})
 	}
 }
+
+// A gateway can still be holding a browser request when the birthday is
+// rescheduled via a device or a pull. Both paths edit the same reminder.
+func TestCardDAVBirthdayBeforeDelayedEditor(t *testing.T) {
+	for _, entry := range []string{"device", "subscription"} {
+		t.Run(entry, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCardDAVTest(t)
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := createTestContact(t, db, vault, user, "Cedar", "Tree")
+			var birth models.ContactImportantDateType
+			check(db.First(&birth, "vault_id = ? AND internal_type = ?", vault, "birthdate").Error)
+			dates := services.NewImportantDateService(db)
+			d, err := dates.Create(c.ID, vault, dto.CreateImportantDateRequest{ContactImportantDateTypeID: &birth.ID, Month: new(1), Day: new(1), RemindMe: new(true)})
+			check(err)
+			old, err := services.NewContactService(db).PrepareContactEdit(c.ID, vault, user, dto.PrepareProfileSubmissionRequest{Kind: "date", TargetID: d.ID})
+			check(err)
+			path := "/dav/addressbooks/" + user + "/" + vault + "/" + c.ID + ".vcf"
+			obj, err := b.GetAddressObject(ctx, path, &carddav.AddressDataRequest{AllProp: true})
+			check(err)
+			obj.Card.Get(vcard.FieldBirthday).Value = "1604-01-03"
+			if entry == "device" {
+				_, err = b.PutAddressObject(ctx, path, obj.Card, nil)
+			} else {
+				err = db.Transaction(func(tx *gorm.DB) error {
+					_, _, err := services.NewVCardService(tx).UpsertContactFromVCard(tx, obj.Card, vault, user, AccountIDFromContext(ctx), c.ID, "/contacts/cedar.vcf", "rescheduled", nil)
+					return err
+				})
+			}
+			check(err)
+			_, err = dates.Update(d.ID, c.ID, vault, dto.UpdateImportantDateRequest{SubmissionID: old.SubmissionID, SubmissionUserID: user, ContactImportantDateTypeID: &birth.ID, Month: new(1), Day: new(2), RemindMe: new(true)})
+			if err != services.ErrProfileSubmissionConflict {
+				t.Errorf("delayed editor: %v", err)
+			}
+			var pending []models.ContactReminderScheduled
+			check(db.Where("triggered_at IS NULL").Find(&pending).Error)
+			if len(pending) != 1 {
+				t.Fatalf("expected a single schedule, got %d", len(pending))
+			}
+			if at := pending[0].ScheduledAt.UTC(); at.Month() != time.January || at.Day() != 3 {
+				t.Fatalf("expected January 3, got %v", at)
+			}
+		})
+	}
+}
