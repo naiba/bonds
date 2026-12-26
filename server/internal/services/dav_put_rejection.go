@@ -27,7 +27,18 @@ func recordDavRejection(db *gorm.DB, staged models.ContactSubscriptionState) err
 		if res.Error != nil || res.RowsAffected == 0 || !sameDavAttempt(current, staged) {
 			return res.Error
 		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.DavPutRejection{
+		// A commit can succeed even if the sender loses its acknowledgement.
+		// The locked mapping identifies the only attempt still eligible for
+		// settlement. Never treat a conflicting receipt as this attempt's.
+		var saved models.DavPutRejection
+		found := tx.Where("state_id = ?", current.ID).Limit(1).Find(&saved)
+		if found.Error != nil || saved.AttemptID == current.PushAttemptID {
+			return found.Error
+		}
+		if found.RowsAffected != 0 {
+			return tx.Model(&saved).UpdateColumn("attempt_id", current.PushAttemptID).Error
+		}
+		return tx.Create(&models.DavPutRejection{
 			StateID: current.ID, AttemptID: current.PushAttemptID,
 		}).Error
 	})

@@ -5,6 +5,7 @@ import {
   buildImportantDateChanges,
   buildImportantDateCreates,
   committedImportantDateDrafts,
+  restoreImportantDateIDs,
   createEmptyImportantDateDraft,
   importantDatesToDrafts,
 } from "@/pages/contact/contactImportantDates";
@@ -64,7 +65,16 @@ describe("contact important-date aggregate helpers", () => {
       update: [],
       delete: [],
     });
-    const next = [{ ...saved[2], label: "Seed Day" }, existing];
+    expect(restoreImportantDateIDs(saved, [second, existing, first])).toEqual([
+      saved[2],
+      existing,
+      saved[0],
+    ]);
+    const next = restoreImportantDateIDs(saved, [
+      { ...second, label: "Seed Day" },
+      existing,
+    ]);
+    expect(next).toEqual([{ ...saved[2], label: "Seed Day" }, existing]);
     expect(buildImportantDateChanges(saved, next)).toEqual({
       create: [],
       update: [

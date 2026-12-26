@@ -88,6 +88,7 @@
   "err.invalid_important_date_id": "Invalid important date ID",
   "err.important_date_not_found": "Important date not found",
   "err.invalid_important_date": "Invalid important date",
+  "err.profile_submission_conflict": "This save is no longer valid. Reopen the contact to check the latest changes.",
   "err.important_date_singleton_conflict": "This contact already has that profile date",
   "err.failed_to_update_important_date": "Failed to update important date",
   "err.failed_to_delete_important_date": "Failed to delete important date",

@@ -28,7 +28,18 @@ type CreateContactRequest struct {
 	ImportantDates    []CreateImportantDateRequest `json:"important_dates"`
 }
 
+type PrepareProfileSubmissionRequest struct {
+	PreviousSubmissionID string `json:"previous_submission_id,omitempty" validate:"omitempty,uuid"`
+}
+
+type ProfileSubmissionResponse struct {
+	SubmissionID            string `json:"submission_id"`
+	PreviousCommitted       bool   `json:"previous_committed"`
+	CreatedImportantDateIDs []uint `json:"created_important_date_ids,omitempty"`
+}
+
 type UpdateContactRequest struct {
+	SubmissionID             string                       `json:"submission_id,omitempty" validate:"omitempty,uuid"`
 	FirstName                string                       `json:"first_name" validate:"max=255" example:"John"`
 	LastName                 string                       `json:"last_name" validate:"max=255" example:"Doe"`
 	MiddleName               string                       `json:"middle_name" validate:"max=255" example:"Michael"`

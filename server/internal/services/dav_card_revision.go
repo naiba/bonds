@@ -71,6 +71,11 @@ func davCalendarField(key string, field *vcard.Field) *vcard.Field {
 	copy := *field
 	copy.Params = maps.Clone(field.Params)
 	delete(copy.Params, "VALUE")
+	// RFC 6350 §5.8 defaults to Gregorian. A server may make that
+	// explicit, but a different or ambiguous scale is a new revision.
+	if scale := copy.Params["CALSCALE"]; len(scale) == 1 && strings.EqualFold(scale[0], "gregorian") {
+		delete(copy.Params, "CALSCALE")
+	}
 	if marker := copy.Params[vcardParamAppleOmitYear]; y != 0 && len(marker) == 1 && marker[0] == full[:4] {
 		delete(copy.Params, vcardParamAppleOmitYear)
 		y, basic = 0, basic[4:]

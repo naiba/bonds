@@ -211,100 +211,76 @@ func (b *CalDAVBackend) ListCalendarObjects(ctx context.Context, path string, _ 
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar not found"))
 	}
 
-	if err := b.verifyVaultAccess(userID, vaultID); err != nil {
-		return nil, err
+	// UID assignment is bookkeeping outside the snapshot. A move can
+	// commit between assignments, so their individual results cannot
+	// determine membership. Read the entire collection again at most once.
+	objects, assigned, err := b.calendarCollection(userID, vaultID, true)
+	if err == nil && assigned {
+		objects, _, err = b.calendarCollection(userID, vaultID, false)
 	}
+	return objects, err
+}
+
+func (b *CalDAVBackend) calendarCollection(userID, vaultID string, persistUIDs bool) ([]caldav.CalendarObject, bool, error) {
 	var viewer *services.CalendarViewer
 	var dates []models.ContactImportantDate
 	var tasks []models.ContactTask
 	err := services.ReadCalendarSnapshot(b.db, func(tx *gorm.DB) error {
+		snapshot := NewCalDAVBackend(tx)
+		if err := snapshot.verifyVaultAccess(userID, vaultID); err != nil {
+			return err
+		}
 		var err error
 		viewer, err = services.GetCalendarViewer(tx, userID)
 		if err != nil {
 			return err
 		}
-		if err := NewCalDAVBackend(tx).calendarDates(vaultID).Find(&dates).Error; err != nil {
+		if err := snapshot.calendarDates(vaultID).Find(&dates).Error; err != nil {
 			return err
 		}
 		return services.CalendarTasks(tx, vaultID).Find(&tasks).Error
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	// Only persist legacy UIDs after releasing the read snapshot. A move
-	// can still win the conditional assignment below.
+	var assigned bool
 	var objects []caldav.CalendarObject
 	for i := range dates {
-		needsUID := dates[i].UUID == nil || *dates[i].UUID == ""
-		if needsUID {
-			dates[i].UUID = new(services.CalendarUID(nil, "important-date", dates[i].ID))
-		}
-		object, err := importantDateToCalendarObject(&dates[i], viewer)
+		date := &dates[i]
+		object, err := importantDateToCalendarObject(date, viewer)
 		if errors.Is(err, services.ErrImportantDateNotFound) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if needsUID {
+		if persistUIDs && (date.UUID == nil || *date.UUID == "") {
+			assigned = true
 			owners := b.db.Model(&models.Contact{}).Select("id").Where("vault_id = ?", vaultID)
-			result := assignCalendarUID(b.db.Model(&dates[i]).Where("contact_id IN (?)", owners), *dates[i].UUID)
-			if result.Error != nil {
-				return nil, result.Error
-			}
-			if result.RowsAffected == 0 {
-				// Distinguish a competing assignment from a move or deletion.
-				var current models.ContactImportantDate
-				err = b.calendarDates(vaultID).First(&current, "contact_important_dates.id = ?", dates[i].ID).Error
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
-				// Use the winning UID without mixing a newer date or
-				// filename into the collection we already read.
-				dates[i].UUID = current.UUID
-				object, err = importantDateToCalendarObject(&dates[i], viewer)
-				if errors.Is(err, services.ErrImportantDateNotFound) {
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
+			scope := b.db.Model(date).Where("contact_id IN (?)", owners)
+			if err := assignCalendarUID(scope, services.CalendarUID(nil, "important-date", date.ID)).Error; err != nil {
+				return nil, false, err
 			}
 		}
 		objects = append(objects, *object)
 	}
-
 	for i := range tasks {
-		if tasks[i].UUID == nil || *tasks[i].UUID == "" {
-			tasks[i].UUID = new(services.CalendarUID(nil, "task", tasks[i].ID))
-			result := assignCalendarUID(services.CalendarTasks(b.db, vaultID).Where("id = ?", tasks[i].ID), *tasks[i].UUID)
-			if result.Error != nil {
-				return nil, result.Error
-			}
-			if result.RowsAffected == 0 {
-				var current models.ContactTask
-				err := services.CalendarTasks(b.db, vaultID).First(&current, tasks[i].ID).Error
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
-				tasks[i].UUID = current.UUID
+		task := &tasks[i]
+		if persistUIDs && (task.UUID == nil || *task.UUID == "") {
+			assigned = true
+			scope := services.CalendarTasks(b.db, vaultID).Where("id = ?", task.ID)
+			if err := assignCalendarUID(scope, services.CalendarUID(nil, "task", task.ID)).Error; err != nil {
+				return nil, false, err
 			}
 		}
-		object, err := taskToCalendarObject(&tasks[i], userID)
+		object, err := taskToCalendarObject(task, userID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		objects = append(objects, *object)
 	}
-
-	return objects, nil
+	return objects, assigned, nil
 }
 
 func (b *CalDAVBackend) QueryCalendarObjects(ctx context.Context, path string, _ *caldav.CalendarQuery) ([]caldav.CalendarObject, error) {

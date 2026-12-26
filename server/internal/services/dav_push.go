@@ -257,11 +257,18 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			// leave the previous attempt available for verification.
 			outcome := davPushPreparationFailed
 			var receipt *davPushReceipt
+			var refusalUnrecorded bool
 			defer func() {
 				queued, retiring, err := finishDavPush(s.db, state, outcome, &contact, digest, receipt)
 				if err != nil && outcome == davPushRejected {
-					// Retry only the local settlement under the same lease.
-					// A failed commit must never trigger another network PUT.
+					// The mapping and the refusal receipt can recover independently.
+					// Recheck the attempt under lock before either local retry.
+					// Never register a preflight conflict as a PUT outcome.
+					if refusalUnrecorded {
+						if saveErr := recordDavRejection(s.db, state); saveErr != nil {
+							log.Printf("[dav-push] cannot preserve refusal for mapping %d: %v", state.ID, saveErr)
+						}
+					}
 					log.Printf("[dav-push] retrying rejected publication settlement for mapping %d: %v", state.ID, err)
 					queued, retiring, err = finishDavPush(s.db, state, outcome, &contact, digest, nil)
 				}
@@ -347,7 +354,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 				outcome = condition.putFailure()
 				if outcome == davPushRejected {
 					if saveErr := recordDavRejection(s.db, state); saveErr != nil {
-						// The deferred settlement still has the in-memory result.
+						refusalUnrecorded = true
 						log.Printf("[dav-push] cannot record refusal for mapping %d: %v", state.ID, saveErr)
 					}
 				}

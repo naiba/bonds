@@ -230,6 +230,50 @@ func (h *ContactHandler) Get(c *echo.Context) error {
 	return response.OK(c, contact)
 }
 
+// PrepareProfileSubmission godoc
+//
+// @Summary Reserve a profile save for seven days and resolve any previous save
+// @Description A pending previous save is cancelled. A committed one returns its ordered created date IDs. Use the new submission_id for one immutable contact update.
+// @Tags contacts
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param vault_id path string true "Vault ID"
+// @Param id path string true "Contact ID"
+// @Param request body dto.PrepareProfileSubmissionRequest true "Previous save, if any"
+// @Success 200 {object} response.APIResponse{data=dto.ProfileSubmissionResponse}
+// @Failure 403 {object} response.APIResponse
+// @Failure 404 {object} response.APIResponse
+// @Failure 409 {object} response.APIResponse
+// @Router /vaults/{vault_id}/contacts/{id}/profile-submissions [post]
+func (h *ContactHandler) PrepareProfileSubmission(c *echo.Context) error {
+	var req dto.PrepareProfileSubmissionRequest
+	if err := c.Bind(&req); err != nil {
+		return response.BadRequest(c, "err.invalid_request_body", nil)
+	}
+	if err := validateRequest(req); err != nil {
+		return response.ValidationError(c, map[string]string{"validation": err.Error()})
+	}
+	result, err := h.contactService.PrepareProfileSubmission(c.Param("id"), c.Param("vault_id"), middleware.GetUserID(c), req.PreviousSubmissionID)
+	if err != nil {
+		return profileSubmissionError(c, err)
+	}
+	return response.OK(c, result)
+}
+
+func profileSubmissionError(c *echo.Context, err error) error {
+	switch {
+	case errors.Is(err, services.ErrContactNotFound):
+		return response.NotFound(c, "err.contact_not_found")
+	case errors.Is(err, services.ErrProfileSubmissionConflict):
+		return response.Conflict(c, "err.profile_submission_conflict")
+	case errors.Is(err, services.ErrVaultForbidden), errors.Is(err, services.ErrInsufficientPerm):
+		return response.Forbidden(c, "err.vault_forbidden")
+	default:
+		return response.InternalError(c, "err.failed_to_update_contact")
+	}
+}
+
 // Update godoc
 //
 //	@Summary		Update a contact
@@ -264,9 +308,6 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 
 	contact, err := h.contactService.UpdateContact(contactID, vaultID, userID, req)
 	if err != nil {
-		if errors.Is(err, services.ErrContactNotFound) {
-			return response.NotFound(c, "err.contact_not_found")
-		}
 		if errors.Is(err, services.ErrContactLayoutNotFound) {
 			return response.NotFound(c, "err.contact_layout_not_found")
 		}
@@ -285,7 +326,7 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
 			return response.Conflict(c, "err.important_date_singleton_conflict")
 		}
-		return response.InternalError(c, "err.failed_to_update_contact")
+		return profileSubmissionError(c, err)
 	}
 	return response.OK(c, contact)
 }

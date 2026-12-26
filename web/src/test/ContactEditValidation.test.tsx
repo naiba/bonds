@@ -84,6 +84,9 @@ vi.mock("@/api", () => ({
   api: {
     contacts: {
       contactsDetail: vi.fn(),
+      contactsProfileSubmissionsCreate: vi.fn().mockResolvedValue({
+        data: { submission_id: "calendar-profile-submission" },
+      }),
       contactsUpdate: vi.fn(),
       contactsTabsList: vi.fn(),
       contactsList: vi.fn(),

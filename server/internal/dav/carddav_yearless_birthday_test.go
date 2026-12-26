@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/emersion/go-vcard"
+	"github.com/emersion/go-webdav"
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/services"
@@ -308,5 +309,62 @@ func TestCardDAVCorrectLegacyBirthdayToYearless(t *testing.T) {
 	var corrected models.ContactImportantDate
 	if err := db.First(&corrected, date.ID).Error; err != nil || corrected.Year != nil || !corrected.IsYearUnknown || corrected.DatePrecision != "month_day" || corrected.Month == nil || *corrected.Month != 1 || corrected.Day == nil || *corrected.Day != 1 {
 		t.Fatalf("yearless correction not saved: %+v, %v", corrected, err)
+	}
+}
+
+func TestCardDAVLegacyLunarProjection(t *testing.T) {
+	b, db, ctx, vault, user := setupCardDAVTest(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := createTestContact(t, db, vault, user, "Festival", "Guest")
+	var kind models.ContactImportantDateType
+	check(db.First(&kind, "vault_id = ? AND internal_type = ?", vault, "birthdate").Error)
+	// The legacy converter filled the cache using lunar year zero.
+	d := models.ContactImportantDate{ContactID: c.ID, Label: "Festival", ContactImportantDateTypeID: &kind.ID, Month: new(10), Day: new(2), Year: new(0), CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(15)}
+	check(db.Create(&d).Error)
+	book := "/dav/addressbooks/" + user + "/" + vault + "/"
+	path := book + c.ID + ".vcf"
+	for _, stage := range []string{"echo", "other field", "birthday"} {
+		obj, err := b.GetAddressObject(ctx, path, nil)
+		check(err)
+		report, err := b.QueryAddressObjects(ctx, book, &carddav.AddressBookQuery{DataRequest: carddav.AddressDataRequest{AllProp: true}})
+		check(err)
+		if len(report) != 1 || report[0].ETag != obj.ETag {
+			t.Fatalf("unexpected report: %v", report)
+		}
+		for _, v := range []carddav.AddressObject{*obj, report[0]} {
+			card := mustDecodeAddressObjectCard(t, v)
+			field := card.Get("BDAY")
+			if field == nil || field.Value != "1604-09-12" || field.Params.Get("X-APPLE-OMIT-YEAR") != "1604" {
+				t.Errorf("%s unexpected date: %+v", stage, field)
+			}
+		}
+		card := mustDecodeAddressObjectCard(t, *obj)
+		if stage == "other field" {
+			card.SetValue("NICKNAME", "Harvest")
+		}
+		if stage == "birthday" {
+			if card.Value("NICKNAME") != "Harvest" {
+				t.Fatal("unrelated nickname edit did not persist")
+			}
+			card.Get("BDAY").Value = "1604-09-13"
+		}
+		_, err = b.PutAddressObject(ctx, path, card, &carddav.PutAddressObjectOptions{IfMatch: webdav.ConditionalMatch("\"" + obj.ETag + "\"")})
+		if stage == "birthday" {
+			if err == nil {
+				t.Fatal("allowed change to protected date")
+			}
+		} else {
+			check(err)
+		}
+		var stored models.ContactImportantDate
+		check(db.First(&stored, d.ID).Error)
+		if stored.CalendarType != "lunar" || stored.OriginalYear != nil || *stored.OriginalMonth != 8 || *stored.OriginalDay != 15 {
+			t.Fatal("lost original lunar source")
+		}
 	}
 }

@@ -569,7 +569,7 @@ func contactPhotoVCardValue(file *models.File) (string, string) {
 }
 
 func contactBirthdayVCardValue(dates []models.ContactImportantDate) string {
-	if birthday := contactBirthdayImportantDate(dates); birthday != nil && birthday.Month != nil && birthday.Day != nil {
+	if birthday := contactBirthdayImportantDate(dates); birthday != nil {
 		return formatImportantDateVCardValue(birthday)
 	}
 	return ""
@@ -596,7 +596,7 @@ func contactAnniversaryVCardValue(dates []models.ContactImportantDate) string {
 	var first *models.ContactImportantDate
 	for i := range dates {
 		date := &dates[i]
-		if date.Month != nil && date.Day != nil && isAnniversaryImportantDate(date) && (first == nil || date.ID < first.ID) {
+		if isAnniversaryImportantDate(date) && (first == nil || date.ID < first.ID) && formatImportantDateVCardValue(date) != "" {
 			first = date
 		}
 	}
@@ -607,11 +607,15 @@ func contactAnniversaryVCardValue(dates []models.ContactImportantDate) string {
 }
 
 func formatImportantDateVCardValue(date *models.ContactImportantDate) string {
-	if year := importantDateYear(date); year != nil {
-		return fmt.Sprintf("%04d-%02d-%02d", *year, *date.Month, *date.Day)
+	year, month, day := vCardCalendarDay(date)
+	if month == nil || day == nil {
+		return ""
+	}
+	if year != nil {
+		return fmt.Sprintf("%04d-%02d-%02d", *year, *month, *day)
 	}
 	// RFC 6350 reduced dates omit the separator between month and day.
-	return fmt.Sprintf("--%02d%02d", *date.Month, *date.Day)
+	return fmt.Sprintf("--%02d%02d", *month, *day)
 }
 
 func isAnniversaryImportantDate(date *models.ContactImportantDate) bool {

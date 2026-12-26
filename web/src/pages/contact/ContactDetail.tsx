@@ -132,6 +132,7 @@ import {
   areImportantDateDraftsValid,
   buildImportantDateChanges,
   committedImportantDateDrafts,
+  restoreImportantDateIDs,
   importantDatesToDrafts,
 } from "./contactImportantDates";
 import type { ContactImportantDateDraft } from "./contactImportantDates";
@@ -175,6 +176,7 @@ type ContactEditFormValues = Omit<
   | "first_met_year"
   | "first_met_month"
   | "first_met_day"
+  | "submission_id"
   | "important_date_changes"
 > & {
   last_talked_to?: string;
@@ -207,6 +209,10 @@ type SaveProfileOperation = ContactMutationOperation & {
   readonly revision: number;
   readonly profileRevision: number;
   readonly labelIds?: readonly number[];
+};
+
+type PendingProfileSave = SaveProfileOperation & {
+  readonly request: UpdateContactRequest & { submission_id: string };
 };
 
 type DeleteContactMutationOperation = ContactMutationOperation & {
@@ -791,6 +797,9 @@ export default function ContactDetail() {
   const editSession = editor.session;
   const editRevision = useRef(0);
   const profileRevision = useRef(0);
+  const pendingSaves = useRef(
+    new WeakMap<ContactQueryScope, PendingProfileSave>(),
+  );
   const saving = useRef<ContactQueryScope | undefined>(undefined);
   const [isMoveModalOpen, setIsMoveModalOpen] = useState(false);
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
@@ -899,37 +908,70 @@ export default function ContactDetail() {
     ]);
   }
 
+  function acceptProfileSave(save: PendingProfileSave, ids: readonly number[]) {
+    // Read order is independent of insertion order. Never guess which of
+    // two equal dates was removed while this save was in flight.
+    if (
+      ids.length !== save.dates.filter((date) => date.id === undefined).length
+    )
+      throw new Error(t("common.error"));
+    const dates = committedImportantDateDrafts(save.dates, ids);
+    if (editor.isCurrent(save.contact)) {
+      editor.open({ dates, savedRevision: save.profileRevision }, save.contact);
+      if (ids.length) {
+        editForm.setFieldValue(
+          "important_dates",
+          restoreImportantDateIDs(
+            dates,
+            editForm.getFieldValue("important_dates") ?? [],
+          ),
+        );
+      }
+    }
+    return dates;
+  }
+
   async function saveProfile(operation: SaveProfileOperation) {
     // Retrying a label alone must not emit another profile update or DAV push.
     if (!operation.request) return;
+    const { contact, profileRevision } = operation;
+    const { vaultId, contactId } = contact;
+    let save = pendingSaves.current.get(contact);
+    if (!save || save.profileRevision !== profileRevision) {
+      // A changed draft cannot blindly replay the old request. Resolve it
+      // under the contact lock before deciding which rows still need inserts.
+      const { data } = await api.contacts.contactsProfileSubmissionsCreate(
+        vaultId,
+        contactId,
+        { previous_submission_id: save?.request.submission_id },
+      );
+      if (!data?.submission_id) throw new Error(t("common.error"));
+      const request = {
+        ...operation.request,
+        submission_id: data.submission_id,
+      };
+      let dates = operation.dates;
+      if (save && data.previous_committed) {
+        const baseline = acceptProfileSave(
+          save,
+          data.created_important_date_ids ?? [],
+        );
+        dates = restoreImportantDateIDs(baseline, dates);
+        request.important_date_changes = buildImportantDateChanges(
+          baseline,
+          dates,
+        );
+      }
+      save = { ...operation, dates, request };
+      pendingSaves.current.set(contact, save);
+    }
     const response = await api.contacts.contactsUpdate(
-      operation.contact.vaultId,
-      operation.contact.contactId,
-      operation.request,
+      vaultId,
+      contactId,
+      save.request,
     );
-    // The profile has committed even if the next label request fails.
-    // A late receipt belongs only to the opening that submitted these rows.
-    if (!editor.isCurrent(operation.contact)) return;
-    const ids = response.data?.created_important_date_ids ?? [];
-    const dates = committedImportantDateDrafts(operation.dates, ids);
-    editor.open(
-      { dates, savedRevision: operation.profileRevision },
-      operation.contact,
-    );
-    if (!ids.length) return;
-
-    // Preserve edits and removals made while waiting for the response.
-    const byKey = new Map(dates.map(({ key, id }) => [key, id]));
-    const current: ContactImportantDateDraft[] =
-      editForm.getFieldValue("important_dates") ?? [];
-    editForm.setFieldValue(
-      "important_dates",
-      current.map((draft) =>
-        draft.id === undefined && byKey.has(draft.key)
-          ? { ...draft, id: byKey.get(draft.key) }
-          : draft,
-      ),
-    );
+    acceptProfileSave(save, response.data?.created_important_date_ids ?? []);
+    pendingSaves.current.delete(contact);
   }
 
   async function saveLabels(operation: SaveProfileOperation) {
@@ -1997,9 +2039,9 @@ export default function ContactDetail() {
                 contact: editSession.contact,
                 request,
                 profileRevision: profileRevision.current,
-                dates: values.important_dates ?? [],
+                dates: structuredClone(values.important_dates ?? []),
                 revision: editRevision.current,
-                labelIds: values.label_ids,
+                labelIds: values.label_ids?.slice(),
               } satisfies SaveProfileOperation),
             );
           }}

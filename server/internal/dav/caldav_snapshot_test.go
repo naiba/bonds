@@ -6,7 +6,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/services"
 	"gorm.io/gorm"
 )
 
@@ -70,5 +72,119 @@ func TestCalDAVSnapshotDuringReplacement(t *testing.T) {
 				t.Fatal("invalid final snapshot", after.Body.String())
 			}
 		})
+	}
+}
+
+func TestCalDAVMoveBetweenUIDCommits(t *testing.T) {
+	for _, kind := range []string{"dates", "tasks", "mixed"} {
+		t.Run(kind, func(t *testing.T) {
+			b, db, ctx, source, user := setupCalDAVSnapshotTest(t)
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			target, err := services.NewVaultService(db).CreateVault(AccountIDFromContext(ctx), user, dto.CreateVaultRequest{Name: "Destination"}, "en")
+			check(err)
+			c := createTestContact(t, db, source, user, "Calendar", "Guest")
+			for i := range 2 {
+				if kind == "tasks" || kind == "mixed" && i == 1 {
+					_, err = services.NewTaskService(db).Create(c.ID, source, user, dto.CreateTaskRequest{Label: "Send card"})
+				} else {
+					_, err = services.NewImportantDateService(db).Create(c.ID, source, dto.CreateImportantDateRequest{Label: "Celebration", Year: new(2027), Month: new(4), Day: new(i + 11), RemindMe: new(false)})
+				}
+				check(err)
+			}
+			moved := false
+			check(db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("calendar:move_after_assignment", func(tx *gorm.DB) {
+				if moved || tx.RowsAffected != 1 || tx.Statement.Table != "contact_important_dates" && tx.Statement.Table != "contact_tasks" {
+					return
+				}
+				moved = true
+				_, err := services.NewContactMoveService(db).Move(c.ID, source, target.ID, user)
+				check(err)
+			}))
+			root := "/dav/calendars/" + user + "/"
+			report := func(vault string) string {
+				body := `<c:calendar-query xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>`
+				return calendarRequest(t, b, ctx, "REPORT", root+vault+"/", body, 207).Body.String()
+			}
+			count := func(s string) int { return strings.Count(s, "BEGIN:VCALENDAR") }
+			first := count(report(source))
+			old, destination := count(report(source)), report(target.ID)
+			t.Logf("first=%d source=%d destination=%d", first, old, count(destination))
+			if !moved || first != 0 && first != 2 || old != 0 || count(destination) != 2 {
+				t.Error("partial calendar during atomic move")
+			}
+			objects, err := b.ListCalendarObjects(ctx, root+target.ID+"/", nil)
+			check(err)
+			if len(objects) != 2 || objects[0].Path == objects[1].Path {
+				t.Fatal("missing distinct objects")
+			}
+			for _, obj := range objects {
+				got := calendarRequest(t, b, ctx, "GET", obj.Path, "", 200)
+				if got.Header().Get("ETag") != "\""+obj.ETag+"\"" || !strings.Contains(destination, obj.Path) || !strings.Contains(destination, obj.ETag) {
+					t.Errorf("inconsistent representation %s: %s %s", obj.Path, obj.ETag, got.Header().Get("ETag"))
+				}
+			}
+		})
+	}
+}
+
+// A subscriber and another first sync can read between UID commits.
+// The bookkeeping writes must leave the event and task versions untouched.
+func TestCalDAVConcurrentFirstReports(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVSnapshotTest(t)
+	contact := createTestContact(t, db, vault, user, "Iris", "Garden")
+	date := models.ContactImportantDate{ContactID: contact.ID, Label: "Bloom", Day: new(9), Month: new(4), Year: new(2028)}
+	task := models.ContactTask{VaultID: vault, Label: "Prepare card"}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(db.Create(&date).Error)
+	check(db.Create(&task).Error)
+	root := "/dav/calendars/" + user + "/" + vault + "/"
+	report := func() string {
+		body := `<c:calendar-query xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>`
+		return calendarRequest(t, b, ctx, "REPORT", root, body, 207).Body.String()
+	}
+	export := func() string {
+		calendar, err := services.NewCalendarICSService(db).ExportVault(vault, user)
+		check(err)
+		return string(calendar)
+	}
+	before := export()
+	var between, other string
+	check(db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("calendar:overlap", func(tx *gorm.DB) {
+		if tx.Statement.Table == "contact_important_dates" && tx.RowsAffected == 1 && between == "" {
+			between = export()
+			other = report()
+		}
+	}))
+	first := report()
+	if between != before || export() != before || strings.Count(first, "BEGIN:VCALENDAR") != 2 || first != other || report() != first {
+		t.Fatal("first REPORT or ICS identity changed during assignment")
+	}
+	objects, err := b.ListCalendarObjects(ctx, root, nil)
+	check(err)
+	if len(objects) != 2 {
+		t.Fatal("incomplete collection")
+	}
+	for _, obj := range objects {
+		got := calendarRequest(t, b, ctx, "GET", obj.Path, "", 200)
+		if got.Header().Get("ETag") != "\""+obj.ETag+"\"" || !strings.Contains(first, obj.ETag) {
+			t.Fatalf("mismatched ETag for %s", obj.Path)
+		}
+	}
+	for _, row := range []any{&date, &task} {
+		var stored int64
+		check(db.Model(row).Where("uuid IS NOT NULL AND uuid <> ''").Count(&stored).Error)
+		if stored != 1 {
+			t.Fatal("missing persisted UID")
+		}
 	}
 }

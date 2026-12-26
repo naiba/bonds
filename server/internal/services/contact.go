@@ -262,13 +262,21 @@ func (s *ContactService) writeProfile(contactID *string, userID, vaultID string,
 	var contact models.Contact
 	var resp *dto.ContactResponse
 	err := s.davPushService.writeContact(s.db, vaultID, contactID, func(tx *gorm.DB) error {
-		if err := write(tx); err != nil {
-			return err
+		writeErr := write(tx)
+		if writeErr != nil && !errors.Is(writeErr, errProfileAlreadySaved) {
+			return writeErr
 		}
 		var err error
 		resp, err = readContactDetail(tx, &contact, *contactID, userID, vaultID, false)
-		return err
+		if err != nil {
+			return err
+		}
+		// A replay reads current detail but must skip publication and indexing.
+		return writeErr
 	})
+	if errors.Is(err, errProfileAlreadySaved) {
+		return resp, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -332,62 +340,83 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		}
 		return nil, err
 	}
-	if req.FirstMetThroughContactID != nil {
-		if err := validateContactBelongsToVault(s.db, *req.FirstMetThroughContactID, vaultID); err != nil {
-			return nil, err
-		}
-	}
-	if err := validateContactTemplateBelongsToVault(s.db, req.TemplateID, vaultID); err != nil {
-		return nil, err
-	}
-	if err := validateContactPromotionRequest(s.db, &contact, req); err != nil {
-		return nil, err
-	}
-
-	now := time.Now()
-	contact.FirstName = &req.FirstName
-	contact.LastName = strPtrOrNil(req.LastName)
-	contact.MiddleName = strPtrOrNil(req.MiddleName)
-	contact.Nickname = strPtrOrNil(req.Nickname)
-	contact.MaidenName = strPtrOrNil(req.MaidenName)
-	contact.Prefix = strPtrOrNil(req.Prefix)
-	contact.Suffix = strPtrOrNil(req.Suffix)
-	contact.GenderID = req.GenderID
-	contact.PronounID = req.PronounID
-	// template_id 缺省时保持原值。联系人编辑表单不带这个字段，按“整体替换”处理的话，
-	// 每次编辑联系人都会把它的自定义模板清空。模板有自己的接口负责修改。
-	if req.TemplateID != nil {
-		contact.TemplateID = req.TemplateID
-	}
-	contact.LastTalkedTo = req.LastTalkedTo
-	contact.FirstMetThroughContactID = req.FirstMetThroughContactID
-	contact.StayInTouchFrequencyDays = req.StayInTouchFrequencyDays
-	contact.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(req.LastTalkedTo, req.StayInTouchFrequencyDays)
-	contact.LastUpdatedAt = &now
-	// The profile form echoes historical dates, including years no longer
-	// accepted on write. An unrelated edit must leave those columns alone.
-	changeFirstMet := !matchesContactFirstMet(&contact, req)
-	if changeFirstMet {
-		if err := applyContactFirstMet(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay, &contact); err != nil {
-			return nil, err
-		}
-	}
-	if req.Listed != nil {
-		contact.Listed = *req.Listed
-	}
-	if req.NeedsVerification != nil {
-		contact.NeedsVerification = *req.NeedsVerification
-	}
-
 	var createdIDs []uint
 	detail, err := s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB) error {
 		owners := []string{contactID}
-		if contact.FirstMetThroughContactID != nil {
-			owners = append(owners, *contact.FirstMetThroughContactID)
+		if req.FirstMetThroughContactID != nil {
+			owners = append(owners, *req.FirstMetThroughContactID)
 		}
-		if err := lockContactsBelongToVault(tx, owners, vaultID); err != nil {
+		// Lock all available owners in ID order. A former introducer may
+		// have moved since a committed save. We can still read that receipt
+		// and the current profile, never write the obsolete association.
+		ownerErr := lockContactsBelongToVault(tx, owners, vaultID)
+		if ownerErr != nil && !errors.Is(ownerErr, ErrContactNotFound) {
+			return ownerErr
+		}
+		var submission *models.ContactProfileSubmission
+		if req.SubmissionID != "" {
+			var err error
+			submission, err = profileSubmission(tx, contactID, vaultID, userID, req.SubmissionID)
+			if err != nil {
+				return err
+			}
+			if err := matchProfileSubmission(submission, req); err != nil {
+				createdIDs = submission.CreatedImportantDateIDs
+				return err
+			}
+		}
+		if ownerErr != nil {
+			return ownerErr
+		}
+		// The batch lock normalizes its input. The stored reference must
+		// match a live contact exactly, including for legacy clients.
+		if req.FirstMetThroughContactID != nil {
+			if err := validateContactBelongsToVault(tx, *req.FirstMetThroughContactID, vaultID); err != nil {
+				return err
+			}
+		}
+		if err := validateContactTemplateBelongsToVault(tx, req.TemplateID, vaultID); err != nil {
 			return err
 		}
+		if err := validateContactPromotionRequest(tx, &contact, req); err != nil {
+			return err
+		}
+
+		now := time.Now()
+		contact.FirstName = &req.FirstName
+		contact.LastName = strPtrOrNil(req.LastName)
+		contact.MiddleName = strPtrOrNil(req.MiddleName)
+		contact.Nickname = strPtrOrNil(req.Nickname)
+		contact.MaidenName = strPtrOrNil(req.MaidenName)
+		contact.Prefix = strPtrOrNil(req.Prefix)
+		contact.Suffix = strPtrOrNil(req.Suffix)
+		contact.GenderID = req.GenderID
+		contact.PronounID = req.PronounID
+		// template_id 缺省时保持原值。联系人编辑表单不带这个字段，按“整体替换”处理的话，
+		// 每次编辑联系人都会把它的自定义模板清空。模板有自己的接口负责修改。
+		if req.TemplateID != nil {
+			contact.TemplateID = req.TemplateID
+		}
+		contact.LastTalkedTo = req.LastTalkedTo
+		contact.FirstMetThroughContactID = req.FirstMetThroughContactID
+		contact.StayInTouchFrequencyDays = req.StayInTouchFrequencyDays
+		contact.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(req.LastTalkedTo, req.StayInTouchFrequencyDays)
+		contact.LastUpdatedAt = &now
+		// The profile form echoes historical dates, including years no longer
+		// accepted on write. An unrelated edit must leave those columns alone.
+		changeFirstMet := !matchesContactFirstMet(&contact, req)
+		if changeFirstMet {
+			if err := applyContactFirstMet(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay, &contact); err != nil {
+				return err
+			}
+		}
+		if req.Listed != nil {
+			contact.Listed = *req.Listed
+		}
+		if req.NeedsVerification != nil {
+			contact.NeedsVerification = *req.NeedsVerification
+		}
+
 		columns := []string{
 			"first_name", "last_name", "middle_name", "nickname",
 			"maiden_name", "prefix", "suffix", "gender_id",
@@ -412,6 +441,10 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			if err := NewFeedRecorder(tx).Record(contact.ID, "", ActionContactUpdated, desc, nil, nil); err != nil {
 				return err
 			}
+		}
+		if submission != nil {
+			submission.CreatedImportantDateIDs = createdIDs
+			return tx.Model(submission).Select("RequestDigest", "CreatedImportantDateIDs").Updates(submission).Error
 		}
 		return nil
 	})

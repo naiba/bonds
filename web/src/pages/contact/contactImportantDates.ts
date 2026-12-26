@@ -58,6 +58,20 @@ export function committedImportantDateDrafts(
   );
 }
 
+// Merge by client row identity. Equal dates can be independently created,
+// reordered, removed or rescheduled before the receipt becomes available.
+export function restoreImportantDateIDs(
+  committed: readonly ContactImportantDateDraft[],
+  drafts: readonly ContactImportantDateDraft[],
+): ContactImportantDateDraft[] {
+  const byKey = new Map(committed.map(({ key, id }) => [key, id]));
+  return drafts.map((draft) =>
+    draft.id === undefined && byKey.has(draft.key)
+      ? { ...draft, id: byKey.get(draft.key) }
+      : draft,
+  );
+}
+
 function hasValidCalendarDate(
   value: CalendarDatePickerValue | undefined,
 ): value is CalendarDatePickerValue {

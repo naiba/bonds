@@ -192,3 +192,19 @@ func ImportantDateHasCalendarDay(date *models.ContactImportantDate) bool {
 	}
 	return date.Day != nil && date.Month != nil && validCalendarParts(date.Year, date.Month, date.Day)
 }
+
+// A card has no occurrence year. Use the same reference as a new
+// yearless date, even when an older writer cached a year-zero conversion.
+// Never change the stored source or the year used for scheduling.
+func vCardCalendarDay(date *models.ContactImportantDate) (year, month, day *int) {
+	year, month, day = importantDateYear(date), date.Month, date.Day
+	if year == nil && date.CalendarType == "lunar" && date.OriginalYear == nil &&
+		date.OriginalMonth != nil && date.OriginalDay != nil && ImportantDateHasCalendarDay(date) {
+		converter, _ := calendarPkg.Get(calendarPkg.Lunar)
+		projected, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Month: *date.OriginalMonth, Day: *date.OriginalDay}, calendarProjectionReferenceYear)
+		if err == nil {
+			return nil, &projected.Month, &projected.Day
+		}
+	}
+	return year, month, day
+}

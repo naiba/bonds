@@ -27,7 +27,7 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		for _, reason := range []string{"no-uid-conflict", "supported-address-data", "valid-address-object-resource",
 			"valid-address-data", "max-resource-size", "conflict_status", "byte_order_mark", "conflict_without_condition", "settlement_rollback",
-			"utf16le", "utf16be", "conflict_utf16le", "conflict_utf16be", "rejection_outage", "precondition_outage", "receipt_rollback", "permission", "outage", "rate_limit", "precondition"} {
+			"utf16le", "utf16be", "conflict_utf16le", "conflict_utf16be", "rejection_outage", "precondition_outage", "receipt_rejection_outage", "receipt_precondition_outage", "receipt_rollback", "permission", "outage", "rate_limit", "precondition"} {
 			t.Run(fmt.Sprintf("existing_%t/%s", existing, reason), func(t *testing.T) {
 				pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 				db := pull.db
@@ -51,10 +51,14 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 					checkDavPublication(t, db.Callback().Delete().After("gorm:delete").Register("test:rollback_rejection", failOnce))
 					checkDavPublication(t, db.Callback().Update().After("gorm:update").Register("test:rollback_rejection", failOnce))
 				}
-				if reason == "receipt_rollback" {
+				interruptedReceipt := outage && strings.HasPrefix(reason, "receipt_")
+				var attempts atomic.Int32
+				if reason == "receipt_rollback" || interruptedReceipt {
 					checkDavPublication(t, db.Callback().Create().After("gorm:create").Register("test:rollback_receipt", func(tx *gorm.DB) {
-						if tx.Statement.Table == "dav_put_rejections" {
-							failures.Add(1)
+						if tx.Statement.Table == "dav_put_rejections" && (!interruptedReceipt || attempts.Add(1) == 1) {
+							if !interruptedReceipt {
+								failures.Add(1)
+							}
 							tx.AddError(errors.New("interrupted rejection receipt"))
 						}
 					}))
@@ -129,7 +133,7 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 							w.WriteHeader(409)
 						case "permission":
 							w.WriteHeader(403)
-						case "precondition", "precondition_outage":
+						case "precondition", "precondition_outage", "receipt_precondition_outage":
 							w.WriteHeader(412)
 						case "rate_limit":
 							w.WriteHeader(429)
@@ -205,6 +209,9 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 				}
 				if outage {
 					blocked.Store(false)
+					if interruptedReceipt && attempts.Load() != 2 {
+						t.Errorf("refusal registration attempts: %d, want two", attempts.Load())
+					}
 					var staged models.ContactSubscriptionState
 					checkDavPublication(t, db.Where("contact_id=?", id).Take(&staged).Error)
 					if failures.Load() < 2 || staged.PushLeaseUntil == nil || staged.CardDigest == "" {
@@ -245,6 +252,11 @@ func TestDavBirthdayProtocolRejection(t *testing.T) {
 				}
 				mu.Unlock()
 				if !transient {
+					var unconsumed int64
+					checkDavPublication(t, db.Model(&models.DavPutRejection{}).Count(&unconsumed).Error)
+					if unconsumed != 0 {
+						t.Error("unconsumed refusal")
+					}
 					var states []models.ContactSubscriptionState
 					checkDavPublication(t, db.Where("contact_id=?", id).Find(&states).Error)
 					if len(states) != offset || existing && (states[0].DistantEtag != "19920410" || states[0].ScheduledAttempts != 0 || states[0].PushRequested || states[0].CardDigest != "" || states[0].PushLeaseUntil != nil) {
@@ -334,8 +346,23 @@ func TestDavRejectionAttemptIdentity(t *testing.T) {
 	}
 	save(11)
 	old := stage()
-	checkDavPublication(t, recordDavRejection(db, old))
+	// Lose the registration acknowledgement. Re-entering it must
+	// identify the existing receipt without another INSERT.
+	var inserts atomic.Int32
+	checkDavPublication(t, db.Callback().Create().After("gorm:create").Register("test:count_refusal", func(tx *gorm.DB) {
+		if tx.Statement.Table == "dav_put_rejections" {
+			inserts.Add(1)
+		}
+	}))
+	for range 2 {
+		checkDavPublication(t, recordDavRejection(db.Session(&gorm.Session{NewDB: true}), old))
+	}
+	if inserts.Load() != 1 {
+		t.Fatal("repeated refusal insert after lost acknowledgement")
+	}
 	count(1)
+	// Simulate exit with no local settlement. The next claim must
+	// consume only this receipt and preserve both later edits.
 	save(12)
 	save(11)
 	current := stage()
@@ -352,6 +379,29 @@ func TestDavRejectionAttemptIdentity(t *testing.T) {
 	if !sameDavAttempt(row, current) || row.PushLeaseUntil == nil || !row.PushLeaseUntil.Equal(*current.PushLeaseUntil) || row.ScheduledAttempts != 1 || row.PushRequested {
 		t.Fatal("stale refusal changed active attempt or budget")
 	}
+	// A stale receipt with the same mapping ID is not confirmation.
+	checkDavPublication(t, db.Create(&models.DavPutRejection{StateID: current.ID, AttemptID: old.PushAttemptID}).Error)
+	checkDavPublication(t, recordDavRejection(db, current))
+	count(1)
+	var saved models.DavPutRejection
+	checkDavPublication(t, db.First(&saved, "state_id = ?", current.ID).Error)
+	if saved.AttemptID != current.PushAttemptID {
+		t.Fatal("ignored conflict with an earlier attempt")
+	}
+	// The direct settlement commits but the caller loses its return.
+	for range 2 {
+		_, _, err = finishDavPush(db, current, davPushRejected, &contact, current.CardDigest, nil)
+		checkDavPublication(t, err)
+		count(0)
+	}
+	checkDavPublication(t, NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))
+	var remaining int64
+	checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("contact_id=?", id).Count(&remaining).Error)
+	if remaining != 0 {
+		t.Fatal("settled rejected create survived takeover")
+	}
+	save(12)
+	current = stage()
 	checkDavPublication(t, recordDavRejection(db, current))
 	count(1)
 	checkDavPublication(t, books.Delete(book.ID, vault))

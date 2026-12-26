@@ -868,3 +868,203 @@ for (const timezoneId of ["America/Nuuk", "UTC"]) {
     });
   });
 }
+
+for (const outcome of [
+  "undelivered",
+  "lost",
+  "rescheduled",
+  "removed",
+  "late",
+] as const) {
+  test(
+    "recover a profile save after a gateway failure: " + outcome,
+    async ({ page }) => {
+      const { api, vault, createContact, modal, open, save } =
+        await setupEditor(page);
+      const contact = await createContact("Cedar", 1);
+      const { path } = contact;
+      await page.clock.setFixedTime(new Date("2025-01-03T12:00:00Z"));
+      await page.goto(path);
+      await open(contact);
+      await expect(modal).toHaveCSS("transform", "none");
+      const panel = modal
+        .locator(".ant-collapse")
+        .filter({ hasText: "Other important dates" });
+      const fields = panel.locator(".ant-space-compact .ant-select");
+      await modal.getByText(/Other important dates/).click();
+      await panel.locator(".ant-btn-dashed").click();
+      await panel.locator("input.ant-input").fill("Festival");
+      await pickCalendarOption(page, fields.nth(1), /^April$/);
+      await pickCalendarOption(page, fields.nth(2), /^9$/);
+      await panel.getByRole("switch").click();
+      await expect(panel.getByRole("switch")).toBeChecked();
+
+      const delivered = outcome !== "undelivered" && outcome !== "late";
+      const endpoint = "**/api" + path;
+      let original: object | undefined;
+      await page.route(endpoint, async (route) => {
+        if (route.request().method() !== "PUT" || original)
+          return route.continue();
+        original = route.request().postDataJSON();
+        if (delivered) expect((await route.fetch()).status()).toBe(200);
+        await route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "Upstream unavailable" } },
+        });
+      });
+      const failed = page.waitForResponse(
+        (r) => r.url().endsWith(path) && r.status() === 502,
+      );
+      await save.click();
+      await failed;
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      const rows = async (url: string) =>
+        (await api(url)).filter(
+          (row: { label: string }) => row.label === "Festival",
+        );
+      const first = await rows(path + "/dates");
+      const linked = await rows(path + "/reminders");
+      expect(first).toHaveLength(delivered ? 1 : 0);
+      expect(linked).toHaveLength(first.length);
+      const changed = outcome === "rescheduled" || outcome === "late";
+      if (changed) await pickCalendarOption(page, fields.nth(2), /^10$/);
+      if (outcome === "removed")
+        await panel
+          .getByRole("button", { name: "Delete", exact: true })
+          .click();
+      await save.click();
+      await expect(modal).toBeHidden();
+      if (outcome === "late") {
+        const token = await page.evaluate(() => localStorage.getItem("token"));
+        const late = await page.request.put("/api" + path, {
+          headers: { Authorization: "Bearer " + token },
+          data: original,
+        });
+        expect(late.status()).toBe(409);
+      }
+      await page.reload();
+      const expected =
+        outcome === "removed" ? [] : [{ day: changed ? 10 : 9, month: 4 }];
+      const dates = await rows(path + "/dates");
+      const reminders = await rows(path + "/reminders");
+      expect(dates).toMatchObject(expected);
+      expect(reminders).toMatchObject(expected);
+      const pending = await rows(vault + "/reminders");
+      expect(pending).toMatchObject(expected);
+      if (dates.length) {
+        expect(pending[0].id).toBe(reminders[0].id);
+        expect(pending[0].next_occurrence).toMatch(
+          changed ? /-04-10$/ : /-04-09$/,
+        );
+      }
+      if (delivered && dates.length) {
+        expect(dates[0].id).toBe(first[0].id);
+        expect(reminders[0].id).toBe(linked[0].id);
+      }
+    },
+  );
+}
+
+test("recover two equal profile rows after lost receipt and partial label failure", async ({
+  page,
+}) => {
+  const { api, vault, createContact, modal, open, save, firstName } =
+    await setupEditor(page);
+  const label = await api(vault + "/settings/labels", { name: "Meadow" });
+  const other = await api(vault + "/settings/labels", { name: "Forest" });
+  const contact = await createContact("Willow", 1);
+  const { path } = contact;
+  await page.clock.setFixedTime(new Date("2025-01-03T12:00:00Z"));
+  await page.goto(path);
+  await open(contact);
+  await expect(modal).toHaveCSS("transform", "none");
+  const labels = modal
+    .locator(".ant-select")
+    .filter({ has: page.locator("#label_ids") });
+  await labels.click();
+  const menu = page.locator(".ant-select-dropdown:visible");
+  await expect(menu).toHaveCSS("transform", "none");
+  for (const name of ["Meadow", "Forest"]) {
+    await menu
+      .locator(".ant-select-item-option")
+      .filter({ hasText: name })
+      .click();
+    await expect(labels).toContainText(name);
+  }
+  await firstName.click();
+  const panel = modal
+    .locator(".ant-collapse")
+    .filter({ hasText: "Other important dates" });
+  await modal.getByText(/Other important dates/).click();
+  const fields = panel.locator(".ant-space-compact .ant-select");
+  for (const i of [0, 1]) {
+    await panel.locator(".ant-btn-dashed").click();
+    await panel.locator("input.ant-input").nth(i).fill("Festival");
+    await pickCalendarOption(page, fields.nth(3 * i + 1), /^April$/);
+    await pickCalendarOption(page, fields.nth(3 * i + 2), /^9$/);
+    await panel.getByRole("switch").nth(i).click();
+    await expect(panel.getByRole("switch").nth(i)).toBeChecked();
+  }
+  const held = Promise.withResolvers<number[]>();
+  const release = Promise.withResolvers<void>();
+  let writes = 0;
+  await page.route("**/api" + path, async (route) => {
+    if (route.request().method() !== "PUT" || ++writes !== 1)
+      return route.continue();
+    const response = await route.fetch();
+    held.resolve((await response.json()).data.created_important_date_ids);
+    await release.promise;
+    await route.fulfill({
+      status: 502,
+      json: { success: false, error: { message: "Upstream unavailable" } },
+    });
+  });
+  const attempts: number[] = [];
+  await page.route("**/api" + path + "/labels", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const id = route.request().postDataJSON().label_id;
+    const fail = id === label.id && !attempts.includes(id);
+    attempts.push(id);
+    if (fail)
+      return route.fulfill({
+        status: 503,
+        json: { success: false, error: { message: "Label unavailable" } },
+      });
+    return route.continue();
+  });
+  await save.click();
+  const ids = await held.promise;
+  try {
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).not.toBe(ids[1]);
+    await panel
+      .getByRole("button", { name: "Delete", exact: true })
+      .first()
+      .click();
+    await expect(fields).toHaveCount(3);
+    await pickCalendarOption(page, fields.nth(2), /^10$/);
+  } finally {
+    release.resolve();
+  }
+  await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+  await save.click();
+  await expect.poll(() => attempts.length).toBe(2);
+  await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+  expect(await api(path + "/labels")).toMatchObject([{ label_id: other.id }]);
+  await save.click();
+  await expect(modal).toBeHidden();
+  expect(writes).toBe(2);
+  expect(attempts.filter((id) => id === other.id)).toHaveLength(1);
+  expect(await api(path + "/labels")).toHaveLength(2);
+  await page.reload();
+  const festival = (row: { label: string }) => row.label === "Festival";
+  expect((await api(path + "/dates")).filter(festival)).toMatchObject([
+    { id: ids[1], day: 10, month: 4 },
+  ]);
+  expect((await api(path + "/reminders")).filter(festival)).toMatchObject([
+    { day: 10, month: 4 },
+  ]);
+  expect((await api(vault + "/reminders")).filter(festival)).toMatchObject([
+    { next_occurrence: expect.stringMatching(/-04-10$/) },
+  ]);
+});

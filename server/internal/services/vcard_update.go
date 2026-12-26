@@ -61,7 +61,7 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 		return ErrVCardInvalidData
 	}
 	// Partial dates have no BDAY projection, so omission cannot mean deletion.
-	if birthday != nil && (birthday.Month == nil || birthday.Day == nil) && incoming == "" {
+	if birthday != nil && incoming == "" && formatImportantDateVCardValue(birthday) == "" {
 		return nil
 	}
 	if birthday == nil {
@@ -70,10 +70,10 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 		}
 		return ImportContactVCardFields(db, vcard.Card{vcard.FieldBirthday: card[vcard.FieldBirthday]}, current.ID, current.VaultID, "")
 	}
-	currentYear := importantDateYear(birthday)
+	currentYear, currentMonth, currentDay := vCardCalendarDay(birthday)
 	// A reduced BDAY explicitly removes the year, even a stored year zero.
 	sameYear := (currentYear == nil && year == 0) || (currentYear != nil && year != 0 && *currentYear == year)
-	if incoming != "" && sameYear && birthday.Month != nil && birthday.Day != nil && *birthday.Month == month && *birthday.Day == day {
+	if incoming != "" && sameYear && currentMonth != nil && currentDay != nil && *currentMonth == month && *currentDay == day {
 		return nil
 	}
 	// The Gregorian projection cannot edit a lunar source or a separately synced

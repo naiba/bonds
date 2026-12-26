@@ -63,6 +63,7 @@
   "err.invalid_important_date_id": "ID de fecha importante inválido",
   "err.important_date_not_found": "Fecha importante no encontrada",
   "err.invalid_important_date": "Fecha importante no válida",
+  "err.profile_submission_conflict": "Este guardado ya no es válido. Vuelve a abrir el contacto para comprobar los cambios.",
   "err.important_date_singleton_conflict": "Este contacto ya tiene esa fecha de perfil",
   "err.failed_to_update_important_date": "Error al actualizar fecha importante",
   "err.failed_to_delete_important_date": "Error al eliminar fecha importante",

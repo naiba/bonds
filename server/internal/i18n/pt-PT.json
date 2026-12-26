@@ -63,6 +63,7 @@
   "err.invalid_important_date_id": "ID de data importante inválido",
   "err.important_date_not_found": "Data importante não encontrada",
   "err.invalid_important_date": "Data importante inválida",
+  "err.profile_submission_conflict": "Esta gravação já não é válida. Volte a abrir o contacto para verificar as alterações.",
   "err.important_date_singleton_conflict": "Este contacto já possui essa data de perfil",
   "err.failed_to_update_important_date": "Falha ao atualizar data importante",
   "err.failed_to_delete_important_date": "Falha ao eliminar data importante",

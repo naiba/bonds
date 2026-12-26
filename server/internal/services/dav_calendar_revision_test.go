@@ -18,7 +18,7 @@ import (
 func TestDavRecoveredCalendarRevision(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		for _, withdraw := range []bool{false, true} {
-			for _, mode := range []string{"explicit-default", "anniversary", "report_anniversary", "changed-calendar", "changed-note", "changed-kind", "changed-group", "changed-day", "changed-precision", "changed-duplicate", "changed-anniversary-param", "report_changed-calendar"} {
+			for _, mode := range []string{"gregorian", "report_gregorian", "anniversary-default", "report_anniversary-default", "explicit-default", "anniversary", "report_anniversary", "changed-calendar", "changed-note", "changed-kind", "changed-group", "changed-day", "changed-precision", "changed-duplicate", "changed-anniversary-param", "report_changed-calendar"} {
 				independent := strings.Contains(mode, "changed-")
 				lookup := strings.HasPrefix(mode, "report_")
 				t.Run(fmt.Sprintf("existing_%t/withdraw_%t/%s", existing, withdraw, mode), func(t *testing.T) {
@@ -120,6 +120,12 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 								field := remote.Get("BDAY")
 								field.Value = day
 								switch mode {
+								case "gregorian", "report_gregorian":
+									field.Value = "1992-04-11"
+									field.Params = vcard.Params{"CALSCALE": {"Gregorian"}, "VALUE": {"date-and-or-time"}}
+								case "anniversary-default", "report_anniversary-default":
+									remote.Get("ANNIVERSARY").Value = "20100514"
+									remote.Get("ANNIVERSARY").Params = vcard.Params{"CALSCALE": {"gregorian"}}
 								case "explicit-default":
 									field.Params = vcard.Params{"VALUE": {"date-and-or-time"}}
 								case "anniversary", "report_anniversary":
@@ -265,16 +271,16 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 
 func TestDavCalendarDigestPreservesSource(t *testing.T) {
 	for _, key := range []string{vcard.FieldBirthday, vcard.FieldAnniversary} {
-		field := &vcard.Field{Value: "1604-02-29", Params: vcard.Params{vcardParamAppleOmitYear: {"1604"}, "VALUE": {"DATE-AND-OR-TIME"}}}
+		field := &vcard.Field{Value: "1604-02-29", Params: vcard.Params{vcardParamAppleOmitYear: {"1604"}, "VALUE": {"DATE-AND-OR-TIME"}, "CALSCALE": {"GREGORIAN"}}}
 		card := vcard.Card{key: {field}}
 		digest := davCardDigest(card)
 		if digest == "" || digest != davCardDigest(vcard.Card{key: {{Value: "--0229"}}}) ||
-			field.Value != "1604-02-29" || field.Params.Get(vcardParamAppleOmitYear) != "1604" || field.Params.Get("VALUE") != "DATE-AND-OR-TIME" {
+			field.Value != "1604-02-29" || field.Params.Get(vcardParamAppleOmitYear) != "1604" || field.Params.Get("VALUE") != "DATE-AND-OR-TIME" || field.Params.Get("CALSCALE") != "GREGORIAN" {
 			t.Errorf("%s altered or lost marked leap day", key)
 		}
 		for _, other := range []*vcard.Field{
 			{Value: "16040229"}, {Value: "--02-2-9"}, {Value: "16040229", Params: vcard.Params{vcardParamAppleOmitYear: {"1604", "1604"}}},
-			{Value: "--0229", Group: "person"}, {Value: "--0229", Params: vcard.Params{"LANGUAGE": {"fr"}}},
+			{Value: "--0229", Params: vcard.Params{"CALSCALE": {"gregorian", "gregorian"}}}, {Value: "--0229", Group: "person"}, {Value: "--0229", Params: vcard.Params{"LANGUAGE": {"fr"}}},
 		} {
 			if digest == davCardDigest(vcard.Card{key: {other}}) {
 				t.Errorf("%s independent date was collapsed: %+v", key, other)

@@ -8,6 +8,7 @@ func AllModels() []interface{} {
 		&AuthActionToken{},
 		&Vault{},
 		&Contact{},
+		&ContactProfileSubmission{},
 		&UserVault{},
 		&ContactVaultUser{},
 
