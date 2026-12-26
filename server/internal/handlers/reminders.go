@@ -164,10 +164,12 @@ func (h *ReminderHandler) Update(c *echo.Context) error {
 //	@Param			vault_id	path	string	true	"Vault ID"
 //	@Param			contact_id	path	string	true	"Contact ID"
 //	@Param			id			path	integer	true	"Reminder ID"
+//	@Param			Idempotency-Key	header	string	false	"Reserved deletion submission ID"
 //	@Success		204			"No Content"
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse
+//	@Failure		409			{object}	response.APIResponse
 //	@Failure		500			{object}	response.APIResponse
 //	@Router			/vaults/{vault_id}/contacts/{contact_id}/reminders/{id} [delete]
 func (h *ReminderHandler) Delete(c *echo.Context) error {
@@ -178,7 +180,11 @@ func (h *ReminderHandler) Delete(c *echo.Context) error {
 		return response.BadRequest(c, "err.invalid_reminder_id", nil)
 	}
 
-	if err := h.reminderService.Delete(uint(id), contactID, vaultID); err != nil {
+	err = h.reminderService.DeleteWithSubmission(uint(id), contactID, vaultID, middleware.GetUserID(c), c.Request().Header.Get("Idempotency-Key"))
+	if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+		return profileSubmissionError(c, err)
+	}
+	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
 		}

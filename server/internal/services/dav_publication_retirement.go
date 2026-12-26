@@ -112,7 +112,7 @@ func retiringDavEcho(tx *gorm.DB, sub *models.AddressBookSubscription, obj cardd
 		return false, err
 	}
 	for _, state := range pending {
-		if state.CardDigest != "" && state.CardDigest == davCardDigest(obj.Card) ||
+		if matchesDavCard(state.CardDigest, obj.Card) ||
 			strongDavRevision(obj.ETag) && state.DistantEtag == obj.ETag && sameDavObjectURI(sub, state.DistantURI, obj.Path) {
 			return true, nil
 		}

@@ -20,6 +20,7 @@ type CreateReminderRequest struct {
 }
 
 type UpdateReminderRequest struct {
+	ChangedFields    *[]string `json:"changed_fields,omitempty" validate:"omitempty,dive,oneof=date label type"`
 	SubmissionID     string    `json:"submission_id,omitempty" validate:"omitempty,uuid"`
 	SubmissionUserID string    `json:"-"`
 	Label            string    `json:"label" validate:"required" example:"Call Mom"`

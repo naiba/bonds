@@ -5,7 +5,10 @@ import type {
 } from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import { hasValidLunarSelection } from "@/components/calendarDatePickerValue";
-import { buildImportantDateRequest } from "@/utils/importantDatePrecision";
+import {
+  buildImportantDateRequest,
+  calendarChanges,
+} from "@/utils/importantDatePrecision";
 import { buildImportantDatePickerValue } from "./modules/importantDatesModuleHelpers";
 
 export type ContactImportantDateDraft = {
@@ -125,28 +128,6 @@ export function buildImportantDateCreates(
   return (drafts ?? []).map((draft) => draftToRequest(draft));
 }
 
-function importantDateMatchesDraft(
-  date: ContactImportantDateDraft,
-  draft: ContactImportantDateDraft,
-): boolean {
-  // Compare the same source fields that populated the form. Serializing
-  // first can turn a recovered lunar year into an unintended date edit.
-  const original = date.calendarDate;
-  const edited = draft.calendarDate;
-  return (
-    original !== undefined &&
-    date.label === draft.label &&
-    original.calendarType === edited?.calendarType &&
-    (original.datePrecision ?? "full") === (edited.datePrecision ?? "full") &&
-    original.year === edited.year &&
-    original.month === edited.month &&
-    original.day === edited.day &&
-    (date.contact_important_date_type_id ?? null) ===
-      (draft.contact_important_date_type_id ?? null) &&
-    (date.remind_me ?? false) === draft.remind_me
-  );
-}
-
 function changedImportantDateDrafts(
   originals: readonly ContactImportantDateDraft[],
   drafts: readonly ContactImportantDateDraft[],
@@ -159,7 +140,8 @@ function changedImportantDateDrafts(
   return drafts.flatMap((draft) => {
     const original =
       draft.id === undefined ? undefined : originalByID.get(draft.id);
-    return original && importantDateMatchesDraft(original, draft)
+    return original?.calendarDate &&
+      calendarChanges(original, draft).length === 0
       ? []
       : [{ draft, original }];
   });
@@ -186,9 +168,15 @@ export function buildImportantDateChanges(
     if (draft.id === undefined) {
       create.push(draftToRequest(draft));
     } else {
+      const request = draftToRequest(draft, original);
       update.push({
         id: draft.id,
-        important_date: draftToRequest(draft, original),
+        important_date: {
+          ...request,
+          changed_fields: original
+            ? calendarChanges(original, draft)
+            : undefined,
+        },
       });
     }
   }

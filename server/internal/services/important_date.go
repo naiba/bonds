@@ -192,7 +192,17 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		return nil, err
 	}
 	previous := date
-	if !validCalendarSource(req.CalendarType, req.OriginalMonth, req.OriginalDay) {
+	if !editsCalendarField(req.ChangedFields, "label") {
+		req.Label = date.Label
+	}
+	if !editsCalendarField(req.ChangedFields, "contact_important_date_type_id") {
+		req.ContactImportantDateTypeID = date.ContactImportantDateTypeID
+	}
+	if !editsCalendarField(req.ChangedFields, "remind_me") {
+		req.RemindMe = nil
+	}
+	changeDate := editsCalendarField(req.ChangedFields, "date")
+	if changeDate && !validCalendarSource(req.CalendarType, req.OriginalMonth, req.OriginalDay) {
 		return nil, ErrImportantDateInvalidPrecision
 	}
 	label := req.Label
@@ -223,14 +233,16 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 	date.ContactImportantDateTypeID = req.ContactImportantDateTypeID
 	var stored models.ContactReminder
 	setLinkedReminderDate(&stored, &previous)
-	if !keepsLunarProjection(&stored, req.CalendarType, req.Year, req.Month, req.Day, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
+	if changeDate && !keepsLunarProjection(&stored, req.CalendarType, req.Year, req.Month, req.Day, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
 		date.Day, date.Month, date.Year = req.Day, req.Month, req.Year
 		applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
 			&date.Day, &date.Month, &date.Year,
 			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
 	}
-	if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
-		return nil, err
+	if changeDate {
+		if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
+			return nil, err
+		}
 	}
 	if req.RemindMe != nil {
 		date.RemindMe = *req.RemindMe
@@ -266,7 +278,17 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 }
 
 func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error {
-	return s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
+	return s.DeleteWithSubmission(id, contactID, vaultID, "", "")
+}
+
+// Match a committed DELETE before looking for the now absent row. Return
+// the replay sentinel through the transaction to skip all publication work.
+func (s *ImportantDateService) DeleteWithSubmission(id uint, contactID, vaultID, userID, key string) error {
+	err := s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
+		row, err := beginContactEdit(tx, contactID, vaultID, userID, key, "del_date", id, id)
+		if err != nil {
+			return err
+		}
 		var date models.ContactImportantDate
 		if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(&date).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -274,9 +296,16 @@ func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error 
 			}
 			return err
 		}
-		_, err := NewImportantDateService(tx).DeleteCalendarEvent(&date, vaultID)
-		return err
+		_, err = NewImportantDateService(tx).deleteCalendarEvent(&date, vaultID, row)
+		if err != nil {
+			return err
+		}
+		return commitContactEdit(tx, row, 0)
 	})
+	if errors.Is(err, errProfileAlreadySaved) {
+		return nil
+	}
+	return err
 }
 
 func (s *ImportantDateService) delete(id uint, contactID, vaultID string) error {
@@ -456,7 +485,11 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 // DeleteCalendarEvent cascades from the same locked row whose projection
 // and version the DAV writer just validated in this transaction.
 func (s *ImportantDateService) DeleteCalendarEvent(date *models.ContactImportantDate, vaultID string) (bool, error) {
-	if err := orderContactEdit(s.db, date.ContactID, nil, []string{dateResource(date.ID)}); err != nil {
+	return s.deleteCalendarEvent(date, vaultID, nil)
+}
+
+func (s *ImportantDateService) deleteCalendarEvent(date *models.ContactImportantDate, vaultID string, row *models.ContactProfileSubmission) (bool, error) {
+	if err := orderContactEdit(s.db, date.ContactID, row, []string{dateResource(date.ID)}); err != nil {
 		return false, err
 	}
 	if err := s.delete(date.ID, date.ContactID, vaultID); err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -58,6 +59,10 @@ func (s *ContactService) PrepareContactEdit(contactID, vaultID, userID string, r
 			return nil, ErrProfileSubmissionConflict
 		}
 	case "date", "reminder":
+	case "del_date", "del_reminder":
+		if req.TargetID == 0 {
+			return nil, ErrProfileSubmissionConflict
+		}
 	default:
 		return nil, ErrProfileSubmissionConflict
 	}
@@ -216,8 +221,14 @@ func orderContactEdit(tx *gorm.DB, contactID string, row *models.ContactProfileS
 	sequence := latest.Sequence
 	if row != nil {
 		sequence = row.Sequence
+		// Earlier releases recorded one order for the entire profile.
+		// Honor it until expiry without renewing it for independent edits.
+		compare := resources
+		if slices.Contains(resources, profileNames) || slices.Contains(resources, profileMeeting) || slices.Contains(resources, profileOther) {
+			compare = append(slices.Clone(resources), "profile")
+		}
 		var newer int64
-		if err := tx.Model(&models.ContactEditOrder{}).Where("contact_id = ? AND resource IN ? AND sequence >= ? AND expires_at > ?", contactID, resources, sequence, now).Count(&newer).Error; err != nil {
+		if err := tx.Model(&models.ContactEditOrder{}).Where("contact_id = ? AND resource IN ? AND sequence >= ? AND expires_at > ?", contactID, compare, sequence, now).Count(&newer).Error; err != nil {
 			return err
 		}
 		if newer != 0 {
@@ -235,3 +246,46 @@ func orderContactEdit(tx *gorm.DB, contactID string, row *models.ContactProfileS
 	}
 	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "contact_id"}, {Name: "resource"}}, DoUpdates: clause.AssignmentColumns([]string{"sequence", "expires_at"})}).CreateInBatches(orders, 100).Error
 }
+
+// Calendar editors send complete values for compatibility. The optional
+// mask distinguishes a deliberate reschedule from a label edit made before
+// another editor changed the date. Date precision and source form one field.
+func editsCalendarField(fields *[]string, name string) bool {
+	return fields == nil || slices.Contains(*fields, name)
+}
+
+const (
+	profileNames   = "profile:names"
+	profileMeeting = "profile:first_met"
+	profileOther   = "profile:other"
+)
+
+// OrderContactProfileChanges is called under the contact lock by device,
+// subscription and merge writers. Remote ETags and local timestamps alone
+// cannot invalidate a pending edit. Compare only the editable values.
+func OrderContactProfileChanges(tx *gorm.DB, before, after *models.Contact) error {
+	names := func(c *models.Contact) [7]string {
+		return [7]string{
+			ptrToStr(c.FirstName), ptrToStr(c.LastName), ptrToStr(c.MiddleName), ptrToStr(c.Nickname),
+			ptrToStr(c.Prefix), ptrToStr(c.Suffix), ptrToStr(c.MaidenName),
+		}
+	}
+	var resources []string
+	if names(before) != names(after) {
+		resources = append(resources, profileNames)
+	}
+	if !sameProfileValue(before.FirstMetAt, after.FirstMetAt) || !sameProfileValue(before.FirstMetYear, after.FirstMetYear) ||
+		!sameProfileValue(before.FirstMetMonth, after.FirstMetMonth) || !sameProfileValue(before.FirstMetDay, after.FirstMetDay) ||
+		!sameProfileValue(before.FirstMetDatePrecision, after.FirstMetDatePrecision) {
+		resources = append(resources, profileMeeting)
+	}
+	if !sameProfileValue(before.FirstMetThroughContactID, after.FirstMetThroughContactID) ||
+		!sameProfileValue(before.GenderID, after.GenderID) || !sameProfileValue(before.PronounID, after.PronounID) ||
+		!sameProfileValue(before.LastTalkedTo, after.LastTalkedTo) || !sameProfileValue(before.StayInTouchFrequencyDays, after.StayInTouchFrequencyDays) ||
+		before.NeedsVerification != after.NeedsVerification {
+		resources = append(resources, profileOther)
+	}
+	return orderContactEdit(tx, before.ID, nil, resources)
+}
+
+func sameProfileValue[T comparable](a, b *T) bool { return a == b || a != nil && b != nil && *a == *b }

@@ -368,6 +368,9 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 			contact.Nickname = strPtrOrNil(card.Value(vcard.FieldNickname))
 			contact.LastUpdatedAt = &now
 			if err := b.db.Transaction(func(tx *gorm.DB) error {
+				if err := services.OrderContactProfileChanges(tx, &current, &contact); err != nil {
+					return err
+				}
 				// Preserve legacy employment before writing the new profile title.
 				err := services.ReplaceContactVCardFields(tx, card, contact.ID, vaultID, accountID)
 				if errors.Is(err, services.ErrVCardInvalidData) {

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/services"
 )
 
@@ -103,4 +104,54 @@ func TestCalDAVWriteValidatorLists(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A conditional device edit and the three browser deletion paths all
+// affect the same calendar day, including its last linked reminder.
+func TestCalDAVEditBeforeRemoval(t *testing.T) {
+	b, db, ctx, vault, user := setupCalDAVTest(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := createTestContact(t, db, vault, user, "Birch", "Garden")
+	root := "/dav/calendars/" + user + "/" + vault + "/"
+	dates := services.NewImportantDateService(db)
+	d, err := dates.Create(c.ID, vault, dto.CreateImportantDateRequest{Label: "Festival", Year: new(2001), Month: new(8), Day: new(15), RemindMe: new(true)})
+	check(err)
+	var r models.ContactReminder
+	check(db.First(&r, "important_date_id = ?", d.ID).Error)
+	profiles := services.NewContactService(db)
+	key := func(kind string, id uint) string {
+		row, err := profiles.PrepareContactEdit(c.ID, vault, user, dto.PrepareProfileSubmissionRequest{Kind: kind, TargetID: id})
+		check(err)
+		return row.SubmissionID
+	}
+	profile, delDate, delReminder := key("profile", 0), key("del_date", d.ID), key("del_reminder", r.ID)
+	objects, err := b.ListCalendarObjects(ctx, root, nil)
+	check(err)
+	if len(objects) != 1 {
+		t.Fatalf("events: %d", len(objects))
+	}
+	path := objects[0].Path
+	read := calendarRequest(t, b, ctx, "GET", path, "", 200)
+	day := strings.ReplaceAll(read.Body.String(), "20010815", "20010817")
+	if day == read.Body.String() {
+		t.Fatal("no calendar day")
+	}
+	calendarRequest(t, b, ctx, "PUT", path, day, 201, http.Header{"If-Match": {read.Header().Get("ETag")}})
+	_, err = profiles.UpdateContact(c.ID, vault, user, dto.UpdateContactRequest{SubmissionID: profile, ChangedFields: &[]string{}, ImportantDateChanges: &dto.ImportantDateChangesRequest{Delete: []uint{d.ID}}})
+	for _, failure := range []error{err, dates.DeleteWithSubmission(d.ID, c.ID, vault, user, delDate), services.NewReminderService(db).DeleteWithSubmission(r.ID, c.ID, vault, user, delReminder)} {
+		if failure != services.ErrProfileSubmissionConflict {
+			t.Fatalf("stale removal: %v", failure)
+		}
+	}
+	var pending []models.ContactReminderScheduled
+	check(db.Where("triggered_at IS NULL").Find(&pending).Error)
+	if len(pending) != 1 || pending[0].ScheduledAt.Day() != 17 || !strings.Contains(calendarRequest(t, b, ctx, "GET", path, "", 200).Body.String(), "20010817") {
+		t.Fatalf("lost accepted day: %+v", pending)
+	}
+	t.Log("conditional PUT preserved August 17, all three earlier deletions conflicted")
 }

@@ -133,6 +133,10 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 			target.FirstMetThroughContactID = nil
 		}
 		target.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(target.LastTalkedTo, target.StayInTouchFrequencyDays)
+		before := byID[target.ID]
+		if err := OrderContactProfileChanges(tx, &before, &target); err != nil {
+			return err
+		}
 		if err := tx.Omit(clause.Associations).Save(&target).Error; err != nil {
 			return err
 		}

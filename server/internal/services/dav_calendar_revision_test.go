@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-vcard"
+	"github.com/naiba/bonds/internal/database"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 )
@@ -18,8 +19,19 @@ import (
 func TestDavRecoveredCalendarRevision(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		for _, withdraw := range []bool{false, true} {
-			for _, mode := range []string{"v3", "report_v3", "confirm_v3", "changed-v3-scale", "changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat", "changed-v3-language", "changed-v3-duplicate", "changed-v3-anniversary", "gregorian", "report_gregorian", "anniversary-default", "report_anniversary-default", "explicit-default", "anniversary", "report_anniversary", "changed-calendar", "changed-note", "changed-kind", "changed-group", "changed-day", "changed-precision", "changed-duplicate", "changed-anniversary-param", "report_changed-calendar"} {
-				confirm := mode == "confirm_v3"
+			for _, mode := range []string{
+				"v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
+				"report_v3-combined", "report_v3-relocated-combined", "confirm_v3-combined",
+				"changed-v3-email", "changed-v3-phone",
+				"v3", "report_v3", "confirm_v3", "changed-v3-scale",
+				"changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat",
+				"changed-v3-language", "changed-v3-duplicate", "changed-v3-anniversary", "gregorian",
+				"report_gregorian", "anniversary-default", "report_anniversary-default", "explicit-default",
+				"anniversary", "report_anniversary", "changed-calendar", "changed-note",
+				"changed-kind", "changed-group", "changed-day", "changed-precision",
+				"changed-duplicate", "changed-anniversary-param", "report_changed-calendar",
+			} {
+				confirm := strings.HasPrefix(mode, "confirm_v3")
 				if confirm && withdraw {
 					continue
 				}
@@ -36,6 +48,35 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					}
 					c, err := NewContactService(db).CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Cedar"})
 					check(err)
+					addDetail := func(kind, value string, preferred bool) {
+						t.Helper()
+						var typ models.ContactInformationType
+						check(db.First(&typ, "account_id = ? AND type = ?", account, kind).Error)
+						info := dto.CreateContactInformationRequest{TypeID: typ.ID, Data: value, Pref: &preferred}
+						if mode == "v3-internet-email" || strings.HasSuffix(mode, "mixed-combined") && value == "cedar@example.com" {
+							info.Kind = "internet"
+						}
+						svc := NewContactInformationService(db)
+						entry, err := svc.Create(c.ID, vault, info)
+						check(err)
+						// Pref defaults to true on insert. Exercise the actual
+						// stored non-preferred value, not just the request.
+						if !preferred {
+							_, err = svc.Update(entry.ID, c.ID, vault, dto.UpdateContactInformationRequest{
+								TypeID: typ.ID, Data: value, Kind: info.Kind, Pref: &preferred,
+							})
+							check(err)
+						}
+					}
+					if strings.HasSuffix(mode, "email") || strings.HasSuffix(mode, "combined") {
+						addDetail("email", "cedar@example.com", mode != "v3-email")
+					}
+					if strings.HasSuffix(mode, "combined") {
+						addDetail("email", "alternate@example.com", false)
+					}
+					if strings.HasSuffix(mode, "phone") || strings.HasSuffix(mode, "combined") {
+						addDetail("phone", "+12025550112", true)
+					}
 					var birth models.ContactImportantDateType
 					check(db.First(&birth, "vault_id=? AND internal_type=?", vault, "birthdate").Error)
 					dates := NewImportantDateService(db)
@@ -43,6 +84,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					check(err)
 					var mu sync.Mutex
 					var remote vcard.Card
+					filename := c.ID
 					var deletes int
 					var methods, writes []string
 					seen := make(chan bool, 32)
@@ -53,10 +95,13 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						defer mu.Unlock()
 						defer func() { seen <- true }()
 						if lookup && r.Method == "REPORT" && r.URL.Path == "/people/" {
-							methods = append(methods, "REPORT")
+							if strings.Contains(mode, "relocated") {
+								filename = "server-assigned"
+							}
+							methods = append(methods, "REPORT("+filename+".vcf)")
 							w.Header().Set("Content-Type", "application/xml")
 							w.WriteHeader(207)
-							fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/people/%s.vcf</d:href><d:propstat><d:prop><d:getetag>%s</d:getetag><c:address-data>`, c.ID, version())
+							fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/people/%s.vcf</d:href><d:propstat><d:prop><d:getetag>%s</d:getetag><c:address-data>`, filename, version())
 							checkErr := vcard.NewEncoder(w).Encode(remote)
 							if checkErr != nil {
 								t.Error(checkErr)
@@ -64,7 +109,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							fmt.Fprint(w, `</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
 							return
 						}
-						if r.URL.Path != "/people/"+c.ID+".vcf" {
+						if r.URL.Path != "/people/"+filename+".vcf" {
 							t.Error("wrong path")
 							w.WriteHeader(404)
 							return
@@ -110,6 +155,9 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 								w.WriteHeader(400)
 								return
 							}
+							if mode == "v3-email" && card.Get("EMAIL").Params.Get("PREF") != "" {
+								t.Error("expected non-preferred email")
+							}
 							day := clean(card.Value("BDAY"))
 							if remote == nil && r.Header.Get("If-None-Match") != "*" || remote != nil && r.Header.Get("If-Match") != version() {
 								t.Error("incorrect condition")
@@ -123,8 +171,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 								t.Logf("received original days %q, %q", remote.Value("BDAY"), remote.Value("ANNIVERSARY"))
 								field := remote.Get("BDAY")
 								field.Value = day
-								switch mode {
-								case "v3", "report_v3", "confirm_v3", "changed-v3-scale", "changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat", "changed-v3-language", "changed-v3-duplicate", "changed-v3-anniversary":
+								if strings.Contains(mode, "v3") {
 									var snapshot models.Contact
 									if err := preloadContactVCardRelations(db).First(&snapshot, "id = ?", c.ID).Error; err != nil {
 										t.Error(err)
@@ -136,6 +183,10 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 										t.Error("incorrect v3 projection")
 									}
 									switch mode {
+									case "changed-v3-email":
+										remote.Get("EMAIL").Value = "another@example.com"
+									case "changed-v3-phone":
+										remote.Get("TEL").Value = "+12025550113"
 									case "changed-v3-group":
 										remote.Get("X-ANNIVERSARY").Group = "home"
 									case "changed-v3-scale":
@@ -153,34 +204,37 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 									case "changed-v3-anniversary":
 										remote.SetValue("X-ANNIVERSARY", "2010-05-15")
 									}
-								case "gregorian", "report_gregorian":
-									field.Value = "1992-04-11"
-									field.Params = vcard.Params{"CALSCALE": {"Gregorian"}, "VALUE": {"date-and-or-time"}}
-								case "anniversary-default", "report_anniversary-default":
-									remote.Get("ANNIVERSARY").Value = "20100514"
-									remote.Get("ANNIVERSARY").Params = vcard.Params{"CALSCALE": {"gregorian"}}
-								case "explicit-default":
-									field.Params = vcard.Params{"VALUE": {"date-and-or-time"}}
-								case "anniversary", "report_anniversary":
-									remote.Get("ANNIVERSARY").Value = "20100514"
-								case "changed-day":
-									remote.Get("ANNIVERSARY").Value = "20100515"
-								case "changed-anniversary-param":
-									remote.Get("ANNIVERSARY").Params = vcard.Params{"LANGUAGE": {"en"}}
-								case "changed-duplicate":
-									remote["BDAY"] = append(remote["BDAY"], &vcard.Field{Value: day})
-								case "changed-precision":
-									field.Value = "--0411"
-								case "changed-group":
-									field.Group = "family"
-								case "changed-calendar", "report_changed-calendar":
-									field.Params = vcard.Params{"CALSCALE": {"x-lunar"}}
-								case "changed-note":
-									field.Params = vcard.Params{"X-BIRTHPLACE": {"North"}}
-								case "changed-kind":
-									field.Params = vcard.Params{"VALUE": {"text"}, "LANGUAGE": {"en"}}
+								} else {
+									switch mode {
+									case "gregorian", "report_gregorian":
+										field.Value = "1992-04-11"
+										field.Params = vcard.Params{"CALSCALE": {"Gregorian"}, "VALUE": {"date-and-or-time"}}
+									case "anniversary-default", "report_anniversary-default":
+										remote.Get("ANNIVERSARY").Value = "20100514"
+										remote.Get("ANNIVERSARY").Params = vcard.Params{"CALSCALE": {"gregorian"}}
+									case "explicit-default":
+										field.Params = vcard.Params{"VALUE": {"date-and-or-time"}}
+									case "anniversary", "report_anniversary":
+										remote.Get("ANNIVERSARY").Value = "20100514"
+									case "changed-day":
+										remote.Get("ANNIVERSARY").Value = "20100515"
+									case "changed-anniversary-param":
+										remote.Get("ANNIVERSARY").Params = vcard.Params{"LANGUAGE": {"en"}}
+									case "changed-duplicate":
+										remote["BDAY"] = append(remote["BDAY"], &vcard.Field{Value: day})
+									case "changed-precision":
+										field.Value = "--0411"
+									case "changed-group":
+										field.Group = "family"
+									case "changed-calendar", "report_changed-calendar":
+										field.Params = vcard.Params{"CALSCALE": {"x-lunar"}}
+									case "changed-note":
+										field.Params = vcard.Params{"X-BIRTHPLACE": {"North"}}
+									case "changed-kind":
+										field.Params = vcard.Params{"VALUE": {"text"}, "LANGUAGE": {"en"}}
+									}
 								}
-								t.Logf("independent server revision BDAY %s params %v", field.Value, field.Params)
+								t.Logf("server revision BDAY %s params %v", field.Value, field.Params)
 								// The upstream committed this revision before a gateway lost the reply.
 								w.WriteHeader(502)
 								return
@@ -227,6 +281,15 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					}
 					if existing {
 						update(11)
+					}
+					if mode == "v3-legacy-mixed-combined" {
+						var mapping models.ContactSubscriptionState
+						check(db.First(&mapping, "contact_id = ?", c.ID).Error)
+						old, _, paired := strings.Cut(mapping.CardDigest, ":")
+						if !paired {
+							t.Fatal("missing projection for mixed emails")
+						}
+						check(db.Model(&mapping).UpdateColumn("card_digest", old).Error)
 					}
 					wantDay := 12
 					if confirm {
@@ -280,6 +343,9 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					}
 					if strings.Join(writes, ",") != want {
 						t.Errorf("wanted accepted writes %s", want)
+					}
+					if !withdraw && strings.Contains(mode, "relocated") && (len(state) != 1 || !strings.HasSuffix(state[0].DistantURI, "/people/server-assigned.vcf")) {
+						t.Error("server-assigned path not retained")
 					}
 					if lookup && !strings.Contains(strings.Join(methods, ","), "REPORT") {
 						t.Error("missing UID lookup")
@@ -364,5 +430,104 @@ func TestDavCalendarDigestAnniversaryProjection(t *testing.T) {
 		if davCardDigest(card) == standard("2010-05-14") {
 			t.Errorf("%s accepted as original", name)
 		}
+	}
+}
+
+func TestDavCalendarDigestContactProjection(t *testing.T) {
+	staged := vcard.Card{
+		"VERSION": {{Value: "4.0"}},
+		"EMAIL":   {{Value: "fern@example.org", Params: vcard.Params{"PREF": {"1"}}}},
+		"TEL":     {{Value: "+12025550100", Params: vcard.Params{"PREF": {"1"}, "TYPE": {"work"}}}},
+	}
+	digest := davCardDigest(staged)
+	project := func() vcard.Card {
+		return vcard.Card{
+			"VERSION": {{Value: "3.0"}},
+			"EMAIL":   {{Value: "fern@example.org", Params: vcard.Params{"TYPE": {"PREF", "internet"}}}},
+			"TEL":     {{Value: "+12025550100", Params: vcard.Params{"TYPE": {"pref", "work"}}}},
+		}
+	}
+	card := project()
+	if !matchesDavCard(digest, card) || !matchesDavCard(digest, staged) ||
+		card.Get("EMAIL").Params.Get("PREF") != "" || card.Get("TEL").Params.Get("TYPE") != "pref" || card.Value("VERSION") != "3.0" {
+		t.Fatal("did not preserve the source or staged revision")
+	}
+	for name, change := range map[string]func(vcard.Card){
+		"group":       func(c vcard.Card) { c.Get("EMAIL").Group = "home" },
+		"custom":      func(c vcard.Card) { c.Get("TEL").Params.Set("X-SOURCE", "other") },
+		"independent": func(c vcard.Card) { c.Get("EMAIL").Params.Add("TYPE", "home") },
+		"mixed":       func(c vcard.Card) { c.Get("TEL").Params.Set("PREF", "1") },
+		"second":      func(c vcard.Card) { c.Get("TEL").Params.Set("PREF", "2") },
+		"duplicate":   func(c vcard.Card) { c.Get("EMAIL").Params.Add("TYPE", "INTERNET") },
+		"twice":       func(c vcard.Card) { c.Get("TEL").Params.Add("TYPE", "PREF") },
+		"missing":     func(c vcard.Card) { delete(c, "VERSION") },
+		"ambiguous":   func(c vcard.Card) { c.AddValue("VERSION", "3.0") },
+		"version":     func(c vcard.Card) { c.SetValue("VERSION", "4.0") },
+		"extra":       func(c vcard.Card) { c.AddValue("TEL", "+12025550100") },
+	} {
+		c := project()
+		change(c)
+		if matchesDavCard(digest, c) {
+			t.Errorf("independent %s accepted", name)
+		}
+	}
+	for _, key := range []string{"PHOTO", "IMPP", "X-SOCIALPROFILE"} {
+		staged[key] = []*vcard.Field{{Value: "https://example.org/item", Params: vcard.Params{"PREF": {"1"}}}}
+		c := project()
+		c.AddValue(key, "https://example.org/item")
+		if matchesDavCard(davCardDigest(staged), c) {
+			t.Errorf("lossy %s accepted", key)
+		}
+		delete(staged, key)
+	}
+}
+
+func TestDavEmailProjectionUpgrade(t *testing.T) {
+	syncer, clients, _, vault, user, _ := setupDavSyncTest(t)
+	sub := createPushSubscription(t, clients, vault, user, SyncWayPush)
+	db := syncer.db
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	contact, err := NewContactService(db).CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Maple"})
+	check(err)
+	// Upgrade a live single-digest reservation without reissuing it.
+	if db.Dialector.Name() == "postgres" {
+		check(db.Exec("ALTER TABLE contact_subscription_states ALTER COLUMN card_digest TYPE varchar(64)").Error)
+	}
+	card := vcard.Card{
+		"VERSION": {{Value: "4.0"}},
+		"EMAIL":   {{Value: "fern@example.org", Params: vcard.Params{"TYPE": {"internet"}}}, {Value: "maple@example.org"}},
+	}
+	old := davCardDigest(card)
+	state := models.ContactSubscriptionState{ContactID: contact.ID, AddressBookSubscriptionID: sub.ID, DistantURI: "/people/maple.vcf", CardDigest: old, PendingCreate: true, PushRequested: true}
+	check(db.Create(&state).Error)
+	check(database.AutoMigrate(db))
+	var after models.ContactSubscriptionState
+	check(db.First(&after, state.ID).Error)
+	if !after.PendingCreate || !after.PushRequested || after.CardDigest != old || !matchesDavCard(old, card) {
+		t.Fatal("upgrade lost staged content")
+	}
+	staged := davExportDigest(card)
+	if !sameDavExport(staged, old) || staged == old || len(card["EMAIL"][1].Params) != 0 {
+		t.Fatal("lost exact export or changed original")
+	}
+	check(db.Model(&state).UpdateColumn("card_digest", staged).Error)
+	check(database.AutoMigrate(db))
+	check(db.First(&after, state.ID).Error)
+	card["EMAIL"][1].Params = vcard.Params{"TYPE": {"internet"}}
+	if after.CardDigest != staged || matchesDavCard(staged, card) || sameDavExport(staged, davExportDigest(card)) {
+		t.Fatal("accepted an independent v4 TYPE edit")
+	}
+	card.SetValue("VERSION", "3.0")
+	if !matchesDavCard(staged, card) {
+		t.Fatal("lost v3 representation of mixed non-preferred addresses")
+	}
+	card.Get("EMAIL").Params.Add("TYPE", "work")
+	if matchesDavCard(staged, card) {
+		t.Fatal("lost an independent v3 type")
 	}
 }

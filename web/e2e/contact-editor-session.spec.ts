@@ -1500,3 +1500,328 @@ for (const entry of ["profile", "dates", "reminders"]) {
     },
   );
 }
+
+async function standaloneEditor(page: Page, item: string) {
+  const { api, createContact, vault, token } = await setupEditor(page);
+  const { path } = await createContact("Birch", 1);
+  const endpoint =
+    path + "/" + item + "/" + (await api(path + "/" + item))[0].id;
+  const rem = item === "reminders";
+  await page.goto(path);
+  const section = page
+    .getByRole("navigation", { name: "Contact sections" })
+    .getByRole("button", {
+      name: rem ? "Notes and records" : "Profile and contact",
+      exact: true,
+    });
+  await section.click();
+  const card = page.locator(".ant-card").filter({
+    has: page
+      .locator(".ant-card-head-title")
+      .filter({ hasText: rem ? /^Reminders$/ : /^Important Dates$/ }),
+  });
+  const dialog = page.locator(".ant-modal:visible");
+  const fields = dialog.locator(".ant-space-compact .ant-select");
+  async function reopen() {
+    await card.locator('[aria-label="edit"]').click();
+    await expect(dialog).toHaveCSS("transform", "none");
+    await expect(fields).toHaveCount(3);
+    return fields.nth(2).innerText();
+  }
+  async function submit() {
+    const response = page.waitForResponse(
+      (r) => r.url().endsWith(endpoint) && r.request().method() === "PUT",
+    );
+    await dialog.getByRole("button", { name: /^OK$/i }).click();
+    const r = await response;
+    console.log(
+      item,
+      "submit status",
+      r.status(),
+      "request",
+      r.request().postDataJSON().day,
+      r.request().postDataJSON().label,
+    );
+    return r.status();
+  }
+  const state = async () => {
+    const [d, r, s] = await Promise.all(
+      ["/dates", "/reminders", ""].map((t) =>
+        api(t ? path + t : vault + "/reminders"),
+      ),
+    );
+    return [
+      d?.[0]?.day,
+      r?.[0]?.day,
+      s?.[0]?.next_occurrence,
+      r?.length ?? 0,
+      s?.length ?? 0,
+    ];
+  };
+
+  return {
+    path,
+    endpoint,
+    rem,
+    card,
+    dialog,
+    fields,
+    reopen,
+    submit,
+    state,
+    section,
+    token,
+  };
+}
+for (const item of ["dates", "reminders"]) {
+  for (const delivered of [true, false]) {
+    test(
+      "FreshStandaloneEditor " + item + " delivered=" + delivered,
+      async ({ page }, info) => {
+        const { endpoint, rem, dialog, fields, reopen, submit, state } =
+          await standaloneEditor(page, item);
+        expect(await reopen()).toBe("1");
+        await pickCalendarOption(page, fields.nth(2), /^2$/);
+        await page.route(
+          "**/api" + endpoint,
+          async (route) => {
+            if (delivered) {
+              const r = await route.fetch();
+              console.log("server accepted", r.status());
+              expect(r.status()).toBe(200);
+            }
+            await route.fulfill({
+              status: 502,
+              json: { success: false, error: { message: "lost reply" } },
+            });
+          },
+          { times: 1 },
+        );
+        expect(await submit()).toBe(502);
+        await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+        const before = await state();
+        console.log(item, "after gateway", JSON.stringify(before));
+        const day = delivered ? 2 : 1;
+        expect(before).toEqual([rem ? 1 : day, day, "2027-01-0" + day, 1, 1]);
+        await dialog.getByRole("button", { name: /cancel/i }).click();
+        await expect(dialog).toBeHidden();
+        const shown = await reopen();
+        console.log(item, "reopened day", shown);
+        await page.screenshot({ path: info.outputPath("editor-reopened.png") });
+        await dialog.locator("input.ant-input").first().fill("Birch renewed");
+        expect(await submit()).toBe(200);
+        await expect(dialog).toBeHidden();
+        await page.reload();
+        const after = await state();
+        console.log(item, "after label-only edit", JSON.stringify(after));
+        expect.soft(shown).toBe(String(day));
+        expect(after).toEqual(before);
+      },
+    );
+  }
+
+  test("DelayedCalendarRemoval " + item, async ({ page }, info) => {
+    const {
+      endpoint,
+      rem,
+      card,
+      dialog,
+      fields,
+      reopen,
+      submit,
+      state,
+      section,
+    } = await standaloneEditor(page, item);
+    await card.locator('[aria-label="delete"]').click();
+
+    await page.route(
+      "**/api" + endpoint,
+      async (route) => {
+        if (route.request().method() !== "DELETE") {
+          await route.continue();
+          return;
+        }
+
+        await route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "gateway failure" } },
+        });
+      },
+      { times: 1 },
+    );
+    const failed = page.waitForResponse(
+      (r) => r.url().endsWith(endpoint) && r.request().method() === "DELETE",
+    );
+    await page
+      .locator(".ant-popconfirm")
+      .getByRole("button", { name: /ok|yes/i })
+      .click();
+    const late = (await failed).request();
+    expect((await failed).status()).toBe(502);
+    await page.reload();
+    await section.click();
+    expect(await reopen()).toBe("1");
+    await pickCalendarOption(page, fields.nth(2), /^3$/);
+    expect(await submit()).toBe(200);
+    await expect(dialog).toBeHidden();
+    const before = await state();
+    expect(before).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+    const r = await page.request.fetch(late);
+    await page.reload();
+    const after = await state();
+    console.log(
+      item,
+      "confirmed",
+      JSON.stringify(before),
+      "delayed DELETE",
+      r.status(),
+      "after",
+      JSON.stringify(after),
+    );
+    await page.screenshot({ path: info.outputPath("after-late-delete.png") });
+    expect(after).toEqual(before);
+    expect(r.status()).toBe(409);
+    await section.click();
+    await card.locator('[aria-label="delete"]').click();
+    const removed = page.waitForResponse(
+      (r) => r.url().endsWith(endpoint) && r.request().method() === "DELETE",
+    );
+    await page
+      .locator(".ant-popconfirm")
+      .getByRole("button", { name: /ok|yes/i })
+      .click();
+    const accepted = await removed;
+    expect(accepted.status()).toBe(204);
+    expect((await page.request.fetch(accepted.request())).status()).toBe(204);
+    expect(await state()).toEqual([
+      rem ? 1 : undefined,
+      undefined,
+      undefined,
+      0,
+      0,
+    ]);
+  });
+}
+
+// The second editor reads before the first request arrives. Its label must
+// not turn the displayed calendar day into an implicit reschedule.
+for (const item of ["dates", "reminders"]) {
+  test("label preserves in-flight reschedule " + item, async ({ page }) => {
+    const { endpoint, rem, dialog, fields, reopen, submit, state } =
+      await standaloneEditor(page, item);
+    expect(await reopen()).toBe("1");
+    await pickCalendarOption(page, fields.nth(2), /^2$/);
+    const sent = page.waitForRequest(
+      (r) => r.url().endsWith(endpoint) && r.method() === "PUT",
+    );
+    await page.route(
+      "**/api" + endpoint,
+      (route) =>
+        route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "lost reply" } },
+        }),
+      { times: 1 },
+    );
+    expect(await submit()).toBe(502);
+    // A response event precedes the end of the modal's saving state.
+    await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+    await dialog.getByRole("button", { name: /cancel/i }).click();
+    await expect(dialog).toBeHidden();
+    expect(await reopen()).toBe("1");
+    await dialog.locator("input.ant-input").first().fill("Changed label");
+    expect((await page.request.fetch(await sent)).status()).toBe(200);
+    expect(await submit()).toBe(200);
+    await expect(dialog).toBeHidden();
+    expect(await state()).toEqual([rem ? 1 : 2, 2, "2027-01-02", 1, 1]);
+  });
+
+  test("only a fresh read opens " + item, async ({ page }) => {
+    const { path, card, dialog, reopen } = await standaloneEditor(page, item);
+    const edit = card.locator('[aria-label="edit"]');
+    await expect(edit).toBeVisible();
+    const list = "**/api" + path + "/" + item;
+    for (const status of [502, 200]) {
+      await page.route(
+        list,
+        (route) =>
+          route.fulfill({
+            status,
+            json: {
+              success: status === 200,
+              data: [],
+              error: { message: "unavailable" },
+            },
+          }),
+        { times: 1 },
+      );
+      await edit.click();
+      const message = page.locator(".ant-message-error").last();
+      await expect(message).toBeVisible();
+      await expect(dialog).toBeHidden();
+      await expect(message).toBeHidden();
+    }
+    const arrived = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    await page.route(
+      list,
+      async (route) => {
+        const response = await route.fetch();
+        arrived.resolve();
+        await release.promise;
+        await route.fulfill({ response });
+        done.resolve();
+      },
+      { times: 1 },
+    );
+    await edit.click();
+    await arrived.promise;
+    try {
+      expect(await reopen()).toBe("1");
+      await dialog.locator("input.ant-input").first().fill("Newest draft");
+    } finally {
+      release.resolve();
+    }
+    await done.promise;
+    await expect(dialog.locator("input.ant-input").first()).toHaveValue(
+      "Newest draft",
+    );
+    await dialog.getByRole("button", { name: /cancel/i }).click();
+    await expect(dialog).toBeHidden();
+  });
+
+  test("lost deletion receipt " + item, async ({ page }) => {
+    const { endpoint, rem, card, state } = await standaloneEditor(page, item);
+    await card.locator('[aria-label="delete"]').click();
+    await page.route(
+      "**/api" + endpoint,
+      async (route) => {
+        expect((await route.fetch()).status()).toBe(204);
+        await route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "lost reply" } },
+        });
+      },
+      { times: 1 },
+    );
+    const lost = page.waitForResponse(
+      (r) => r.url().endsWith(endpoint) && r.request().method() === "DELETE",
+    );
+    await page
+      .locator(".ant-popconfirm")
+      .getByRole("button", { name: /ok|yes/i })
+      .click();
+    const response = await lost;
+    expect(response.status()).toBe(502);
+    expect((await page.request.fetch(response.request())).status()).toBe(204);
+    await page.reload();
+    expect(await state()).toEqual([
+      rem ? 1 : undefined,
+      undefined,
+      undefined,
+      0,
+      0,
+    ]);
+  });
+}

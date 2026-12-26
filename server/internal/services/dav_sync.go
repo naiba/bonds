@@ -529,7 +529,7 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 		// revision before this batch loses its first-sync reference, but
 		// never reject a readback of the exact staged representation.
 		if state.PendingCreate || state.RejectedEtag != "" || !strongDavRevision(state.DistantEtag) || state.DistantEtag == obj.ETag ||
-			state.CardDigest != "" && (state.PushLeaseUntil == nil && !state.PushRequested || state.CardDigest == davCardDigest(obj.Card)) {
+			state.CardDigest != "" && (state.PushLeaseUntil == nil && !state.PushRequested || matchesDavCard(state.CardDigest, obj.Card)) {
 			return nil
 		}
 		var owner models.Contact
@@ -597,7 +597,7 @@ func (s *DavSyncService) upsertFromObject(
 					return err
 				}
 			}
-			echo := state.CardDigest != "" && uid == incoming && state.CardDigest == davCardDigest(obj.Card)
+			echo := uid == incoming && matchesDavCard(state.CardDigest, obj.Card)
 			if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) && !echo {
 				contactID, action = state.ContactID, "skipped"
 				if state.ID == 0 {

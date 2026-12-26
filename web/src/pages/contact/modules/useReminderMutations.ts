@@ -1,4 +1,7 @@
-import { useCalendarSubmission } from "./useCalendarSubmission";
+import {
+  reserveDeletion,
+  useCalendarSubmission,
+} from "./useCalendarSubmission";
 import { App } from "antd";
 import {
   useMutation,
@@ -34,7 +37,7 @@ type ReminderMutationContext = {
 
 export type ReminderSaveMutationOperation =
   ContactSaveMutationOperation<ReminderSaveFormValues> &
-    ReminderMutationContext;
+    ReminderMutationContext & { readonly baseline?: ReminderSaveFormValues };
 
 export type ReminderDeleteMutationOperation = ReminderMutationContext & {
   readonly kind: "delete";
@@ -46,8 +49,8 @@ type ReminderMutationConfig = {
   readonly closeSaveForm: (source: ContactQueryScope) => void;
 };
 
-function buildReminderRequest(
-  operation: ReminderSaveMutationOperation,
+export function buildReminderRequest(
+  operation: Pick<ReminderSaveMutationOperation, "kind" | "values">,
 ): CreateReminderRequest {
   const { label, calendarDate, frequency } = operation.values;
   if (calendarDate == null && operation.kind === "update") {
@@ -86,6 +89,8 @@ export function useReminderMutations({
         source,
         operation.kind === "update" ? operation.id : undefined,
         payload,
+        operation.values,
+        operation.baseline,
       );
       const request = { ...payload, submission_id: edit.key };
       return edit.target === undefined
@@ -98,7 +103,7 @@ export function useReminderMutations({
             source.vaultId,
             source.contactId,
             edit.target,
-            request,
+            { ...request, changed_fields: edit.changes },
           );
     },
     onSuccess: async (_data, operation) => {
@@ -127,11 +132,17 @@ export function useReminderMutations({
 
   const deleteMutation = useMutation({
     ...contactCalendarMutationOptions(scope),
-    mutationFn: (operation: ReminderDeleteMutationOperation) =>
+    mutationFn: async (operation: ReminderDeleteMutationOperation) =>
       api.reminders.contactsRemindersDelete(
         operation.source.vaultId,
         operation.source.contactId,
         operation.id,
+        await reserveDeletion(
+          "reminder",
+          operation.source,
+          operation.id,
+          t("common.error"),
+        ),
       ),
     onSuccess: async (_data, operation) => {
       await Promise.all([

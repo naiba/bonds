@@ -1,4 +1,7 @@
-import { useCalendarSubmission } from "./useCalendarSubmission";
+import {
+  reserveDeletion,
+  useCalendarSubmission,
+} from "./useCalendarSubmission";
 import { App } from "antd";
 import {
   useMutation,
@@ -28,6 +31,7 @@ export type ImportantDateSaveMutationOperation =
   ContactSaveMutationOperation<ImportantDateFormValues> &
     ImportantDateMutationContext & {
       readonly request: CreateImportantDateRequest;
+      readonly baseline?: ImportantDateFormValues;
     };
 
 export type ImportantDateDeleteMutationOperation =
@@ -54,13 +58,25 @@ export function useImportantDateMutations({
     ...contactCalendarMutationOptions(scope),
     mutationFn: async (operation: ImportantDateSaveMutationOperation) => {
       const { source } = operation;
-      const payload = operation.request;
+      const payload = {
+        ...operation.request,
+        remind_me:
+          operation.request.remind_me ?? operation.values.remind_me ?? false,
+      };
       const edit = await reserve(
         source,
         operation.kind === "update" ? operation.id : undefined,
         payload,
+        operation.values,
+        operation.baseline,
       );
-      const request = { ...payload, submission_id: edit.key };
+      const request = {
+        ...payload,
+        submission_id: edit.key,
+        remind_me: edit.changes?.includes("remind_me")
+          ? payload.remind_me
+          : operation.request.remind_me,
+      };
       return edit.target === undefined
         ? api.importantDates.contactsDatesCreate(
             source.vaultId,
@@ -71,7 +87,7 @@ export function useImportantDateMutations({
             source.vaultId,
             source.contactId,
             edit.target,
-            request,
+            { ...request, changed_fields: edit.changes },
           );
     },
     onSuccess: async (_data, operation) => {
@@ -94,11 +110,17 @@ export function useImportantDateMutations({
 
   const deleteMutation = useMutation({
     ...contactCalendarMutationOptions(scope),
-    mutationFn: (operation: ImportantDateDeleteMutationOperation) =>
+    mutationFn: async (operation: ImportantDateDeleteMutationOperation) =>
       api.importantDates.contactsDatesDelete(
         operation.source.vaultId,
         operation.source.contactId,
         operation.id,
+        await reserveDeletion(
+          "date",
+          operation.source,
+          operation.id,
+          t("common.error"),
+        ),
       ),
     onSuccess: async (_data, operation) => {
       await Promise.all([

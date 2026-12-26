@@ -178,7 +178,7 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 		// Claim this mapping only for the duration of the bounded request.
 		// A second publisher must not replace its digest or release it on 412.
 		if active {
-			if !state.PushRequested && (state.CardDigest == "" || state.CardDigest != digest) {
+			if !state.PushRequested && !sameDavExport(state.CardDigest, digest) {
 				if err := tx.Exec("UPDATE contact_subscription_states SET push_requested = ?, scheduled_attempts = 0 WHERE id = ?", true, state.ID).Error; err != nil {
 					return err
 				}
@@ -258,7 +258,7 @@ func davExportChanged(tx *gorm.DB, id, vault, digest string) (bool, error) {
 	if uid := ptrToStr(latest.DistantUUID); uid != "" {
 		card.SetValue(vcard.FieldUID, uid)
 	}
-	return davCardDigest(card) != digest, nil
+	return !sameDavExport(davCardDigest(card), digest), nil
 }
 
 type davPushReceipt struct {

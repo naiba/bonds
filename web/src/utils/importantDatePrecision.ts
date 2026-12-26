@@ -1,5 +1,8 @@
 import type { CreateImportantDateRequest, ImportantDate } from "@/api";
-import type { CalendarDatePickerValue, ImportantDatePrecision } from "@/components/CalendarDatePicker";
+import type {
+  CalendarDatePickerValue,
+  ImportantDatePrecision,
+} from "@/components/CalendarDatePicker";
 import { getCalendarSystem, validLunarMonthDay } from "@/utils/calendar";
 
 export type ImportantDateFormValues = {
@@ -52,15 +55,21 @@ function isLunarReferenceDate(
   );
 }
 
-export function inferImportantDatePrecision(date: ImportantDate): ImportantDatePrecision {
+export function inferImportantDatePrecision(
+  date: ImportantDate,
+): ImportantDatePrecision {
   const lunar = hasLunarMonthDay(date);
   // Older servers stored a reference year and full precision even when
   // the lunar date only supplied a month and day.
   if (
     lunar &&
     date.original_year == null &&
-    (date.year == null || date.month == null || date.day == null || isLunarReferenceDate(date))
-  ) return "month_day";
+    (date.year == null ||
+      date.month == null ||
+      date.day == null ||
+      isLunarReferenceDate(date))
+  )
+    return "month_day";
   switch (date.date_precision) {
     case "full":
     case "month":
@@ -72,7 +81,8 @@ export function inferImportantDatePrecision(date: ImportantDate): ImportantDateP
   }
   // Older responses can have a complete lunar date without a projection.
   if (lunar && date.original_year != null) return "full";
-  if (date.year != null && date.month != null && date.day != null) return "full";
+  if (date.year != null && date.month != null && date.day != null)
+    return "full";
   // A partial conversion must not replace a lunar month and day with just a year.
   if (lunar) return "month_day";
   if (date.year != null && date.month != null) return "month";
@@ -93,7 +103,7 @@ export function buildImportantDateRequest(
     calendar_type: "gregorian",
     contact_important_date_type_id: values.contact_important_date_type_id,
     remind_me: canScheduleImportantDateReminder(calendarDate)
-      ? values.remind_me ?? false
+      ? (values.remind_me ?? false)
       : false,
   };
 
@@ -152,4 +162,41 @@ export function buildCalendarDateFields({
     ...original,
     ...(calendarType === "gregorian" ? {} : { original_year: year }),
   };
+}
+
+export type CalendarFields = {
+  readonly label: string;
+  readonly calendarDate?: CalendarDatePickerValue | null;
+  readonly frequency?: string;
+  readonly contact_important_date_type_id?: number;
+  readonly remind_me?: boolean;
+};
+
+// Compare picker values directly. Serializing the old selection could fail
+// on a historical invalid lunar day, even when the new day corrects it.
+export function calendarChanges(
+  original: CalendarFields,
+  update: CalendarFields,
+) {
+  const changes: string[] = [];
+  const a = original.calendarDate;
+  const b = update.calendarDate;
+  if (
+    a?.calendarType !== b?.calendarType ||
+    (a?.datePrecision ?? "full") !== (b?.datePrecision ?? "full") ||
+    a?.year !== b?.year ||
+    a?.month !== b?.month ||
+    a?.day !== b?.day
+  )
+    changes.push("date");
+  if (original.label !== update.label) changes.push("label");
+  if (original.frequency !== update.frequency) changes.push("type");
+  if (
+    (original.contact_important_date_type_id ?? null) !==
+    (update.contact_important_date_type_id ?? null)
+  )
+    changes.push("contact_important_date_type_id");
+  if ((original.remind_me ?? false) !== (update.remind_me ?? false))
+    changes.push("remind_me");
+  return changes;
 }

@@ -9846,6 +9846,47 @@ func TestImportantDateReminderUpgrade(t *testing.T) {
 	check("Party", true)
 }
 
+func TestPartialProfileCalendar(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "maple@example.com")
+	vault := ts.createTestVault(t, token, "Garden")
+	contact := ts.createTestContact(t, token, vault.ID, "Maple")
+	path := "/api/vaults/" + vault.ID + "/contacts/" + contact.ID
+	request := ts.calendarRequest(t, token)
+	var date dto.ImportantDateResponse
+	request(http.MethodPost, path+"/dates", dto.CreateImportantDateRequest{
+		Label: "Birthday", Month: new(1), Day: new(1), RemindMe: new(true),
+	}, &date)
+
+	// An empty mask edits only the named dates. Omitting the mask
+	// altogether still requests a full profile replacement.
+	met := time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, body := range []map[string]any{
+		{"changed_fields": []string{"first_met_at"}, "first_met_at": met},
+		{"changed_fields": []string{}, "important_date_changes": dto.ImportantDateChangesRequest{
+			Update: []dto.UpdateImportantDateWithIDRequest{{
+				ID: date.ID, ImportantDate: dto.UpdateImportantDateRequest{Label: "Birthday", Month: new(1), Day: new(2), RemindMe: new(true)},
+			}},
+		}},
+	} {
+		var saved dto.ContactResponse
+		request(http.MethodPut, path, body, &saved)
+		if saved.FirstName != "Maple" || saved.FirstMetAt == nil || !saved.FirstMetAt.Equal(met) {
+			t.Fatalf("lost profile after partial save: %+v", saved)
+		}
+	}
+	for _, body := range []string{`{"changed_fields":["first_name","nickname"],"first_name":"","nickname":""}`, `{}`} {
+		if rec := ts.doRequest(http.MethodPut, path, body, token); rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("missing name: %d %s", rec.Code, rec.Body)
+		}
+	}
+	var dates []dto.ImportantDateResponse
+	request(http.MethodGet, path+"/dates", nil, &dates)
+	if len(dates) != 1 || dates[0].ID != date.ID || dates[0].Day == nil || *dates[0].Day != 2 {
+		t.Fatalf("unexpected calendar after rejected saves: %+v", dates)
+	}
+}
+
 // A profile retry must be able to edit one of two identical additions without
 // inferring ownership from the sorted dates in the contact detail.
 func TestProfileImportantDateReceiptsAndSchedules(t *testing.T) {

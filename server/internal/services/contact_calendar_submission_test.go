@@ -1,11 +1,15 @@
 package services
 
 import (
+	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/emersion/go-vcard"
+	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/testutil"
@@ -313,6 +317,64 @@ func TestContactCalendarSubmissionFaults(t *testing.T) {
 	}
 }
 
+func TestContactCalendarProfileWriteFaults(t *testing.T) {
+	f := setupContactDetailPush(t)
+	db := f.push.db
+	svc := NewContactService(db)
+	svc.SetDavPushService(f.push)
+	key, err := svc.PrepareProfileSubmission(f.contactID, f.vaultID, f.userID, "")
+	checkDavPublication(t, err)
+	req := profileDateSubmission(key.SubmissionID)
+	req.ChangedFields = &[]string{"first_name"}
+	var original models.Contact
+	checkDavPublication(t, db.First(&original, "id=?", f.contactID).Error)
+	failure := errors.New("profile edit interrupted")
+	var interrupt atomic.Value
+	stop := func(tx *gorm.DB) {
+		if interrupt.Load() != tx.Statement.Table || tx.Error != nil || tx.RowsAffected == 0 {
+			return
+		}
+		// Do not mistake the SQLite write reservation for the profile update.
+		if tx.Statement.Table == "contacts" && !slices.Contains(tx.Statement.Selects, "first_name") {
+			return
+		}
+		tx.AddError(failure)
+	}
+	checkDavPublication(t, db.Callback().Create().After("gorm:create").Register("profile:order", stop))
+	checkDavPublication(t, db.Callback().Update().After("gorm:update").Register("profile:merge", stop))
+	write := func() (*dto.UpdateContactResponse, error) {
+		return svc.UpdateContact(f.contactID, f.vaultID, f.userID, req)
+	}
+	for _, table := range []string{"contact_edit_orders", "contacts"} {
+		interrupt.Store(table)
+		if result, err := write(); !errors.Is(err, failure) || result != nil {
+			t.Fatalf("after %s: %+v %v", table, result, err)
+		}
+		var after models.Contact
+		checkDavPublication(t, db.First(&after, "id=?", f.contactID).Error)
+		if ptrToStr(after.FirstName) != ptrToStr(original.FirstName) {
+			t.Fatal("name escaped rollback")
+		}
+		calendarRowCount(t, db, &models.ContactEditOrder{}, 0)
+		calendarRowCount(t, db, &models.ContactImportantDate{}, 0)
+		calendarRowCount(t, db.Where("id = ? AND request_digest IS NULL", key.SubmissionID), &models.ContactProfileSubmission{}, 1)
+		t.Logf("%s rolled back name, orders, dates and receipt", table)
+	}
+	interrupt.Store("")
+	f.expectNoPush(t, "profile rollback")
+	for range 2 {
+		got, err := write()
+		checkDavPublication(t, err)
+		if got.FirstName != req.FirstName || len(got.CreatedImportantDateIDs) != 2 {
+			t.Fatal("missing profile commit")
+		}
+	}
+	f.expectPush(t, "profile commit")
+	f.expectNoPush(t, "profile replay")
+	calendarRowCount(t, db, &models.ContactEditOrder{}, 1)
+	calendarRowCount(t, db, &models.ContactReminderScheduled{}, 2)
+}
+
 func TestContactCalendarSnapshot(t *testing.T) {
 	move, contact, vault, _, user := setupContactMoveTest(t)
 	db := move.db
@@ -370,4 +432,109 @@ func TestContactCalendarReservationLifetime(t *testing.T) {
 		t.Fatal("late request rolled the date back")
 	}
 	calendarRowCount(t, db.Where("important_date_id = ? AND day = ?", first.ID, 3), &models.ContactReminder{}, 1)
+}
+
+func TestContactCalendarAfterMerge(t *testing.T) {
+	svc, vault, user, _ := setupContactTest(t)
+	target, err := svc.CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Cedar"})
+	checkDavPublication(t, err)
+	source, err := svc.CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Juniper", Nickname: "Fern"})
+	checkDavPublication(t, err)
+	key := reserveCalendarEdit(t, svc.db, target.ID, vault, user, "profile", 0, "")
+	merged, err := svc.MergeContacts(vault, user, reviewedContactMerge(t, svc, vault, user, target.ID, source.ID))
+	checkDavPublication(t, err)
+	if merged.Nickname != "Fern" {
+		t.Fatal("merge did not adopt nickname")
+	}
+	_, err = svc.UpdateContact(target.ID, vault, user, dto.UpdateContactRequest{SubmissionID: key.SubmissionID, Nickname: "Larch", ChangedFields: &[]string{"nickname"}, ImportantDateChanges: &dto.ImportantDateChangesRequest{Create: []dto.CreateImportantDateRequest{{Label: "Festival", Month: new(1), Day: new(2), RemindMe: new(true)}}}})
+	final, readErr := svc.EditSnapshot(target.ID, user, vault)
+	checkDavPublication(t, readErr)
+	if !errors.Is(err, ErrProfileSubmissionConflict) || final.Nickname != "Fern" || len(final.ImportantDates) != 0 {
+		t.Fatalf("late mixed write after merge: err=%v nickname=%s dates=%d", err, final.Nickname, len(final.ImportantDates))
+	}
+}
+
+func TestContactCalendarProfilePull(t *testing.T) {
+	syncSvc, books, _, vault, user, _ := setupDavSyncTest(t)
+	db := syncSvc.db
+	profiles := NewContactService(db)
+	dates := NewImportantDateService(db)
+	c, err := profiles.CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Cedar", LastName: "Tree"})
+	checkDavPublication(t, err)
+	var birth models.ContactImportantDateType
+	checkDavPublication(t, db.First(&birth, "vault_id=? AND internal_type=?", vault, "birthdate").Error)
+	d, err := dates.Create(c.ID, vault, dto.CreateImportantDateRequest{ContactImportantDateTypeID: &birth.ID, Year: new(1992), Month: new(1), Day: new(1), RemindMe: new(true)})
+	checkDavPublication(t, err)
+	sub, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: "https://dav.example.com/people/", Username: "user", Password: "synthetic", SyncWay: SyncWayPull, AddressBookPath: "/people/"})
+	checkDavPublication(t, err)
+	path := "/people/cedar.vcf"
+	checkDavPublication(t, upsertContactSubscriptionState(db, c.ID, sub.ID, path, "old"))
+	checkDavPublication(t, db.Model(&models.AddressBookSubscription{}).Where("id = ?", sub.ID).Updates(map[string]any{"distant_sync_token": "start", "last_synchronized_at": time.Now().Add(time.Minute)}).Error)
+	var contact models.Contact
+	checkDavPublication(t, preloadContactVCardRelations(db).Take(&contact, "id=?", c.ID).Error)
+	card := BuildContactVCard(&contact)
+	card.SetName(&vcard.Name{GivenName: "Juniper", FamilyName: "Tree"})
+	card.SetValue("FN", "Juniper Tree")
+	revision := "name"
+	client := &mockCardDAVClient{
+		syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+			return &carddav.SyncResponse{SyncToken: revision, Updated: []carddav.AddressObject{{Path: path, ETag: revision}}}, nil
+		},
+		multiGetFn: func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+			return []carddav.AddressObject{{Path: path, ETag: revision, Card: card}}, nil
+		},
+		putAddrObjFn: func(context.Context, string, vcard.Card) (*carddav.AddressObject, error) {
+			t.Error("pull published")
+			return nil, nil
+		},
+	}
+	syncSvc.SetClientFactory(&mockCardDAVClientFactory{client: client})
+	reserve := func() string { return reserveCalendarEdit(t, db, c.ID, vault, user, "profile", 0, "").SubmissionID }
+	pull := func() {
+		t.Helper()
+		result, err := syncSvc.SyncSubscription(context.Background(), sub.ID, vault)
+		checkDavPublication(t, err)
+		var book models.AddressBookSubscription
+		checkDavPublication(t, db.First(&book, "id = ?", sub.ID).Error)
+		var state models.ContactSubscriptionState
+		checkDavPublication(t, db.First(&state, "contact_id=?", c.ID).Error)
+		t.Logf("pull %s updated=%d token=%s tag=%s queued=%v", revision, result.Updated, ptrToStr(book.DistantSyncToken), state.DistantEtag, state.PushRequested)
+		if result.Updated != 1 || ptrToStr(book.DistantSyncToken) != revision || state.DistantEtag != revision || state.PushRequested {
+			t.Fatal("incorrect pull checkpoint")
+		}
+	}
+	old, independent := reserve(), reserve()
+	pull()
+	request := dto.UpdateContactRequest{FirstName: "Larch", ChangedFields: &[]string{"first_name"}, SubmissionID: old, ImportantDateChanges: &dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: d.ID, ImportantDate: dto.UpdateImportantDateRequest{ContactImportantDateTypeID: &birth.ID, Year: new(1992), Month: new(1), Day: new(2)}}}}}
+	_, err = profiles.UpdateContact(c.ID, vault, user, request)
+	got, readErr := profiles.EditSnapshot(c.ID, user, vault)
+	checkDavPublication(t, readErr)
+	var pending []models.ContactReminderScheduled
+	checkDavPublication(t, db.Find(&pending, "triggered_at IS NULL").Error)
+	if err != ErrProfileSubmissionConflict || got.FirstName != "Juniper" || len(got.ImportantDates) != 1 || *got.ImportantDates[0].Day != 1 || len(pending) != 1 || pending[0].ScheduledAt.UTC().Day() != 1 {
+		t.Fatalf("mixed write result=%v name=%s day=%d schedules=%d", err, got.FirstName, *got.ImportantDates[0].Day, len(pending))
+	}
+	revision = "etag-only"
+	request.SubmissionID = reserve()
+	pull()
+	_, err = profiles.UpdateContact(c.ID, vault, user, dto.UpdateContactRequest{SubmissionID: independent, ChangedFields: &[]string{"first_met_at"}, FirstMetAt: new(time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC))})
+	checkDavPublication(t, err)
+	_, err = profiles.UpdateContact(c.ID, vault, user, request)
+	checkDavPublication(t, err)
+}
+
+func TestContactCalendarDistinctFields(t *testing.T) {
+	svc, vault, user, _ := setupContactTest(t)
+	c, err := svc.CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Cedar"})
+	checkDavPublication(t, err)
+	old := reserveCalendarEdit(t, svc.db, c.ID, vault, user, "profile", 0, "")
+	_, err = svc.UpdateContact(c.ID, vault, user, dto.UpdateContactRequest{FirstName: "Juniper", ChangedFields: &[]string{"first_name"}})
+	checkDavPublication(t, err)
+	_, err = svc.UpdateContact(c.ID, vault, user, dto.UpdateContactRequest{FirstName: "Cedar", SubmissionID: old.SubmissionID, ChangedFields: &[]string{"first_met_at"}, FirstMetAt: new(time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC))})
+	checkDavPublication(t, err)
+	got, err := svc.EditSnapshot(c.ID, user, vault)
+	checkDavPublication(t, err)
+	if got.FirstName != "Juniper" || got.FirstMetAt == nil || got.FirstMetAt.Day() != 2 {
+		t.Fatal("unrelated name and first meeting changes must both survive")
+	}
 }

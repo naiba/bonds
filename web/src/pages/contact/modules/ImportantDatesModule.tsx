@@ -26,7 +26,7 @@ import type {
   ContactQueryScope,
   QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
-import { useContactEditSession } from "../useContactEditSession";
+import { useCalendarEditor } from "./useCalendarSubmission";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ImportantDateList from "./ImportantDateList";
 import { useImportantDateMutations } from "./useImportantDateMutations";
@@ -47,17 +47,27 @@ export default function ImportantDatesModule({
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
-  const editor = useContactEditSession<ImportantDate | null>(
+  const datesQuery = contactImportantDatesQuery(scope);
+  function formValues(d: ImportantDate) {
+    return {
+      label: d.label ?? "",
+      calendarDate: buildImportantDatePickerValue(d),
+      contact_important_date_type_id: d.contact_important_date_type_id,
+      remind_me: d.remind_me ?? false,
+    };
+  }
+  const editor = useCalendarEditor<ImportantDate>(
     scope,
     form.resetFields,
+    datesQuery.queryFn,
+    (d) => form.setFieldsValue(formValues(d)),
   );
-  const { session } = editor;
+  const { session, openEdit } = editor;
   const editingId = session?.value?.id ?? null;
   const affectedScopes = {
     vaultIds: [scope.vaultId],
     contacts: [scope],
   } as const satisfies QueryInvalidationScopes;
-  const datesQuery = contactImportantDatesQuery(scope);
 
   const { data: prefs } = useQuery({
     queryKey: ["settings", "preferences"],
@@ -96,7 +106,7 @@ export default function ImportantDatesModule({
     ) {
       return true;
     }
-    const editingDate = dates.find((date) => date.id === editingId);
+    const editingDate = session?.value;
     if (editingDate?.contact_important_date_type_id === dateType.id) {
       return true;
     }
@@ -104,18 +114,6 @@ export default function ImportantDatesModule({
       (date) => date.contact_important_date_type_id === dateType.id,
     );
   });
-
-  function openEdit(d: ImportantDate) {
-    form.resetFields();
-    editor.open(d);
-    const pickerVal = buildImportantDatePickerValue(d);
-    form.setFieldsValue({
-      label: d.label,
-      calendarDate: pickerVal,
-      contact_important_date_type_id: d.contact_important_date_type_id,
-      remind_me: d.remind_me ?? false,
-    });
-  }
 
   function openAdd() {
     form.resetFields();
@@ -209,6 +207,7 @@ export default function ImportantDatesModule({
             saveMutation.mutate({
               ...createContactSaveMutationOperation(editingId, values),
               source: session.contact,
+              baseline: session.value ? formValues(session.value) : undefined,
               listQueryKey: datesQuery.queryKey,
               affectedScopes,
               request: buildImportantDateRequest(

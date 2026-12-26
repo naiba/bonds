@@ -199,7 +199,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 		if contact.DistantUUID != nil && strings.TrimSpace(*contact.DistantUUID) != "" {
 			card.SetValue("UID", *contact.DistantUUID)
 		}
-		digest = davCardDigest(card)
+		digest = davExportDigest(card)
 		return nil
 	}
 	if only == nil {
@@ -310,7 +310,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}
 			// A takeover may be reading the result of a successful write
 			// whose response was lost. A newer export still needs its own PUT.
-			if err == nil && only[sub.ID] != 0 && condition.confirmed && state.CardDigest == digest {
+			if err == nil && only[sub.ID] != 0 && condition.confirmed && sameDavExport(state.CardDigest, digest) {
 				receipt = &davPushReceipt{book: &sub, path: condition.path, etag: condition.etag, recovered: true}
 				outcome = davPushFinished
 				return

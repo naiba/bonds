@@ -121,7 +121,7 @@ vi.mock("@/api", () => ({
         .mockResolvedValue({ data: { submission_id: "calendar-save" } }),
     },
     importantDates: {
-      contactsDatesList: vi.fn(),
+      contactsDatesList: vi.fn(async () => mockDatesReturn),
       contactsDatesCreate: hoistedMocks.apiMock.contactsDatesCreate,
       contactsDatesUpdate: hoistedMocks.apiMock.contactsDatesUpdate,
       contactsDatesDelete: hoistedMocks.apiMock.contactsDatesDelete,

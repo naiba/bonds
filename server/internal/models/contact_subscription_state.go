@@ -14,7 +14,8 @@ type ContactSubscriptionState struct {
 	// PendingCreate reserves a first PUT before its remote revision is known.
 	PendingCreate bool `json:"-" gorm:"not null;default:false"`
 	// CardDigest binds an unconfirmed PUT or a tagless pull to its content.
-	CardDigest string `json:"-" gorm:"size:64;not null;default:''"`
+	// Mixed explicit/default email types also bind their v3 representation.
+	CardDigest string `json:"-" gorm:"size:129;not null;default:''"`
 	// Identifies the staged PUT even if consecutive exports are identical.
 	PushAttemptID string `json:"-" gorm:"size:36;not null;default:''"`
 	// The request deadline bounds a publisher that exits before releasing

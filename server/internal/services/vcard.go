@@ -697,6 +697,7 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 			return existing.ID, "conflict_local_wins", nil
 		}
 
+		before := existing
 		nameComponents := extractFullNameFromCard(card)
 		nickname := card.Value(vcard.FieldNickname)
 		existing.FirstName = strPtrOrNil(nameComponents.firstName)
@@ -706,6 +707,9 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		existing.Suffix = strPtrOrNil(nameComponents.suffix)
 		existing.Nickname = strPtrOrNil(nickname)
 		existing.DistantEtag = strPtrOrNil(distantEtag)
+		if err := OrderContactProfileChanges(tx, &before, &existing); err != nil {
+			return "", "", err
+		}
 		// Reconcile against the old profile before overwriting its legacy title.
 		if err := ReplaceContactVCardFields(tx, card, existing.ID, vaultID, accountID); err != nil {
 			return "", "", err

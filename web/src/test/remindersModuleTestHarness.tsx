@@ -82,7 +82,7 @@ const hoistedMocks = vi.hoisted(() => ({
         .mockResolvedValue({ data: { submission_id: "calendar-save" } }),
     },
     reminders: {
-      contactsRemindersList: vi.fn(),
+      contactsRemindersList: vi.fn(async () => reminderQueryResult),
       contactsRemindersCreate: vi.fn(),
       contactsRemindersUpdate: vi.fn(),
       contactsRemindersDelete: vi.fn(),
@@ -239,7 +239,6 @@ beforeEach(() => {
   mutationMock.pendingDeleteCompletion = undefined;
   reminderQueryResult = { data: [], isLoading: false };
   preferencesQueryResult = { data: undefined };
-  apiMock.reminders.contactsRemindersList.mockResolvedValue({ data: [] });
   apiMock.reminders.contactsRemindersCreate.mockResolvedValue({ data: {} });
   apiMock.reminders.contactsRemindersUpdate.mockResolvedValue({ data: {} });
   apiMock.reminders.contactsRemindersDelete.mockResolvedValue({ data: {} });

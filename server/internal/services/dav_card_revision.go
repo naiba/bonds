@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/emersion/go-vcard"
@@ -28,8 +29,8 @@ func davCardDigest(card vcard.Card) string {
 	delete(normalized, vcard.FieldProductID)
 	// BuildContactCardDAVV3 renames this property. Inspect the original
 	// version before normalizing it and never choose between aliases.
-	versions, extensions := card[vcard.FieldVersion], card["X-ANNIVERSARY"]
-	if len(versions) == 1 && versions[0] != nil && versions[0].Value == "3.0" && versions[0].Group == "" && len(versions[0].Params) == 0 &&
+	extensions := card["X-ANNIVERSARY"]
+	if explicitDavV3(card) &&
 		len(card[vcard.FieldAnniversary]) == 0 && len(extensions) == 1 && extensions[0] != nil {
 		if field := davCalendarField(vcard.FieldAnniversary, extensions[0]); field != extensions[0] {
 			normalized[vcard.FieldAnniversary] = []*vcard.Field{field}
@@ -96,6 +97,154 @@ func davCalendarField(key string, field *vcard.Field) *vcard.Field {
 		copy.Value = full
 	}
 	return &copy
+}
+
+// BuildContactCardDAVV3 adds internet only where missing. On a card with
+// both explicit and default types, that loses the distinction between the
+// two. Bind the projected content before sending instead of guessing subsets
+// on recovery. Never use the alternate digest to compare two v4 exports.
+func davExportDigest(card vcard.Card) string {
+	exact := davCardDigest(card)
+	emails := card[vcard.FieldEmail]
+	var explicit int
+	for _, email := range emails {
+		if email.Params.HasType("internet") {
+			explicit++
+		}
+	}
+	if exact == "" || explicit == 0 || explicit == len(emails) {
+		return exact
+	}
+	projected := maps.Clone(card)
+	fields := slices.Clone(emails)
+	for i, email := range fields {
+		if !email.Params.HasType("internet") {
+			copy := *email
+			copy.Params = cloneVCardParams(email.Params)
+			copy.Params.Add(vcard.ParamType, "internet")
+			fields[i] = &copy
+		}
+	}
+	projected[vcard.FieldEmail] = fields
+	return exact + ":" + davCardDigest(projected)
+}
+
+func sameDavExport(a, b string) bool {
+	left, _, _ := strings.Cut(a, ":")
+	right, _, _ := strings.Cut(b, ":")
+	return left != "" && left == right
+}
+
+// Keep the original digest readable for already staged exports. Only
+// reverse the lossless EMAIL and TEL conversions in BuildContactCardDAVV3.
+// The normalized copy must still match the entire staged card.
+func matchesDavCard(staged string, card vcard.Card) bool {
+	digest, projected, _ := strings.Cut(staged, ":")
+	if digest == "" {
+		return false
+	}
+	if digest == davCardDigest(card) {
+		return true
+	}
+	if !explicitDavV3(card) {
+		return false
+	}
+	original := maps.Clone(card)
+	var hasPreference, hasInternet bool
+	for _, key := range []string{vcard.FieldEmail, vcard.FieldTelephone} {
+		fields := card[key]
+		if len(fields) == 0 {
+			continue
+		}
+		copies := make([]*vcard.Field, len(fields))
+		for i, field := range fields {
+			if field == nil {
+				return false
+			}
+			copy := *field
+			copy.Params = cloneVCardParams(field.Params)
+			types := copy.Params[vcard.ParamType]
+			retained := types[:0]
+			internet, preferred := false, false
+			for _, value := range types {
+				switch {
+				case key == vcard.FieldEmail && strings.EqualFold(value, "internet"):
+					if internet {
+						return false
+					}
+					internet, hasInternet = true, true
+					retained = append(retained, value)
+				case strings.EqualFold(value, "pref"):
+					if preferred {
+						return false
+					}
+					if _, present := copy.Params[vcard.ParamPreferred]; present {
+						return false
+					}
+					preferred, hasPreference = true, true
+					copy.Params.Set(vcard.ParamPreferred, "1")
+				default:
+					retained = append(retained, value)
+				}
+			}
+			if len(retained) == 0 {
+				delete(copy.Params, vcard.ParamType)
+			} else {
+				copy.Params[vcard.ParamType] = retained
+			}
+			copies[i] = &copy
+		}
+		original[key] = copies
+	}
+	// An email may already have TYPE=internet in the staged v4 card.
+	// Check the preference conversion separately before removing defaults.
+	if hasPreference || projected != "" {
+		if restored := davCardDigest(original); restored != "" && (digest == restored || projected == restored) {
+			return true
+		}
+	}
+	if !hasInternet {
+		return false
+	}
+	// Old attempts only retain the exact digest. The v3 builder appends
+	// pref before adding a missing internet. An earlier internet on a
+	// preferred address can therefore restore the explicit type. Require
+	// the full original digest even for this historical representation.
+	var explicit []*vcard.Field
+	for i, email := range original[vcard.FieldEmail] {
+		values := card[vcard.FieldEmail][i].Params[vcard.ParamType]
+		if projected == "" && len(values) == 2 && strings.EqualFold(values[0], "internet") && strings.EqualFold(values[1], "pref") {
+			explicit = append(explicit, email)
+			continue
+		}
+		removeInternetType(email)
+	}
+	if digest == davCardDigest(original) {
+		return true
+	}
+	if len(explicit) == 0 {
+		return false
+	}
+	for _, email := range explicit {
+		removeInternetType(email)
+	}
+	return digest == davCardDigest(original)
+}
+
+func removeInternetType(email *vcard.Field) {
+	types := slices.DeleteFunc(email.Params[vcard.ParamType], func(t string) bool {
+		return strings.EqualFold(t, "internet")
+	})
+	if len(types) == 0 {
+		delete(email.Params, vcard.ParamType)
+	} else {
+		email.Params[vcard.ParamType] = types
+	}
+}
+
+func explicitDavV3(card vcard.Card) bool {
+	versions := card[vcard.FieldVersion]
+	return len(versions) == 1 && versions[0] != nil && versions[0].Value == "3.0" && versions[0].Group == "" && len(versions[0].Params) == 0
 }
 
 // A server can choose a different Location and lose the PUT response.
@@ -213,13 +362,13 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	if state.CardDigest != "" {
 		// Only the exact staged representation can stand in for a lost
 		// receipt. A known base ETag alone only permits a conditional PUT.
-		c.confirmed = state.CardDigest == davCardDigest(obj.Card)
+		c.confirmed = matchesDavCard(state.CardDigest, obj.Card)
 		known = known || c.confirmed
 	} else if !known && state.DistantEtag == "" && outgoing != nil {
 		// Pre-migration rows have no digest. A legacy write may populate
 		// an empty shell or confirm an identical card, never replace data.
-		digest := davCardDigest(outgoing)
-		known = len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 || digest != "" && digest == davCardDigest(obj.Card)
+		digest := davExportDigest(outgoing)
+		known = len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 || matchesDavCard(digest, obj.Card)
 	}
 	if !known {
 		// A unique strong revision with different content is now an

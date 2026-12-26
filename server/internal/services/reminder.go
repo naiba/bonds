@@ -157,6 +157,13 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			}
 			return err
 		}
+		if !editsCalendarField(req.ChangedFields, "label") {
+			req.Label = reminder.Label
+		}
+		if !editsCalendarField(req.ChangedFields, "type") {
+			req.Type = reminder.Type
+			req.FrequencyNumber = nil
+		}
 		var audience string
 		var err error
 		audience, selectedUserIDs, err = reminderAudienceForUpdate(req, &reminder)
@@ -178,7 +185,7 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 		// that absence intact. New or previously set dates must be complete.
 		dateOmitted := req.Day == nil && req.Month == nil && req.Year == nil &&
 			req.OriginalDay == nil && req.OriginalMonth == nil && req.OriginalYear == nil && req.CalendarType == ""
-		if (hasReminderDate(&previous) || !dateOmitted) &&
+		if editsCalendarField(req.ChangedFields, "date") && (hasReminderDate(&previous) || !dateOmitted) &&
 			!keepsLunarProjection(&previous, req.CalendarType, req.Year, req.Month, req.Day, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
 			reminder.Day, reminder.Month, reminder.Year = req.Day, req.Month, req.Year
 			if err := validateAndApplyReminderDate(&reminder.Day, &reminder.Month, &reminder.Year, &reminder.CalendarType, &reminder.OriginalDay, &reminder.OriginalMonth, &reminder.OriginalYear,
@@ -254,13 +261,23 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 }
 
 func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
-	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+	return s.DeleteWithSubmission(id, contactID, vaultID, "", "")
+}
+
+// Match a committed DELETE before looking for the now absent row. Return
+// the replay sentinel through the transaction to skip all publication work.
+func (s *ReminderService) DeleteWithSubmission(id uint, contactID, vaultID, userID, key string) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		// A move can change vaults before deletion starts. Keep the contact
 		// locked through both dependent cleanup and the scoped parent delete.
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
-		if err := orderReminderEdit(tx, contactID, id, nil); err != nil {
+		row, err := beginContactEdit(tx, contactID, vaultID, userID, key, "del_reminder", id, id)
+		if err != nil {
+			return err
+		}
+		if err := orderReminderEdit(tx, contactID, id, row); err != nil {
 			return err
 		}
 		reminder := tx.Where("id = ? AND contact_id = ?", id, contactID).Session(&gorm.Session{})
@@ -282,16 +299,23 @@ func (s *ReminderService) Delete(id uint, contactID, vaultID string) error {
 			return ErrReminderNotFound
 		}
 		if target.ImportantDateID == nil {
-			return nil
+			return commitContactEdit(tx, row, 0)
 		}
 		// A later label edit repairs missing reminders when the switch is on.
 		// Turn it off atomically only when the last linked reminder is gone.
 		remaining := tx.Model(&models.ContactReminder{}).Select("1").
 			Where("contact_id = ? AND important_date_id = ?", contactID, *target.ImportantDateID)
-		return tx.Model(&models.ContactImportantDate{}).
+		if err := tx.Model(&models.ContactImportantDate{}).
 			Where("id = ? AND contact_id = ? AND remind_me = ?", *target.ImportantDateID, contactID, true).
-			Where("NOT EXISTS (?)", remaining).Update("remind_me", false).Error
+			Where("NOT EXISTS (?)", remaining).Update("remind_me", false).Error; err != nil {
+			return err
+		}
+		return commitContactEdit(tx, row, 0)
 	})
+	if errors.Is(err, errProfileAlreadySaved) {
+		return nil
+	}
+	return err
 }
 
 // normalizeReminderFrequency 把小于 1 的重复间隔存成 nil（即默认间隔 1）。

@@ -17,7 +17,7 @@ import {
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import { useSourceRecordReveal } from "../contactSourceRecord";
-import { useContactEditSession } from "../useContactEditSession";
+import { useCalendarEditor } from "./useCalendarSubmission";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ReminderList from "./ReminderList";
 import {
@@ -54,12 +54,29 @@ export default function RemindersModule({
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
-  const editor = useContactEditSession<number | null>(
+  async function load(): Promise<Reminder[]> {
+    const res = await api.reminders.contactsRemindersList(
+      scope.vaultId,
+      scope.contactId,
+    );
+    return res.data ?? [];
+  }
+  function formValues(r: Reminder) {
+    return {
+      label: r.label ?? "",
+      calendarDate: reminderPickerDate(r),
+      frequency: r.type ?? "",
+    };
+  }
+  const editor = useCalendarEditor<Reminder>(
     scope,
     form.resetFields,
+    load,
+    (r) => form.setFieldsValue(formValues(r)),
   );
-  const { session } = editor;
-  const editingId = session?.value ?? null;
+  const editing = editor.session?.value;
+  const { session, openEdit } = editor;
+  const editingId = session?.value?.id ?? null;
   const affectedScopes = {
     vaultIds: [scope.vaultId],
     contacts: [scope],
@@ -84,31 +101,13 @@ export default function RemindersModule({
 
   const { data: reminders = [], isLoading } = useQuery({
     queryKey: qk,
-    queryFn: async (): Promise<Reminder[]> => {
-      const res = await api.reminders.contactsRemindersList(
-        String(vaultId),
-        String(contactId),
-      );
-      return res.data ?? [];
-    },
+    queryFn: load,
   });
   const targetAvailable =
     target !== undefined &&
     reminders.some((reminder: Reminder) => reminder.id === target.id);
 
   useSourceRecordReveal(target, targetAvailable);
-
-  const editing = reminders.find((item) => item.id === editingId);
-
-  function openEdit(r: Reminder) {
-    form.resetFields();
-    editor.open(r.id ?? null);
-    form.setFieldsValue({
-      label: r.label,
-      calendarDate: reminderPickerDate(r),
-      frequency: r.type,
-    });
-  }
 
   function openAdd() {
     form.resetFields();
@@ -123,7 +122,9 @@ export default function RemindersModule({
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.reminders)}</span>
+        <span style={{ fontWeight: 500 }}>
+          {t(CONTACT_MODULE_TITLE_KEYS.reminders)}
+        </span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },
@@ -183,6 +184,7 @@ export default function RemindersModule({
             saveMutation.mutate({
               ...createContactSaveMutationOperation(editingId, values),
               source: session.contact,
+              baseline: session.value ? formValues(session.value) : undefined,
               listQueryKey: qk,
               affectedScopes,
             });
@@ -200,7 +202,10 @@ export default function RemindersModule({
             label={t("modules.reminders.date")}
             rules={[
               { required: !editing || !!reminderPickerDate(editing) },
-              calendarDateRule(t("calendar.year_required"), t("calendar.invalid_lunar_day")),
+              calendarDateRule(
+                t("calendar.year_required"),
+                t("calendar.invalid_lunar_day"),
+              ),
             ]}
           >
             <CalendarDatePicker

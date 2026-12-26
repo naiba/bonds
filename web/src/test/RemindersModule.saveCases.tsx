@@ -47,6 +47,7 @@ describe("RemindersModule save mutations", () => {
           reminder.id,
           {
             submission_id: "calendar-save",
+            changed_fields: [],
             type,
             label: reminder.label,
             calendar_type: "gregorian",
@@ -85,6 +86,7 @@ describe("RemindersModule save mutations", () => {
           reminder.id,
           {
             submission_id: "calendar-save",
+            changed_fields: picked ? ["date", "label"] : ["label"],
             label: "Visit",
             type: "recurring_week",
             ...(picked && {
@@ -115,9 +117,12 @@ describe("RemindersModule save mutations", () => {
     await user.click(screen.getByRole("button", { name: /ok|save/i }));
     await waitFor(() =>
       expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalledWith(
-        "v1", "c1", reminder.id,
+        "v1",
+        "c1",
+        reminder.id,
         {
           submission_id: "calendar-save",
+          changed_fields: [],
           calendar_type: "lunar",
           original_year: 2025,
           original_month: 12,
@@ -155,6 +160,7 @@ describe("RemindersModule save mutations", () => {
           reminder.id,
           {
             submission_id: "calendar-save",
+            changed_fields: [],
             calendar_type: "lunar",
             original_month: month,
             original_day: 15,
@@ -231,9 +237,9 @@ describe("RemindersModule save mutations", () => {
     rerenderModule({ vaultId: 101, contactId: 303 });
     expect(screen.queryByRole("dialog")).toBeNull();
     await user.click(screen.getByText("Add"));
-    expect(
-      await screen.findByRole("textbox", { name: /label/i }),
-    ).toHaveValue("");
+    expect(await screen.findByRole("textbox", { name: /label/i })).toHaveValue(
+      "",
+    );
     expect(apiMock.reminders.contactsRemindersCreate).not.toHaveBeenCalled();
   });
 

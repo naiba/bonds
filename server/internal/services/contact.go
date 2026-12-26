@@ -347,8 +347,19 @@ func editsProfileField(req dto.UpdateContactRequest, field string) bool {
 
 func orderProfileEdit(tx *gorm.DB, contactID string, row *models.ContactProfileSubmission, req dto.UpdateContactRequest) error {
 	var resources []string
-	if req.ChangedFields == nil || len(*req.ChangedFields) > 0 {
-		resources = append(resources, "profile")
+	if req.ChangedFields == nil {
+		resources = append(resources, profileNames, profileMeeting, profileOther)
+	} else {
+		for _, field := range *req.ChangedFields {
+			switch field {
+			case "first_name", "last_name", "middle_name", "nickname", "prefix", "suffix", "maiden_name":
+				resources = append(resources, profileNames)
+			case "first_met_at":
+				resources = append(resources, profileMeeting)
+			default:
+				resources = append(resources, profileOther)
+			}
+		}
 	}
 	if changes := req.ImportantDateChanges; changes != nil {
 		for _, update := range changes.Update {
@@ -362,9 +373,8 @@ func orderProfileEdit(tx *gorm.DB, contactID string, row *models.ContactProfileS
 }
 
 func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dto.UpdateContactRequest) (*dto.UpdateContactResponse, error) {
-	if err := validateContactName(req.FirstName, req.Nickname); err != nil {
-		return nil, err
-	}
+	// A partial update need not repeat a name. Validate the merged name
+	// under the contact lock, after recognizing a committed replay.
 	if err := validateContactFirstMetRequest(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay); err != nil {
 		return nil, err
 	}
