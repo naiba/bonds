@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 
@@ -134,6 +133,10 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 				continue
 			}
 
+			// Only file import may omit a single unrepresentable optional birthday.
+			if _, _, _, err := parseVCardBirthday(card); err == errUnsupportedBirthday || err == errUnparsedBirthday {
+				delete(card, vcard.FieldBirthday)
+			}
 			nameComponents := extractFullNameFromCard(card)
 			nickname := card.Value(vcard.FieldNickname)
 
@@ -295,23 +298,24 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 	}
 	if month > 0 && day > 0 {
 		var bdayType models.ContactImportantDateType
-		if err := tx.Where("vault_id = ? AND internal_type = ?", vaultID, "birthdate").First(&bdayType).Error; err == nil {
-			cid := models.ContactImportantDate{
-				ContactID:                  contactID,
-				ContactImportantDateTypeID: &bdayType.ID,
-				Label:                      "Birthdate",
-				Day:                        &day,
-				Month:                      &month,
-				IsYearUnknown:              year == 0,
-				DatePrecision:              importantDatePrecisionMonthDay,
-			}
-			if year > 0 {
-				cid.Year = &year
-				cid.DatePrecision = importantDatePrecisionFull
-			}
-			if err := models.CreateCalendarRecord(tx, vaultID, &cid); err != nil {
-				return err
-			}
+		if err := tx.Where("vault_id = ? AND internal_type = ?", vaultID, "birthdate").First(&bdayType).Error; err != nil {
+			return err
+		}
+		cid := models.ContactImportantDate{
+			ContactID:                  contactID,
+			ContactImportantDateTypeID: &bdayType.ID,
+			Label:                      "Birthdate",
+			Day:                        &day,
+			Month:                      &month,
+			IsYearUnknown:              year == 0,
+			DatePrecision:              importantDatePrecisionMonthDay,
+		}
+		if year > 0 {
+			cid.Year = &year
+			cid.DatePrecision = importantDatePrecisionFull
+		}
+		if err := models.CreateCalendarRecord(tx, vaultID, &cid); err != nil {
+			return err
 		}
 	}
 
@@ -327,12 +331,9 @@ func parseBirthdayString(bday string) (year, month, day int) {
 		}
 	}
 	if strings.HasPrefix(bday, "--") {
-		value := strings.ReplaceAll(bday[2:], "-", "")
-		if len(value) == 4 {
-			month, monthErr := strconv.Atoi(value[:2])
-			day, dayErr := strconv.Atoi(value[2:])
-			if monthErr == nil && dayErr == nil && validCalendarParts(nil, &month, &day) {
-				return 0, month, day
+		for _, layout := range []string{"20060102", "200601-02"} {
+			if date, err := time.Parse(layout, "2000"+bday[2:]); err == nil {
+				return 0, int(date.Month()), date.Day()
 			}
 		}
 	}
@@ -681,6 +682,10 @@ func (s *VCardService) UpsertContactFromVCard(tx *gorm.DB, card vcard.Card, vaul
 		if len(matches) == 1 {
 			existing = matches[0]
 		}
+	}
+	_, _, _, parseErr := parseVCardBirthday(card)
+	if err := validateIncomingBirthday(tx, card, vaultID, existing.ID, parseErr); err != nil {
+		return "", "", err
 	}
 	if distantEtag != "" && ptrToStr(existing.DistantEtag) == distantEtag {
 		return existing.ID, "skipped", nil

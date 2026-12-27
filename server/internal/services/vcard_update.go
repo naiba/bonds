@@ -48,18 +48,14 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 	birthday := contactBirthdayImportantDate(current.ImportantDates)
 	year, month, day, err := parseVCardBirthday(card)
 	if err != nil {
+		// A client may echo a historical invalid date, but cannot change
+		// its calendar or type and still claim it is the original value.
+		if err == errUnparsedBirthday && card.Value(vcard.FieldBirthday) == contactBirthdayVCardValue(current.ImportantDates) {
+			return nil
+		}
 		return err
 	}
 	incoming := strings.TrimSpace(card.Value(vcard.FieldBirthday))
-	if incoming != "" && (month == 0 || day == 0) {
-		// Older imports allowed invalid dates such as 0000-01-01. A client
-		// echoing our own BDAY can still edit unrelated fields. Duplicate
-		// fields and invalid omit-year markers were rejected above.
-		if incoming == contactBirthdayVCardValue(current.ImportantDates) {
-			return nil
-		}
-		return ErrVCardInvalidData
-	}
 	// Partial dates have no BDAY projection, so omission cannot mean deletion.
 	if birthday != nil && incoming == "" && formatImportantDateVCardValue(birthday) == "" {
 		return nil

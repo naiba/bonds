@@ -176,3 +176,22 @@ func TestParseLine_escaped(t *testing.T) {
 		t.Errorf("parseLine(%q): expected (%q, %q), got (%q, %q)", l, expectedKey, expectedValue, key, field.Value)
 	}
 }
+
+func TestLegacyTransferBoundaries(t *testing.T) {
+	for _, note := range []string{"Back=20=\r\ngarden", "Back=\r\n garden", "Back=20ga=\r\nr=\r\nden"} {
+		data := "BEGIN:VCARD\r\nVERSION:2.1\r\nNOTE;ENCODING=QUOTED-PRINTABLE:" + note + "\r\nPHOTO;GIF;ENCODING=BASE64:\r\nQUJD\r\nREVG\r\nitem1.BDAY:19920411\r\nTEL;HOME:123\r\nEND:VCARD\r\n"
+		c, err := NewDecoder(strings.NewReader(data)).Decode()
+		if err != nil || c.Value("NOTE") != "Back garden" || c.Value("PHOTO") != "QUJDREVG" || c.Value("BDAY") != "19920411" || c.Value("TEL") != "123" {
+			t.Fatalf("%q: %+v %v", note, c, err)
+		}
+	}
+	for _, bad := range []string{"NOTE;ENCODING=QUOTED-PRINTABLE:End=", "PHOTO;ENCODING=BASE64:QUJ", ".BDAY:19920411", "BDAY;X FOO=1:19920411"} {
+		d := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:2.1\r\n" + bad + "\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Next\r\nEND:VCARD\r\n"))
+		if _, err := d.Decode(); err == nil {
+			t.Fatal("accepted unfinished card")
+		}
+		if c, err := d.Decode(); err != nil || c.Value("FN") != "Next" {
+			t.Fatal("lost following card", err)
+		}
+	}
+}

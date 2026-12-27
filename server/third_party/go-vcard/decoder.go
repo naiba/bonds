@@ -2,15 +2,18 @@ package vcard
 
 import (
 	"bufio"
+	"encoding/base64"
 	"errors"
 	"io"
+	"mime/quotedprintable"
 	"strings"
 )
 
 // A Decoder parses cards.
 type Decoder struct {
-	r      *bufio.Reader
-	single bool
+	r       *bufio.Reader
+	single  bool
+	pending string
 }
 
 // SingleCardBody marks a resource replacement. A file import, in
@@ -25,7 +28,12 @@ func NewDecoder(r io.Reader) *Decoder {
 	return &Decoder{r: bufio.NewReader(r), single: single}
 }
 
-func (dec *Decoder) readLine() (string, error) {
+func (dec *Decoder) readLine(legacy bool) (string, error) {
+	if dec.pending != "" {
+		line := dec.pending
+		dec.pending = ""
+		return line, nil
+	}
 	l, err := dec.r.ReadString('\n')
 	l = strings.TrimRight(l, "\r\n")
 	if len(l) > 0 && err == io.EOF {
@@ -49,6 +57,13 @@ func (dec *Decoder) readLine() (string, error) {
 			break
 		}
 
+		// Keep the soft break for the quoted-printable reader even
+		// when the next physical line starts with whitespace.
+		if legacy && strings.HasSuffix(sb.String(), "=") {
+			if _, field, err := parseLine(sb.String()); err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable") {
+				break
+			}
+		}
 		if _, err := dec.r.Discard(1); err != nil {
 			return sb.String(), err
 		}
@@ -71,7 +86,7 @@ func (dec *Decoder) Decode() (Card, error) {
 	var card Card
 	var invalid error
 	for {
-		line, err := dec.readLine()
+		line, err := dec.readLine(card.Value(FieldVersion) == "2.1")
 		if err == io.EOF && card != nil {
 			return nil, errors.New("vcard: no END field found")
 		}
@@ -90,13 +105,17 @@ func (dec *Decoder) Decode() (Card, error) {
 			card = make(Card)
 			continue
 		}
+		if strings.EqualFold(line, "BEGIN:VCARD") {
+			dec.pending = line
+			return nil, errors.New("vcard: no END field found")
+		}
 		if strings.EqualFold(line, "END:VCARD") {
 			if invalid != nil {
 				return nil, invalid
 			}
 			if dec.single {
 				for {
-					tail, err := dec.readLine()
+					tail, err := dec.readLine(false)
 					if err == io.EOF {
 						break
 					}
@@ -121,14 +140,96 @@ func (dec *Decoder) Decode() (Card, error) {
 		} else if key == "BEGIN" || key == "END" {
 			invalid = errors.New("vcard: invalid card boundary")
 		} else {
+			if values, ok := field.Params["ENCODING"]; ok {
+				if len(values) != 1 {
+					invalid = errors.New("vcard: ambiguous encoding")
+					continue
+				}
+				if err := dec.decodeTransfer(field, card.Value(FieldVersion) == "2.1", values[0]); err != nil {
+					invalid = err
+					continue
+				}
+			}
 			card[key] = append(card[key], field)
 		}
 	}
 }
 
+// Only vCard 2.1 permits transfer encodings to continue without leading
+// whitespace. Never consume another property (including END) as encoded data.
+func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) error {
+	qp := strings.EqualFold(encoding, "quoted-printable")
+	binary := strings.EqualFold(encoding, "base64")
+	if !qp && !binary {
+		return nil
+	}
+	var body strings.Builder
+	body.WriteString(field.Value)
+	if legacy {
+		for binary || strings.HasSuffix(body.String(), "=") {
+			next, err := dec.readLine(true)
+			if err != nil {
+				return errors.New("vcard: truncated encoded property")
+			}
+			if strings.Contains(next, ":") {
+				dec.pending = next
+				break
+			}
+			if next == "" {
+				break
+			}
+			if qp {
+				body.WriteString("\r\n")
+			}
+			body.WriteString(next)
+		}
+	}
+	value := body.String()
+	if binary {
+		if value == "" {
+			return errors.New("vcard: missing base64 data")
+		}
+		if _, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(value))); err != nil {
+			return errors.New("vcard: invalid base64 data")
+		}
+		field.Value = value
+		return nil
+	}
+	if strings.HasSuffix(value, "=") {
+		return errors.New("vcard: truncated quoted-printable data")
+	}
+	decoded, err := io.ReadAll(quotedprintable.NewReader(strings.NewReader(value)))
+	if err != nil {
+		return errors.New("vcard: invalid quoted-printable data")
+	}
+	// A later version's extension parameter participates in revision
+	// comparison. Only a 2.1 card declares this transfer syntax.
+	if legacy {
+		field.Value = string(decoded)
+		delete(field.Params, "ENCODING")
+	}
+	return nil
+}
+
+// Groups, property names and parameter names are non-empty tokens. A
+// misspelled key must not be accepted as an unrelated extension on PUT.
+func validToken(s string) bool {
+	for _, c := range s {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return s != ""
+}
+
 func parseLine(l string) (key string, field *Field, err error) {
 	field = new(Field)
-	field.Group, l = parseGroup(l)
+	if i := strings.IndexAny(l, ".;:"); i >= 0 && l[i] == '.' {
+		if !validToken(l[:i]) {
+			return "", nil, errors.New("vcard: invalid group")
+		}
+		field.Group, l = l[:i], l[i+1:]
+	}
 	key, hasParams, l, err := parseKey(l)
 	if err != nil {
 		return
@@ -149,17 +250,9 @@ func parseLine(l string) (key string, field *Field, err error) {
 	return
 }
 
-func parseGroup(s string) (group, tail string) {
-	i := strings.IndexAny(s, ".;:")
-	if i < 0 || s[i] != '.' {
-		return "", s
-	}
-	return s[:i], s[i+1:]
-}
-
 func parseKey(s string) (key string, params bool, tail string, err error) {
 	i := strings.IndexAny(s, ";:")
-	if i <= 0 {
+	if i <= 0 || !validToken(s[:i]) {
 		err = errors.New("vcard: invalid property key")
 		return
 	}
@@ -170,7 +263,7 @@ func parseParams(s string) (Params, string, error) {
 	params := make(Params)
 	for {
 		i := strings.IndexAny(s, "=;:")
-		if i <= 0 {
+		if i <= 0 || !validToken(s[:i]) {
 			return nil, "", errors.New("vcard: malformed parameters")
 		}
 		key, delimiter := strings.ToUpper(s[:i]), s[i]

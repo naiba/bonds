@@ -81,3 +81,33 @@ it("does not roll a legacy first meeting into another year", () => {
     expect(formatContactFirstMetDisplay(contact, formats)).toBe("");
   }
 });
+
+it("shows historical meeting instants on the user's day and leaves civil days alone", () => {
+  const formats = {
+    full: "YYYY-MM-DD",
+    short: "MM-DD",
+    monthYear: "YYYY-MM",
+    dateTime: "YYYY-MM-DD HH:mm",
+    dateTimeFull: "YYYY-MM-DD HH:mm:ss",
+    tz: "America/New_York",
+  };
+  const contact = { first_met_at: "2025-01-01T02:00:00.123456Z" };
+  expect(formatContactFirstMetDisplay(contact, formats)).toBe("2024-12-31");
+  expect(contactFirstMetToCalendarDate(contact, formats.tz)).toMatchObject({
+    year: 2024,
+    month: 12,
+    day: 31,
+  });
+  expect(
+    formatContactFirstMetDisplay(
+      { first_met_at: "9999-12-31T02:01:00.123456-23:59" },
+      formats,
+    ),
+  ).toBe("9999-12-31");
+  expect(
+    formatContactFirstMetDisplay(
+      { first_met_at: "2025-01-01T00:00:00Z" },
+      formats,
+    ),
+  ).toBe("2025-01-01");
+});

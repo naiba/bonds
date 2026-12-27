@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -84,8 +85,13 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	if len(posts.PostIDs) > 0 {
 		review.Effects["posts"] = int64(len(posts.PostIDs))
 	}
-	for _, contact := range contacts {
-		byID[contact.ID] = contact
+	// Token and option identities include the whole contact. Project
+	// response copies only, leaving the locked merge inputs untouched.
+	contacts = slices.Clone(contacts)
+	for i := range contacts {
+		contact := &contacts[i]
+		contact.FirstMetAt = ContactFirstMetResponse(contact.FirstMetAt)
+		byID[contact.ID] = *contact
 	}
 	formatter, err := newContactNameFormatter(tx, userID)
 	if err != nil {
@@ -138,7 +144,10 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 			// nonempty source, and remains the documented fill order.
 			selectedProfile := models.Contact{}
 			value.apply(&selectedProfile)
-			identityJSON, _ := json.Marshal(selectedProfile)
+			identityJSON, err := json.Marshal(selectedProfile)
+			if err != nil {
+				return nil, err
+			}
 			identity := value.key + string(identityJSON)
 			duplicate := identities[identity]
 			identities[identity] = true
@@ -193,6 +202,9 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 		return nil, err
 	}
 
+	for i := range owners {
+		owners[i].FirstMetAt = ContactFirstMetResponse(owners[i].FirstMetAt)
+	}
 	review.referenceOwners = owners
 
 	// A moved contact can still pay for an activity in its former vault.
@@ -340,7 +352,10 @@ func applyContactMergeChoices(target *models.Contact, contacts map[string]models
 		}
 		// The allowlist below is shared with the preview. Internal metadata can
 		// never be selected, serialized into a note, or mass-assigned by the client.
-		values, _ := contactMergeProfileFields(nil, contacts[selected])
+		values, err := contactMergeProfileFields(nil, contacts[selected])
+		if err != nil {
+			return err
+		}
 		for _, value := range values {
 			if value.key == field.Key {
 				value.apply(target)
@@ -425,8 +440,11 @@ func contactMergeProfileFields(tx *gorm.DB, c models.Contact) ([]contactMergePro
 		})
 	}
 	if c.FirstMetAt != nil || c.FirstMetYear != nil || c.FirstMetMonth != nil || c.FirstMetDay != nil {
-		parts := []any{c.FirstMetYear, c.FirstMetMonth, c.FirstMetDay, c.FirstMetAt, c.FirstMetDatePrecision}
-		value, _ := json.Marshal(parts)
+		parts := []any{c.FirstMetYear, c.FirstMetMonth, c.FirstMetDay, ContactFirstMetResponse(c.FirstMetAt), c.FirstMetDatePrecision}
+		value, err := json.Marshal(parts)
+		if err != nil {
+			return nil, err
+		}
 		add("first_met", string(value), func(t *models.Contact) {
 			t.FirstMetAt = c.FirstMetAt
 			t.FirstMetYear = c.FirstMetYear

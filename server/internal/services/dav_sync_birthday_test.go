@@ -275,3 +275,177 @@ func TestDavSyncBirthdayChangesRollBackWithMarker(t *testing.T) {
 		}
 	}
 }
+
+// The same remote UID is retried until both the birthday and mapping are
+// durable. A failed lookup must not be treated as a card without BDAY.
+func TestDavNewBirthdayRetry(t *testing.T) {
+	pull, books, _, vault, user, _ := setupDavSyncTest(t)
+	db := pull.db
+	book := createPushSubscription(t, books, vault, user, SyncWayPull)
+	check := func(err error) { t.Helper(); checkDavPublication(t, err) }
+	check(books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, new("before"), time.Now()))
+	obj := carddav.AddressObject{Path: "/contacts/cedar.vcf", ETag: "new"}
+	objects := func() []carddav.AddressObject { return []carddav.AddressObject{obj} }
+	pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
+		syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+			return &carddav.SyncResponse{SyncToken: "after", Updated: objects()}, nil
+		},
+		multiGetFn: func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+			return objects(), nil
+		},
+	}})
+	fail := errors.New("birthday unavailable")
+	for _, step := range []string{"BDAY;CALSCALE=chinese:20240815", "BDAY;VALUE=text:19920411", "BDAY:19920411\r\nBDAY:19920412", "BDAY;X-APPLE-OMIT-YEAR=zero:16040229", "lookup", "insert", "accepted", "repeat"} {
+		line := "BDAY;VALUE=date;CALSCALE=gregorian:19920411"
+		if strings.HasPrefix(step, "BDAY") {
+			line = step
+		}
+		var err error
+		obj.Card, err = vcard.NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:cedar\r\nFN:Cedar\r\n" + line + "\r\nEND:VCARD\r\n")).Decode()
+		check(err)
+		if step == "lookup" {
+			check(db.Callback().Query().Before("gorm:query").Register("birthday:lookup", func(tx *gorm.DB) {
+				if tx.Statement.Table == "contact_important_date_types" {
+					tx.AddError(fail)
+				}
+			}))
+		}
+		if step == "insert" {
+			check(db.Callback().Create().Before("gorm:create").Register("birthday:insert", func(tx *gorm.DB) {
+				if tx.Statement.Table == "contact_important_dates" {
+					tx.AddError(fail)
+				}
+			}))
+		}
+		result, err := pull.SyncSubscription(t.Context(), book.ID, vault)
+		check(err)
+		if step == "lookup" {
+			check(db.Callback().Query().Remove("birthday:lookup"))
+		}
+		if step == "insert" {
+			check(db.Callback().Create().Remove("birthday:insert"))
+		}
+		var stored models.AddressBookSubscription
+		check(db.First(&stored, "id=?", book.ID).Error)
+		token, want := "before", int64(0)
+		if step == "accepted" || step == "repeat" {
+			token, want = "after", 1
+		}
+		t.Logf("step=%q result=%+v token=%s", step, result, ptrToStr(stored.DistantSyncToken))
+		if (result.Errors == 0) != (want == 1) || ptrToStr(stored.DistantSyncToken) != token {
+			t.Fatal("unexpected sync acknowledgement")
+		}
+		for _, row := range []any{&models.Contact{}, &models.ContactImportantDate{}, &models.ContactSubscriptionState{}} {
+			var count int64
+			check(db.Model(row).Count(&count).Error)
+			if count != want {
+				t.Fatalf("%T count=%d want=%d", row, count, want)
+			}
+		}
+		if want == 1 {
+			var person models.Contact
+			check(preloadContactVCardRelations(db).First(&person).Error)
+			if BuildContactVCard(&person).Value(vcard.FieldBirthday) != "1992-04-11" {
+				t.Fatal("lost imported date")
+			}
+		}
+	}
+}
+
+// The same address object can alternate between native v4 and Apple v3.
+// A change in representation alone must not create a second birthday.
+func TestSubscriptionBirthdayPrecisionAndDelivery(t *testing.T) {
+	pull, books, _, vault, user, _ := setupDavSyncTest(t)
+	db := pull.db
+	sub := createPushSubscription(t, books, vault, user, SyncWayPull)
+	check := func(e error) { t.Helper(); checkDavPublication(t, e) }
+	obj := carddav.AddressObject{Path: "/contacts/birch.vcf"}
+	objects := func() []carddav.AddressObject { return []carddav.AddressObject{obj} }
+	pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
+		syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+			return &carddav.SyncResponse{SyncToken: obj.ETag, Updated: objects()}, nil
+		},
+		multiGetFn: func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+			return objects(), nil
+		},
+	}})
+	var id, reminderID uint
+	for i, step := range []struct {
+		field, canonical string
+		year, month, day int
+	}{
+		{"BDAY:19920411", "1992-04-11", 1992, 4, 11},
+		{"BDAY;CALSCALE=gregorian;VALUE=date:19920412", "1992-04-12", 1992, 4, 12},
+		{"BDAY;VALUE=date-and-or-time:--0229", "--0229", 0, 2, 29},
+		{"BDAY;X-APPLE-OMIT-YEAR=1604:16040229", "--0229", 0, 2, 29},
+		{"BDAY:16040229", "1604-02-29", 1604, 2, 29},
+		{"BDAY;X-APPLE-OMIT-YEAR=1604:19920413", "1992-04-13", 1992, 4, 13},
+		{"BDAY;VALUE=text:", "", 0, 0, 0},
+	} {
+		version := "4.0"
+		if strings.Contains(step.field, "APPLE") {
+			version = "3.0"
+		}
+		obj.ETag = fmt.Sprint("revision-", i)
+		var err error
+		obj.Card, err = vcard.NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:" + version + "\r\nUID:birch\r\nFN:Birch\r\n" + step.field + "\r\nEND:VCARD\r\n")).Decode()
+		check(err)
+		r, err := pull.SyncSubscription(t.Context(), sub.ID, vault)
+		check(err)
+		if r.Errors != 0 {
+			t.Fatalf("failed to apply %q: %+v", step.field, r)
+		}
+		var person models.Contact
+		check(preloadContactVCardRelations(db).First(&person).Error)
+		if got := BuildContactVCard(&person).Value("BDAY"); got != step.canonical {
+			t.Fatalf("%s exported %q", step.field, got)
+		}
+		if step.canonical == "" {
+			for _, row := range []any{&models.ContactImportantDate{}, &models.ContactReminder{}, &models.ContactReminderScheduled{}} {
+				var n int64
+				check(db.Model(row).Count(&n).Error)
+				if n != 0 {
+					t.Fatalf("explicit empty birthday left %d %T", n, row)
+				}
+			}
+			continue
+		}
+		if len(person.ImportantDates) != 1 {
+			t.Fatalf("%d dates", len(person.ImportantDates))
+		}
+		date := person.ImportantDates[0]
+		if i == 0 {
+			id = date.ID
+			_, err = NewImportantDateService(db).Update(id, person.ID, vault, dto.UpdateImportantDateRequest{RemindMe: new(true), ChangedFields: &[]string{"remind_me"}})
+			check(err)
+		}
+		if date.ID != id || date.IsYearUnknown != (step.year == 0) || (step.year == 0 && (date.Year != nil || date.DatePrecision != "month_day")) || (step.year != 0 && (date.Year == nil || *date.Year != step.year || date.DatePrecision != "full")) {
+			t.Fatalf("wrong precision: %+v", date)
+		}
+		var reminders []models.ContactReminder
+		var rows []models.ContactReminderScheduled
+		check(db.Find(&reminders).Error)
+		check(db.Find(&rows, "triggered_at IS NULL").Error)
+		if len(reminders) != 1 || len(rows) != 1 {
+			t.Fatalf("reminders=%d pending=%d", len(reminders), len(rows))
+		}
+		if i == 0 {
+			reminderID = reminders[0].ID
+		}
+		at := rows[0].ScheduledAt.UTC()
+		now := time.Now().UTC()
+		occurrence := func(y int) time.Time {
+			m := time.Month(step.month)
+			d := min(step.day, time.Date(y, m+1, 0, 0, 0, 0, 0, time.UTC).Day())
+			return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		}
+		want := occurrence(now.Year())
+		if want.Before(now.Truncate(24 * time.Hour)) {
+			want = occurrence(now.Year() + 1)
+		}
+		t.Logf("source=%s export=%s delivery=%v", step.field, step.canonical, at)
+		if reminders[0].ID != reminderID || *reminders[0].ImportantDateID != id || rows[0].ContactReminderID != reminderID || !at.Truncate(24*time.Hour).Equal(want) {
+			t.Fatalf("expected one linked delivery on %v", want)
+		}
+	}
+}

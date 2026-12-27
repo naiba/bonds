@@ -579,6 +579,20 @@ func (s *DavSyncService) upsertFromObject(
 		if len(collection) > 0 {
 			paths = *collection[0]
 		}
+		// A broken revision must never be staged for a path swap, even
+		// when the local edit would otherwise win the conflict.
+		if _, _, _, err := parseVCardBirthday(obj.Card); err != nil {
+			if err != errUnparsedBirthday {
+				return err
+			}
+			owner, lookupErr := resolveDavObject(tx, sub, obj.Path)
+			if lookupErr != nil {
+				return lookupErr
+			}
+			if err := validateIncomingBirthday(tx, obj.Card, vaultID, owner.ContactID, err); err != nil {
+				return err
+			}
+		}
 		incoming := obj.Card.Value(vcard.FieldUID)
 		// A PUT can already be visible at a server-assigned href while
 		// its issuing process is still waiting for the response.

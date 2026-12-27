@@ -31,12 +31,18 @@ func writeDavAddressResults(w http.ResponseWriter, results string) {
 
 func TestDavAddressResourceReadback(t *testing.T) {
 	const path = "/people/cedar.vcf"
-	for _, scenario := range []string{"single", "bad-quote", "truncated-property", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "separate"} {
+	for _, scenario := range []string{"single", "bad-quote", "invalid-name", "bad-encoding", "unfinished-photo", "truncated-property", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "separate"} {
 		t.Run(scenario, func(t *testing.T) {
 			data, tag := cedarResource, `"current"`
 			switch scenario {
 			case "single":
 				data = "\r\n" + data + "\r\n"
+			case "invalid-name":
+				data = strings.Replace(data, "BDAY:", "item.one.BDAY:", 1)
+			case "bad-encoding":
+				data = strings.Replace(data, "BDAY:", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nBDAY:", 1)
+			case "unfinished-photo":
+				data = strings.Replace(data, "BDAY:", "PHOTO;ENCODING=BASE64:QUJ\r\nBDAY:", 1)
 			case "bad-quote":
 				data = strings.Replace(data, "BDAY:", `BDAY;X-SOURCE="one","two:`, 1)
 			case "truncated-property":
@@ -201,12 +207,15 @@ func TestDavPropertyValues(t *testing.T) {
 }
 
 func TestBirthdayWithQuotedSources(t *testing.T) {
-	const valid = `BDAY;X-SOURCE="one","two":19920412`
+	const valid = `item1.BDAY;X-SOURCE="one","two":19920412`
 	for _, test := range []struct {
 		name    string
 		changes []string
 	}{
 		{"valid", []string{valid}},
+		{"property", []string{"BDAY :19920412", "item.one.BDAY:19920412", ".BDAY:19920412", "BDAY;X BAD=a:19920412", valid}},
+		{"scale", []string{"BDAY;CALSCALE=chinese:20240815", "BDAY;CALSCALE=x-lunar:19920412", "BDAY;CALSCALE=gregorian;CALSCALE=gregorian:19920412", valid}},
+		{"type", []string{"BDAY;VALUE=text:20240815", "BDAY;VALUE=date,date:19920412", "BDAY;VALUE=date;VALUE=text:19920412", "BDAY:--02-2-9", valid}},
 		{"recover", []string{`BDAY;X-SOURCE="one","two:19920412`, "BDAY;X-SOURCE=one", valid}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -254,6 +263,8 @@ func TestBirthdayWithQuotedSources(t *testing.T) {
 			check(db.Model(&models.Contact{}).Where("id=?", contact.ID).Updates(map[string]any{"distant_uuid": "cedar", "distant_uri": path, "distant_etag": "old"}).Error)
 			check(upsertContactSubscriptionState(db, contact.ID, sub.ID, path, "old"))
 			check(db.Model(&models.AddressBookSubscription{}).Where("id=?", sub.ID).Updates(map[string]any{"distant_sync_token": "before", "last_synchronized_at": time.Now().Add(time.Minute)}).Error)
+			var first models.ContactReminderScheduled
+			check(db.First(&first, "contact_reminder_id=?", original.ID).Error)
 			for _, property := range test.changes {
 				properties <- property
 				result, err := syncer.SyncSubscription(t.Context(), sub.ID, vault)
@@ -273,6 +284,11 @@ func TestBirthdayWithQuotedSources(t *testing.T) {
 				check(db.First(&book, "id=?", sub.ID).Error)
 				check(db.First(&state, "contact_id=?", contact.ID).Error)
 				t.Logf("%s %s errors=%d token=%s etag=%s dates=%d reminders=%d pending=%d", db.Dialector.Name(), property, result.Errors, *book.DistantSyncToken, state.DistantEtag, len(dates), len(reminders), len(rows))
+				var person models.Contact
+				check(db.First(&person, "id=?", contact.ID).Error)
+				if day == 11 && (ptrToStr(person.FirstName) != "Cedar" || state.RejectedEtag != "" || len(rows) != 1 || rows[0].ID != first.ID || !rows[0].ScheduledAt.Equal(first.ScheduledAt)) {
+					t.Error("invalid revision changed the profile, conflict record or original delivery")
+				}
 				if (result.Errors == 0) != (day == 12) || *book.DistantSyncToken != token || state.DistantURI != path || state.DistantEtag != tag || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Day != day || len(reminders) != 1 || reminders[0].ID != original.ID || *reminders[0].Day != day || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].ScheduledAt.Day() != day {
 					t.Fatal("failed to preserve or advance the birthday and its schedule together")
 				}

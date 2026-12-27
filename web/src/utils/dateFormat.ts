@@ -114,7 +114,7 @@ export function useDateFormat(): DateFormatVariants {
 // Lists usually format many instants for one viewer. Keep just that formatter.
 let viewerClock: { zone: string; format: Intl.DateTimeFormat } | undefined;
 
-function viewerTime(instant: Dayjs, zone = DEFAULT_TIMEZONE): Dayjs {
+export function viewerTime(instant: Dayjs, zone = DEFAULT_TIMEZONE): Dayjs {
   if (!instant.isValid() || !zone || zone === DEFAULT_TIMEZONE)
     return instant.utc();
   if (viewerClock?.zone !== zone) {

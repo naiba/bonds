@@ -25,13 +25,17 @@ func contactFirstMetInput(at time.Time) time.Time {
 	return at
 }
 
-// PostgreSQL returns timestamptz in the process zone. Only the UTC
-// midnight projection identifies a stored day, not local midnight.
-func contactFirstMetResponse(stored *time.Time) *time.Time {
-	if stored != nil && stored.Equal(civilDay(stored.UTC())) {
-		return new(stored.UTC())
+// ContactFirstMetResponse projects only stored civil days to UTC.
+// PostgreSQL may also return a genuine instant at local midnight or
+// beyond the last year JSON can encode. Neither changes the stored value.
+func ContactFirstMetResponse(stored *time.Time) *time.Time {
+	if stored == nil {
+		return nil
 	}
-	return stored
+	if utc := stored.UTC(); ValidCalendarYear(utc.Year()) && stored.Equal(civilDay(utc)) {
+		return &utc
+	}
+	return new(responseTime(*stored))
 }
 
 func matchesContactFirstMet(contact *models.Contact, req dto.UpdateContactRequest) bool {
@@ -58,7 +62,10 @@ func matchesContactFirstMet(contact *models.Contact, req dto.UpdateContactReques
 
 func applyContactFirstMet(reqFirstMetAt *time.Time, reqPrecision *string, reqYear *int, reqMonth *int, reqDay *int, contact *models.Contact) error {
 	if reqFirstMetAt != nil {
-		if !ValidCalendarYear(reqFirstMetAt.Year()) {
+		// time.Parse also accepts offsets of 24 hours, which cannot be
+		// serialized by time.MarshalJSON or reliably round-tripped.
+		_, offset := reqFirstMetAt.Zone()
+		if !ValidCalendarYear(reqFirstMetAt.Year()) || offset <= -24*3600 || offset >= 24*3600 || offset%60 != 0 {
 			return ErrContactInvalidFirstMetPrecision
 		}
 		contact.FirstMetAt = new(contactFirstMetInput(*reqFirstMetAt))

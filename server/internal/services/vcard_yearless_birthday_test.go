@@ -164,3 +164,61 @@ func TestVCardImportPreservesUnsupportedUnmarkedBirthdayBehavior(t *testing.T) {
 		t.Fatalf("invented date for text birthday: %d", count)
 	}
 }
+
+func TestBirthdayImportTransaction(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	upload := func(field string) error {
+		_, err := svc.ImportVCard(vault, user, strings.NewReader("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Cedar\r\n"+field+"\r\nEND:VCARD\r\n"))
+		return err
+	}
+	check := func(people, birthdays int64) {
+		t.Helper()
+		var count, dates int64
+		if err := svc.db.Model(&models.Contact{}).Where("first_name=?", "Cedar").Count(&count).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.db.Model(&models.ContactImportantDate{}).Count(&dates).Error; err != nil {
+			t.Fatal(err)
+		}
+		if count != people || dates != birthdays {
+			t.Errorf("people=%d birthdays=%d want %d/%d", count, dates, people, birthdays)
+		}
+	}
+	if err := upload("BDAY;VALUE=text:20240815"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 0)
+	failure := errors.New("birthday lookup unavailable")
+	if err := svc.db.Callback().Query().Before("gorm:query").Register("reject:birthdate", func(tx *gorm.DB) {
+		if tx.Statement.Table == "contact_important_date_types" {
+			tx.AddError(failure)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload("BDAY:19920412"); !errors.Is(err, failure) {
+		t.Errorf("lookup error suppressed: %v", err)
+	}
+	check(1, 0)
+	if err := svc.db.Callback().Query().Remove("reject:birthdate"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.db.Callback().Create().Before("gorm:create").Register("reject:date", func(tx *gorm.DB) {
+		if tx.Statement.Table == "contact_important_dates" {
+			tx.AddError(failure)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload("BDAY:19920412"); !errors.Is(err, failure) {
+		t.Fatalf("insert error suppressed: %v", err)
+	}
+	check(1, 0)
+	if err := svc.db.Callback().Create().Remove("reject:date"); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload("BDAY:19920412"); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 1)
+}

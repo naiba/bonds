@@ -1,6 +1,7 @@
 package handlers_test
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -180,6 +181,63 @@ func testImportedBirthday(t *testing.T, source, mode string) {
 		path := paths[state.AddressBookSubscriptionID] + state.ContactID + ".vcf"
 		if !expected[path] || state.DistantEtag != "published" || state.PushRequested || state.PendingCreate || state.PushLeaseUntil != nil || writes[path] != 1 {
 			t.Fatalf("missing or repeated confirmed card %s: %v", path, writes)
+		}
+	}
+}
+
+func TestEncodedVCardBirthdayImport(t *testing.T) {
+	ts := setupTestServerWithStorage(t)
+	token, _ := ts.registerTestUser(t, "garden@example.org")
+	vault := ts.createTestVault(t, token, "Garden").ID
+	prefix := "/api/vaults/" + vault + "/contacts"
+	const birthday = "BDAY:1992-04-11"
+	const next = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nBDAY:20050810\r\nEND:VCARD\r\n"
+	for _, tc := range []struct {
+		name, property string
+		broken         bool
+	}{
+		{"plain", "NOTE:Back garden", false},
+		{"quoted_printable_soft_break", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=20=\r\ngarden", false},
+		{"base64_photo", "PHOTO;GIF;ENCODING=BASE64:\r\nR0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\r\n", false},
+		{"truncated_note", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=", true},
+		{"truncated_photo", "PHOTO;ENCODING=BASE64:\r\nQUJ", true},
+		{"invalid_name", "item.one.BDAY:19920411", true},
+		{"invalid_quote", "NOTE;X-NAME=\"garden:Back", true},
+	} {
+		for _, first := range []bool{true, false} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, b := birthday, tc.property
+				if first {
+					a, b = b, a
+				}
+				card := "BEGIN:VCARD\r\nVERSION:2.1\r\nN:;Cedar;;;\r\nFN:Cedar\r\nTEL;HOME:5550101\r\n" + a + "\r\n" + b + "\r\nEND:VCARD\r\n"
+				rec := ts.doMultipartUpload(t, prefix+"/import", token, "file", "garden.vcf", "text/vcard", []byte(card+next))
+				var result dto.VCardImportResponse
+				if rec.Code != 201 || json.Unmarshal(parseResponse(t, rec).Data, &result) != nil {
+					t.Fatal(rec.Code, rec.Body.String())
+				}
+				expected := map[string]string{"Willow": "20050810"}
+				if !tc.broken {
+					expected["Cedar"] = "19920411"
+				}
+				t.Logf("%s beforeBirthday=%t imported=%d skipped=%d errors=%v", ts.db.Dialector.Name(), first, result.ImportedCount, result.SkippedCount, result.Errors)
+				if result.ImportedCount != len(expected) || result.SkippedCount != 2-len(expected) || len(result.Errors) != result.SkippedCount {
+					t.Error("incorrect card counts")
+				}
+				for _, person := range result.Contacts {
+					get := ts.doRequest("GET", prefix+"/"+person.ID+"/vcard", "", token)
+					card, err := vcard.NewDecoder(get.Body).Decode()
+					name := card.Value("FN")
+					if get.Code != 200 || err != nil || expected[name] == "" || strings.ReplaceAll(card.Value("BDAY"), "-", "") != expected[name] || name == "Cedar" && !strings.Contains(card.Value("TEL"), "5550101") {
+						t.Fatalf("wrong export: %d %v %v", get.Code, card, err)
+					}
+					t.Log(name, card.Value("BDAY"), card.Value("TEL"))
+					delete(expected, name)
+				}
+				if len(expected) > 0 {
+					t.Errorf("missing %v", expected)
+				}
+			})
 		}
 	}
 }

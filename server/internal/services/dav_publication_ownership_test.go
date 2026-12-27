@@ -160,7 +160,7 @@ func assertBirthdayPublicationState(t *testing.T, pull *DavSyncService, id, book
 // A rename and reuse can be returned in either order or even in different
 // MultiGet batches. Losing one half must leave the old mapping retryable.
 func TestDavBirthdayRenameReusesSource(t *testing.T) {
-	for _, mode := range []string{"source_first", "destination_first", "swap", "retry", "query", "pull_only"} {
+	for _, mode := range []string{"source_first", "destination_first", "swap", "retry", "query", "pull_only", "calendar_swap", "calendar_reuse", "invalid_swap", "invalid_reuse"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, _, vault, user, _ := setupDavSyncTest(t)
 			db := pull.db
@@ -177,7 +177,8 @@ func TestDavBirthdayRenameReusesSource(t *testing.T) {
 			checkDavPublication(t, db.First(&before).Error)
 			checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, src, "old"))
 			other := "other"
-			if mode == "swap" {
+			swap := strings.HasSuffix(mode, "swap")
+			if swap {
 				c, err := NewContactService(db).CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Forest"})
 				checkDavPublication(t, err)
 				other = c.ID
@@ -191,7 +192,7 @@ func TestDavBirthdayRenameReusesSource(t *testing.T) {
 			}
 			oldPath, newPath := birthday(src, other, "19950711"), birthday(dst, id, "19920410")
 			objects := []carddav.AddressObject{oldPath, newPath}
-			if mode == "destination_first" {
+			if mode == "destination_first" || strings.HasPrefix(mode, "invalid_") {
 				objects[0], objects[1] = objects[1], objects[0]
 			}
 			if mode == "retry" {
@@ -203,6 +204,14 @@ func TestDavBirthdayRenameReusesSource(t *testing.T) {
 				objects = append(objects, newPath)
 			}
 			fail := mode == "retry"
+			damaged := strings.HasPrefix(mode, "invalid_") || strings.HasPrefix(mode, "calendar_")
+			if damaged {
+				if strings.HasPrefix(mode, "invalid_") {
+					newPath.Card.SetValue(vcard.FieldBirthday, "--04--10")
+				} else {
+					newPath.Card.Get(vcard.FieldBirthday).Params = vcard.Params{"CALSCALE": {"chinese"}}
+				}
+			}
 			pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
 				syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
 					if mode == "query" {
@@ -226,6 +235,24 @@ func TestDavBirthdayRenameReusesSource(t *testing.T) {
 					return objects[:len(q.Paths)], nil
 				},
 			}})
+			if damaged {
+				res, err := pull.SyncSubscription(context.Background(), book.ID, vault)
+				checkDavPublication(t, err)
+				var state models.ContactSubscriptionState
+				checkDavPublication(t, db.First(&state, "contact_id=?", id).Error)
+				var stored models.AddressBookSubscription
+				checkDavPublication(t, db.First(&stored, "id=?", book.ID).Error)
+				if res.Errors == 0 || res.Deleted != 0 || state.DistantURI != src || state.DistantEtag != "old" || state.RejectedEtag != "" || ptrToStr(stored.DistantSyncToken) != "start" {
+					t.Fatalf("invalid replacement affected ownership %+v path=%s accepted=%s rejected=%s token=%s", res, state.DistantURI, state.DistantEtag, state.RejectedEtag, ptrToStr(stored.DistantSyncToken))
+				}
+				people := 1
+				if swap {
+					people++
+				}
+				assertBirthdayPublicationState(t, pull, id, book.ID, src, before.ID, 9, people, 1, false)
+				newPath.Card.Get(vcard.FieldBirthday).Params = nil
+				newPath.Card.SetValue(vcard.FieldBirthday, "19920410")
+			}
 			if fail {
 				r, err := pull.SyncSubscription(context.Background(), book.ID, vault)
 				checkDavPublication(t, err)
@@ -245,7 +272,7 @@ func TestDavBirthdayRenameReusesSource(t *testing.T) {
 				assertMappedBirthday(t, pull, id, book.ID, dst, before.ID, 10, len(objects))
 				var state models.ContactSubscriptionState
 				checkDavPublication(t, db.First(&state, "address_book_subscription_id=? AND distant_uri=?", book.ID, src).Error)
-				if state.ContactID == id || mode == "swap" && state.ContactID != other {
+				if state.ContactID == id || swap && state.ContactID != other {
 					t.Fatal("wrong owner on reused path")
 				}
 				var d models.ContactImportantDate

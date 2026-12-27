@@ -15,7 +15,7 @@ func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 	year, month, day := ReminderResponseDate(reminder)
 	triggered := reminder.LastTriggeredAt
 	if triggered != nil {
-		triggered = new(notificationTime(*triggered))
+		triggered = new(responseTime(*triggered))
 	}
 	return dto.ReminderResponse{
 		ID:                   reminder.ID,
@@ -34,8 +34,8 @@ func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 		NumberTimesTriggered: reminder.NumberTimesTriggered,
 		Audience:             reminderAudienceOrDefault(reminder.Audience),
 		SelectedUserIDs:      selectedUserIDs,
-		CreatedAt:            notificationTime(reminder.CreatedAt),
-		UpdatedAt:            notificationTime(reminder.UpdatedAt),
+		CreatedAt:            responseTime(reminder.CreatedAt),
+		UpdatedAt:            responseTime(reminder.UpdatedAt),
 	}
 }
 

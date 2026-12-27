@@ -46,17 +46,23 @@ func parsePreferredNotificationTime(preferredTime *string) (int, int) {
 	return hour, minute
 }
 
-// A western December 31 can be year 10000 in the database session
-// zone. JSON time requires four year digits. Change only the offset of
-// such an instant, retaining the stored precision and ordinary responses.
-func notificationTime(at time.Time) time.Time {
-	if at.Year() <= 9999 {
+// A change of database session zone can push an otherwise valid input
+// outside four digits. Keep its instant and precision. The largest legal
+// numeric offset also covers inputs west of UTC-12 at the end of 9999.
+func responseTime(at time.Time) time.Time {
+	_, offset := at.Zone()
+	if ValidCalendarYear(at.Year()) && offset%60 == 0 && offset > -24*3600 && offset < 24*3600 {
 		return at
 	}
-	if utc := at.UTC(); utc.Year() <= 9999 {
+	utc := at.UTC()
+	if ValidCalendarYear(utc.Year()) {
 		return utc
 	}
-	return at.In(time.FixedZone("", -12*60*60))
+	const limit = (24*60 - 1) * 60
+	if utc.Year() < 1 {
+		return at.In(time.FixedZone("", limit))
+	}
+	return at.In(time.FixedZone("", -limit))
 }
 
 func toNotificationChannelResponse(channel *models.UserNotificationChannel) dto.NotificationChannelResponse {
@@ -68,7 +74,7 @@ func toNotificationChannelResponse(channel *models.UserNotificationChannel) dto.
 		PreferredTime: ptrToStr(channel.PreferredTime),
 		Active:        channel.Active,
 		VerifiedAt:    channel.VerifiedAt,
-		CreatedAt:     notificationTime(channel.CreatedAt),
-		UpdatedAt:     notificationTime(channel.UpdatedAt),
+		CreatedAt:     responseTime(channel.CreatedAt),
+		UpdatedAt:     responseTime(channel.UpdatedAt),
 	}
 }

@@ -26,6 +26,8 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
 				"changed-multiple-cards", "report_changed-multiple-cards",
 				"changed-quoted", "report_changed-quoted",
+				"changed-scale", "report_changed-scale", "changed-type", "report_changed-type",
+				"damaged-property", "report_damaged-property",
 				"changed-version-unsupported", "changed-version-group", "changed-version-parameter",
 				"v3", "report_v3", "confirm_v3", "changed-v3-scale",
 				"changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat",
@@ -95,6 +97,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					clean := func(s string) string { return strings.ReplaceAll(s, "-", "") }
 					version := func() string { return fmt.Sprintf("\"date%s\"", clean(remote.Value("BDAY"))) }
 					// Modify the encoded response. The encoder itself supplies VERSION.
+					damaged := strings.HasSuffix(mode, "damaged-property")
 					wireCard := func() string {
 						var payload strings.Builder
 						if err := vcard.NewEncoder(&payload).Encode(remote); err != nil {
@@ -103,6 +106,14 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						const versionLine = "VERSION:4.0\r\n"
 						line := versionLine
 						switch strings.TrimPrefix(mode, "report_") {
+						case "changed-type":
+							return strings.Replace(payload.String(), "BDAY:", "BDAY;VALUE=text:", 1)
+						case "changed-scale":
+							return strings.Replace(payload.String(), "BDAY:", "BDAY;CALSCALE=chinese:", 1)
+						case "damaged-property":
+							if damaged {
+								return strings.Replace(payload.String(), "END:VCARD", "item.one.EMAIL:extra@example.org\r\nEND:VCARD", 1)
+							}
 						case "changed-quoted":
 							if clean(remote.Value("BDAY")) == "19920411" {
 								return strings.Replace(payload.String(), "END:VCARD", `EMAIL;X-SOURCE="one","two":extra@example.org`+"\r\nEND:VCARD", 1)
@@ -133,7 +144,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						defer mu.Unlock()
 						defer func() { seen <- true }()
 						if lookup && r.Method == "REPORT" && r.URL.Path == "/people/" {
-							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") || strings.Contains(mode, "multiple-cards") || strings.Contains(mode, "changed-quoted") {
+							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") || strings.Contains(mode, "multiple-cards") || strings.Contains(mode, "changed-quoted") || strings.HasSuffix(mode, "-type") || strings.HasSuffix(mode, "-scale") || strings.HasSuffix(mode, "damaged-property") {
 								filename = "server-assigned"
 							}
 							methods = append(methods, "REPORT("+filename+".vcf)")
@@ -142,6 +153,13 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/people/%s.vcf</d:href><d:propstat><d:prop><d:getetag>%s</d:getetag><c:address-data>`, filename, version())
 							fmt.Fprint(w, wireCard())
 							fmt.Fprint(w, `</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
+							return
+						}
+						// A malformed REPORT cannot confirm a move. Until the next
+						// complete reply, reads still start at the old (now missing) href.
+						if mode == "report_damaged-property" && filename == "server-assigned" && r.Method == "GET" && r.URL.Path == "/people/"+c.ID+".vcf" {
+							methods = append(methods, "GET(old)")
+							w.WriteHeader(http.StatusNotFound)
 							return
 						}
 						if r.URL.Path != "/people/"+filename+".vcf" {
@@ -341,6 +359,15 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						}
 					} else {
 						update(12)
+					}
+					if strings.HasSuffix(mode, "damaged-property") {
+						check(NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))
+						mu.Lock()
+						if deletes != 0 || remote == nil || clean(remote.Value("BDAY")) != "19920411" {
+							t.Error("damaged readback authorized a write")
+						}
+						damaged = false
+						mu.Unlock()
 					}
 					for range 4 {
 						check(NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))

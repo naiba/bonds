@@ -11,6 +11,7 @@ import (
 	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav"
 	"github.com/emersion/go-webdav/carddav"
+	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/services"
 	"gorm.io/gorm"
@@ -402,5 +403,119 @@ func TestCardDAVCompletePropertyReplacement(t *testing.T) {
 			t.Errorf("accepted incomplete replacement: %d", got.Code)
 		}
 		verify()
+	}
+}
+
+func TestCalendarDeviceProtectsBirthday(t *testing.T) {
+	for _, version := range []string{"3.0", "4.0"} {
+		t.Run(version, func(t *testing.T) {
+			e, db := setupDAVHTTPTestWithDB(t)
+			user, email, password := createDAVHTTPTestUser(t, db)
+			vault, _ := createDAVHTTPTestContact(t, db, user, "Existing", "Contact")
+			path := "/dav/addressbooks/" + user + "/" + vault + "/cedar.vcf"
+			send := func(method, field, tag string) *httptest.ResponseRecorder {
+				body := "BEGIN:VCARD\r\nVERSION:" + version + "\r\nFN:Cedar\r\nN:;Cedar;;;\r\nEMAIL:extra@example.org\r\n" + field + "\r\nEND:VCARD\r\n"
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req.SetBasicAuth(email, password)
+				req.Header.Set("Content-Type", "text/vcard")
+				if tag == "*" {
+					req.Header.Set("If-None-Match", tag)
+				} else if tag != "" {
+					req.Header.Set("If-Match", tag)
+				}
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				return rec
+			}
+			read := func(want string) string {
+				get := send("GET", "", "")
+				data, err := vcard.NewDecoder(get.Body).Decode()
+				if err != nil || get.Code != 200 || data.Value("EMAIL") != "extra@example.org" || strings.ReplaceAll(data.Value("BDAY"), "-", "") != want {
+					t.Fatalf("expected birthday %s, got %s %v", want, data.Value("BDAY"), err)
+				}
+				return get.Header().Get("ETag")
+			}
+			for _, table := range []string{"contact_important_date_types", "contact_important_dates"} {
+				callbacks := db.Callback().Query()
+				hook := "gorm:query"
+				if table == "contact_important_dates" {
+					callbacks = db.Callback().Create()
+					hook = "gorm:create"
+				}
+				triggered := false
+				if err := callbacks.Before(hook).Register("birthday:failure", func(tx *gorm.DB) {
+					if tx.Statement.Table == table {
+						triggered = true
+						tx.AddError(fmt.Errorf("cannot access %s", table))
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				result := send("PUT", "BDAY:19920411", "*")
+				if err := callbacks.Remove("birthday:failure"); err != nil {
+					t.Fatal(err)
+				}
+				if !triggered || result.Code != 500 {
+					t.Fatalf("%s failure not propagated: %d", table, result.Code)
+				}
+			}
+			var reminder models.ContactReminder
+			var pending models.ContactReminderScheduled
+			for _, create := range []bool{true, false} {
+				tag := "*"
+				if !create {
+					rec := send("PUT", "BDAY:19920411", tag)
+					if rec.Code != 201 {
+						t.Fatal(rec.Code)
+					}
+					path = rec.Header().Get("Location")
+					var day models.ContactImportantDate
+					if err := db.First(&day).Error; err != nil {
+						t.Fatal(err)
+					}
+					_, err := services.NewImportantDateService(db).Update(day.ID, day.ContactID, vault, dto.UpdateImportantDateRequest{RemindMe: new(true), ChangedFields: &[]string{"remind_me"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := db.First(&reminder, "important_date_id=?", day.ID).Error; err != nil {
+						t.Fatal(err)
+					}
+					if err := db.First(&pending, "contact_reminder_id=?", reminder.ID).Error; err != nil {
+						t.Fatal(err)
+					}
+					tag = read("19920411")
+					if tag == "" {
+						t.Fatal("no ETag")
+					}
+				}
+				for _, field := range []string{"BDAY :19920412", "item.one.BDAY:19920412", ".BDAY:19920412", "BDAY;X BAD=a:19920412", "BDAY;VALUE=text:20240815", "BDAY;CALSCALE=chinese:20240815", "BDAY;CALSCALE=gregorian;CALSCALE=gregorian:19920412", "BDAY;VALUE=date;VALUE=text:19920412", "BDAY:--02-2-9", "BDAY:19920411\r\nBDAY:19920412", "BDAY;X-APPLE-OMIT-YEAR=bad:16040229", "NOTE;ENCODING=QUOTED-PRINTABLE:Back="} {
+					rec := send("PUT", field, tag)
+					t.Logf("create=%t %s status=%d", create, field, rec.Code)
+					if rec.Code != 400 {
+						t.Errorf("expected rejection of %q", field)
+					}
+					if !create && read("19920411") != tag {
+						t.Fatal("revision changed")
+					}
+				}
+				if create {
+					var count int64
+					if err := db.Model(&models.Contact{}).Where("first_name=?", "Cedar").Count(&count).Error; err != nil || count != 0 {
+						t.Errorf("created %d contacts: %v", count, err)
+					}
+				} else {
+					var preserved models.ContactReminderScheduled
+					if err := db.First(&preserved, "id=? AND contact_reminder_id=? AND triggered_at IS NULL", pending.ID, reminder.ID).Error; err != nil || !preserved.ScheduledAt.Equal(pending.ScheduledAt) {
+						t.Fatalf("lost pending delivery: %v", err)
+					}
+					if res := send("PUT", "item1.BDAY;VALUE=date;CALSCALE=gregorian:19920412", tag); res.Code != 201 {
+						t.Fatal(res.Code)
+					}
+					if read("19920412") == tag || send("PUT", "BDAY:19920411", tag).Code != 412 {
+						t.Fatal("stale revision allowed")
+					}
+				}
+			}
+		})
 	}
 }

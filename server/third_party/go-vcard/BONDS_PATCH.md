@@ -29,6 +29,10 @@ The decoder reads each parameter value with its own quoting and delimiters.
 It rejects incomplete properties because skipping one can erase a birthday
 or make two different cards compare equal. SingleCardBody enforces one
 resource for CardDAV replacements while file imports can read multiple cards.
+Groups, property names and parameter names must be complete tokens. For vCard
+2.1 the decoder consumes quoted-printable soft breaks and BASE64 continuation
+lines within the declared property. It leaves the next card available after
+a truncated property. Later versions retain their own parameter semantics.
 The encoder quotes parameter values containing colons or semicolons.
 
 Remove this local replacement when upstream provides equivalent component-aware

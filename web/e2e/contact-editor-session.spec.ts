@@ -2399,3 +2399,47 @@ test.describe("profile dates shared by contact actions", () => {
     });
   }
 });
+
+test.describe("first meeting instants in the viewer's zone", () => {
+  test.use({ timezoneId: "Asia/Kathmandu" });
+
+  test("editing another field preserves the historical instant", async ({
+    page,
+  }, info) => {
+    const { api, token, createContact, open, modal, save, firstName } =
+      await setupEditor(page);
+    const preferences = await page.request.put("/api/settings/preferences", {
+      headers: { Authorization: "Bearer " + token },
+      data: { timezone: "America/New_York", date_format: "YYYY-MM-DD" },
+    });
+    expect(preferences.ok()).toBe(true);
+    const instant = "2025-01-01T02:00:00.123456Z";
+    const contact = await createContact("Juniper", 5, undefined, instant);
+    await page.goto(contact.path);
+    const summary = page.getByTestId("contact-summary-card");
+    await expect(summary).toContainText("2024-12-31");
+    await open(contact);
+    const met = modal
+      .locator(".ant-form-item")
+      .filter({
+        has: page.locator("label").filter({ hasText: /^First met$/ }),
+      })
+      .last()
+      .locator(".ant-space-compact .ant-select");
+    await expect(met).toHaveText(["2024", "December", "31"]);
+    await page.screenshot({
+      path: info.outputPath("meeting-in-editor.png"),
+      animations: "disabled",
+    });
+    await firstName.fill("Evergreen");
+    await save.click();
+    await expect(modal).toBeHidden();
+    const reloaded = await api(contact.path);
+    expect(reloaded.first_name).toBe("Evergreen");
+    expect(Date.parse(reloaded.first_met_at)).toBe(Date.parse(instant));
+    expect(reloaded.first_met_at).toContain(".123456");
+    await page.reload();
+    await expect(summary).toContainText("2024-12-31");
+    expect(await page.pageErrors()).toEqual([]);
+  });
+});

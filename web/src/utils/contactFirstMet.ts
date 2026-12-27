@@ -1,6 +1,11 @@
-import type { CreateContactRequest, Contact, UpdateContactRequest } from "@/api";
+import type {
+  CreateContactRequest,
+  Contact,
+  UpdateContactRequest,
+} from "@/api";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import type { DateFormatVariants } from "@/utils/dateFormat";
+import dayjs from "dayjs";
+import { viewerTime, type DateFormatVariants } from "@/utils/dateFormat";
 import {
   calendarDateFromParts,
   formatCalendarDay,
@@ -13,8 +18,21 @@ export type ContactFirstMetFormValue = CalendarDatePickerValue;
 
 type ContactRequestWithFirstMet = CreateContactRequest | UpdateContactRequest;
 
-function inferContactFirstMetPrecision(contact: Pick<Contact, "first_met_at" | "first_met_date_precision" | "first_met_year" | "first_met_month" | "first_met_day">): ContactFirstMetPrecision | null {
-  if (contact.first_met_date_precision === "full" || contact.first_met_date_precision === "month" || contact.first_met_date_precision === "year") {
+function inferContactFirstMetPrecision(
+  contact: Pick<
+    Contact,
+    | "first_met_at"
+    | "first_met_date_precision"
+    | "first_met_year"
+    | "first_met_month"
+    | "first_met_day"
+  >,
+): ContactFirstMetPrecision | null {
+  if (
+    contact.first_met_date_precision === "full" ||
+    contact.first_met_date_precision === "month" ||
+    contact.first_met_date_precision === "year"
+  ) {
     return contact.first_met_date_precision;
   }
   if (contact.first_met_at) {
@@ -29,7 +47,16 @@ function inferContactFirstMetPrecision(contact: Pick<Contact, "first_met_at" | "
   return null;
 }
 
-export function buildContactFirstMetRequest(calendarDate: ContactFirstMetFormValue | undefined): Pick<ContactRequestWithFirstMet, "first_met_at" | "first_met_date_precision" | "first_met_year" | "first_met_month" | "first_met_day"> {
+export function buildContactFirstMetRequest(
+  calendarDate: ContactFirstMetFormValue | undefined,
+): Pick<
+  ContactRequestWithFirstMet,
+  | "first_met_at"
+  | "first_met_date_precision"
+  | "first_met_year"
+  | "first_met_month"
+  | "first_met_day"
+> {
   if (!calendarDate) {
     return {};
   }
@@ -49,7 +76,11 @@ export function buildContactFirstMetRequest(calendarDate: ContactFirstMetFormVal
     };
   }
 
-  if (calendarDate.year == null || calendarDate.month == null || calendarDate.day == null) {
+  if (
+    calendarDate.year == null ||
+    calendarDate.month == null ||
+    calendarDate.day == null
+  ) {
     return {};
   }
 
@@ -59,7 +90,17 @@ export function buildContactFirstMetRequest(calendarDate: ContactFirstMetFormVal
   };
 }
 
-export function contactFirstMetToCalendarDate(contact: Pick<Contact, "first_met_at" | "first_met_date_precision" | "first_met_year" | "first_met_month" | "first_met_day">): ContactFirstMetFormValue | undefined {
+export function contactFirstMetToCalendarDate(
+  contact: Pick<
+    Contact,
+    | "first_met_at"
+    | "first_met_date_precision"
+    | "first_met_year"
+    | "first_met_month"
+    | "first_met_day"
+  >,
+  zone?: string,
+): ContactFirstMetFormValue | undefined {
   const precision = inferContactFirstMetPrecision(contact);
   if (!precision) {
     return undefined;
@@ -89,9 +130,18 @@ export function contactFirstMetToCalendarDate(contact: Pick<Contact, "first_met_
   if (!timestamp) {
     return undefined;
   }
-  // 这是一个“日历日期”，后端存成当天的 UTC 零点。只能取字符串里的年月日，
-  // 不能当成时刻交给 dayjs 按本地时区解析：在 UTC 以西的时区会读成前一天，
-  // 而编辑表单会把读到的值原样存回去，于是每保存一次就再往前挪一天。
+  // Only UTC midnight denotes a stored day. Older records can carry a
+  // real instant, including local midnight returned by a database session.
+  const instant = firstMeetingInstant(timestamp, zone);
+  if (instant) {
+    return {
+      calendarType: "gregorian",
+      year: instant.year(),
+      month: instant.month() + 1,
+      day: instant.date(),
+      datePrecision: "full",
+    };
+  }
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(timestamp);
   if (!match) {
     return undefined;
@@ -106,6 +156,17 @@ export function contactFirstMetToCalendarDate(contact: Pick<Contact, "first_met_
   };
 }
 
+function firstMeetingInstant(timestamp: string, zone?: string) {
+  if (
+    !timestamp.includes("T") ||
+    /T00:00:00(?:\.0+)?(?:Z|[+-]00:00)$/.test(timestamp)
+  ) {
+    return undefined;
+  }
+  const instant = dayjs(timestamp);
+  return instant.isValid() ? viewerTime(instant, zone) : undefined;
+}
+
 export function formatContactFirstMetDisplay(
   contact: Pick<
     Contact,
@@ -118,7 +179,14 @@ export function formatContactFirstMetDisplay(
   formats: DateFormatVariants,
 ): string {
   // Use the editor's calendar fields. Parsing a local midnight can skip a day.
-  const value = contactFirstMetToCalendarDate(contact);
+  if (
+    contact.first_met_at &&
+    inferContactFirstMetPrecision(contact) === "full"
+  ) {
+    const instant = firstMeetingInstant(contact.first_met_at, formats.tz);
+    if (instant) return instant.format(formats.full);
+  }
+  const value = contactFirstMetToCalendarDate(contact, formats.tz);
   if (value?.year == null || !validCalendarYear(value.year)) return "";
   if (value.datePrecision === "year") return String(value.year);
   if (value.month == null) return "";
@@ -133,6 +201,15 @@ export function formatContactFirstMetDisplay(
   return "";
 }
 
-export function hasContactFirstMetValue(contact: Pick<Contact, "first_met_at" | "first_met_date_precision" | "first_met_year" | "first_met_month" | "first_met_day">): boolean {
+export function hasContactFirstMetValue(
+  contact: Pick<
+    Contact,
+    | "first_met_at"
+    | "first_met_date_precision"
+    | "first_met_year"
+    | "first_met_month"
+    | "first_met_day"
+  >,
+): boolean {
   return inferContactFirstMetPrecision(contact) !== null;
 }

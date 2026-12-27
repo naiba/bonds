@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -146,5 +147,46 @@ func TestReminderResourceUsesLunarSourceAfterBirthdayEdit(t *testing.T) {
 	got := result.(models.ContactReminder)
 	if got.Year == nil || *got.Year != 2025 || got.Month == nil || *got.Month != 2 || got.Day == nil || *got.Day != 12 {
 		t.Error("exposed the linked birthday instead of the reminder's Gregorian date")
+	}
+}
+
+func TestFirstMeetingInCalendarResources(t *testing.T) {
+	ctx := setupMCPNameOrderTest(t)
+	at := time.Date(9999, 12, 31, 18, 0, 0, 123456000, time.FixedZone("", -8*3600))
+	if err := ctx.db.Model(&models.Contact{}).Where("id = ?", ctx.contact.ID).UpdateColumn("first_met_at", at).Error; err != nil {
+		t.Fatal(err)
+	}
+	d := models.ContactImportantDate{ContactID: ctx.contact.ID, Label: "Birthday", Month: new(4), Day: new(11)}
+	n := models.Note{ContactID: ctx.contact.ID, VaultID: ctx.vaultID, Body: "Garden"}
+	r := models.ContactReminder{ContactID: ctx.contact.ID, Label: "Garden", Type: "recurring_year", Month: d.Month, Day: d.Day}
+	for _, item := range []any{&d, &n, &r} {
+		if err := ctx.db.Create(item).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := NewResourceFetcher(ctx.db, services.NewVaultService(ctx.db))
+	for kind, id := range map[string]any{"contact": ctx.contact.ID, "important-date": d.ID, "note": n.ID, "reminder": r.ID} {
+		res, err := f.Fetch(ctx.userID, FetchResourceArgs{URI: fmt.Sprintf("bonds://%s/%v", kind, id)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Errorf("%s: %v", kind, err)
+			continue
+		}
+		var got struct {
+			FirstMetAt *time.Time     `json:"first_met_at"`
+			Contact    models.Contact `json:"contact"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if kind != "contact" {
+			got.FirstMetAt = got.Contact.FirstMetAt
+		}
+		if got.FirstMetAt == nil || !got.FirstMetAt.Equal(at) {
+			t.Errorf("%s: wrong instant %v", kind, got.FirstMetAt)
+		}
 	}
 }

@@ -1447,7 +1447,7 @@ export default function ContactDetail() {
       maiden_name: snapshot.maiden_name,
       gender_id: snapshot.gender_id,
       pronoun_id: snapshot.pronoun_id,
-      first_met: contactFirstMetToCalendarDate(snapshot),
+      first_met: contactFirstMetToCalendarDate(snapshot, dateFormats.tz),
       first_met_through_contact_id: snapshot.first_met_through_contact_id,
       last_talked_to: timestampToDateInput(snapshot.last_talked_to),
       stay_in_touch_frequency_days: snapshot.stay_in_touch_frequency_days,
