@@ -111,3 +111,28 @@ it("shows historical meeting instants on the user's day and leaves civil days al
     ),
   ).toBe("2025-01-01");
 });
+
+it("uses the recorded meaning when two first meetings share UTC midnight", () => {
+  const formats = {
+    full: "YYYY-MM-DD",
+    short: "MM-DD",
+    monthYear: "YYYY-MM",
+    dateTime: "YYYY-MM-DD HH:mm",
+    dateTimeFull: "YYYY-MM-DD HH:mm:ss",
+    tz: "America/New_York",
+  };
+  for (const instant of [true, false]) {
+    const contact = {
+      first_met_at: "2025-01-01T00:00:00Z",
+      first_met_is_instant: instant,
+    };
+    expect(formatContactFirstMetDisplay(contact, formats)).toBe(
+      instant ? "2024-12-31" : "2025-01-01",
+    );
+    expect(contactFirstMetToCalendarDate(contact, formats.tz)).toMatchObject(
+      instant
+        ? { year: 2024, month: 12, day: 31 }
+        : { year: 2025, month: 1, day: 1 },
+    );
+  }
+});

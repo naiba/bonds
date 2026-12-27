@@ -302,3 +302,36 @@ func TestProfileSubmissionAfterIntroducerMove(t *testing.T) {
 		t.Fatalf("scheduled rows=%d", count)
 	}
 }
+
+func TestFirstMeetingSemanticEditOrder(t *testing.T) {
+	svc, vault, user, _ := setupContactTest(t)
+	day := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := day.In(time.FixedZone("", 8*3600))
+	c, e := svc.CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Willow", FirstMetAt: &day})
+	checkDavPublication(t, e)
+	reserve := func(value *time.Time) dto.UpdateContactRequest {
+		key, err := svc.PrepareProfileSubmission(c.ID, vault, user, "")
+		checkDavPublication(t, err)
+		return dto.UpdateContactRequest{SubmissionID: key.SubmissionID, ChangedFields: &[]string{"first_met_at"}, FirstMetAt: value}
+	}
+	old, newer := reserve(&day), reserve(&at)
+	index := &profileIndex{}
+	svc.SetSearchService(NewSearchService(index))
+	save := func(req dto.UpdateContactRequest) (*dto.UpdateContactResponse, error) {
+		return svc.UpdateContact(c.ID, vault, user, req)
+	}
+	_, e = save(newer)
+	checkDavPublication(t, e)
+	if _, e = save(old); !errors.Is(e, ErrProfileSubmissionConflict) {
+		t.Fatalf("stale semantic edit: %v", e)
+	}
+	replay, e := save(newer)
+	checkDavPublication(t, e)
+	newer.FirstMetAt = &day
+	if _, e = save(newer); !errors.Is(e, ErrProfileSubmissionConflict) {
+		t.Fatalf("different meaning under same submission: %v", e)
+	}
+	if index.calls.Load() != 1 || replay.FirstMetIsInstant == nil || !*replay.FirstMetIsInstant || !replay.FirstMetAt.Equal(day) {
+		t.Fatalf("replayed writes=%d first meeting=%+v", index.calls.Load(), replay)
+	}
+}

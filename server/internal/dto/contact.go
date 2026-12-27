@@ -93,6 +93,7 @@ type ContactResponse struct {
 	FileID                   *uint                   `json:"file_id" example:"1"`
 	JobPosition              string                  `json:"job_position" example:"Software Engineer"`
 	LastTalkedTo             *time.Time              `json:"last_talked_to" example:"2026-01-15T10:30:00Z"`
+	FirstMetIsInstant        *bool                   `json:"first_met_is_instant,omitempty"`
 	FirstMetAt               *time.Time              `json:"first_met_at" example:"2026-01-15T10:30:00Z"`
 	FirstMetDatePrecision    string                  `json:"first_met_date_precision,omitempty" example:"year"`
 	FirstMetYear             *int                    `json:"first_met_year,omitempty" example:"2026"`

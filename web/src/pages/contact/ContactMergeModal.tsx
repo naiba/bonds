@@ -111,16 +111,20 @@ export default function ContactMergeModal({
   });
   const displayValue = (key: string, value: string) => {
     if (key !== "first_met") return value;
-    const [year, month, day, timestamp]: [
+    const [year, month, day, timestamp, , isInstant]: [
       number | null,
       number | null,
       number | null,
       string | null,
+      string | null,
+      boolean | null,
     ] = JSON.parse(value);
-    // First met is a calendar date even when stored as midnight UTC.
     if (timestamp)
       return formatContactFirstMetDisplay(
-        { first_met_at: timestamp },
+        {
+          first_met_at: timestamp,
+          first_met_is_instant: isInstant ?? undefined,
+        },
         dateFormats,
       );
     if (year && month && day)

@@ -34,6 +34,7 @@ type Contact struct {
 	Description              *string        `json:"description" gorm:"type:text"`
 	FoodPreferences          *string        `json:"food_preferences" gorm:"type:text"`
 	LastTalkedTo             *time.Time     `json:"last_talked_to"`
+	FirstMetIsInstant        *bool          `json:"first_met_is_instant,omitempty"`
 	FirstMetAt               *time.Time     `json:"first_met_at"`
 	FirstMetDatePrecision    *string        `json:"first_met_date_precision"`
 	FirstMetYear             *int           `json:"first_met_year"`

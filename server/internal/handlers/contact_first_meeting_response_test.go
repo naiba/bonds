@@ -8,6 +8,7 @@ import (
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"gorm.io/gorm"
 )
 
 func TestFirstMeetingResponseAtBoundary(t *testing.T) {
@@ -84,5 +85,91 @@ func TestFirstMeetingResponseAtBoundary(t *testing.T) {
 		if err := ts.db.Model(&models.Contact{}).Where("vault_id=? AND first_name=?", v.ID, "Unavailable").Count(&n).Error; err != nil || n != 0 || res.Code != 422 {
 			t.Fatalf("unrepresentable offset %s returned %d with %d rows: %v", offset, res.Code, n, err)
 		}
+	}
+}
+
+func TestFirstMeetingMeaningAfterProfileEdit(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "calendar@example.org")
+	vault := ts.createTestVault(t, token, "Garden")
+	path := "/api/vaults/" + vault.ID + "/contacts"
+	for _, input := range []string{"2025-01-01T08:00:00+08:00", "2025-01-01T00:00:00+08:00"} {
+		t.Run(input, func(t *testing.T) {
+			var person dto.ContactResponse
+			create := ts.doRequest("POST", path, `{"first_name":"Birch","first_met_at":"2025-01-01T00:00:00Z"}`, token)
+			if create.Code != 201 || json.Unmarshal(parseResponse(t, create).Data, &person) != nil {
+				t.Fatal(create.Code)
+			}
+			detail := path + "/" + person.ID
+			for _, payload := range []string{fmt.Sprintf(`{"changed_fields":["first_met_at"],"first_met_at":%q}`, input), `{"changed_fields":["first_name"],"first_name":"Willow"}`} {
+				put := ts.doRequest("PUT", detail, payload, token)
+				if put.Code != 200 {
+					t.Fatal(put.Code, put.Body.String())
+				}
+				var stored struct {
+					At      time.Time `json:"first_met_at"`
+					Instant *bool     `json:"first_met_is_instant"`
+				}
+				if err := json.Unmarshal(parseResponse(t, ts.doRequest("GET", detail, "", token)).Data, &stored); err != nil {
+					t.Fatal(err)
+				}
+				wantInstant := input == "2025-01-01T08:00:00+08:00"
+				t.Logf("input=%s GET=%s marked=%t", input, stored.At, stored.Instant != nil && *stored.Instant)
+				if !stored.At.Equal(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)) || stored.Instant == nil || *stored.Instant != wantInstant || (stored.At.Hour() != 0) != wantInstant {
+					t.Error("lost date or instant semantics")
+				}
+			}
+		})
+	}
+}
+
+func TestMCPRenamePreservesFirstMeeting(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "mcp-calendar@example.org")
+	vault := ts.createTestVault(t, token, "Garden")
+	path := "/api/vaults/" + vault.ID + "/contacts"
+	for _, fields := range []string{`"first_met_at":"2025-01-01T08:00:00+08:00"`, `"first_met_at":"2025-01-01T00:00:00Z"`, `"first_met_date_precision":"month","first_met_year":1992,"first_met_month":4`} {
+		t.Run(fields, func(t *testing.T) {
+			var c dto.ContactResponse
+			rec := ts.doRequest("POST", path, `{"first_name":"Cedar",`+fields+`}`, token)
+			if rec.Code != 201 || json.Unmarshal(parseResponse(t, rec).Data, &c) != nil {
+				t.Fatal(rec.Code)
+			}
+			mustMCPTool(t, ts, token, "update_contact", map[string]any{"vault_id": vault.ID, "contact_id": c.ID, "first_name": "Birch"}, nil)
+			var updated dto.ContactResponse
+			if err := json.Unmarshal(parseResponse(t, ts.doRequest("GET", path+"/"+c.ID, "", token)).Data, &updated); err != nil {
+				t.Fatal(err)
+			}
+			if updated.FirstName != "Birch" || fmt.Sprint(updated.FirstMetAt) != fmt.Sprint(c.FirstMetAt) || c.FirstMetMonth != nil && (updated.FirstMetMonth == nil || *updated.FirstMetMonth != 4) {
+				t.Error("unrelated meeting changed")
+			}
+			// A second editor commits between the initial contact read and
+			// the locked rename. The tool must not echo the earlier meeting.
+			changed := false
+			callback := ts.db.Callback().Query()
+			if err := callback.After("gorm:query").Register("meeting:other_editor", func(tx *gorm.DB) {
+				person, ok := tx.Statement.Dest.(*models.Contact)
+				if !ok || changed || person.ID != c.ID {
+					return
+				}
+				changed = true
+				put := ts.doRequest("PUT", path+"/"+c.ID, `{"changed_fields":["first_met_at"],"first_met_at":"2026-01-01T08:00:00+08:00"}`, token)
+				if put.Code != 200 {
+					t.Error("second editor", put.Code)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mustMCPTool(t, ts, token, "update_contact", map[string]any{"vault_id": vault.ID, "contact_id": c.ID, "first_name": "Willow"}, nil)
+			if err := callback.Remove("meeting:other_editor"); err != nil {
+				t.Fatal(err)
+			}
+			put := ts.doRequest("PUT", path+"/"+c.ID, `{"changed_fields":["first_name"],"first_name":"Grove"}`, token)
+			var current dto.ContactResponse
+			if !changed || put.Code != 200 || json.Unmarshal(parseResponse(t, put).Data, &current) != nil || current.FirstName != "Grove" || current.FirstMetIsInstant == nil || !*current.FirstMetIsInstant || !current.FirstMetAt.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) {
+				t.Fatalf("lost concurrent meeting %+v", current)
+			}
+
+		})
 	}
 }

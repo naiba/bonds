@@ -297,7 +297,7 @@ func OrderContactProfileChanges(tx *gorm.DB, before, after *models.Contact) erro
 	if names(before) != names(after) {
 		resources = append(resources, profileNames)
 	}
-	if !sameProfileTime(before.FirstMetAt, after.FirstMetAt) || !sameProfileValue(before.FirstMetYear, after.FirstMetYear) ||
+	if !sameProfileValue(before.FirstMetIsInstant, after.FirstMetIsInstant) || !sameProfileTime(before.FirstMetAt, after.FirstMetAt) || !sameProfileValue(before.FirstMetYear, after.FirstMetYear) ||
 		!sameProfileValue(before.FirstMetMonth, after.FirstMetMonth) || !sameProfileValue(before.FirstMetDay, after.FirstMetDay) ||
 		!sameProfileValue(before.FirstMetDatePrecision, after.FirstMetDatePrecision) {
 		resources = append(resources, profileMeeting)

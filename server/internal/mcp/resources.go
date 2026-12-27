@@ -53,7 +53,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		for i := range contact.ImportantDates {
 			services.NormalizeImportantDateResponse(&contact.ImportantDates[i])
 		}
-		contact.FirstMetAt = services.ContactFirstMetResponse(contact.FirstMetAt)
+		contact.FirstMetAt = services.ContactFirstMetResponse(contact.FirstMetAt, contact.FirstMetIsInstant)
 		return contact, nil
 	case "note":
 		var note models.Note
@@ -66,7 +66,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		if err := f.vaultService.CheckUserVaultAccess(userID, note.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
-		note.Contact.FirstMetAt = services.ContactFirstMetResponse(note.Contact.FirstMetAt)
+		note.Contact.FirstMetAt = services.ContactFirstMetResponse(note.Contact.FirstMetAt, note.Contact.FirstMetIsInstant)
 		return note, nil
 	case "task":
 		var task models.ContactTask
@@ -96,7 +96,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 			return nil, err
 		}
 		reminder.Year, reminder.Month, reminder.Day = services.ReminderResponseDate(&reminder)
-		reminder.Contact.FirstMetAt = services.ContactFirstMetResponse(reminder.Contact.FirstMetAt)
+		reminder.Contact.FirstMetAt = services.ContactFirstMetResponse(reminder.Contact.FirstMetAt, reminder.Contact.FirstMetIsInstant)
 		return reminder, nil
 	case "important-date":
 		var date models.ContactImportantDate
@@ -110,7 +110,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 			return nil, err
 		}
 		services.NormalizeImportantDateResponse(&date)
-		date.Contact.FirstMetAt = services.ContactFirstMetResponse(date.Contact.FirstMetAt)
+		date.Contact.FirstMetAt = services.ContactFirstMetResponse(date.Contact.FirstMetAt, date.Contact.FirstMetIsInstant)
 		return date, nil
 	}
 	return nil, fmt.Errorf("unsupported resource kind: %s", parsed.kind)

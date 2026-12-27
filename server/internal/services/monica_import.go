@@ -313,10 +313,11 @@ func (s *MonicaImportService) importContact(
 		lastTalkedTo = &t
 	}
 	var firstMetAt *time.Time
+	var firstMetIsInstant *bool
 	if date := mc.Properties.FirstMetDate; date != nil && date.Date != "" {
 		if t, ok := date.ParsedDate(); ok && ValidCalendarYear(t.Year()) {
 			// Match profile edits for date-only midnights before storing timestamptz.
-			firstMetAt = new(contactFirstMetInput(t))
+			firstMetAt, firstMetIsInstant = contactFirstMetInput(t)
 		} else {
 			resp.Errors = append(resp.Errors, fmt.Sprintf("contact %s: invalid first_met_date", mc.UUID))
 		}
@@ -343,6 +344,7 @@ func (s *MonicaImportService) importContact(
 		FoodPreferences:          strPtrOrNil(mc.Properties.FoodPreferences),
 		LastTalkedTo:             lastTalkedTo,
 		FirstMetAt:               firstMetAt,
+		FirstMetIsInstant:        firstMetIsInstant,
 		StayInTouchFrequencyDays: stayInTouchFrequencyDays,
 		StayInTouchTriggerDate:   stayInTouchTriggerDate,
 		GenderID:                 genderID,

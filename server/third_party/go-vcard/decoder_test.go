@@ -195,3 +195,13 @@ func TestLegacyTransferBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotedPrintableNoteWithPunctuation(t *testing.T) {
+	for _, text := range []string{"Dr. Rivera at 11:30", "Continue; meet at 11:30", "ftp://files.example.org/map"} {
+		data := "BEGIN:VCARD\r\nVERSION:2.1\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\n" + text + "\r\nitem1.BDAY:19920411\r\nEND:VCARD\r\n"
+		card, err := NewDecoder(strings.NewReader(data)).Decode()
+		if err != nil || card.Value("NOTE") != "Visit "+text || card.Value("BDAY") != "19920411" {
+			t.Errorf("%q: %v %v", text, card, err)
+		}
+	}
+}

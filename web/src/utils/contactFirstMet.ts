@@ -18,15 +18,18 @@ export type ContactFirstMetFormValue = CalendarDatePickerValue;
 
 type ContactRequestWithFirstMet = CreateContactRequest | UpdateContactRequest;
 
+type FirstMetFields = Pick<
+  Contact,
+  | "first_met_at"
+  | "first_met_is_instant"
+  | "first_met_date_precision"
+  | "first_met_year"
+  | "first_met_month"
+  | "first_met_day"
+>;
+
 function inferContactFirstMetPrecision(
-  contact: Pick<
-    Contact,
-    | "first_met_at"
-    | "first_met_date_precision"
-    | "first_met_year"
-    | "first_met_month"
-    | "first_met_day"
-  >,
+  contact: FirstMetFields,
 ): ContactFirstMetPrecision | null {
   if (
     contact.first_met_date_precision === "full" ||
@@ -91,14 +94,7 @@ export function buildContactFirstMetRequest(
 }
 
 export function contactFirstMetToCalendarDate(
-  contact: Pick<
-    Contact,
-    | "first_met_at"
-    | "first_met_date_precision"
-    | "first_met_year"
-    | "first_met_month"
-    | "first_met_day"
-  >,
+  contact: FirstMetFields,
   zone?: string,
 ): ContactFirstMetFormValue | undefined {
   const precision = inferContactFirstMetPrecision(contact);
@@ -130,9 +126,11 @@ export function contactFirstMetToCalendarDate(
   if (!timestamp) {
     return undefined;
   }
-  // Only UTC midnight denotes a stored day. Older records can carry a
-  // real instant, including local midnight returned by a database session.
-  const instant = firstMeetingInstant(timestamp, zone);
+  const instant = firstMeetingInstant(
+    timestamp,
+    contact.first_met_is_instant,
+    zone,
+  );
   if (instant) {
     return {
       calendarType: "gregorian",
@@ -156,10 +154,16 @@ export function contactFirstMetToCalendarDate(
   };
 }
 
-function firstMeetingInstant(timestamp: string, zone?: string) {
+function firstMeetingInstant(
+  timestamp: string,
+  isInstant?: boolean,
+  zone?: string,
+) {
+  // Only historical values rely on the UTC midnight convention.
   if (
     !timestamp.includes("T") ||
-    /T00:00:00(?:\.0+)?(?:Z|[+-]00:00)$/.test(timestamp)
+    isInstant === false ||
+    (isInstant == null && /T00:00:00(?:\.0+)?(?:Z|[+-]00:00)$/.test(timestamp))
   ) {
     return undefined;
   }
@@ -168,14 +172,7 @@ function firstMeetingInstant(timestamp: string, zone?: string) {
 }
 
 export function formatContactFirstMetDisplay(
-  contact: Pick<
-    Contact,
-    | "first_met_at"
-    | "first_met_date_precision"
-    | "first_met_year"
-    | "first_met_month"
-    | "first_met_day"
-  >,
+  contact: FirstMetFields,
   formats: DateFormatVariants,
 ): string {
   // Use the editor's calendar fields. Parsing a local midnight can skip a day.
@@ -183,7 +180,11 @@ export function formatContactFirstMetDisplay(
     contact.first_met_at &&
     inferContactFirstMetPrecision(contact) === "full"
   ) {
-    const instant = firstMeetingInstant(contact.first_met_at, formats.tz);
+    const instant = firstMeetingInstant(
+      contact.first_met_at,
+      contact.first_met_is_instant,
+      formats.tz,
+    );
     if (instant) return instant.format(formats.full);
   }
   const value = contactFirstMetToCalendarDate(contact, formats.tz);
@@ -201,15 +202,6 @@ export function formatContactFirstMetDisplay(
   return "";
 }
 
-export function hasContactFirstMetValue(
-  contact: Pick<
-    Contact,
-    | "first_met_at"
-    | "first_met_date_precision"
-    | "first_met_year"
-    | "first_met_month"
-    | "first_met_day"
-  >,
-): boolean {
+export function hasContactFirstMetValue(contact: FirstMetFields): boolean {
   return inferContactFirstMetPrecision(contact) !== null;
 }

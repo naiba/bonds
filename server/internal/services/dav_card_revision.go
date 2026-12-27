@@ -246,7 +246,19 @@ func removeInternetType(email *vcard.Field) {
 	}
 }
 
+// ValidDavCardIdentity checks every declaration before a resource can
+// establish ownership. Devices may omit UID and receive a server ID.
+func ValidDavCardIdentity(card vcard.Card) bool { return davCardVersion(card) != "" }
+
+func validDavUID(card vcard.Card) bool {
+	ids, present := card[vcard.FieldUID]
+	return !present || len(ids) == 1 && ids[0] != nil && strings.TrimSpace(ids[0].Value) != "" && ids[0].Params.Get("ENCODING") == ""
+}
+
 func davCardVersion(card vcard.Card) string {
+	if !validDavUID(card) {
+		return ""
+	}
 	versions := card[vcard.FieldVersion]
 	if len(versions) != 1 || versions[0] == nil || versions[0].Group != "" || len(versions[0].Params) != 0 {
 		return ""
@@ -279,6 +291,9 @@ func findPublishedDavCard(ctx context.Context, client CardDAVClient, sub *models
 	if len(matches) != 1 || !matchesDavBook(matches[0].Path, sub) || matches[0].Card.Value(vcard.FieldUID) != uid {
 		return nil, errDavObjectChanged
 	}
+	if !ValidDavCardIdentity(matches[0].Card) {
+		return nil, errDavIndependentRevision
+	}
 	return &matches[0], nil
 }
 
@@ -305,6 +320,11 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	// at the old href. In either case a lost receipt can be recovered
 	// only from a unique same-book UID and the exact staged content.
 	missing := err != nil && c.status == http.StatusNotFound
+	// A legacy server may have created a bare UID shell. Only that
+	// specific unversioned representation can establish a legacy base.
+	if err == nil && obj != nil && !ValidDavCardIdentity(obj.Card) && len(obj.Card) > 0 && !(len(obj.Card) == 1 && len(obj.Card[vcard.FieldUID]) == 1 && validDavUID(obj.Card)) {
+		return c.readbackError(state, errDavIndependentRevision)
+	}
 	reused := err == nil && obj != nil && obj.Card.Value(vcard.FieldUID) != "" && obj.Card.Value(vcard.FieldUID) != uid
 	// Remember who occupies the requested href separately from where a
 	// staged PUT actually landed. A different UID alone (or a redirect)

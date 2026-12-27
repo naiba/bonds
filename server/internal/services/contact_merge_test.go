@@ -497,3 +497,47 @@ func TestMergeContactsPreservesFirstMeetingInstant(t *testing.T) {
 		t.Fatalf("wrong meeting after merge: %+v %v", got, err)
 	}
 }
+
+func TestFirstMeetingMeaningInMergeReview(t *testing.T) {
+	svc, vault, user, _ := setupContactTest(t)
+	day := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, instant := range []bool{false, true} {
+		create := func(name string, real bool) string {
+			at := day
+			if real {
+				at = day.In(time.FixedZone("", 8*3600))
+			}
+			person, e := svc.CreateContact(vault, user, dto.CreateContactRequest{FirstName: name, FirstMetAt: &at})
+			checkDavPublication(t, e)
+			return person.ID
+		}
+		target, source := create("Maple", !instant), create("Willow", instant)
+		preview := func() dto.MergeContactsRequest {
+			req := reviewedContactMerge(t, svc, vault, user, target, source)
+			if req.FieldChoices["first_met"] == "" {
+				t.Fatal("merged conflicting meanings of UTC midnight")
+			}
+			req.FieldChoices["first_met"] = source
+			return req
+		}
+		req := preview()
+		// Change just the interpretation, leaving UpdatedAt and the instant untouched.
+		change := func(value bool) {
+			checkDavPublication(t, svc.db.Model(&models.Contact{}).Where("id=?", source).UpdateColumn("first_met_is_instant", value).Error)
+		}
+		change(!instant)
+		if _, err := svc.MergeContacts(vault, user, req); !errors.Is(err, ErrContactMergeReviewChanged) {
+			t.Fatalf("accepted stale semantic choice: %v", err)
+		}
+		change(instant)
+		merged, err := svc.MergeContacts(vault, user, preview())
+		checkDavPublication(t, err)
+		renamed, err := svc.UpdateContact(target, vault, user, dto.UpdateContactRequest{FirstName: "Birch", ChangedFields: &[]string{"first_name"}})
+		checkDavPublication(t, err)
+		for _, person := range []*dto.ContactResponse{merged, &renamed.ContactResponse} {
+			if person.FirstMetIsInstant == nil || *person.FirstMetIsInstant != instant || !person.FirstMetAt.Equal(day) {
+				t.Fatalf("lost meaning after merge: %+v", person)
+			}
+		}
+	}
+}

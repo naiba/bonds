@@ -511,6 +511,9 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 	if sub.LastBatch == nil || sub.LastSynchronizedAt == nil || uid == "" || !strongDavRevision(obj.ETag) || davCardVersion(obj.Card) == "" {
 		return "", nil
 	}
+	if _, _, _, err := parseVCardBirthday(obj.Card); err != nil {
+		return "", nil
+	}
 	var rejected string
 	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var book models.AddressBookSubscription
@@ -579,6 +582,21 @@ func (s *DavSyncService) upsertFromObject(
 		if len(collection) > 0 {
 			paths = *collection[0]
 		}
+		if !ValidDavCardIdentity(obj.Card) {
+			// Older tagless echoes can only suppress a duplicate. They
+			// must never claim an href or settle a pending publication.
+			if len(obj.Card[vcard.FieldVersion]) == 0 && validDavUID(obj.Card) && !strongDavRevision(obj.ETag) {
+				state, err := resolveDavObject(tx, sub, obj.Path)
+				if err != nil {
+					return err
+				}
+				if state.CardDigest != "" && !state.PendingCreate && !state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest == davCardDigest(obj.Card) {
+					contactID, action = state.ContactID, "skipped"
+					return nil
+				}
+			}
+			return ErrVCardInvalidData
+		}
 		// A broken revision must never be staged for a path swap, even
 		// when the local edit would otherwise win the conflict.
 		if _, _, _, err := parseVCardBirthday(obj.Card); err != nil {
@@ -605,19 +623,6 @@ func (s *DavSyncService) upsertFromObject(
 		}
 		if state.ContactID != "" {
 			uid := davOwnerUID(&owner)
-			// An ambiguous readback must not become a new conditional write
-			// base through a pull or the local-wins conflict path.
-			if state.CardDigest != "" && davCardVersion(obj.Card) == "" {
-				if state.PendingCreate || state.PushRequested || state.PushLeaseUntil != nil {
-					return errDavObjectChanged
-				}
-				// A tagless pull can still suppress a duplicate without accepting
-				// a revision, settling an upload or granting a conditional write.
-				if uid == incoming && !strongDavRevision(obj.ETag) && state.CardDigest == davCardDigest(obj.Card) {
-					contactID, action = state.ContactID, "skipped"
-					return nil
-				}
-			}
 			if state.PendingCreate && incoming == "" {
 				return errDavObjectChanged
 			}

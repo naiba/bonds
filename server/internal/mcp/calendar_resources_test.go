@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/naiba/bonds/internal/calendar"
+	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/services"
 )
@@ -187,6 +188,47 @@ func TestFirstMeetingInCalendarResources(t *testing.T) {
 		}
 		if got.FirstMetAt == nil || !got.FirstMetAt.Equal(at) {
 			t.Errorf("%s: wrong instant %v", kind, got.FirstMetAt)
+		}
+	}
+}
+
+func TestFirstMeetingMeaningAfterMergeInMCP(t *testing.T) {
+	ctx := setupMCPNameOrderTest(t)
+	svc := services.NewContactService(ctx.db)
+	fetcher := NewResourceFetcher(ctx.db, services.NewVaultService(ctx.db))
+	day := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, instant := range []bool{false, true} {
+		create := func(real bool) string {
+			at := day
+			if real {
+				at = day.In(time.FixedZone("", 8*3600))
+			}
+			c, e := svc.CreateContact(ctx.vaultID, ctx.userID, dto.CreateContactRequest{FirstName: "Birch", FirstMetAt: &at})
+			check(e)
+			return c.ID
+		}
+		target, source := create(!instant), create(instant)
+		req := dto.MergeContactsRequest{TargetContactID: target, SourceContactIDs: []string{source}, FieldChoices: map[string]string{"first_met": source}}
+		preview, e := svc.PreviewContactMerge(ctx.vaultID, ctx.userID, req)
+		check(e)
+		req.ReviewToken = preview.ReviewToken
+		_, e = svc.MergeContacts(ctx.vaultID, ctx.userID, req)
+		check(e)
+		_, e = svc.UpdateContact(target, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{ChangedFields: &[]string{"first_name"}, FirstName: "Orchard"})
+		check(e)
+		note := models.Note{VaultID: ctx.vaultID, ContactID: target, Body: "Garden"}
+		check(ctx.db.Create(&note).Error)
+		res, e := fetcher.Fetch(ctx.userID, FetchResourceArgs{URI: fmt.Sprintf("bonds://note/%d", note.ID)})
+		check(e)
+		got := res.(models.Note).Contact
+		if got.FirstMetIsInstant == nil || *got.FirstMetIsInstant != instant || got.FirstMetAt == nil || !got.FirstMetAt.Equal(day) {
+			t.Fatalf("wrong meeting in note %+v", got)
 		}
 	}
 }

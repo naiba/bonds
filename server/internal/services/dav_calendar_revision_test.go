@@ -27,7 +27,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 				"changed-multiple-cards", "report_changed-multiple-cards",
 				"changed-quoted", "report_changed-quoted",
 				"changed-scale", "report_changed-scale", "changed-type", "report_changed-type",
-				"damaged-property", "report_damaged-property",
+				"damaged-property", "report_damaged-property", "damaged-encoding", "report_damaged-encoding",
 				"changed-version-unsupported", "changed-version-group", "changed-version-parameter",
 				"v3", "report_v3", "confirm_v3", "changed-v3-scale",
 				"changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat",
@@ -97,7 +97,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					clean := func(s string) string { return strings.ReplaceAll(s, "-", "") }
 					version := func() string { return fmt.Sprintf("\"date%s\"", clean(remote.Value("BDAY"))) }
 					// Modify the encoded response. The encoder itself supplies VERSION.
-					damaged := strings.HasSuffix(mode, "damaged-property")
+					damaged := strings.Contains(mode, "damaged-")
 					wireCard := func() string {
 						var payload strings.Builder
 						if err := vcard.NewEncoder(&payload).Encode(remote); err != nil {
@@ -110,6 +110,10 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;VALUE=text:", 1)
 						case "changed-scale":
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;CALSCALE=chinese:", 1)
+						case "damaged-encoding":
+							if damaged {
+								return strings.Replace(payload.String(), "END:VCARD", "PHOTO;ENCODING=b:QUJ\r\nEND:VCARD", 1)
+							}
 						case "damaged-property":
 							if damaged {
 								return strings.Replace(payload.String(), "END:VCARD", "item.one.EMAIL:extra@example.org\r\nEND:VCARD", 1)
@@ -144,7 +148,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						defer mu.Unlock()
 						defer func() { seen <- true }()
 						if lookup && r.Method == "REPORT" && r.URL.Path == "/people/" {
-							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") || strings.Contains(mode, "multiple-cards") || strings.Contains(mode, "changed-quoted") || strings.HasSuffix(mode, "-type") || strings.HasSuffix(mode, "-scale") || strings.HasSuffix(mode, "damaged-property") {
+							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") || strings.Contains(mode, "multiple-cards") || strings.Contains(mode, "changed-quoted") || strings.HasSuffix(mode, "-type") || strings.HasSuffix(mode, "-scale") || strings.Contains(mode, "damaged-") {
 								filename = "server-assigned"
 							}
 							methods = append(methods, "REPORT("+filename+".vcf)")
@@ -157,7 +161,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						}
 						// A malformed REPORT cannot confirm a move. Until the next
 						// complete reply, reads still start at the old (now missing) href.
-						if mode == "report_damaged-property" && filename == "server-assigned" && r.Method == "GET" && r.URL.Path == "/people/"+c.ID+".vcf" {
+						if strings.HasPrefix(mode, "report_damaged-") && filename == "server-assigned" && r.Method == "GET" && r.URL.Path == "/people/"+c.ID+".vcf" {
 							methods = append(methods, "GET(old)")
 							w.WriteHeader(http.StatusNotFound)
 							return
@@ -360,7 +364,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					} else {
 						update(12)
 					}
-					if strings.HasSuffix(mode, "damaged-property") {
+					if strings.Contains(mode, "damaged-") {
 						check(NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))
 						mu.Lock()
 						if deletes != 0 || remote == nil || clean(remote.Value("BDAY")) != "19920411" {

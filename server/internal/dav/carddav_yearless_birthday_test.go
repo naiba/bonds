@@ -488,7 +488,8 @@ func TestCalendarDeviceProtectsBirthday(t *testing.T) {
 						t.Fatal("no ETag")
 					}
 				}
-				for _, field := range []string{"BDAY :19920412", "item.one.BDAY:19920412", ".BDAY:19920412", "BDAY;X BAD=a:19920412", "BDAY;VALUE=text:20240815", "BDAY;CALSCALE=chinese:20240815", "BDAY;CALSCALE=gregorian;CALSCALE=gregorian:19920412", "BDAY;VALUE=date;VALUE=text:19920412", "BDAY:--02-2-9", "BDAY:19920411\r\nBDAY:19920412", "BDAY;X-APPLE-OMIT-YEAR=bad:16040229", "NOTE;ENCODING=QUOTED-PRINTABLE:Back="} {
+				for _, field := range []string{"BDAY :19920412", "item.one.BDAY:19920412", ".BDAY:19920412", "BDAY;X BAD=a:19920412", "BDAY;VALUE=text:20240815", "BDAY;CALSCALE=chinese:20240815", "BDAY;CALSCALE=gregorian;CALSCALE=gregorian:19920412", "BDAY;VALUE=date;VALUE=text:19920412", "BDAY:--02-2-9", "BDAY:19920411\r\nBDAY:19920412", "BDAY;X-APPLE-OMIT-YEAR=bad:16040229", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=",
+					"VERSION:" + version, "VERSION;VALUE=text:" + version, "UID:cedar\r\nitem7.uId:willow", "BDAY;ENCODING=b:20240815", "BDAY;ENCODING=BASE64:20240815", "BDAY;ENCODING=:20240815", "BDAY;ENCODING=b;ENCODING=b:20240815", "PHOTO;ENCODING=b:QUJ", "PHOTO;ENCODING=b:QUJ=\r\n REU=", "NOTE;ENCODING=QUOTED-PRINTABLE:Bad=ZZ"} {
 					rec := send("PUT", field, tag)
 					t.Logf("create=%t %s status=%d", create, field, rec.Code)
 					if rec.Code != 400 {
@@ -508,11 +509,54 @@ func TestCalendarDeviceProtectsBirthday(t *testing.T) {
 					if err := db.First(&preserved, "id=? AND contact_reminder_id=? AND triggered_at IS NULL", pending.ID, reminder.ID).Error; err != nil || !preserved.ScheduledAt.Equal(pending.ScheduledAt) {
 						t.Fatalf("lost pending delivery: %v", err)
 					}
+					// The wire representation must be intact before projecting
+					// the member's writable fields. An invisible birthday is
+					// not a request to replace the CRM's date.
+					member := services.NewCardDAVMemberSyncService(db)
+					fields := func(names ...string) {
+						if _, err := member.Update(vault, user, dto.UpdateCardDAVMemberSyncRequest{Match: "all", SyncFields: names}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					fields("email")
+					for _, field := range []string{"", "BDAY:", "BDAY;VALUE=text:20240815", "BDAY;ENCODING=b:20240815", "PHOTO;ENCODING=b:QUJ"} {
+						before := read("")
+						code := 201
+						if strings.HasPrefix(field, "PHOTO") {
+							code = 400
+						}
+						res := send("PUT", field, before)
+						if res.Code != code {
+							t.Fatalf("filtered %q: %d", field, res.Code)
+						}
+						if code == 400 && read("") != before {
+							t.Fatal("malformed transfer changed filtered card")
+						}
+						if err := db.First(&preserved, "id=? AND contact_reminder_id=? AND triggered_at IS NULL", pending.ID, reminder.ID).Error; err != nil || !preserved.ScheduledAt.Equal(pending.ScheduledAt) {
+							t.Fatalf("changed hidden schedule: %v", err)
+						}
+					}
+					fields()
+					tag = read("19920411")
 					if res := send("PUT", "item1.BDAY;VALUE=date;CALSCALE=gregorian:19920412", tag); res.Code != 201 {
 						t.Fatal(res.Code)
 					}
 					if read("19920412") == tag || send("PUT", "BDAY:19920411", tag).Code != 412 {
 						t.Fatal("stale revision allowed")
+					}
+					tag = read("19920412")
+					photo := "PHOTO;ENCODING=b:QUJD\r\n REU="
+					if version == "4.0" {
+						photo = "PHOTO:data:image/jpeg;base64,QUJDREU="
+					}
+					if res := send("PUT", photo, tag); res.Code != 201 || read("") == tag || send("PUT", photo, tag).Code != 412 {
+						t.Fatalf("photo replacement or stale replay: %d", res.Code)
+					}
+					for _, model := range []any{&models.ContactReminder{}, &models.ContactReminderScheduled{}, &models.ContactSubscriptionState{}} {
+						var n int64
+						if err := db.Model(model).Count(&n).Error; err != nil || n != 0 {
+							t.Fatalf("%T after clear: %d %v", model, n, err)
+						}
 					}
 				}
 			}

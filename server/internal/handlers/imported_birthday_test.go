@@ -22,13 +22,21 @@ func TestImportedBirthdayDelivery(t *testing.T) {
 	for _, source := range []string{"vcard", "monica"} {
 		for _, mode := range []string{"immediate", "restart", "rollback"} {
 			t.Run(source+"/"+mode, func(t *testing.T) {
-				testImportedBirthday(t, source, mode)
+				testImportedBirthday(t, source, mode, "")
 			})
 		}
 	}
 }
 
-func testImportedBirthday(t *testing.T, source, mode string) {
+func TestPublishedBirthdayAfterNoteContinuation(t *testing.T) {
+	for _, scheme := range []string{"ftp:", "ftp=3A"} {
+		for _, order := range []string{"before", "after"} {
+			t.Run(scheme+"/"+order, func(t *testing.T) { testImportedBirthday(t, "vcard", order, scheme) })
+		}
+	}
+}
+
+func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -85,7 +93,19 @@ func testImportedBirthday(t *testing.T, source, mode string) {
 		prefix := "/api/vaults/" + vault
 		if source == "vcard" {
 			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Pine Reader\r\nBDAY:1992-04-09\r\nADR:;;Grove;Town;;;\r\nEND:VCARD\r\n"
-			if datedCards > 1 {
+			if continuation != "" {
+				note := "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\n" + continuation + "//files.example.org/map"
+				a, b := note, "BDAY:1992-04-09"
+				if mode == "after" {
+					a, b = b, a
+				}
+				first := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Pine Reader\r\n" + a + "\r\nTEL;HOME:5550101\r\n" + b + "\r\nADR:;;Grove;Town;;;\r\nEND:VCARD\r\n"
+				decoded, err := vcard.NewDecoder(strings.NewReader(first)).Decode()
+				if err != nil || decoded.Value("NOTE") != "Visit our ftp://files.example.org/map" {
+					t.Errorf("note=%q err=%v", decoded.Value("NOTE"), err)
+				}
+				card = first + strings.Replace(card, "FN:Pine Reader", "FN:Ash Reader\r\nTEL:5550102", 1)
+			} else if datedCards > 1 {
 				// Skipped and undated entries must not swallow the first request
 				// or become remote publications of their own.
 				card = card + "BEGIN:INVALID\r\nFN:Bad\r\nEND:INVALID\r\n" +
@@ -129,7 +149,25 @@ func testImportedBirthday(t *testing.T, source, mode string) {
 	if result.Code/100 != 2 || !parseResponse(t, result).Success || len(dates) != datedCards || int(n) != expectedWrites {
 		t.Fatalf("status=%d dates=%d mappings=%d", result.Code, len(dates), n)
 	}
-	if datedCards > 1 && (!strings.Contains(result.Body.String(), `"imported_count":3`) || strings.Contains(result.Body.String(), `"skipped_count":0`)) {
+	if continuation != "" {
+		var imported dto.VCardImportResponse
+		check(json.Unmarshal(parseResponse(t, result).Data, &imported))
+		if imported.ImportedCount != 2 || imported.SkippedCount != 0 || len(imported.Contacts) != 2 {
+			t.Fatalf("imported=%d skipped=%d", imported.ImportedCount, imported.SkippedCount)
+		}
+		phones := map[string]string{"Pine Reader": "5550101", "Ash Reader": "5550102"}
+		for _, person := range imported.Contacts {
+			rec := ts.doRequest("GET", "/api/vaults/"+vault+"/contacts/"+person.ID+"/vcard", "", token)
+			card, err := vcard.NewDecoder(rec.Body).Decode()
+			check(err)
+			name := card.Value("FN")
+			t.Logf("export %s %s %s", name, card.Value("TEL"), card.Value("BDAY"))
+			if phones[name] == "" || !strings.Contains(card.Value("TEL"), phones[name]) || card.Value("BDAY") != "1992-04-09" {
+				t.Error("invalid exported contact")
+			}
+			delete(phones, name)
+		}
+	} else if datedCards > 1 && (!strings.Contains(result.Body.String(), `"imported_count":3`) || strings.Contains(result.Body.String(), `"skipped_count":0`)) {
 		t.Fatalf("expected two dated cards, one undated and a skipped record: %s", result.Body)
 	}
 	expected := map[string]bool{}
@@ -177,6 +215,7 @@ func testImportedBirthday(t *testing.T, source, mode string) {
 	if len(states) != expectedWrites || len(writes) != expectedWrites {
 		t.Fatalf("states=%d writes=%v", len(states), writes)
 	}
+	t.Logf("per destination writes=%v", writes)
 	for _, state := range states {
 		path := paths[state.AddressBookSubscriptionID] + state.ContactID + ".vcf"
 		if !expected[path] || state.DistantEtag != "published" || state.PushRequested || state.PendingCreate || state.PushLeaseUntil != nil || writes[path] != 1 {
@@ -197,6 +236,13 @@ func TestEncodedVCardBirthdayImport(t *testing.T) {
 		broken         bool
 	}{
 		{"plain", "NOTE:Back garden", false},
+		{"punctuated_time", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nDr. Rivera at 11:30", false},
+		{"time", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nat 11:30", false},
+		{"uri", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\nftp://files.example.org/map", false},
+		{"encoded_uri", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\nftp=3A//files.example.org/map", false},
+		{"soft_spaces", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=\r\n our=\r\n site", false},
+		{"broken_before_group", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nitem1.BDAY:19920411", true},
+		{"broken_escape", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=ZZ", true},
 		{"quoted_printable_soft_break", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=20=\r\ngarden", false},
 		{"base64_photo", "PHOTO;GIF;ENCODING=BASE64:\r\nR0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\r\n", false},
 		{"truncated_note", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=", true},
@@ -239,5 +285,56 @@ func TestEncodedVCardBirthdayImport(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestTransferBirthdayFileIsolation(t *testing.T) {
+	ts := setupTestServerWithStorage(t)
+	token, _ := ts.registerTestUser(t, "grove@example.org")
+	vault := ts.createTestVault(t, token, "Grove")
+	path := "/api/vaults/" + vault.ID + "/contacts"
+	const prefix = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Cedar\r\n"
+	const end = "\r\nEND:VCARD\r\n"
+	const next = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nBDAY:--0229" + end
+	for _, tc := range []struct{ name, card, expected, bday string }{
+		{"binary", prefix + "BDAY;ENCODING=b:20240815" + end, "Cedar", ""},
+		{"base64", prefix + "BDAY;ENCODING=BASE64:20240815" + end, "Cedar", ""},
+		{"empty", prefix + "BDAY;ENCODING=:20240815" + end, "", ""},
+		{"duplicate", prefix + "BDAY;ENCODING=b;ENCODING=b:20240815" + end, "", ""},
+		{"unclosed", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\n", "", ""},
+		{"truncated", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=" + end, "", ""},
+		{"escape", prefix + "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411" + end, "", ""},
+		{"utf8", "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Caf=\r\n=C3=A9\r\nBDAY;ENCODING=QUOTED-PRINTABLE:1992=2D04=2D11" + end, "Café", "19920411"},
+		{"fold", prefix + "BDAY:1992\r\n 0411" + end, "Cedar", "19920411"},
+		{"apple", prefix + "BDAY;X-APPLE-OMIT-YEAR=1604:16040229" + end, "Cedar", "--0229"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := ts.doMultipartUpload(t, path+"/import", token, "file", "garden.vcf", "text/vcard", []byte(tc.card+next))
+			var result dto.VCardImportResponse
+			if rec.Code != 201 || json.Unmarshal(parseResponse(t, rec).Data, &result) != nil {
+				t.Fatal(rec.Code)
+			}
+			want := map[string]string{"Willow": "--0229"}
+			if tc.expected != "" {
+				want[tc.expected] = tc.bday
+			}
+			if result.ImportedCount != len(want) || result.SkippedCount != 2-len(want) || len(result.Errors) != result.SkippedCount {
+				t.Fatalf("incorrect count %+v", result)
+			}
+			for _, person := range result.Contacts {
+				res := ts.doRequest("GET", path+"/"+person.ID+"/vcard", "", token)
+				card, e := vcard.NewDecoder(res.Body).Decode()
+				name := card.Value("FN")
+				date, ok := want[name]
+				t.Log(name, card.Value("BDAY"))
+				if e != nil || res.Code != 200 || !ok || (date == "--0229" && card.Value("BDAY") != "--0229" && card.Value("BDAY") != "--02-29") || strings.ReplaceAll(card.Value("BDAY"), "-", "") != strings.ReplaceAll(date, "-", "") {
+					t.Fatalf("incorrect re-export %v %v", card, e)
+				}
+				delete(want, name)
+			}
+			if len(want) != 0 {
+				t.Fatal("missing", want)
+			}
+		})
 	}
 }

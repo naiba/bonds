@@ -508,7 +508,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			columns = append(columns, "stay_in_touch_trigger_date")
 		}
 		if changeFirstMet {
-			columns = append(columns, "first_met_at", "first_met_date_precision", "first_met_year", "first_met_month", "first_met_day")
+			columns = append(columns, "first_met_at", "first_met_is_instant", "first_met_date_precision", "first_met_year", "first_met_month", "first_met_day")
 		}
 		if err := updateContactProfile(tx, &contact, vaultID, columns...); err != nil {
 			return err
@@ -819,7 +819,8 @@ func toContactResponse(c *models.Contact, isFavorite bool, formatter *contactNam
 		FileID:                   c.FileID,
 		JobPosition:              ptrToStr(c.JobPosition),
 		LastTalkedTo:             c.LastTalkedTo,
-		FirstMetAt:               ContactFirstMetResponse(c.FirstMetAt),
+		FirstMetIsInstant:        c.FirstMetIsInstant,
+		FirstMetAt:               ContactFirstMetResponse(c.FirstMetAt, c.FirstMetIsInstant),
 		FirstMetDatePrecision:    responseContactFirstMetPrecision(c),
 		FirstMetYear:             c.FirstMetYear,
 		FirstMetMonth:            c.FirstMetMonth,

@@ -90,7 +90,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	contacts = slices.Clone(contacts)
 	for i := range contacts {
 		contact := &contacts[i]
-		contact.FirstMetAt = ContactFirstMetResponse(contact.FirstMetAt)
+		contact.FirstMetAt = ContactFirstMetResponse(contact.FirstMetAt, contact.FirstMetIsInstant)
 		byID[contact.ID] = *contact
 	}
 	formatter, err := newContactNameFormatter(tx, userID)
@@ -203,7 +203,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	}
 
 	for i := range owners {
-		owners[i].FirstMetAt = ContactFirstMetResponse(owners[i].FirstMetAt)
+		owners[i].FirstMetAt = ContactFirstMetResponse(owners[i].FirstMetAt, owners[i].FirstMetIsInstant)
 	}
 	review.referenceOwners = owners
 
@@ -440,13 +440,14 @@ func contactMergeProfileFields(tx *gorm.DB, c models.Contact) ([]contactMergePro
 		})
 	}
 	if c.FirstMetAt != nil || c.FirstMetYear != nil || c.FirstMetMonth != nil || c.FirstMetDay != nil {
-		parts := []any{c.FirstMetYear, c.FirstMetMonth, c.FirstMetDay, ContactFirstMetResponse(c.FirstMetAt), c.FirstMetDatePrecision}
+		parts := []any{c.FirstMetYear, c.FirstMetMonth, c.FirstMetDay, ContactFirstMetResponse(c.FirstMetAt, c.FirstMetIsInstant), c.FirstMetDatePrecision, c.FirstMetIsInstant}
 		value, err := json.Marshal(parts)
 		if err != nil {
 			return nil, err
 		}
 		add("first_met", string(value), func(t *models.Contact) {
 			t.FirstMetAt = c.FirstMetAt
+			t.FirstMetIsInstant = c.FirstMetIsInstant
 			t.FirstMetYear = c.FirstMetYear
 			t.FirstMetMonth = c.FirstMetMonth
 			t.FirstMetDay = c.FirstMetDay

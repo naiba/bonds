@@ -281,6 +281,9 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	if version := card.Value(vcard.FieldVersion); version != "3.0" && version != "4.0" {
 		return nil, carddav.NewPreconditionError(carddav.PreconditionSupportedAddressData)
 	}
+	if !services.ValidDavCardIdentity(card) {
+		return nil, webdav.NewHTTPError(http.StatusBadRequest, services.ErrVCardInvalidData)
+	}
 
 	userID := UserIDFromContext(ctx)
 	if userID == "" {

@@ -339,7 +339,7 @@ func TestDavPullAfterDisablingPublication(t *testing.T) {
 // A delayed card can still be useful as a local-wins rejection. It may
 // never acknowledge another UID or replace a newer conflict or checkpoint.
 func TestDavPublishedBirthdayRejectsOnlyMatchingConflict(t *testing.T) {
-	for _, event := range []string{"local_edit", "other_uid", "new_pull", "settings", "newer_conflict", "no_local_edit"} {
+	for _, event := range []string{"ambiguous_uid", "encoded_date", "local_edit", "other_uid", "new_pull", "settings", "newer_conflict", "no_local_edit"} {
 		t.Run(event, func(t *testing.T) {
 			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 			db := pull.db
@@ -351,6 +351,12 @@ func TestDavPublishedBirthdayRejectsOnlyMatchingConflict(t *testing.T) {
 			checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, path, "original"))
 			previous, err := cards.ExportContactToVCard(id, vault)
 			checkDavPublication(t, err)
+			if event == "ambiguous_uid" {
+				previous.Add("UID", &vcard.Field{Group: "item7", Value: "willow"})
+			}
+			if event == "encoded_date" {
+				previous.Set("BDAY", &vcard.Field{Value: "20240815", Params: vcard.Params{"ENCODING": {"b"}}})
+			}
 			if event == "other_uid" {
 				previous.SetValue("UID", "replacement")
 			}

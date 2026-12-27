@@ -3,6 +3,7 @@ package vcard
 import (
 	"bufio"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"mime/quotedprintable"
@@ -28,7 +29,7 @@ func NewDecoder(r io.Reader) *Decoder {
 	return &Decoder{r: bufio.NewReader(r), single: single}
 }
 
-func (dec *Decoder) readLine(legacy bool) (string, error) {
+func (dec *Decoder) readLine(legacy, continuingQP bool) (string, error) {
 	if dec.pending != "" {
 		line := dec.pending
 		dec.pending = ""
@@ -60,6 +61,9 @@ func (dec *Decoder) readLine(legacy bool) (string, error) {
 		// Keep the soft break for the quoted-printable reader even
 		// when the next physical line starts with whitespace.
 		if legacy && strings.HasSuffix(sb.String(), "=") {
+			if continuingQP {
+				break
+			}
 			if _, field, err := parseLine(sb.String()); err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable") {
 				break
 			}
@@ -86,7 +90,7 @@ func (dec *Decoder) Decode() (Card, error) {
 	var card Card
 	var invalid error
 	for {
-		line, err := dec.readLine(card.Value(FieldVersion) == "2.1")
+		line, err := dec.readLine(card.Value(FieldVersion) == "2.1", false)
 		if err == io.EOF && card != nil {
 			return nil, errors.New("vcard: no END field found")
 		}
@@ -115,7 +119,7 @@ func (dec *Decoder) Decode() (Card, error) {
 			}
 			if dec.single {
 				for {
-					tail, err := dec.readLine(false)
+					tail, err := dec.readLine(false, false)
 					if err == io.EOF {
 						break
 					}
@@ -159,19 +163,22 @@ func (dec *Decoder) Decode() (Card, error) {
 // whitespace. Never consume another property (including END) as encoded data.
 func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) error {
 	qp := strings.EqualFold(encoding, "quoted-printable")
-	binary := strings.EqualFold(encoding, "base64")
-	if !qp && !binary {
+	binary := strings.EqualFold(encoding, "base64") || strings.EqualFold(encoding, "b")
+	if strings.EqualFold(encoding, "7bit") || strings.EqualFold(encoding, "8bit") {
 		return nil
+	}
+	if !qp && !binary {
+		return errors.New("vcard: unsupported transfer encoding")
 	}
 	var body strings.Builder
 	body.WriteString(field.Value)
 	if legacy {
 		for binary || strings.HasSuffix(body.String(), "=") {
-			next, err := dec.readLine(true)
+			next, err := dec.readLine(true, qp)
 			if err != nil {
 				return errors.New("vcard: truncated encoded property")
 			}
-			if strings.Contains(next, ":") {
+			if binary && strings.Contains(next, ":") || qp && startsProperty(next) {
 				dec.pending = next
 				break
 			}
@@ -189,7 +196,8 @@ func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) e
 		if value == "" {
 			return errors.New("vcard: missing base64 data")
 		}
-		if _, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(value))); err != nil {
+		// A streaming decoder may accept another block after padding.
+		if _, err := base64.StdEncoding.Strict().DecodeString(value); err != nil {
 			return errors.New("vcard: invalid base64 data")
 		}
 		field.Value = value
@@ -197,6 +205,24 @@ func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) e
 	}
 	if strings.HasSuffix(value, "=") {
 		return errors.New("vcard: truncated quoted-printable data")
+	}
+	// mime/quotedprintable tolerates stray equals signs in text.
+	// In a replacement a damaged field would look like an omission.
+	for rest := value; ; {
+		_, tail, found := strings.Cut(rest, "=")
+		if !found {
+			break
+		}
+		if len(tail) < 2 {
+			return errors.New("vcard: truncated quoted-printable data")
+		}
+		if !strings.HasPrefix(tail, "\r\n") {
+			var octet [1]byte
+			if _, err := hex.Decode(octet[:], []byte(tail[:2])); err != nil {
+				return errors.New("vcard: invalid quoted-printable escape")
+			}
+		}
+		rest = tail[2:]
 	}
 	decoded, err := io.ReadAll(quotedprintable.NewReader(strings.NewReader(value)))
 	if err != nil {
@@ -209,6 +235,32 @@ func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) e
 		delete(field.Params, "ENCODING")
 	}
 	return nil
+}
+
+// A soft break continues free text including times and URI schemes.
+// Do not consume a card delimiter, grouped/parameterized property or
+// standard vCard field as the tail of an unfinished legacy value.
+func startsProperty(line string) bool {
+	header, _, found := strings.Cut(line, ":")
+	if !found {
+		return false
+	}
+	// Preserve recognizable properties even if their parameters are
+	// malformed. Punctuation in prose alone cannot establish a group.
+	name, _, _ := strings.Cut(header, ";")
+	name = strings.ToUpper(name[strings.LastIndexByte(name, '.')+1:])
+	if strings.HasPrefix(name, "X-") {
+		return true
+	}
+	switch name {
+	case "BEGIN", "END", "VERSION", "UID", "N", "FN", "BDAY", "PHOTO", "LOGO", "SOUND", "KEY", "TEL", "EMAIL", "NOTE", "ORG", "TITLE", "ROLE", "URL", "ADR", "LABEL", "TZ", "GEO", "MAILER", "AGENT", "REV", "PRODID", "CATEGORIES", "NICKNAME", "CLASS", "SORT-STRING", "ANNIVERSARY", "KIND", "RELATED", "IMPP", "GENDER", "LANG", "MEMBER", "SOURCE", "XML", "CLIENTPIDMAP", "FBURL", "CALADRURI", "CALURI":
+		return true
+	}
+	if strings.ContainsAny(header, ".;") {
+		_, _, err := parseLine(line)
+		return err == nil
+	}
+	return false
 }
 
 // Groups, property names and parameter names are non-empty tokens. A

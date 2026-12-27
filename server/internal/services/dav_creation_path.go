@@ -45,7 +45,7 @@ func (c *davWriteCondition) checkCreationPath(ctx context.Context, db *gorm.DB, 
 				return err
 			}
 		} else {
-			if obj == nil || !sameDavObjectURI(sub, c.path, obj.Path) || !strongDavRevision(obj.ETag) || obj.ETag == previous.DistantEtag || obj.Card.Value(vcard.FieldUID) == "" {
+			if obj == nil || !ValidDavCardIdentity(obj.Card) || !sameDavObjectURI(sub, c.path, obj.Path) || !strongDavRevision(obj.ETag) || obj.ETag == previous.DistantEtag || obj.Card.Value(vcard.FieldUID) == "" {
 				return errDavRevisionIncomplete
 			}
 			if obj.Card.Value(vcard.FieldUID) == uid {

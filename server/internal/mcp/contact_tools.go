@@ -277,28 +277,11 @@ func (t *ContactTools) createContact(userID, authorization string, args createCo
 	return toolSuccess(contact)
 }
 
-// contactUpdateFields are the UpdateContactRequest keys echoed back from the
-// current contact. PUT /contacts/:id replaces the whole record, so omitting a
-// key would clear it; update_contact therefore starts from the stored values.
-var contactUpdateFields = []string{
-	"first_name", "last_name", "middle_name", "nickname", "maiden_name", "prefix", "suffix",
-	"gender_id", "pronoun_id", "template_id", "listed", "last_talked_to",
-	"first_met_at", "first_met_date_precision", "first_met_year", "first_met_month", "first_met_day",
-	"first_met_through_contact_id", "stay_in_touch_frequency_days", "needs_verification",
-}
-
 func (t *ContactTools) updateContact(authorization string, args updateContactArgs) toolResult {
 	path := contactPath(args.VaultID, args.ContactID)
-	var current map[string]interface{}
-	if err := t.route(authorization, http.MethodGet, path, nil, &current); err != nil {
-		return failure("update_contact failed", err)
-	}
-	payload := make(map[string]interface{}, len(contactUpdateFields))
-	for _, key := range contactUpdateFields {
-		if value, ok := current[key]; ok {
-			payload[key] = value
-		}
-	}
+	// Send only the tool's write set. Echoing an earlier GET can replace
+	// a concurrent meeting edit and submits mutually exclusive date forms.
+	payload := make(map[string]interface{})
 	changes := map[string]*string{
 		"first_name": args.FirstName, "last_name": args.LastName, "middle_name": args.MiddleName,
 		"nickname": args.Nickname, "maiden_name": args.MaidenName, "prefix": args.Prefix, "suffix": args.Suffix,
@@ -314,6 +297,11 @@ func (t *ContactTools) updateContact(authorization string, args updateContactArg
 	if args.PronounID != nil {
 		payload["pronoun_id"] = *args.PronounID
 	}
+	fields := make([]string, 0, len(payload))
+	for field := range payload {
+		fields = append(fields, field)
+	}
+	payload["changed_fields"] = fields
 	var updated map[string]interface{}
 	if err := t.route(authorization, http.MethodPut, path, payload, &updated); err != nil {
 		return failure("update_contact failed", err)

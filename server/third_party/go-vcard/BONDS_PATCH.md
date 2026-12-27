@@ -1,7 +1,7 @@
 # vCard codec compatibility patches
 
 Base: github.com/emersion/go-vcard v0.1.0 (MIT; original LICENSE retained).
-All original production and test files are included. Only card.go, decoder.go,
+All original production and test files are included. Only card.go, decoder.go, decoder_test.go,
 encoder.go, encoder_test.go and the added organization.go/organization_test.go differ from that base.
 
 The original decoder unescapes backslashes before a caller can distinguish a
@@ -31,8 +31,12 @@ or make two different cards compare equal. SingleCardBody enforces one
 resource for CardDAV replacements while file imports can read multiple cards.
 Groups, property names and parameter names must be complete tokens. For vCard
 2.1 the decoder consumes quoted-printable soft breaks and BASE64 continuation
-lines within the declared property. It leaves the next card available after
-a truncated property. Later versions retain their own parameter semantics.
+lines within the declared property. Soft breaks can precede free text such
+as a URL or a time. Recognizable properties and card boundaries end the
+continuation, leaving the next card available after a truncated property.
+Transfer declarations must be unambiguous. Validate the whole encoded
+value, including escapes and final padding, and preserve binary data as
+base64. Later versions retain their own parameter semantics.
 The encoder quotes parameter values containing colons or semicolons.
 
 Remove this local replacement when upstream provides equivalent component-aware
