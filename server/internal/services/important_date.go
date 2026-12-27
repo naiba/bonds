@@ -116,7 +116,7 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
 		return nil, err
 	}
-	if !validCalendarSource(req.CalendarType, req.OriginalMonth, req.OriginalDay) {
+	if !validCalendarSource(req.CalendarType, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
 		return nil, ErrImportantDateInvalidPrecision
 	}
 	label := req.Label
@@ -150,9 +150,11 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 		Year:                       req.Year,
 		ContactImportantDateTypeID: req.ContactImportantDateTypeID,
 	}
-	applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
+	if !applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
 		&date.Day, &date.Month, &date.Year,
-		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
+		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear) {
+		return nil, ErrImportantDateInvalidPrecision
+	}
 	if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
 		return nil, err
 	}
@@ -202,7 +204,7 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		req.RemindMe = nil
 	}
 	changeDate := editsCalendarField(req.ChangedFields, "date")
-	if changeDate && !validCalendarSource(req.CalendarType, req.OriginalMonth, req.OriginalDay) {
+	if changeDate && !validCalendarSource(req.CalendarType, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
 		return nil, ErrImportantDateInvalidPrecision
 	}
 	label := req.Label
@@ -235,9 +237,11 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 	setLinkedReminderDate(&stored, &previous)
 	if changeDate && !keepsLunarProjection(&stored, req.CalendarType, req.Year, req.Month, req.Day, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
 		date.Day, date.Month, date.Year = req.Day, req.Month, req.Year
-		applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
+		if !applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
 			&date.Day, &date.Month, &date.Year,
-			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
+			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear) {
+			return nil, ErrImportantDateInvalidPrecision
+		}
 	}
 	if changeDate {
 		if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {

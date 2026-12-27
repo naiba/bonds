@@ -243,9 +243,7 @@ func validateMoveVaultsAndTargetAccess(tx *gorm.DB, currentVaultID, targetVaultI
 }
 
 func updateBatchFirstMetThrough(tx *gorm.DB, contactIDs []string, currentVaultID string) error {
-	return tx.Model(&models.Contact{}).
-		Where("vault_id = ? AND id IN ? AND first_met_through_contact_id IS NOT NULL AND first_met_through_contact_id NOT IN ?", currentVaultID, contactIDs, contactIDs).
-		Update("first_met_through_contact_id", nil).Error
+	return updateIntroducers(tx, tx.Where("vault_id = ? AND id IN ? AND first_met_through_contact_id IS NOT NULL AND first_met_through_contact_id NOT IN ?", currentVaultID, contactIDs, contactIDs), nil)
 }
 
 func moveAllContactRows(tx *gorm.DB, contactIDs []string, currentVaultID, targetVaultID string) error {

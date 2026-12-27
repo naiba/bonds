@@ -145,7 +145,7 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 		for _, owner := range review.referenceOwners {
 			referenceOwnerIDs = append(referenceOwnerIDs, owner.ID)
 		}
-		if err := tx.Model(&models.Contact{}).Where("id IN ? AND first_met_through_contact_id IN ? AND id NOT IN ?", referenceOwnerIDs, req.SourceContactIDs, ids).Update("first_met_through_contact_id", target.ID).Error; err != nil {
+		if err := updateIntroducers(tx, tx.Where("id IN ? AND first_met_through_contact_id IN ? AND id NOT IN ?", referenceOwnerIDs, req.SourceContactIDs, ids), &target.ID); err != nil {
 			return err
 		}
 		for _, sourceID := range req.SourceContactIDs {

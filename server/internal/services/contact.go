@@ -345,21 +345,29 @@ func editsProfileField(req dto.UpdateContactRequest, field string) bool {
 	return req.ChangedFields == nil || slices.Contains(*req.ChangedFields, field)
 }
 
-func orderProfileEdit(tx *gorm.DB, contactID string, row *models.ContactProfileSubmission, req dto.UpdateContactRequest) error {
+// Use the same write set for reservation ordering and the SQL update.
+// Omitted optional controls keep their values even for legacy clients.
+func profileEditColumns(req dto.UpdateContactRequest) []string {
+	fields := []string{"first_name", "last_name", "middle_name", "nickname", "maiden_name", "prefix", "suffix", "gender_id", "pronoun_id", "last_talked_to", "first_met_through_contact_id", "stay_in_touch_frequency_days"}
+	if req.TemplateID != nil {
+		fields = append(fields, "template_id")
+	}
+	if req.Listed != nil {
+		fields = append(fields, "listed")
+	}
+	if req.NeedsVerification != nil {
+		fields = append(fields, "needs_verification")
+	}
+	return slices.DeleteFunc(fields, func(name string) bool { return !editsProfileField(req, name) })
+}
+
+func orderProfileEdit(tx *gorm.DB, contactID string, row *models.ContactProfileSubmission, req dto.UpdateContactRequest, columns []string) error {
 	var resources []string
-	if req.ChangedFields == nil {
-		resources = append(resources, profileNames, profileMeeting, profileOther)
-	} else {
-		for _, field := range *req.ChangedFields {
-			switch field {
-			case "first_name", "last_name", "middle_name", "nickname", "prefix", "suffix", "maiden_name":
-				resources = append(resources, profileNames)
-			case "first_met_at":
-				resources = append(resources, profileMeeting)
-			default:
-				resources = append(resources, profileOther)
-			}
-		}
+	for _, column := range columns {
+		resources = append(resources, profileResource(column))
+	}
+	if editsProfileField(req, "first_met_at") {
+		resources = append(resources, profileMeeting)
 	}
 	if changes := req.ImportantDateChanges; changes != nil {
 		for _, update := range changes.Update {
@@ -415,7 +423,8 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		if err := tx.Where("id = ? AND vault_id = ?", contactID, vaultID).Take(&contact).Error; err != nil {
 			return err
 		}
-		if err := orderProfileEdit(tx, contactID, submission, req); err != nil {
+		columns := profileEditColumns(req)
+		if err := orderProfileEdit(tx, contactID, submission, req, columns); err != nil {
 			return err
 		}
 		if !editsProfileField(req, "first_name") {
@@ -494,23 +503,9 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			contact.NeedsVerification = *req.NeedsVerification
 		}
 
-		columns := []string{
-			"first_name", "last_name", "middle_name", "nickname",
-			"maiden_name", "prefix", "suffix", "gender_id",
-			"pronoun_id", "template_id", "last_talked_to", "first_met_through_contact_id",
-			"stay_in_touch_frequency_days", "stay_in_touch_trigger_date", "last_updated_at",
-			"listed", "needs_verification",
-		}
-		if req.ChangedFields != nil {
-			columns = slices.DeleteFunc(columns, func(name string) bool {
-				if name == "last_updated_at" {
-					return false
-				}
-				if name == "stay_in_touch_trigger_date" {
-					return !editsProfileField(req, "last_talked_to") && !editsProfileField(req, "stay_in_touch_frequency_days")
-				}
-				return !editsProfileField(req, name)
-			})
+		columns = append(columns, "last_updated_at")
+		if editsProfileField(req, "last_talked_to") || editsProfileField(req, "stay_in_touch_frequency_days") {
+			columns = append(columns, "stay_in_touch_trigger_date")
 		}
 		if changeFirstMet {
 			columns = append(columns, "first_met_at", "first_met_date_precision", "first_met_year", "first_met_month", "first_met_day")
@@ -542,34 +537,13 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 }
 
 func (s *ContactService) ToggleArchive(contactID, vaultID, userID string) (*dto.ContactResponse, error) {
-	var contact models.Contact
-	if err := s.db.Where("id = ? AND vault_id = ?", contactID, vaultID).First(&contact).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrContactNotFound
+	return changeContactProfile(s.db, contactID, vaultID, userID, func(_ *gorm.DB, c *models.Contact) error {
+		if !c.CanBeDeleted {
+			return ErrContactCannotBeDeleted
 		}
-		return nil, err
-	}
-	if !contact.CanBeDeleted {
-		return nil, ErrContactCannotBeDeleted
-	}
-
-	contact.Listed = !contact.Listed
-	if err := updateContactProfile(s.db, &contact, vaultID, "listed"); err != nil {
-		return nil, err
-	}
-	if err := reloadContactWithSameVaultFirstMetThrough(s.db, &contact, vaultID); err != nil {
-		return nil, err
-	}
-	formatter, err := newContactNameFormatter(s.db, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := toContactResponse(&contact, false, formatter)
-	if err != nil {
-		return nil, err
-	}
-	return &resp, nil
+		c.Listed = !c.Listed
+		return nil
+	}, "listed")
 }
 
 func (s *ContactService) ToggleFavorite(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
@@ -683,34 +657,13 @@ func (s *ContactService) ListCatchUpPrompts(vaultID, userID string) ([]dto.Catch
 }
 
 func (s *ContactService) MarkCaughtUp(contactID, vaultID, userID string) (*dto.ContactResponse, error) {
-	var contact models.Contact
-	if err := s.db.Where("id = ? AND vault_id = ?", contactID, vaultID).First(&contact).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrContactNotFound
-		}
-		return nil, err
-	}
-
-	now := time.Now()
-	contact.LastTalkedTo = &now
-	contact.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(contact.LastTalkedTo, contact.StayInTouchFrequencyDays)
-	contact.LastUpdatedAt = &now
-	if err := updateContactProfile(s.db, &contact, vaultID, "last_talked_to", "stay_in_touch_trigger_date", "last_updated_at"); err != nil {
-		return nil, err
-	}
-	if err := reloadContactWithSameVaultFirstMetThrough(s.db, &contact, vaultID); err != nil {
-		return nil, err
-	}
-	formatter, err := newContactNameFormatter(s.db, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := toContactResponse(&contact, false, formatter)
-	if err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return changeContactProfile(s.db, contactID, vaultID, userID, func(tx *gorm.DB, c *models.Contact) error {
+		now := tx.NowFunc()
+		c.LastTalkedTo = &now
+		c.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(c.LastTalkedTo, c.StayInTouchFrequencyDays)
+		c.LastUpdatedAt = &now
+		return nil
+	}, "last_talked_to", "stay_in_touch_trigger_date", "last_updated_at")
 }
 
 func (s *ContactService) QuickSearch(vaultID, term, userID string) ([]dto.ContactSearchItem, error) {
@@ -1066,7 +1019,7 @@ func calculateAgeFromDate(d *models.ContactImportantDate, today time.Time) *int 
 func ageFromPartialBirthdate(date *models.ContactImportantDate, now time.Time) *int {
 	// A plausible Gregorian projection does not validate the lunar source,
 	// even when the original year is known.
-	if !validCalendarSource(date.CalendarType, date.OriginalMonth, date.OriginalDay) || date.CalendarType == "lunar" && date.OriginalYear != nil && !ValidCalendarYear(*date.OriginalYear) {
+	if !validCalendarSource(date.CalendarType, date.OriginalYear, date.OriginalMonth, date.OriginalDay) {
 		return nil
 	}
 	year := importantDateYear(date)

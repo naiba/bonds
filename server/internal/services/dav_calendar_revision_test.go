@@ -23,6 +23,8 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 				"v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
 				"report_v3-combined", "report_v3-relocated-combined", "confirm_v3-combined",
 				"changed-v3-email", "changed-v3-phone",
+				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
+				"changed-version-unsupported", "changed-version-group", "changed-version-parameter",
 				"v3", "report_v3", "confirm_v3", "changed-v3-scale",
 				"changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat",
 				"changed-v3-language", "changed-v3-duplicate", "changed-v3-anniversary", "gregorian",
@@ -90,22 +92,44 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					seen := make(chan bool, 32)
 					clean := func(s string) string { return strings.ReplaceAll(s, "-", "") }
 					version := func() string { return fmt.Sprintf("\"date%s\"", clean(remote.Value("BDAY"))) }
+					// Modify the encoded response. The encoder itself supplies VERSION.
+					wireCard := func() string {
+						var payload strings.Builder
+						if err := vcard.NewEncoder(&payload).Encode(remote); err != nil {
+							t.Error(err)
+						}
+						const versionLine = "VERSION:4.0\r\n"
+						line := versionLine
+						switch strings.TrimPrefix(mode, "report_") {
+						case "changed-version-missing":
+							line = ""
+						case "changed-version-duplicate":
+							line += versionLine
+						case "changed-version-unsupported":
+							line = "VERSION:2.1\r\n"
+						case "changed-version-group":
+							line = "item.VERSION:4.0\r\n"
+						case "changed-version-parameter":
+							line = "VERSION;LANGUAGE=en:4.0\r\n"
+						}
+						if line != versionLine && !strings.Contains(payload.String(), versionLine) {
+							t.Error("expected v4 response")
+						}
+						return strings.Replace(payload.String(), versionLine, line, 1)
+					}
 					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						mu.Lock()
 						defer mu.Unlock()
 						defer func() { seen <- true }()
 						if lookup && r.Method == "REPORT" && r.URL.Path == "/people/" {
-							if strings.Contains(mode, "relocated") {
+							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") {
 								filename = "server-assigned"
 							}
 							methods = append(methods, "REPORT("+filename+".vcf)")
 							w.Header().Set("Content-Type", "application/xml")
 							w.WriteHeader(207)
 							fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/people/%s.vcf</d:href><d:propstat><d:prop><d:getetag>%s</d:getetag><c:address-data>`, filename, version())
-							checkErr := vcard.NewEncoder(w).Encode(remote)
-							if checkErr != nil {
-								t.Error(checkErr)
-							}
+							fmt.Fprint(w, wireCard())
 							fmt.Fprint(w, `</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
 							return
 						}
@@ -136,16 +160,13 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							}
 							w.Header().Set("Content-Type", "text/vcard; charset=utf-8")
 							w.Header().Set("ETag", version())
-							var payload strings.Builder
-							if err := vcard.NewEncoder(&payload).Encode(remote); err != nil {
-								t.Error(err)
-							}
-							for _, line := range strings.Split(payload.String(), "\r\n") {
+							payload := wireCard()
+							for _, line := range strings.Split(payload, "\r\n") {
 								if strings.HasPrefix(line, "BDAY") {
 									t.Logf("readback %q", line)
 								}
 							}
-							if _, err := w.Write([]byte(payload.String())); err != nil {
+							if _, err := w.Write([]byte(payload)); err != nil {
 								t.Error(err)
 							}
 						case "PUT":

@@ -83,9 +83,16 @@ func anniversariesInYear(kind string, day, month, originalDay, originalMonth *in
 }
 
 // Older clients may send only Gregorian fields. When source fields are
-// supplied, an invalid month/day must not fall back to a valid projection.
-func validCalendarSource(kind string, month, day *int) bool {
-	if kind != "lunar" || month == nil && day == nil {
+// supplied, reject an invalid year before converting or preserving a cached
+// projection. The converter itself also needs year zero for internal lookups.
+func validCalendarSource(kind string, year, month, day *int) bool {
+	if kind != "lunar" {
+		return true
+	}
+	if year != nil && !ValidCalendarYear(*year) {
+		return false
+	}
+	if month == nil && day == nil {
 		return true
 	}
 	return month != nil && day != nil && calendarPkg.ValidLunarMonthDay(*month, *day)
@@ -95,20 +102,20 @@ func applyCalendarFields(
 	modelCalType *string, modelOrigDay, modelOrigMonth, modelOrigYear **int,
 	modelDay, modelMonth, modelYear **int,
 	reqCalType string, reqOrigDay, reqOrigMonth, reqOrigYear *int,
-) {
+) bool {
 	if reqCalType == "" || reqCalType == string(calendarPkg.Gregorian) {
 		*modelCalType = string(calendarPkg.Gregorian)
 		*modelOrigDay = nil
 		*modelOrigMonth = nil
 		*modelOrigYear = nil
-		return
+		return true
 	}
 
 	converter, ok := calendarPkg.Get(calendarPkg.CalendarType(reqCalType))
 	if !ok {
 		log.Printf("[calendar] unsupported calendar type %q, falling back to gregorian", reqCalType)
 		*modelCalType = string(calendarPkg.Gregorian)
-		return
+		return true
 	}
 
 	*modelCalType = reqCalType
@@ -117,7 +124,7 @@ func applyCalendarFields(
 	*modelOrigYear = reqOrigYear
 
 	if reqOrigDay == nil || reqOrigMonth == nil {
-		return
+		return true
 	}
 
 	original := calendarPkg.DateInfo{
@@ -126,7 +133,6 @@ func applyCalendarFields(
 	}
 	var gd calendarPkg.GregorianDate
 	var err error
-	conversionYear := calendarProjectionReferenceYear
 	if reqOrigYear == nil {
 		// Partial alternative-calendar dates recur yearly. Converting them
 		// through an arbitrary year with ToGregorian is unsafe: leap months
@@ -136,14 +142,12 @@ func applyCalendarFields(
 		gd, err = firstCalendarOccurrence(converter, original, calendarProjectionReferenceYear)
 	} else {
 		original.Year = *reqOrigYear
-		conversionYear = *reqOrigYear
 		gd, err = converter.ToGregorian(original)
 	}
-	if err != nil {
-		log.Printf("[calendar] conversion failed for %s date %d/%d/%d: %v", reqCalType, conversionYear, *reqOrigMonth, *reqOrigDay, err)
-		return
+	if err != nil || !validCalendarParts(&gd.Year, &gd.Month, &gd.Day) {
+		// A failed source conversion cannot be masked by a valid Gregorian cache.
+		return false
 	}
-
 	*modelDay = &gd.Day
 	*modelMonth = &gd.Month
 	// The reference year only projects a month/day for storage. Persisting it
@@ -153,6 +157,7 @@ func applyCalendarFields(
 	} else {
 		*modelYear = &gd.Year
 	}
+	return true
 }
 
 // applyTimeCalendarFields is the time.Time-shaped sibling of

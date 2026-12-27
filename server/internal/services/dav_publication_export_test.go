@@ -1,8 +1,6 @@
 package services
 
 import (
-	"context"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,21 +12,6 @@ import (
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/testutil"
 )
-
-// Commit another local edit between the lease and the export snapshot.
-type editBeforeDavExport struct {
-	*sql.DB
-	edit func()
-}
-
-func (p *editBeforeDavExport) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
-	if p.edit != nil {
-		edit := p.edit
-		p.edit = nil
-		edit()
-	}
-	return p.DB.BeginTx(ctx, opts)
-}
 
 func TestDavRejectedCombinedDateExport(t *testing.T) {
 	pull, books, cards, vault, user, _ := setupDavSyncTest(t)
@@ -73,8 +56,9 @@ func TestDavRejectedCombinedDateExport(t *testing.T) {
 	save(11)
 	pool, err := db.DB()
 	checkDavPublication(t, err)
+	// Another edit commits between the lease and the export snapshot.
 	export := db.WithContext(t.Context())
-	export.Statement.ConnPool = &editBeforeDavExport{pool, func() {
+	export.Statement.ConnPool = &editBeforeTransaction{pool, func() {
 		var claimed models.ContactSubscriptionState
 		checkDavPublication(t, db.First(&claimed).Error)
 		if claimed.PushLeaseUntil == nil || claimed.CardDigest != "" {

@@ -193,6 +193,9 @@ func (s *ContactService) deleteContactInTransaction(tx *gorm.DB, contact *models
 	if err := removeDavMappings(tx, tx.Where("contact_id = ?", contact.ID).Where("retiring_uid IS NULL")); err != nil {
 		return work, err
 	}
+	if err := updateIntroducers(tx, tx.Where("first_met_through_contact_id = ?", contact.ID), nil); err != nil {
+		return work, err
+	}
 	deleteResult := tx.Delete(contact)
 	if deleteResult.Error != nil {
 		return work, deleteResult.Error

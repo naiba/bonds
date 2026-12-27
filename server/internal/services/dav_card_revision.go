@@ -30,7 +30,7 @@ func davCardDigest(card vcard.Card) string {
 	// BuildContactCardDAVV3 renames this property. Inspect the original
 	// version before normalizing it and never choose between aliases.
 	extensions := card["X-ANNIVERSARY"]
-	if explicitDavV3(card) &&
+	if davCardVersion(card) == "3.0" &&
 		len(card[vcard.FieldAnniversary]) == 0 && len(extensions) == 1 && extensions[0] != nil {
 		if field := davCalendarField(vcard.FieldAnniversary, extensions[0]); field != extensions[0] {
 			normalized[vcard.FieldAnniversary] = []*vcard.Field{field}
@@ -140,13 +140,16 @@ func sameDavExport(a, b string) bool {
 // The normalized copy must still match the entire staged card.
 func matchesDavCard(staged string, card vcard.Card) bool {
 	digest, projected, _ := strings.Cut(staged, ":")
-	if digest == "" {
+	// Digest normalization erases VERSION. It cannot establish that
+	// a GET or REPORT actually returned a single supported representation.
+	version := davCardVersion(card)
+	if digest == "" || version == "" {
 		return false
 	}
 	if digest == davCardDigest(card) {
 		return true
 	}
-	if !explicitDavV3(card) {
+	if version != "3.0" {
 		return false
 	}
 	original := maps.Clone(card)
@@ -242,9 +245,16 @@ func removeInternetType(email *vcard.Field) {
 	}
 }
 
-func explicitDavV3(card vcard.Card) bool {
+func davCardVersion(card vcard.Card) string {
 	versions := card[vcard.FieldVersion]
-	return len(versions) == 1 && versions[0] != nil && versions[0].Value == "3.0" && versions[0].Group == "" && len(versions[0].Params) == 0
+	if len(versions) != 1 || versions[0] == nil || versions[0].Group != "" || len(versions[0].Params) != 0 {
+		return ""
+	}
+	switch versions[0].Value {
+	case "3.0", "4.0":
+		return versions[0].Value
+	}
+	return ""
 }
 
 // A server can choose a different Location and lose the PUT response.
@@ -357,13 +367,13 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	samePath := sameDavObjectURI(sub, state.DistantURI, c.path)
 	// A concurrent REPORT can record a local-wins conflict while a PUT
 	// is in flight. It cannot change the base of that uncertain request.
-	canReplaceRejected := state.RetiringUID == nil && state.CardDigest == "" && obj.ETag == state.RejectedEtag
+	canReplaceRejected := state.RetiringUID == nil && state.CardDigest == "" && obj.ETag == state.RejectedEtag && davCardVersion(obj.Card) != ""
 	known := !missing && !reused && samePath && (obj.ETag == state.DistantEtag || canReplaceRejected)
 	if state.CardDigest != "" {
 		// Only the exact staged representation can stand in for a lost
 		// receipt. A known base ETag alone only permits a conditional PUT.
 		c.confirmed = matchesDavCard(state.CardDigest, obj.Card)
-		known = known || c.confirmed
+		known = c.confirmed || known && davCardVersion(obj.Card) != ""
 	} else if !known && state.DistantEtag == "" && outgoing != nil {
 		// Pre-migration rows have no digest. A legacy write may populate
 		// an empty shell or confirm an identical card, never replace data.

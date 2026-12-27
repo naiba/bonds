@@ -45,7 +45,7 @@ func ReminderResponseDate(r *models.ContactReminder) (year, month, day *int) {
 // but no lunar year. Echoing the row or filling that year in the picker must
 // not replace the recipient's existing start date with a new series anchor.
 func keepsLunarProjection(stored *models.ContactReminder, kind string, year, month, day, originalYear, originalMonth, originalDay *int) bool {
-	if !validCalendarSource(kind, originalMonth, originalDay) ||
+	if !validCalendarSource(kind, originalYear, originalMonth, originalDay) ||
 		!lacksLunarSourceYear(stored) || ReminderSourceYear(stored) == nil || kind != stored.CalendarType ||
 		originalMonth == nil || *originalMonth != *stored.OriginalMonth ||
 		originalDay == nil || *originalDay != *stored.OriginalDay {
@@ -63,11 +63,13 @@ func keepsLunarProjection(stored *models.ContactReminder, kind string, year, mon
 
 func validateAndApplyReminderDate(day **int, month **int, year **int, calendarType *string, originalDay **int, originalMonth **int, originalYear **int,
 	requestedCalendarType string, requestedOriginalDay *int, requestedOriginalMonth *int, requestedOriginalYear *int) error {
-	if !validCalendarSource(requestedCalendarType, requestedOriginalMonth, requestedOriginalDay) {
+	if !validCalendarSource(requestedCalendarType, requestedOriginalYear, requestedOriginalMonth, requestedOriginalDay) {
 		return ErrReminderInvalidDate
 	}
-	applyCalendarFields(calendarType, originalDay, originalMonth, originalYear, day, month, year,
-		requestedCalendarType, requestedOriginalDay, requestedOriginalMonth, requestedOriginalYear)
+	if !applyCalendarFields(calendarType, originalDay, originalMonth, originalYear, day, month, year,
+		requestedCalendarType, requestedOriginalDay, requestedOriginalMonth, requestedOriginalYear) {
+		return ErrReminderInvalidDate
+	}
 
 	if *day == nil || !validCalendarParts(*year, *month, *day) {
 		return ErrReminderInvalidDate

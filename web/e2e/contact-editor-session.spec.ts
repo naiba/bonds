@@ -1501,6 +1501,26 @@ for (const entry of ["profile", "dates", "reminders"]) {
   );
 }
 
+// Hold a real snapshot of day 1 until a later session has read or saved.
+async function delayCalendarList(page: Page, list: string) {
+  const arrived = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  await page.route(
+    list,
+    async (route) => {
+      const response = await route.fetch();
+      expect((await response.json()).data[0].day).toBe(1);
+      arrived.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+      done.resolve();
+    },
+    { times: 1 },
+  );
+  return { arrived, release, done };
+}
+
 async function standaloneEditor(page: Page, item: string) {
   const { api, createContact, vault, token } = await setupEditor(page);
   const { path } = await createContact("Birch", 1);
@@ -1578,7 +1598,7 @@ for (const item of ["dates", "reminders"]) {
     test(
       "FreshStandaloneEditor " + item + " delivered=" + delivered,
       async ({ page }, info) => {
-        const { endpoint, rem, dialog, fields, reopen, submit, state } =
+        const { endpoint, rem, dialog, fields, reopen, submit, state, card } =
           await standaloneEditor(page, item);
         expect(await reopen()).toBe("1");
         await pickCalendarOption(page, fields.nth(2), /^2$/);
@@ -1608,6 +1628,25 @@ for (const item of ["dates", "reminders"]) {
         const shown = await reopen();
         console.log(item, "reopened day", shown);
         await page.screenshot({ path: info.outputPath("editor-reopened.png") });
+        // A second save would invalidate the stale list and hide a lost receipt.
+        await dialog.getByRole("button", { name: /cancel/i }).click();
+        await expect(dialog).toBeHidden();
+        await expect(card).toContainText("Jan " + day + ", 2025");
+        console.log(
+          item,
+          "list after closing unchanged editor",
+          await card.innerText(),
+        );
+        await page.screenshot({
+          path: info.outputPath("list-closed.png"),
+          animations: "disabled",
+        });
+        expect(await state()).toEqual(before);
+        if (!rem)
+          await expect(page.getByTestId("contact-summary-card")).toContainText(
+            "Jan " + day + ", 2025",
+          );
+        expect(await reopen()).toBe(String(day));
         await dialog.locator("input.ant-input").first().fill("Birch renewed");
         expect(await submit()).toBe(200);
         await expect(dialog).toBeHidden();
@@ -1741,7 +1780,7 @@ for (const item of ["dates", "reminders"]) {
     const edit = card.locator('[aria-label="edit"]');
     await expect(edit).toBeVisible();
     const list = "**/api" + path + "/" + item;
-    for (const status of [502, 200]) {
+    async function unavailable(status: number) {
       await page.route(
         list,
         (route) =>
@@ -1761,20 +1800,8 @@ for (const item of ["dates", "reminders"]) {
       await expect(dialog).toBeHidden();
       await expect(message).toBeHidden();
     }
-    const arrived = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const done = Promise.withResolvers<void>();
-    await page.route(
-      list,
-      async (route) => {
-        const response = await route.fetch();
-        arrived.resolve();
-        await release.promise;
-        await route.fulfill({ response });
-        done.resolve();
-      },
-      { times: 1 },
-    );
+    await unavailable(502);
+    const { arrived, release, done } = await delayCalendarList(page, list);
     await edit.click();
     await arrived.promise;
     try {
@@ -1789,7 +1816,94 @@ for (const item of ["dates", "reminders"]) {
     );
     await dialog.getByRole("button", { name: /cancel/i }).click();
     await expect(dialog).toBeHidden();
+    await unavailable(200);
+    await expect(edit).toHaveCount(0);
   });
+
+  test(
+    "late opening cannot replace a saved " + item + " list",
+    async ({ page }) => {
+      const { path, card, dialog, fields, reopen, submit, state, rem } =
+        await standaloneEditor(page, item);
+      const { arrived, release, done } = await delayCalendarList(
+        page,
+        "**/api" + path + "/" + item,
+      );
+      await card.locator('[aria-label="edit"]').click();
+      await arrived.promise;
+      try {
+        expect(await reopen()).toBe("1");
+        await pickCalendarOption(page, fields.nth(2), /^2$/);
+        expect(await submit()).toBe(200);
+        await expect(dialog).toBeHidden();
+        await expect(card).toContainText("Jan 2, 2025");
+      } finally {
+        release.resolve();
+      }
+      await done.promise;
+      await page.waitForLoadState("networkidle");
+      await expect(dialog).toBeHidden();
+      await expect(card).toContainText("Jan 2, 2025");
+      expect(await state()).toEqual([rem ? 1 : 2, 2, "2027-01-02", 1, 1]);
+      expect(await page.pageErrors()).toEqual([]);
+    },
+  );
+
+  test(
+    "a delayed list refetch cannot undo a confirmed " + item + " edit",
+    async ({ page }) => {
+      const {
+        path,
+        endpoint,
+        card,
+        dialog,
+        fields,
+        reopen,
+        submit,
+        state,
+        rem,
+      } = await standaloneEditor(page, item);
+      expect(await reopen()).toBe("1");
+      await pickCalendarOption(page, fields.nth(2), /^2$/);
+      // Keep interception enabled until the held response has been delivered.
+      // Removing the last route implicitly continues pending Chromium requests.
+      let writes = 0;
+      await page.route("**/api" + endpoint, async (route) => {
+        expect(route.request().method()).toBe("PUT");
+        expect(++writes).toBe(1);
+        expect((await route.fetch()).status()).toBe(200);
+        await route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "lost reply" } },
+        });
+      });
+      const { arrived, release, done } = await delayCalendarList(
+        page,
+        "**/api" + path + "/" + item,
+      );
+      // Reconnect in the background, outside the independent opening read.
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+      });
+      await arrived.promise;
+      try {
+        expect(await submit()).toBe(502);
+        await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+        await dialog.getByRole("button", { name: /cancel/i }).click();
+        await expect(dialog).toBeHidden();
+        expect(await reopen()).toBe("2");
+        await dialog.getByRole("button", { name: /cancel/i }).click();
+        await expect(dialog).toBeHidden();
+      } finally {
+        release.resolve();
+      }
+      await done.promise;
+      await page.waitForLoadState("networkidle");
+      await expect(card).toContainText("Jan 2, 2025");
+      expect(await state()).toEqual([rem ? 1 : 2, 2, "2027-01-02", 1, 1]);
+    },
+  );
 
   test("lost deletion receipt " + item, async ({ page }) => {
     const { endpoint, rem, card, state } = await standaloneEditor(page, item);

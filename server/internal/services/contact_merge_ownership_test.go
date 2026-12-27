@@ -345,45 +345,22 @@ func TestContactMergeRejectsConcurrentContactEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := reviewedContactMerge(t, svc, vaultID, userID, target.ID, source.ID)
-	loaded, resume := make(chan struct{}), make(chan struct{})
-	var intercepted atomic.Bool
-	callback := "independent:pause_loaded_information"
-	if err := svc.db.Callback().Query().After("gorm:after_query").Register(callback, func(tx *gorm.DB) {
-		if row, ok := tx.Statement.Dest.(*models.Contact); ok && row.ID == source.ID && intercepted.CompareAndSwap(false, true) {
-			close(loaded)
-			select {
-			case <-resume:
-			case <-time.After(15 * time.Second):
-				tx.AddError(errors.New("information edit resume timeout"))
-			}
-		}
-	}); err != nil {
+	// Archive now reads the source under its write lock. A merge can
+	// overtake the request before that lock, never between read and write.
+	pool, err := svc.db.DB()
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer svc.db.Callback().Query().Remove(callback)
-	done := make(chan error, 1)
-	go func() {
-		_, err := svc.ToggleArchive(source.ID, vaultID, userID)
-		done <- err
-	}()
-	select {
-	case <-loaded:
-	case <-time.After(15 * time.Second):
-		close(resume)
-		t.Fatal("information query not intercepted")
-	}
-	_, mergeErr := svc.MergeContacts(vaultID, userID, req)
-	close(resume)
-	if mergeErr != nil {
-		t.Fatal(mergeErr)
-	}
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrContactNotFound) {
-			t.Fatalf("stale edit must be rejected: %v", err)
+	archive := svc.db.WithContext(t.Context())
+	merged := false
+	archive.Statement.ConnPool = &editBeforeTransaction{pool, func() {
+		if _, err := svc.MergeContacts(vaultID, userID, req); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("information update timeout")
+		merged = true
+	}}
+	if _, err := NewContactService(archive).ToggleArchive(source.ID, vaultID, userID); !merged || !errors.Is(err, ErrContactNotFound) {
+		t.Fatalf("stale edit must be rejected after merge (merged=%t): %v", merged, err)
 	}
 	var liveSources int64
 	if err := svc.db.Model(&models.Contact{}).Where("id = ?", source.ID).Count(&liveSources).Error; err != nil {
@@ -391,5 +368,29 @@ func TestContactMergeRejectsConcurrentContactEdit(t *testing.T) {
 	}
 	if liveSources != 0 {
 		t.Fatal("stale edit resurrected merged source")
+	}
+}
+
+func TestArchiveInvalidatesContactMergeReview(t *testing.T) {
+	svc, vaultID, userID, _ := setupContactTest(t)
+	create := func() string {
+		t.Helper()
+		contact, err := svc.CreateContact(vaultID, userID, dto.CreateContactRequest{FirstName: "Alice"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return contact.ID
+	}
+	target, source := create(), create()
+	req := reviewedContactMerge(t, svc, vaultID, userID, target, source)
+	if _, err := svc.ToggleArchive(source, vaultID, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.MergeContacts(vaultID, userID, req); !errors.Is(err, ErrContactMergeReviewChanged) {
+		t.Fatalf("merge after archiving must require a fresh review: %v", err)
+	}
+	var archived models.Contact
+	if err := svc.db.First(&archived, "id = ?", source).Error; err != nil || archived.Listed {
+		t.Fatalf("archived source must survive stale merge: listed=%t err=%v", archived.Listed, err)
 	}
 }

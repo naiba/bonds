@@ -445,11 +445,12 @@ func (s *MonicaImportService) importContactReferences(
 		resp.Errors = append(resp.Errors, fmt.Sprintf("first_met_through: unresolved contact %s", mc.Properties.FirstMetThrough))
 		return
 	}
-	if err := tx.Transaction(func(inner *gorm.DB) error {
+	if err := CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
 		if err := lockContactsBelongToVault(inner, []string{contactID, throughContactID}, vaultID); err != nil {
 			return err
 		}
-		return inner.Model(&models.Contact{}).Where("id = ?", contactID).Update("first_met_through_contact_id", throughContactID).Error
+		// Reimport can link an existing owner. Equal references are not edits.
+		return updateIntroducers(inner, inner.Where("id = ? AND (first_met_through_contact_id IS NULL OR first_met_through_contact_id <> ?)", contactID, throughContactID), &throughContactID)
 	}); err != nil {
 		resp.Errors = append(resp.Errors, fmt.Sprintf("first_met_through %s: could not link contact", mc.Properties.FirstMetThrough))
 	}

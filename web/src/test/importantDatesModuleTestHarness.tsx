@@ -171,6 +171,10 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
       };
     },
     useQueryClient: () => ({
+      cancelQueries: vi.fn().mockResolvedValue(undefined),
+      getQueryState: vi.fn(),
+      setQueryData: vi.fn(),
+
       invalidateQueries: hoistedMocks.invalidateQueriesMock,
     }),
   };

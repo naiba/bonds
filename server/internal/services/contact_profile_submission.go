@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -221,11 +222,18 @@ func orderContactEdit(tx *gorm.DB, contactID string, row *models.ContactProfileS
 	sequence := latest.Sequence
 	if row != nil {
 		sequence = row.Sequence
-		// Earlier releases recorded one order for the entire profile.
-		// Honor it until expiry without renewing it for independent edits.
-		compare := resources
-		if slices.Contains(resources, profileNames) || slices.Contains(resources, profileMeeting) || slices.Contains(resources, profileOther) {
-			compare = append(slices.Clone(resources), "profile")
+		// Read older, broader orders until expiry without renewing them.
+		compare := slices.Clone(resources)
+		for _, r := range resources {
+			if strings.HasPrefix(r, "profile:") {
+				if !slices.Contains(compare, "profile") {
+					compare = append(compare, "profile")
+				}
+				if r != profileNames && r != profileMeeting {
+					compare = append(compare, profileOther)
+					break
+				}
+			}
 		}
 		var newer int64
 		if err := tx.Model(&models.ContactEditOrder{}).Where("contact_id = ? AND resource IN ? AND sequence >= ? AND expires_at > ?", contactID, compare, sequence, now).Count(&newer).Error; err != nil {
@@ -260,6 +268,21 @@ const (
 	profileOther   = "profile:other"
 )
 
+// Group values that must remain consistent, including the two inputs
+// to the derived catch-up date. Other controls can be edited independently.
+func profileResource(column string) string {
+	switch column {
+	case "first_name", "last_name", "middle_name", "nickname", "prefix", "suffix", "maiden_name":
+		return profileNames
+	case "first_met_at":
+		return profileMeeting
+	case "last_talked_to", "stay_in_touch_frequency_days":
+		return "profile:interaction"
+	default:
+		return "profile:" + column
+	}
+}
+
 // OrderContactProfileChanges is called under the contact lock by device,
 // subscription and merge writers. Remote ETags and local timestamps alone
 // cannot invalidate a pending edit. Compare only the editable values.
@@ -274,18 +297,27 @@ func OrderContactProfileChanges(tx *gorm.DB, before, after *models.Contact) erro
 	if names(before) != names(after) {
 		resources = append(resources, profileNames)
 	}
-	if !sameProfileValue(before.FirstMetAt, after.FirstMetAt) || !sameProfileValue(before.FirstMetYear, after.FirstMetYear) ||
+	if !sameProfileTime(before.FirstMetAt, after.FirstMetAt) || !sameProfileValue(before.FirstMetYear, after.FirstMetYear) ||
 		!sameProfileValue(before.FirstMetMonth, after.FirstMetMonth) || !sameProfileValue(before.FirstMetDay, after.FirstMetDay) ||
 		!sameProfileValue(before.FirstMetDatePrecision, after.FirstMetDatePrecision) {
 		resources = append(resources, profileMeeting)
 	}
-	if !sameProfileValue(before.FirstMetThroughContactID, after.FirstMetThroughContactID) ||
-		!sameProfileValue(before.GenderID, after.GenderID) || !sameProfileValue(before.PronounID, after.PronounID) ||
-		!sameProfileValue(before.LastTalkedTo, after.LastTalkedTo) || !sameProfileValue(before.StayInTouchFrequencyDays, after.StayInTouchFrequencyDays) ||
-		before.NeedsVerification != after.NeedsVerification {
-		resources = append(resources, profileOther)
+	changed := func(field string, different bool) {
+		if different {
+			resources = append(resources, profileResource(field))
+		}
 	}
+	changed("first_met_through_contact_id", !sameProfileValue(before.FirstMetThroughContactID, after.FirstMetThroughContactID))
+	changed("gender_id", !sameProfileValue(before.GenderID, after.GenderID))
+	changed("pronoun_id", !sameProfileValue(before.PronounID, after.PronounID))
+	changed("listed", before.Listed != after.Listed)
+	changed("template_id", !sameProfileValue(before.TemplateID, after.TemplateID))
+	changed("needs_verification", before.NeedsVerification != after.NeedsVerification)
+	changed("last_talked_to", !sameProfileTime(before.LastTalkedTo, after.LastTalkedTo))
+	changed("stay_in_touch_frequency_days", !sameProfileValue(before.StayInTouchFrequencyDays, after.StayInTouchFrequencyDays))
 	return orderContactEdit(tx, before.ID, nil, resources)
 }
 
 func sameProfileValue[T comparable](a, b *T) bool { return a == b || a != nil && b != nil && *a == *b }
+
+func sameProfileTime(a, b *time.Time) bool { return a == b || a != nil && b != nil && a.Equal(*b) }

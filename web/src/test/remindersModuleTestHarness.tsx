@@ -170,7 +170,12 @@ vi.mock("@tanstack/react-query", () => ({
       isPending: false,
     };
   },
-  useQueryClient: () => ({ invalidateQueries: mutationMock.invalidateQueries }),
+  useQueryClient: () => ({
+    cancelQueries: vi.fn().mockResolvedValue(undefined),
+    getQueryState: vi.fn(),
+    setQueryData: vi.fn(),
+    invalidateQueries: mutationMock.invalidateQueries,
+  }),
 }));
 
 export const reminderAndCalendarKeys = [

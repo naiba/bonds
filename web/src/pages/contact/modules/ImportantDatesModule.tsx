@@ -59,6 +59,7 @@ export default function ImportantDatesModule({
   const editor = useCalendarEditor<ImportantDate>(
     scope,
     form.resetFields,
+    datesQuery.queryKey,
     datesQuery.queryFn,
     (d) => form.setFieldsValue(formValues(d)),
   );

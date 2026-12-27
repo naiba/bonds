@@ -1,0 +1,212 @@
+package handlers_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"testing"
+
+	"github.com/naiba/bonds/internal/models"
+)
+
+// Include identities and starts, so replacing a series with the same
+// visible date cannot pass the rollback check.
+func calendarState(t *testing.T, ts *testServer) []any {
+	t.Helper()
+	rows := []any{&[]models.ContactImportantDate{}, &[]models.ContactReminder{}, &[]models.ContactReminderScheduled{}, &[]models.ContactReminderStart{}, &[]models.ContactSubscriptionState{}, &[]models.ContactFeedItem{}, &[]models.ContactProfileSubmission{}}
+	for _, table := range rows {
+		if err := ts.db.Order("id").Find(table).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rows
+}
+
+func TestLunarSourceBounds(t *testing.T) {
+	for _, collection := range []string{"dates", "reminders"} {
+		for _, verb := range []string{"POST", "PUT"} {
+			t.Run(collection+"/"+verb, func(t *testing.T) {
+				ts := setupTestServer(t)
+				token, _ := ts.registerTestUser(t, "lunar@example.org")
+				v := ts.createTestVault(t, token, "Dates")
+				c := ts.createTestContact(t, token, v.ID, "Cedar")
+				root := "/api/vaults/" + v.ID + "/contacts/" + c.ID
+				path := root + "/" + collection
+				if verb == "PUT" {
+					prev := ts.doRequest("POST", path, `{"label":"Solstice","day":1,"month":1,"year":2025,"type":"recurring_year","remind_me":true,"date_precision":"full"}`, token)
+					if prev.Code != 201 {
+						t.Fatal(prev.Code, prev.Body.String())
+					}
+					var row struct{ ID uint }
+					if e := json.Unmarshal(parseResponse(t, prev).Data, &row); e != nil {
+						t.Fatal(e)
+					}
+					path += fmt.Sprint("/", row.ID)
+				}
+				before := calendarState(t, ts)
+				for _, year := range []int{0, -1, 10000, 9999} {
+					res := ts.doRequest(verb, path, fmt.Sprintf(`{"label":"Solstice","day":1,"month":1,"year":1,"type":"recurring_year","remind_me":true,"date_precision":"full","calendar_type":"lunar","original_year":%d,"original_month":12,"original_day":29}`, year), token)
+					var sched []models.ContactReminderScheduled
+					if err := ts.db.Where("triggered_at IS NULL").Find(&sched).Error; err != nil {
+						t.Fatal(err)
+					}
+					t.Logf("%s %s result=%d body=%s pending=%d", ts.db.Dialector.Name(), verb, res.Code, res.Body.String(), len(sched))
+					want := 400
+					if collection == "reminders" {
+						want = 422
+					}
+					if !reflect.DeepEqual(before, calendarState(t, ts)) {
+						t.Error("invalid source changed the stored series, receipt, publication or feed")
+					}
+					if res.Code != want {
+						t.Errorf("source year %d or projection outside valid range must return %d", year, want)
+					}
+					if (verb == "PUT" && len(sched) != 1) || (verb == "POST" && len(sched) != 0) {
+						t.Error("invalid input changed pending schedules")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestLateCalendarAfterContactAction(t *testing.T) {
+	for _, op := range []string{"catchUp", "archive", "unrelated"} {
+		t.Run(op, func(t *testing.T) {
+			ts := setupTestServer(t)
+			token, _ := ts.registerTestUser(t, "calendar@example.org")
+			v := ts.createTestVault(t, token, "Dates")
+			c := ts.createTestContact(t, token, v.ID, "Cedar")
+			path := "/api/vaults/" + v.ID + "/contacts/" + c.ID
+			initial := ts.doRequest("POST", path+"/dates", `{"label":"Birthday","month":1,"day":1,"remind_me":true}`, token)
+			if initial.Code != 201 {
+				t.Fatal(initial.Code, initial.Body.String())
+			}
+			var date struct{ ID uint }
+			if e := json.Unmarshal(parseResponse(t, initial).Data, &date); e != nil {
+				t.Fatal(e)
+			}
+			var key map[string]any
+			r := ts.doRequest("POST", path+"/profile-submissions", `{"kind":"profile"}`, token)
+			if r.Code != 200 && r.Code != 201 {
+				t.Fatal(r.Code, r.Body.String())
+			}
+			if e := json.Unmarshal(parseResponse(t, r).Data, &key); e != nil {
+				t.Fatal(e)
+			}
+			body := map[string]any{"first_name": "Cedar", "important_date_changes": map[string]any{"update": []any{map[string]any{"id": date.ID, "important_date": map[string]any{"label": "Birthday", "day": 2, "month": 1, "remind_me": true}}}}}
+			body["submission_id"] = key["submission_id"]
+			route, method := "/catchUp", "POST"
+			switch op {
+			case "catchUp":
+				body["changed_fields"] = []string{"last_talked_to"}
+				body["last_talked_to"] = "2020-01-01T00:00:00Z"
+			case "archive":
+				route = "/archive"
+				method = "PUT"
+				body["changed_fields"] = []string{"listed"}
+				body["listed"] = true
+			case "unrelated":
+				body["changed_fields"] = []string{}
+			}
+			p, e := json.Marshal(body)
+			if e != nil {
+				t.Fatal(e)
+			}
+			action := ts.doRequest(method, path+route, "{}", token)
+			if action.Code != 200 {
+				t.Fatal(action.Code, action.Body.String())
+			}
+			var confirmed, final models.Contact
+			read := func(cn *models.Contact) {
+				if e := ts.db.First(cn, "id=?", c.ID).Error; e != nil {
+					t.Fatal(e)
+				}
+			}
+			read(&confirmed)
+			before := calendarState(t, ts)
+			late := ts.doRequest("PUT", path, string(p), token)
+			read(&final)
+			var d models.ContactImportantDate
+			var sched []models.ContactReminderScheduled
+			if err := ts.db.First(&d, date.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := ts.db.Where("triggered_at IS NULL").Find(&sched).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(sched) != 1 {
+				t.Fatalf("pending=%d", len(sched))
+			}
+			t.Logf("%s reserved=%t %s status=%d committed last=%v listed=%v delayed mixed PUT=%d final last=%v listed=%v day=%d pending=%v", ts.db.Dialector.Name(), key != nil, op, action.Code, confirmed.LastTalkedTo, confirmed.Listed, late.Code, final.LastTalkedTo, final.Listed, *d.Day, sched[0].ScheduledAt)
+			wantStatus, wantDay := 409, 1
+			if op == "unrelated" {
+				wantStatus, wantDay = 200, 2
+			}
+			if wantStatus == 409 && !reflect.DeepEqual(before, calendarState(t, ts)) {
+				t.Error("rejected edit changed the stored series, receipt, publication or feed")
+			}
+			if late.Code != wantStatus || *d.Day != wantDay || sched[0].ScheduledAt.UTC().Day() != wantDay || confirmed.Listed != final.Listed || fmt.Sprint(confirmed.LastTalkedTo) != fmt.Sprint(final.LastTalkedTo) {
+				t.Error("late save displaced confirmed edit or blocked independent date")
+			}
+		})
+	}
+}
+
+func TestLunarProfileBatchRollback(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "calendar@example.org")
+	v := ts.createTestVault(t, token, "Dates")
+	c := ts.createTestContact(t, token, v.ID, "Cedar")
+	root := "/api/vaults/" + v.ID + "/contacts"
+	path := root + "/" + c.ID
+	key := ts.doRequest("POST", path+"/profile-submissions", `{"kind":"profile"}`, token)
+	var reservation struct {
+		ID string `json:"submission_id"`
+	}
+	if err := json.Unmarshal(parseResponse(t, key).Data, &reservation); err != nil || reservation.ID == "" {
+		t.Fatal(err)
+	}
+	before := calendarState(t, ts)
+	for _, year := range []int{0, -1, 10000, 9999} {
+		dates := fmt.Sprintf(`[{"label":"New date","day":1,"month":1,"remind_me":true},{"label":"Moon","year":1,"month":1,"day":1,"calendar_type":"lunar","original_year":%d,"original_month":12,"original_day":29}]`, year)
+		for _, req := range []struct{ verb, url, body string }{
+			{"POST", root, `{"first_name":"Maple","important_dates":` + dates + `}`},
+			{"PUT", path, `{"first_name":"Maple","submission_id":"` + reservation.ID + `","important_date_changes":{"create":` + dates + `}}`},
+		} {
+			res := ts.doRequest(req.verb, req.url, req.body, token)
+			t.Logf("%s %d status=%d", req.verb, year, res.Code)
+			if res.Code != 400 || !reflect.DeepEqual(before, calendarState(t, ts)) {
+				t.Fatalf("invalid profile date escaped transaction: %s", res.Body.String())
+			}
+			var people []models.Contact
+			if err := ts.db.Where("vault_id=?", v.ID).Find(&people).Error; err != nil || len(people) != 1 || *people[0].FirstName != "Cedar" {
+				t.Fatalf("profile changed: %v", err)
+			}
+		}
+	}
+}
+
+func TestLunarSourceEndpoints(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "calendar@example.org")
+	v := ts.createTestVault(t, token, "Dates")
+	c := ts.createTestContact(t, token, v.ID, "Cedar")
+	for _, collection := range []string{"dates", "reminders"} {
+		path := "/api/vaults/" + v.ID + "/contacts/" + c.ID + "/" + collection
+		for _, year := range []int{1, 9999} {
+			res := ts.doRequest("POST", path, fmt.Sprintf(`{"label":"Moon","year":1,"month":1,"day":1,"type":"recurring_year","calendar_type":"lunar","original_year":%d,"original_month":1,"original_day":1}`, year), token)
+			var got struct {
+				Year         int
+				OriginalYear int `json:"original_year"`
+			}
+			if res.Code != 201 {
+				t.Fatalf("%s year=%d: %s", collection, year, res.Body.String())
+			}
+			if err := json.Unmarshal(parseResponse(t, res).Data, &got); err != nil || got.OriginalYear != year || got.Year != year {
+				t.Fatalf("%v: %+v", err, got)
+			}
+			t.Logf("%s lunar year %d accepted", collection, year)
+		}
+	}
+}

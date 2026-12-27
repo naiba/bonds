@@ -54,6 +54,7 @@ export default function RemindersModule({
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
+  const qk = queryKeyPrefixes.reminder.contact(scope);
   async function load(): Promise<Reminder[]> {
     const res = await api.reminders.contactsRemindersList(
       scope.vaultId,
@@ -71,6 +72,7 @@ export default function RemindersModule({
   const editor = useCalendarEditor<Reminder>(
     scope,
     form.resetFields,
+    qk,
     load,
     (r) => form.setFieldsValue(formValues(r)),
   );
@@ -81,7 +83,6 @@ export default function RemindersModule({
     vaultIds: [scope.vaultId],
     contacts: [scope],
   } as const satisfies QueryInvalidationScopes;
-  const qk = queryKeyPrefixes.reminder.contact(scope);
 
   const { data: prefs } = useQuery({
     queryKey: ["settings", "preferences"],

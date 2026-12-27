@@ -90,11 +90,7 @@ func (s *PostService) Create(journalID uint, vaultID string, req dto.CreatePostR
 		if !req.UpdateLastContacted {
 			return nil
 		}
-		return advanceContactsLastTalkedTo(tx, postContactUpdate{
-			vaultID:    vaultID,
-			contactIDs: contactIDs,
-			writtenAt:  post.WrittenAt,
-		})
+		return advanceContactsLastTalkedTo(tx, vaultID, contactIDs, post.WrittenAt, true)
 	})
 	if err != nil {
 		return nil, err
@@ -272,11 +268,7 @@ func (s *PostService) Update(id uint, journalID uint, vaultID string, req dto.Up
 			if !req.UpdateLastContacted {
 				return nil
 			}
-			return advanceContactsLastTalkedTo(tx, postContactUpdate{
-				vaultID:    vaultID,
-				contactIDs: contactIDsToAdvance,
-				writtenAt:  post.WrittenAt,
-			})
+			return advanceContactsLastTalkedTo(tx, vaultID, contactIDsToAdvance, post.WrittenAt, true)
 		})
 		if !errors.Is(err, errPostContactAssociationsChanged) {
 			if err != nil {

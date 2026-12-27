@@ -6,7 +6,11 @@ import { useRef } from "react";
 import { App } from "antd";
 import { useTranslation } from "react-i18next";
 import { api } from "@/api";
-import type { ContactQueryScope } from "@/utils/queryInvalidation";
+import { useQueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  queryKeyPrefixes,
+  type ContactQueryScope,
+} from "@/utils/queryInvalidation";
 import { useContactEditSession } from "../useContactEditSession";
 
 type CalendarKind = "date" | "reminder";
@@ -26,17 +30,40 @@ type PendingCalendarEdit = {
 export function useCalendarEditor<Row extends { id?: number }>(
   scope: ContactQueryScope,
   reset: () => void,
+  queryKey: QueryKey,
   load: () => Promise<Row[]>,
   populate: (row: Row) => void,
 ) {
+  const client = useQueryClient();
   const editor = useContactEditSession<Row | null>(scope, reset);
   const { message } = App.useApp();
   const { t } = useTranslation();
   async function openEdit({ id }: Row) {
     const source = editor.begin();
     try {
-      const row = (await load()).find((item) => item.id === id);
+      // The list and the form must agree even if a successful PUT lost
+      // its response. Detach older list reads before obtaining this snapshot.
+      await client.cancelQueries({ queryKey, exact: true });
       if (!editor.isCurrent(source)) return;
+      const previous = client.getQueryState<Row[]>(queryKey);
+      const rows = await load();
+      if (!editor.isCurrent(source)) return;
+      // An intervening write or refetch owns the newer list. Never revive
+      // a removed row with the result of an earlier opening.
+      if (previous !== client.getQueryState(queryKey)) throw new Error();
+      const current = client.setQueryData(queryKey, rows);
+      if (current !== previous?.data) {
+        const { reminder, calendar } = queryKeyPrefixes;
+        for (const keys of [reminder, calendar]) {
+          void client.invalidateQueries({
+            queryKey: keys.vault(source.vaultId),
+          });
+          const sibling = keys.contact(source);
+          if (sibling.at(-1) !== queryKey.at(-1))
+            void client.invalidateQueries({ queryKey: sibling });
+        }
+      }
+      const row = rows.find((item) => item.id === id);
       if (!row || !id) throw new Error();
       reset();
       editor.open(row, source);

@@ -504,7 +504,7 @@ func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, ch
 // the next sync. Never run import, rename or ownership cleanup here.
 func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscription, obj carddav.AddressObject) (string, error) {
 	uid := obj.Card.Value(vcard.FieldUID)
-	if sub.LastBatch == nil || sub.LastSynchronizedAt == nil || uid == "" || !strongDavRevision(obj.ETag) {
+	if sub.LastBatch == nil || sub.LastSynchronizedAt == nil || uid == "" || !strongDavRevision(obj.ETag) || davCardVersion(obj.Card) == "" {
 		return "", nil
 	}
 	var rejected string
@@ -587,6 +587,19 @@ func (s *DavSyncService) upsertFromObject(
 		}
 		if state.ContactID != "" {
 			uid := davOwnerUID(&owner)
+			// An ambiguous readback must not become a new conditional write
+			// base through a pull or the local-wins conflict path.
+			if state.CardDigest != "" && davCardVersion(obj.Card) == "" {
+				if state.PendingCreate || state.PushRequested || state.PushLeaseUntil != nil {
+					return errDavObjectChanged
+				}
+				// A tagless pull can still suppress a duplicate without accepting
+				// a revision, settling an upload or granting a conditional write.
+				if uid == incoming && !strongDavRevision(obj.ETag) && state.CardDigest == davCardDigest(obj.Card) {
+					contactID, action = state.ContactID, "skipped"
+					return nil
+				}
+			}
 			if state.PendingCreate && incoming == "" {
 				return errDavObjectChanged
 			}
