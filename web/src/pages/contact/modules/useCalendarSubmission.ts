@@ -42,10 +42,12 @@ export async function prepareCalendarSnapshot(
   // Older background reads may predate a lost save response. A first
   // load, however, is the list's only fallback if this opening fails.
   const filter = { queryKey, exact: true };
-  if (client.getQueryData(queryKey) !== undefined)
+  let previous = client.getQueryState(queryKey);
+  if (previous?.data !== undefined && previous.fetchStatus !== "idle") {
     await client.cancelQueries(filter);
+    previous = client.getQueryState(queryKey);
+  }
   if (!isCurrent(source)) throw new Error();
-  const previous = client.getQueryState(queryKey);
   return (rows: readonly unknown[]) => {
     if (!isCurrent(source)) throw new Error();
     const latest = client.getQueryState(queryKey);
