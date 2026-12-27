@@ -25,6 +25,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 				"changed-v3-email", "changed-v3-phone",
 				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
 				"changed-multiple-cards", "report_changed-multiple-cards",
+				"changed-quoted", "report_changed-quoted",
 				"changed-version-unsupported", "changed-version-group", "changed-version-parameter",
 				"v3", "report_v3", "confirm_v3", "changed-v3-scale",
 				"changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat",
@@ -102,6 +103,10 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						const versionLine = "VERSION:4.0\r\n"
 						line := versionLine
 						switch strings.TrimPrefix(mode, "report_") {
+						case "changed-quoted":
+							if clean(remote.Value("BDAY")) == "19920411" {
+								return strings.Replace(payload.String(), "END:VCARD", `EMAIL;X-SOURCE="one","two":extra@example.org`+"\r\nEND:VCARD", 1)
+							}
 						case "changed-multiple-cards":
 							if clean(remote.Value("BDAY")) == "19920411" {
 								// The first card matches the lost PUT, but If-Match covers both.
@@ -128,7 +133,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						defer mu.Unlock()
 						defer func() { seen <- true }()
 						if lookup && r.Method == "REPORT" && r.URL.Path == "/people/" {
-							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") || strings.Contains(mode, "multiple-cards") {
+							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") || strings.Contains(mode, "multiple-cards") || strings.Contains(mode, "changed-quoted") {
 								filename = "server-assigned"
 							}
 							methods = append(methods, "REPORT("+filename+".vcf)")

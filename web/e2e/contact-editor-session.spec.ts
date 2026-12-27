@@ -21,7 +21,7 @@ async function selectJanuaryDay(page: Page, select: Locator, day: number) {
   await expect(active).toBeHidden();
 }
 
-async function setupEditor(page: Page) {
+async function setupEditor(page: Page, installToken = true) {
   const registration = await page.request.post("/api/auth/register", {
     data: {
       first_name: "Calendar",
@@ -32,10 +32,11 @@ async function setupEditor(page: Page) {
   });
   expect(registration.ok()).toBe(true);
   const { token } = (await registration.json()).data;
-  await page.addInitScript(
-    (value) => localStorage.setItem("token", value),
-    token,
-  );
+  if (installToken)
+    await page.addInitScript(
+      (value) => localStorage.setItem("token", value),
+      token,
+    );
   async function api(path: string, data?: object) {
     const response = await page.request.fetch("/api" + path, {
       method: data ? "POST" : "GET",
@@ -2161,4 +2162,240 @@ test.describe("civil first meeting", () => {
       );
     }
   });
+});
+
+test.describe("profile dates shared by contact actions", () => {
+  test.use({ timezoneId: "Asia/Shanghai" });
+
+  for (const concurrent of [false, true]) {
+    test(
+      "promoting relationship preserves profile concurrent=" + concurrent,
+      async ({ page }, info) => {
+        const { api, token, contacts, birthdate, vault } =
+          await setupEditor(page);
+        const input = {
+          first_name: "Fir",
+          listed: false,
+          needs_verification: true,
+          first_met_at: "2025-01-01T13:30:00Z",
+          last_talked_to: "2026-11-02T02:10:00Z",
+          stay_in_touch_frequency_days: 7,
+        };
+        const c = await api(contacts, input);
+        const path = contacts + "/" + c.id;
+        await api(path + "/dates", {
+          year: 1992,
+          month: 4,
+          day: 11,
+          label: "Birthdate",
+          date_precision: "full",
+          calendar_type: "gregorian",
+          contact_important_date_type_id: birthdate.id,
+          remind_me: true,
+        });
+        await page.goto(path);
+        const button = page.getByRole("button", {
+          name: "Add to contacts",
+          exact: true,
+        });
+        await expect(button).toBeVisible();
+        await page.waitForLoadState("networkidle");
+        if (concurrent) {
+          const result = await page.request.put("/api" + path, {
+            headers: { Authorization: "Bearer " + token },
+            data: {
+              ...input,
+              first_name: "Pine",
+              first_met_at: "2025-01-02T00:00:00Z",
+              last_talked_to: "2026-11-05T02:10:00Z",
+            },
+          });
+          expect(result.status()).toBe(200);
+        }
+        const before = await api(path);
+        const dates = await api(path + "/dates"),
+          reminders = await api(path + "/reminders");
+        expect(dates).toMatchObject([{ day: 11, month: 4 }]);
+        expect(reminders).toMatchObject([{ day: 11, month: 4 }]);
+        expect(Date.parse(before.first_met_at)).toBe(
+          Date.parse(concurrent ? "2025-01-02T00:00:00Z" : input.first_met_at),
+        );
+        expect(Date.parse(before.last_talked_to)).toBe(
+          Date.parse(
+            concurrent ? "2026-11-05T02:10:00Z" : input.last_talked_to,
+          ),
+        );
+        expect(Date.parse(before.stay_in_touch_trigger_date)).toBe(
+          Date.parse(before.last_talked_to) + 7 * 86400000,
+        );
+        const response = page.waitForResponse(
+          (r) =>
+            r.request().method() === "PUT" && r.url().endsWith("/api" + path),
+        );
+        await button.click();
+        const op = await response;
+        expect(op.status()).toBe(200);
+        await expect(button).toBeHidden();
+        await page.screenshot({ path: info.outputPath("promoted.png") });
+        const after = await api(path);
+        expect(after.listed).toBe(true);
+        expect(after.needs_verification).toBe(false);
+        console.log(
+          "promotion",
+          op.request().postDataJSON(),
+          after.first_met_at,
+          after.last_talked_to,
+          after.stay_in_touch_trigger_date,
+        );
+        for (const field of [
+          "first_name",
+          "first_met_date_precision",
+          "first_met_at",
+          "last_talked_to",
+          "stay_in_touch_trigger_date",
+        ]) {
+          expect.soft(after[field], field).toBe(before[field]);
+        }
+        expect.soft(op.request().postDataJSON()).toEqual({
+          listed: true,
+          needs_verification: false,
+          changed_fields: ["listed", "needs_verification"],
+        });
+        expect(await api(path + "/dates")).toEqual(dates);
+        expect(await api(path + "/reminders")).toEqual(reminders);
+        expect(await api(vault + "/reminders")).toMatchObject([
+          { next_occurrence: expect.stringMatching(/-04-11$/) },
+        ]);
+      },
+    );
+  }
+
+  for (const order of ["mount-late", "mount-complete", "snapshot-fails"]) {
+    test("profile first read " + order, async ({ page }, info) => {
+      // Allocate another real template before this account. The fallback and
+      // the loaded template must have different IDs to exercise remount.
+      await setupEditor(page, false);
+      const { createContact, firstName, modal } = await setupEditor(page);
+      const c = await createContact("Iris", 1);
+      const endpoint = "**/api" + c.path;
+      const tabs = Promise.withResolvers<void>(),
+        held = Promise.withResolvers<void>(),
+        calendar = Promise.withResolvers<void>(),
+        snap = Promise.withResolvers<void>(),
+        gotSnap = Promise.withResolvers<void>();
+      let reads = 0,
+        intercept = false;
+      const failing = order === "snapshot-fails";
+      await page.route(endpoint + "/tabs", async (route) => {
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        if (!failing) await tabs.promise;
+        await route.fulfill({ response });
+      });
+      await page.route(endpoint + "/dates", async (route) => {
+        const n = ++reads;
+        const response = await route.fetch();
+        expect((await response.json()).data).toMatchObject([{ day: 1 }]);
+        console.log(order, "birthday read", n, "held", failing || intercept);
+        if (failing || intercept) {
+          held.resolve();
+          await calendar.promise;
+        }
+        await route.fulfill({ response });
+      });
+      await page.route(endpoint + "/edit-snapshot", async (route) => {
+        const response = await route.fetch();
+        expect((await response.json()).data.important_dates[0].day).toBe(1);
+        gotSnap.resolve();
+        await snap.promise;
+        if (failing)
+          await route.fulfill({
+            status: 502,
+            json: {
+              success: false,
+              error: { message: "Snapshot unavailable" },
+            },
+          });
+        else await route.fulfill({ response });
+      });
+      try {
+        await page.goto(c.path);
+        const edit = page
+          .getByRole("button", { name: "edit Edit", exact: true })
+          .first();
+        const list = page
+          .locator(".ant-card")
+          .filter({ hasText: "Important Dates" })
+          .first();
+        await expect(edit).toBeVisible();
+        if (failing) {
+          await held.promise;
+          await expect(
+            page.getByRole("navigation", { name: "Contact sections" }),
+          ).toBeVisible();
+        } else await expect(list).toContainText("Jan 1, 2025");
+        await edit.click();
+        await gotSnap.promise;
+        if (!failing) {
+          intercept = true;
+          tabs.resolve();
+          await expect.poll(() => reads).toBeGreaterThanOrEqual(2);
+          await held.promise;
+          if (order === "mount-complete") {
+            const done = page.waitForResponse((r) =>
+              r.url().endsWith(c.path + "/dates"),
+            );
+            calendar.resolve();
+            await done;
+            await page.evaluate(
+              () =>
+                new Promise<void>((done) =>
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() => done()),
+                  ),
+                ),
+            );
+          }
+        }
+        snap.resolve();
+        const error = page.locator(".ant-message-error");
+        await expect(modal.or(error).first()).toBeVisible();
+        console.log(
+          order,
+          "dialog",
+          await modal.count(),
+          "error",
+          await error.allTextContents(),
+        );
+        if (failing) {
+          await expect(modal).toBeHidden();
+        } else {
+          expect(await error.count()).toBe(0);
+          await expect(firstName).toHaveValue("Iris");
+          await expect(
+            modal
+              .locator(".ant-form-item")
+              .filter({
+                has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+              })
+              .last()
+              .locator(".ant-space-compact .ant-select"),
+          ).toHaveText(["2025", "January", "1"]);
+          await modal.getByRole("button", { name: /cancel/i }).click();
+          await expect(modal).toBeHidden();
+        }
+        calendar.resolve();
+        await page.waitForLoadState("networkidle");
+        await page.screenshot({ path: info.outputPath("opening.png") });
+        await expect(list).toContainText("Jan 1, 2025");
+        await expect(page.getByTestId("contact-summary-card")).toContainText(
+          "Jan 1, 2025",
+        );
+      } finally {
+        calendar.resolve();
+        tabs.resolve();
+        snap.resolve();
+      }
+    });
+  }
 });

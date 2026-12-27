@@ -178,3 +178,85 @@ func testLastCalendarDelivery(t *testing.T, kind string) {
 	}
 	assertRecipientCount(t, db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", r.ID, 0)
 }
+
+// The provider accepts the original occurrence while a channel rebuild
+// replaces its row. A permanent storage limit and an interrupted insert
+// must have different recovery behavior.
+func TestAnnualDeliveryAfterChannelRebuild(t *testing.T) {
+	for _, hour := range []string{"18:00", "14:00"} {
+		t.Run(hour, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			atReminderTime(t, "2026-12-31 20:00", func(t *testing.T) {
+				check := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				check(ctx.db.Model(&models.User{}).Where("id=?", ctx.userID).Update("timezone", "America/Los_Angeles").Error)
+				check(ctx.db.Model(&ch).Updates(map[string]any{"preferred_time": "13:00", "verified_at": time.Now()}).Error)
+				r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Winter", Type: "recurring_year", FrequencyNumber: new(7973), Year: new(2026), Month: new(12), Day: new(31)})
+				check(err)
+				original := onlyPendingReminder(t, ctx, r.ID)
+				due := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+				replacementDue := due.Add(time.Hour)
+				if hour == "18:00" {
+					replacementDue = due.Add(5 * time.Hour)
+				}
+				if !original.ScheduledAt.Equal(due) {
+					t.Fatal(original)
+				}
+				time.Sleep(due.Sub(time.Now()))
+				failInsert := false
+				const hook = "test:successor_outage"
+				check(ctx.db.Callback().Create().Before("gorm:create").Register(hook, func(tx *gorm.DB) {
+					if next, ok := tx.Statement.Dest.(*models.ContactReminderScheduled); ok && failInsert && next.ScheduledAt.Year() >= 9999 {
+						tx.AddError(errors.New("successor unavailable"))
+					}
+				}))
+				defer ctx.db.Callback().Create().Remove(hook)
+				mail := &preferenceChangeMailer{change: func() {
+					svc := NewNotificationService(ctx.db)
+					_, err := svc.Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: hour})
+					check(err)
+					if replacement := onlyPendingReminder(t, ctx, r.ID); !replacement.ScheduledAt.Equal(replacementDue) {
+						t.Fatalf("did not rebuild: %+v", replacement)
+					}
+					failInsert = hour == "14:00"
+				}}
+				run := func() { NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders() }
+				run()
+				if failInsert {
+					var claim models.ContactReminderDeliveryClaim
+					check(ctx.db.First(&claim, "contact_reminder_id=?", r.ID).Error)
+					if claim.Receipt == nil {
+						t.Fatal("temporary failure lost receipt")
+					}
+					assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 0)
+					failInsert = false
+					check(ctx.db.Model(&claim).UpdateColumn("heartbeat_at", time.Unix(0, 0)).Error)
+				}
+				run()
+				run()
+				var saved models.ContactReminder
+				check(ctx.db.First(&saved, r.ID).Error)
+				var rows []models.ContactReminderScheduled
+				check(ctx.db.Where("contact_reminder_id=?", r.ID).Order("scheduled_at").Find(&rows).Error)
+				t.Logf("%s sends=%d count=%d rows=%+v", ctx.db.Dialector.Name(), len(mail.calls), saved.NumberTimesTriggered, rows)
+				if len(mail.calls) != 1 || saved.NumberTimesTriggered != 1 || len(rows) == 0 || rows[0].TriggeredAt == nil || !rows[0].TriggeredAt.Equal(due) {
+					t.Fatal("replacement did not settle original delivery once")
+				}
+				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", r.ID, 0)
+				assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 1)
+				if hour == "18:00" && ctx.db.Dialector.Name() == "sqlite" {
+					if len(rows) != 1 {
+						t.Fatal("unreadable successor")
+					}
+				} else if len(rows) != 2 || rows[1].TriggeredAt != nil || !rows[1].ScheduledAt.Equal(replacementDue.AddDate(7973, 0, 0)) {
+					t.Fatal("wrong successor")
+				}
+			})
+		})
+	}
+}

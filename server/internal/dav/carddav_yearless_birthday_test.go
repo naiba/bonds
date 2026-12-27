@@ -368,3 +368,39 @@ func TestCardDAVLegacyLunarProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestCardDAVCompletePropertyReplacement(t *testing.T) {
+	e, db := setupDAVHTTPTestWithDB(t)
+	user, email, password := createDAVHTTPTestUser(t, db)
+	vault, _ := createDAVHTTPTestContact(t, db, user, "Existing", "Contact")
+	path := "/dav/addressbooks/" + user + "/" + vault + "/cedar.vcf"
+	send := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.SetBasicAuth(email, password)
+		req.Header.Set("Content-Type", "text/vcard")
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		return rec
+	}
+	const card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Cedar\r\nN:;Cedar;;;\r\nEMAIL;X-SOURCE=\"home\",\"work\":extra@example.org\r\nBDAY;X-SOURCE=\"one,two\",\r\n \"three\":19920412\r\nEND:VCARD\r\n"
+	created := send("PUT", card)
+	if created.Code != 201 {
+		t.Fatal(created.Code, created.Body.String())
+	}
+	path = created.Header().Get("Location")
+	verify := func() {
+		t.Helper()
+		read := send("GET", "")
+		actual, err := vcard.NewDecoder(read.Body).Decode()
+		if read.Code != 200 || err != nil || strings.ReplaceAll(actual.Value("BDAY"), "-", "") != "19920412" || len(actual["EMAIL"]) != 1 || actual.Value("EMAIL") != "extra@example.org" {
+			t.Fatalf("incomplete read %v %d %v", actual, read.Code, err)
+		}
+	}
+	verify()
+	for _, invalid := range []string{strings.Replace(card, "three\"", "three", 1), strings.Replace(card, "END:VCARD", "EMAIL;TYPE=home\r\nEND:VCARD", 1), card + card} {
+		if got := send("PUT", invalid); got.Code != 400 {
+			t.Errorf("accepted incomplete replacement: %d", got.Code)
+		}
+		verify()
+	}
+}

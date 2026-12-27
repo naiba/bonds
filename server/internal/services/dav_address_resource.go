@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,47 +30,18 @@ func (c davResourceClient) MultiGetAddressBook(ctx context.Context, book string,
 // affects the entire resource. A second complete card is independent content.
 // A truncated response proves neither ownership nor absence.
 func checkDavAddressData(data []byte) error {
-	data = bytes.TrimSpace(data)
-	header, data, _ := bytes.Cut(data, []byte("\n"))
-	if !bytes.EqualFold(bytes.TrimSuffix(header, []byte("\r")), []byte("BEGIN:VCARD")) {
+	dec := vcard.NewDecoder(bytes.NewReader(data))
+	if _, err := dec.Decode(); err != nil {
 		return errDavRevisionIncomplete
 	}
-	for len(data) > 0 {
-		line, rest, _ := bytes.Cut(data, []byte("\n"))
-		data = rest
-		line = bytes.TrimSuffix(line, []byte("\r"))
-		// The decoder unfolds before interpreting property names and
-		// strips groups and parameters. A grouped END could otherwise
-		// finish its card before the final END checked here.
-		if len(data) > 0 && (data[0] == ' ' || data[0] == '\t') {
-			line = bytes.Clone(line)
-			for len(data) > 0 && (data[0] == ' ' || data[0] == '\t') {
-				part, tail, _ := bytes.Cut(data[1:], []byte("\n"))
-				line = append(line, bytes.TrimSuffix(part, []byte("\r"))...)
-				data = tail
-			}
-		}
-		key, _, _ := bytes.Cut(line, []byte(":"))
-		key, _, _ = bytes.Cut(key, []byte(";"))
-		if _, name, grouped := bytes.Cut(key, []byte(".")); grouped {
-			key = name
-		}
-		if !bytes.EqualFold(key, []byte("END")) && !bytes.EqualFold(key, []byte("BEGIN")) {
-			continue
-		}
-		if !bytes.EqualFold(line, []byte("END:VCARD")) {
-			return errDavRevisionIncomplete
-		}
-		rest = bytes.TrimSpace(data)
-		if len(rest) == 0 {
-			return nil
-		}
-		if _, err := vcard.NewDecoder(bytes.NewReader(rest)).Decode(); err == nil {
-			return errDavIndependentRevision
-		}
+	switch _, err := dec.Decode(); err {
+	case io.EOF:
+		return nil
+	case nil:
+		return errDavIndependentRevision
+	default:
 		return errDavRevisionIncomplete
 	}
-	return errDavRevisionIncomplete
 }
 
 func validDavResourceTag(tag string) bool {

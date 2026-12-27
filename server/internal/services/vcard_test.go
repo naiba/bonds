@@ -525,3 +525,31 @@ func mustDecodeVCard(t *testing.T, data []byte) vcard.Card {
 	}
 	return card
 }
+
+func TestImportVCardParameterLists(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	const first = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Cedar\r\nitem.EMAIL;X-SOURCE=\"one\",\"two\":extra@example.org\r\nBDAY;X-SOURCE=\"north,south\",\r\n \"west\":19920412\r\nEND:VCARD\r\n"
+	for _, invalid := range []bool{false, true} {
+		data := first
+		if invalid {
+			data = strings.Replace(first, "north,south\",", "north,south,", 1)
+		}
+		result, err := svc.ImportVCard(vault, user, strings.NewReader(data+willowResource))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if invalid {
+			if result.ImportedCount != 1 || result.SkippedCount != 1 || result.Contacts[0].FirstName != "Willow" {
+				t.Errorf("partial import: %+v", result)
+			}
+			continue
+		}
+		if result.ImportedCount != 2 || result.SkippedCount != 0 {
+			t.Fatal(result)
+		}
+		card, err := svc.ExportContactToVCard(result.Contacts[0].ID, vault)
+		if err != nil || len(card["EMAIL"]) != 1 || card.Value("EMAIL") != "extra@example.org" || strings.ReplaceAll(card.Value("BDAY"), "-", "") != "19920412" {
+			t.Errorf("import lost data: %v %v", card, err)
+		}
+	}
+}

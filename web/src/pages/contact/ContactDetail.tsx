@@ -1909,28 +1909,9 @@ export default function ContactDetail() {
                         Object.freeze({
                           contact: createContactQueryScope(vaultId, cId),
                           request: Object.freeze({
-                            first_name: contact.first_name ?? "",
-                            last_name: contact.last_name,
-                            middle_name: contact.middle_name,
-                            nickname: contact.nickname,
-                            maiden_name: contact.maiden_name,
-                            prefix: contact.prefix,
-                            suffix: contact.suffix,
-                            gender_id: contact.gender_id,
-                            pronoun_id: contact.pronoun_id,
-                            template_id: contact.template_id,
                             listed: true,
                             needs_verification: false,
-                            first_met_through_contact_id:
-                              contact.first_met_through_contact_id,
-                            ...buildContactFirstMetRequest(
-                              contactFirstMetToCalendarDate(contact),
-                            ),
-                            last_talked_to: dateInputToTimestamp(
-                              timestampToDateInput(contact.last_talked_to),
-                            ),
-                            stay_in_touch_frequency_days:
-                              contact.stay_in_touch_frequency_days,
+                            changed_fields: ["listed", "needs_verification"],
                           } satisfies UpdateContactRequest),
                         } satisfies UpdateContactMutationOperation),
                       )

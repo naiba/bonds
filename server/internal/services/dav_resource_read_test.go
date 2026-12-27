@@ -3,10 +3,13 @@ package services
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/dto"
@@ -28,12 +31,16 @@ func writeDavAddressResults(w http.ResponseWriter, results string) {
 
 func TestDavAddressResourceReadback(t *testing.T) {
 	const path = "/people/cedar.vcf"
-	for _, scenario := range []string{"single", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "separate"} {
+	for _, scenario := range []string{"single", "bad-quote", "truncated-property", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "separate"} {
 		t.Run(scenario, func(t *testing.T) {
 			data, tag := cedarResource, `"current"`
 			switch scenario {
 			case "single":
 				data = "\r\n" + data + "\r\n"
+			case "bad-quote":
+				data = strings.Replace(data, "BDAY:", `BDAY;X-SOURCE="one","two:`, 1)
+			case "truncated-property":
+				data = strings.Replace(data, "BDAY:19920411", "BDAY;TYPE=home", 1)
 			case "multiple":
 				data += willowResource
 			case "truncated":
@@ -156,5 +163,120 @@ func TestDavIncompleteRenameKeepsCheckpoint(t *testing.T) {
 	check(db.First(&state, "contact_id=?", old.ID).Error)
 	if result.Errors == 0 || ptrToStr(stored.DistantSyncToken) != "before" || state.DistantURI != *old.DistantURI || state.DistantEtag != "old" {
 		t.Fatalf("partial rename applied: %+v token=%s path=%s", result, ptrToStr(stored.DistantSyncToken), state.DistantURI)
+	}
+}
+
+func TestDavPropertyValues(t *testing.T) {
+	const path = "/people/cedar.vcf"
+	data := strings.Replace(cedarResource, "BDAY:", "item.EMAIL;TYPE=home,work;X-SOURCE=\"one,two\",\"three:four;five\",six\\,seven:cedar@\r\n example.org\r\nBDAY:", 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Header().Set("ETag", `"current"`)
+			w.Header().Set("Content-Type", "text/vcard")
+			fmt.Fprint(w, data)
+			return
+		}
+		writeDavAddressResults(w, davAddressResult(path, `"current"`, data))
+	}))
+	defer server.Close()
+	client, err := (&DefaultCardDAVClientFactory{}).NewClient(server.URL, "", "", DavTLSConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := carddav.AddressDataRequest{AllProp: true}
+	get, err := client.GetAddressObject(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multi, err := client.MultiGetAddressBook(t.Context(), "/people/", &carddav.AddressBookMultiGet{Paths: []string{path}, DataRequest: request})
+	if err != nil || len(multi) != 1 {
+		t.Fatal(err, len(multi))
+	}
+	for _, obj := range []*carddav.AddressObject{get, &multi[0]} {
+		fields := obj.Card["EMAIL"]
+		if len(fields) != 1 || fields[0].Group != "item" || fields[0].Value != "cedar@example.org" || !slices.Equal(fields[0].Params["TYPE"], []string{"home", "work"}) || !slices.Equal(fields[0].Params["X-SOURCE"], []string{"one,two", "three:four;five", "six,seven"}) {
+			t.Errorf("incomplete property: %+v", obj.Card.Get("EMAIL"))
+		}
+	}
+}
+
+func TestBirthdayWithQuotedSources(t *testing.T) {
+	const valid = `BDAY;X-SOURCE="one","two":19920412`
+	for _, test := range []struct {
+		name    string
+		changes []string
+	}{
+		{"valid", []string{valid}},
+		{"recover", []string{`BDAY;X-SOURCE="one","two:19920412`, "BDAY;X-SOURCE=one", valid}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			syncer, books, _, vault, user, _ := setupDavSyncTest(t)
+			db := books.db
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			contact, err := NewContactService(db).CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Cedar"})
+			check(err)
+			var birth models.ContactImportantDateType
+			check(db.First(&birth, "vault_id=? AND internal_type=?", vault, "birthdate").Error)
+			date, err := NewImportantDateService(db).Create(contact.ID, vault, dto.CreateImportantDateRequest{ContactImportantDateTypeID: &birth.ID, Label: "Birthday", DatePrecision: "full", CalendarType: "gregorian", Year: new(1992), Month: new(4), Day: new(11), RemindMe: new(true)})
+			check(err)
+			var original models.ContactReminder
+			check(db.First(&original, "important_date_id=?", date.ID).Error)
+			const path = "/people/cedar.vcf"
+			properties := make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != "REPORT" {
+					t.Errorf("unexpected %s: %v", r.Method, err)
+					w.WriteHeader(405)
+					return
+				}
+				if strings.Contains(string(body), "sync-collection") {
+					writeDavAddressResults(w, strings.Replace(davAddressResult(path, `"new"`, ""), "<c:address-data></c:address-data>", "", 1)+"<d:sync-token>after</d:sync-token>")
+					return
+				}
+				select {
+				case property := <-properties:
+					data := strings.Replace(cedarResource, "BDAY:19920411", property, 1)
+					writeDavAddressResults(w, davAddressResult(path, `"new"`, data))
+				default:
+					t.Error("unexpected extra read")
+					w.WriteHeader(500)
+				}
+			}))
+			defer srv.Close()
+			sub, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: srv.URL + "/", Username: "garden", Password: "synthetic", SyncWay: SyncWayPull, AddressBookPath: "/people/"})
+			check(err)
+			check(db.Model(&models.Contact{}).Where("id=?", contact.ID).Updates(map[string]any{"distant_uuid": "cedar", "distant_uri": path, "distant_etag": "old"}).Error)
+			check(upsertContactSubscriptionState(db, contact.ID, sub.ID, path, "old"))
+			check(db.Model(&models.AddressBookSubscription{}).Where("id=?", sub.ID).Updates(map[string]any{"distant_sync_token": "before", "last_synchronized_at": time.Now().Add(time.Minute)}).Error)
+			for _, property := range test.changes {
+				properties <- property
+				result, err := syncer.SyncSubscription(t.Context(), sub.ID, vault)
+				check(err)
+				day, tag, token := 11, "old", "before"
+				if property == valid {
+					day, tag, token = 12, "new", "after"
+				}
+				var dates []models.ContactImportantDate
+				var reminders []models.ContactReminder
+				var rows []models.ContactReminderScheduled
+				var book models.AddressBookSubscription
+				var state models.ContactSubscriptionState
+				check(db.Find(&dates, "contact_id=?", contact.ID).Error)
+				check(db.Find(&reminders, "contact_id=?", contact.ID).Error)
+				check(db.Find(&rows, "triggered_at IS NULL").Error)
+				check(db.First(&book, "id=?", sub.ID).Error)
+				check(db.First(&state, "contact_id=?", contact.ID).Error)
+				t.Logf("%s %s errors=%d token=%s etag=%s dates=%d reminders=%d pending=%d", db.Dialector.Name(), property, result.Errors, *book.DistantSyncToken, state.DistantEtag, len(dates), len(reminders), len(rows))
+				if (result.Errors == 0) != (day == 12) || *book.DistantSyncToken != token || state.DistantURI != path || state.DistantEtag != tag || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Day != day || len(reminders) != 1 || reminders[0].ID != original.ID || *reminders[0].Day != day || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].ScheduledAt.Day() != day {
+					t.Fatal("failed to preserve or advance the birthday and its schedule together")
+				}
+			}
+		})
 	}
 }

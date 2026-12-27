@@ -36,7 +36,16 @@ func contactFirstMetResponse(stored *time.Time) *time.Time {
 
 func matchesContactFirstMet(contact *models.Contact, req dto.UpdateContactRequest) bool {
 	if contact.FirstMetAt != nil || req.FirstMetAt != nil {
-		return contact.FirstMetAt != nil && req.FirstMetAt != nil && contact.FirstMetAt.Equal(contactFirstMetInput(*req.FirstMetAt))
+		if contact.FirstMetAt == nil || req.FirstMetAt == nil {
+			return false
+		}
+		// An unchanged full PUT can echo local midnight from a PostgreSQL
+		// read of a non-midnight instant. An explicit field edit still selects
+		// the calendar date in the submitted offset.
+		if req.ChangedFields == nil && contact.FirstMetAt.Equal(*req.FirstMetAt) {
+			return true
+		}
+		return contact.FirstMetAt.Equal(contactFirstMetInput(*req.FirstMetAt))
 	}
 	samePart := func(a, b *int) bool {
 		return a == b || (a != nil && b != nil && *a == *b)

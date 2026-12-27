@@ -210,3 +210,22 @@ func TestEncoderDefaultURIValues(t *testing.T) {
 		}
 	}
 }
+
+func TestParameterListRoundTrip(t *testing.T) {
+	const resource = "BEGIN:VCARD\r\nVERSION:4.0\r\nitem.EMAIL;TYPE=work,home;X-SOURCE=\"north,east\",\r\n \"a:b;c\",d\\,e:leaf@example.org\r\nEND:VCARD\r\n"
+	var buf bytes.Buffer
+	buf.WriteString(resource)
+	for i := 0; i < 2; i++ {
+		card, err := NewDecoder(&buf).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		field := card.Get(FieldEmail)
+		if field == nil || field.Group != "item" || field.Value != "leaf@example.org" || !reflect.DeepEqual(field.Params, Params{ParamType: {"work", "home"}, "X-SOURCE": {"north,east", "a:b;c", "d,e"}}) {
+			t.Fatalf("decode %d: %+v", i, field)
+		}
+		if err := NewEncoder(&buf).Encode(card); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

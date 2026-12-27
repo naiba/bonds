@@ -104,7 +104,12 @@ func isURIValue(key string, field *Field, version string) bool {
 }
 
 func formatParam(k, v string) string {
-	return k + "=" + formatValue(v)
+	value := formatValue(v)
+	// A colon or semicolon inside a value cannot delimit a property.
+	if strings.ContainsAny(value, ":;") {
+		value = `"` + value + `"`
+	}
+	return k + "=" + value
 }
 
 var uriValueFormatter = strings.NewReplacer("\r", "%0D", "\n", "%0A", "\\", "%5C")

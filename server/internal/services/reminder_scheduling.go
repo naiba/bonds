@@ -698,6 +698,8 @@ func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *mod
 	return nil, nil
 }
 
+var errReminderInstantOutOfRange = fmt.Errorf("%w: scheduled instant outside SQLite timestamp range", ErrReminderInvalidDate)
+
 // Check just this occurrence. Advancing a retry from an old interval
 // would create a successor out of phase with the current series.
 func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, occurrence reminderOccurrence) (*models.ContactReminderScheduled, error) {
@@ -713,7 +715,7 @@ func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *m
 	// PostgreSQL can store the instant. SQLite's timestamp scanner cannot
 	// read it back, so fail the entire edit instead of dropping a delivery.
 	if instant.UTC().Year() > 9999 && db.Dialector.Name() == "sqlite" {
-		return nil, ErrReminderInvalidDate
+		return nil, errReminderInstantOutOfRange
 	}
 	// Persist the civil day before converting to UTC. Otherwise every
 	// normal pending row looks like an unprocessed legacy schedule.

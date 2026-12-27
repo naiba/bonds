@@ -1168,10 +1168,11 @@ describe("ContactDetail", () => {
 
     expect(mockMutate).toHaveBeenCalledWith(
       expect.objectContaining({
-        request: expect.objectContaining({
+        request: {
           listed: true,
           needs_verification: false,
-        }),
+          changed_fields: ["listed", "needs_verification"],
+        },
       }),
     );
   });

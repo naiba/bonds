@@ -39,7 +39,11 @@ export async function prepareCalendarSnapshot(
   source: ContactQueryScope,
   isCurrent: (opening: ContactQueryScope) => boolean,
 ) {
-  await client.cancelQueries({ queryKey, exact: true });
+  // Older background reads may predate a lost save response. A first
+  // load, however, is the list's only fallback if this opening fails.
+  const filter = { queryKey, exact: true };
+  if (client.getQueryData(queryKey) !== undefined)
+    await client.cancelQueries(filter);
   if (!isCurrent(source)) throw new Error();
   const previous = client.getQueryState(queryKey);
   return (rows: readonly unknown[]) => {
@@ -47,17 +51,23 @@ export async function prepareCalendarSnapshot(
     const latest = client.getQueryState(queryKey);
     let current;
     if (previous !== latest) {
-      // A second observer can mount during the opening. Keep its result
-      // only when the completed read agrees with the entire snapshot.
+      // A second observer can mount during the opening. A refresh in
+      // progress does not invalidate an identical, current baseline.
       if (
         latest?.status !== "success" ||
-        latest.fetchStatus !== "idle" ||
         latest.isInvalidated ||
         replaceEqualDeep(latest.data, rows) !== latest.data
       )
         throw new Error();
       current = latest.data;
     } else {
+      // Cancel the unchanged first load only once we have a replacement.
+      // TanStack reverts the query synchronously before setQueryData.
+      if (
+        previous?.fetchStatus === "fetching" ||
+        previous?.fetchStatus === "paused"
+      )
+        void client.cancelQueries(filter);
       current = client.setQueryData(queryKey, rows);
     }
     if (current === previous?.data) return;

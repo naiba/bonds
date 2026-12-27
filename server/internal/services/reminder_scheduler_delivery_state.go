@@ -419,6 +419,14 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 		nextSchedule = nextScheduleFromStart(reminder, channel.PreferredTime, day, location, start)
 	}
 	next, err := undeliveredReminderSchedule(db, reminder, channel, nextSchedule, start)
+	// The provider already accepted this occurrence. A retry cannot
+	// extend SQLite's timestamp range. Record the delivery so a later
+	// preference change can rebuild from the correct day. Other failures
+	// must leave the receipt available for recovery.
+	if errors.Is(err, errReminderInstantOutOfRange) {
+		log.Printf("[reminder-scheduler] Cannot schedule successor of delivery %d: %v", scheduled.ID, err)
+		return nil
+	}
 	if err != nil || next == nil {
 		return err
 	}

@@ -25,7 +25,13 @@ are percent-encoded to avoid introducing content lines. Other TEXT values retain
 their original escaping. This is a codec correction, not a runtime monkey patch
 or a separate CardDAV serialization layer.
 
+The decoder reads each parameter value with its own quoting and delimiters.
+It rejects incomplete properties because skipping one can erase a birthday
+or make two different cards compare equal. SingleCardBody enforces one
+resource for CardDAV replacements while file imports can read multiple cards.
+The encoder quotes parameter values containing colons or semicolons.
+
 Remove this local replacement when upstream provides equivalent component-aware
-ORG decoding/encoding and URI-value encoding. Keep the organization codec, import/subscription and
+ORG handling, URI encoding and complete property and resource decoding. Keep the organization codec, import/subscription and
 HTTP regression tests when upgrading. Run this module's upstream and added tests
 with `go test ./...`, as well as the application's dual-database vCard/DAV suites.

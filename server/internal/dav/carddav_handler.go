@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 
+	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav/carddav"
 )
 
@@ -21,6 +22,10 @@ const maxCardDAVReportBytes = 16 << 20
 func newCardDAVHandler(backend carddav.Backend) http.Handler {
 	handler := &carddav.Handler{Backend: backend, Prefix: "/dav"}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// go-webdav calls Decode just once, even if another card follows.
+		if r.Method == http.MethodPut && r.Body != nil {
+			r.Body = vcard.SingleCardBody{ReadCloser: r.Body}
+		}
 		if r.Method == "REPORT" && r.Body != nil {
 			// Preserve the library's early protocol rejection: invalid media types
 			// must not cause us to consume or buffer an attacker-controlled body.

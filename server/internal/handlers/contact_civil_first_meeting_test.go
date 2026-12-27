@@ -55,3 +55,53 @@ func TestCivilFirstMeetingRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstMeetingInstantEcho(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "echo@example.org")
+	v := ts.createTestVault(t, token, "Clock")
+	path := "/api/vaults/" + v.ID + "/contacts"
+	for _, stamp := range []string{"2025-01-01T08:00:00Z", "2025-07-01T07:00:00Z", "2025-01-01T13:30:00Z"} {
+		t.Run(stamp, func(t *testing.T) {
+			type contact struct {
+				ID   string
+				Name string `json:"first_name"`
+				At   string `json:"first_met_at"`
+			}
+			do := func(method, url, payload string) contact {
+				res := ts.doRequest(method, url, payload, token)
+				if res.Code != 200 && res.Code != 201 {
+					t.Fatal(res.Code, res.Body.String())
+				}
+				var c contact
+				if err := json.Unmarshal(parseResponse(t, res).Data, &c); err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			created := do("POST", path, fmt.Sprintf(`{"first_name":"Before","first_met_at":%q}`, stamp))
+			uri := path + "/" + created.ID
+			read := do("GET", uri, "")
+			expected, err := time.Parse(time.RFC3339, stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, err := time.Parse(time.RFC3339, read.At)
+			if err != nil || !expected.Equal(original) {
+				t.Fatal("POST lost input", read.At)
+			}
+			do("PUT", uri, fmt.Sprintf(`{"first_name":"After","first_met_at":%q}`, read.At))
+			after := do("GET", uri, "")
+			actual, err := time.Parse(time.RFC3339, after.At)
+			t.Logf("%s POST %s GET %s PUT unchanged timestamp -> GET %s actual difference=%v", ts.db.Dialector.Name(), stamp, read.At, after.At, actual.Sub(expected))
+			if err != nil || !expected.Equal(actual) || after.Name != "After" {
+				t.Fatal("same first_met_at echoed in a full PUT changed instant")
+			}
+			do("PUT", uri, `{"changed_fields":["first_met_at"],"first_met_at":"2025-01-01T00:00:00-08:00"}`)
+			if selected := do("GET", uri, ""); selected.At != "2025-01-01T00:00:00Z" {
+				t.Errorf("explicit selection returned %s", selected.At)
+			}
+
+		})
+	}
+}

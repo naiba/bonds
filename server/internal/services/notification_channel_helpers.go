@@ -3,6 +3,7 @@ package services
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/i18n"
@@ -45,6 +46,19 @@ func parsePreferredNotificationTime(preferredTime *string) (int, int) {
 	return hour, minute
 }
 
+// A western December 31 can be year 10000 in the database session
+// zone. JSON time requires four year digits. Change only the offset of
+// such an instant, retaining the stored precision and ordinary responses.
+func notificationTime(at time.Time) time.Time {
+	if at.Year() <= 9999 {
+		return at
+	}
+	if utc := at.UTC(); utc.Year() <= 9999 {
+		return utc
+	}
+	return at.In(time.FixedZone("", -12*60*60))
+}
+
 func toNotificationChannelResponse(channel *models.UserNotificationChannel) dto.NotificationChannelResponse {
 	return dto.NotificationChannelResponse{
 		ID:            channel.ID,
@@ -54,7 +68,7 @@ func toNotificationChannelResponse(channel *models.UserNotificationChannel) dto.
 		PreferredTime: ptrToStr(channel.PreferredTime),
 		Active:        channel.Active,
 		VerifiedAt:    channel.VerifiedAt,
-		CreatedAt:     channel.CreatedAt,
-		UpdatedAt:     channel.UpdatedAt,
+		CreatedAt:     notificationTime(channel.CreatedAt),
+		UpdatedAt:     notificationTime(channel.UpdatedAt),
 	}
 }

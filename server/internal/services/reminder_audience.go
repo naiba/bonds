@@ -13,6 +13,10 @@ func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 	selectedUserIDs := reminderSelectedUserIDs(reminder)
 	sort.Strings(selectedUserIDs)
 	year, month, day := ReminderResponseDate(reminder)
+	triggered := reminder.LastTriggeredAt
+	if triggered != nil {
+		triggered = new(notificationTime(*triggered))
+	}
 	return dto.ReminderResponse{
 		ID:                   reminder.ID,
 		ContactID:            reminder.ContactID,
@@ -26,12 +30,12 @@ func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 		OriginalYear:         reminder.OriginalYear,
 		Type:                 reminder.Type,
 		FrequencyNumber:      reminder.FrequencyNumber,
-		LastTriggeredAt:      reminder.LastTriggeredAt,
+		LastTriggeredAt:      triggered,
 		NumberTimesTriggered: reminder.NumberTimesTriggered,
 		Audience:             reminderAudienceOrDefault(reminder.Audience),
 		SelectedUserIDs:      selectedUserIDs,
-		CreatedAt:            reminder.CreatedAt,
-		UpdatedAt:            reminder.UpdatedAt,
+		CreatedAt:            notificationTime(reminder.CreatedAt),
+		UpdatedAt:            notificationTime(reminder.UpdatedAt),
 	}
 }
 

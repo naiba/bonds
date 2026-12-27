@@ -346,11 +346,11 @@ func (s *NotificationService) ListLogs(id uint, userID string) ([]dto.Notificati
 	for i, l := range logs {
 		result[i] = dto.NotificationLogResponse{
 			ID:          l.ID,
-			SentAt:      l.SentAt,
+			SentAt:      notificationTime(l.SentAt),
 			SubjectLine: l.SubjectLine,
 			Payload:     ptrToStr(l.Payload),
 			Error:       ptrToStr(l.Error),
-			CreatedAt:   l.CreatedAt,
+			CreatedAt:   notificationTime(l.CreatedAt),
 		}
 	}
 	return result, nil

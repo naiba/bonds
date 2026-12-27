@@ -118,6 +118,16 @@ func TestUpdateContact_RejectsPromotingProtectedContact(t *testing.T) {
 	if err != ErrContactPromotionNotAllowed {
 		t.Fatalf("expected ErrContactPromotionNotAllowed, got %v", err)
 	}
+	_, err = contactSvc.UpdateContact(contact.ID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{
+		ChangedFields: &[]string{"listed", "needs_verification"}, Listed: &listed, NeedsVerification: &needsVerification,
+	})
+	if err != ErrContactPromotionNotAllowed {
+		t.Fatalf("masked promotion: %v", err)
+	}
+	var current models.Contact
+	if err := ctx.db.First(&current, "id=?", contact.ID).Error; err != nil || current.Listed || ptrToStr(current.FirstName) != name {
+		t.Fatalf("protected contact changed: %+v %v", current, err)
+	}
 }
 
 func TestUpdateContact_AllowsClearingVerificationOnListedContact(t *testing.T) {
