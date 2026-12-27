@@ -1781,7 +1781,7 @@ func (sd *MonicaSpecialDate) UnmarshalJSON(data []byte) error {
 }
 
 func (sd *MonicaSpecialDate) ParsedDate() (time.Time, bool) {
-	if sd == nil {
+	if sd == nil || !dto.ValidFirstMeetingOffset(sd.Date) {
 		return time.Time{}, false
 	}
 	return parseMonicaTimestamp(sd.Date)

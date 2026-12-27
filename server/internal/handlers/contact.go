@@ -170,6 +170,9 @@ func (h *ContactHandler) Create(c *echo.Context) error {
 
 	var req dto.CreateContactRequest
 	if err := c.Bind(&req); err != nil {
+		if errors.Is(err, dto.ErrFirstMeetingOffset) {
+			return response.ValidationError(c, map[string]string{"validation": services.ErrContactInvalidFirstMetPrecision.Error()})
+		}
 		return response.BadRequest(c, "err.invalid_request_body", nil)
 	}
 	if err := validateRequest(req); err != nil {
@@ -317,6 +320,9 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 
 	var req dto.UpdateContactRequest
 	if err := c.Bind(&req); err != nil {
+		if errors.Is(err, dto.ErrFirstMeetingOffset) {
+			return response.ValidationError(c, map[string]string{"validation": services.ErrContactInvalidFirstMetPrecision.Error()})
+		}
 		return response.BadRequest(c, "err.invalid_request_body", nil)
 	}
 	if err := validateRequest(req); err != nil {

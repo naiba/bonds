@@ -7,7 +7,12 @@ import (
 	"errors"
 	"io"
 	"mime/quotedprintable"
+	"net/url"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/ianaindex"
+	"golang.org/x/text/encoding/unicode"
 )
 
 // A Decoder parses cards.
@@ -29,13 +34,16 @@ func NewDecoder(r io.Reader) *Decoder {
 	return &Decoder{r: bufio.NewReader(r), single: single}
 }
 
-func (dec *Decoder) readLine(legacy, continuingQP bool) (string, error) {
+func (dec *Decoder) readLine(legacy, continuingQP bool, wire *strings.Builder) (string, error) {
 	if dec.pending != "" {
 		line := dec.pending
 		dec.pending = ""
 		return line, nil
 	}
 	l, err := dec.r.ReadString('\n')
+	if wire != nil {
+		wire.WriteString(l)
+	}
 	l = strings.TrimRight(l, "\r\n")
 	if len(l) > 0 && err == io.EOF {
 		return l, nil
@@ -68,6 +76,9 @@ func (dec *Decoder) readLine(legacy, continuingQP bool) (string, error) {
 				break
 			}
 		}
+		if wire != nil {
+			wire.WriteByte(next[0])
+		}
 		if _, err := dec.r.Discard(1); err != nil {
 			return sb.String(), err
 		}
@@ -75,6 +86,9 @@ func (dec *Decoder) readLine(legacy, continuingQP bool) (string, error) {
 		folded, err := dec.r.ReadString('\n')
 		if err != nil && err != io.EOF {
 			return sb.String(), err
+		}
+		if wire != nil {
+			wire.WriteString(folded)
 		}
 		sb.WriteString(strings.TrimRight(folded, "\r\n"))
 		if err == io.EOF {
@@ -87,76 +101,183 @@ func (dec *Decoder) readLine(legacy, continuingQP bool) (string, error) {
 
 // Decode parses a single card.
 func (dec *Decoder) Decode() (Card, error) {
-	var card Card
-	var invalid error
+	// VERSION can follow the properties whose continuation rules it
+	// selects. Frame one card using ordinary folds, retaining physical
+	// breaks for the transfer reader. A bad card cannot consume the next.
+	var wire strings.Builder
+	var body *strings.Builder
+	var version string
+	var versions int
 	for {
-		line, err := dec.readLine(card.Value(FieldVersion) == "2.1", false)
-		if err == io.EOF && card != nil {
+		line, err := dec.readLine(false, false, body)
+		if err == io.EOF && body != nil {
 			return nil, errors.New("vcard: no END field found")
 		}
 		if err != nil {
-			// An import may continue after a bad card, but not after a read error.
 			dec.r.Reset(strings.NewReader(""))
 			return nil, err
 		}
 		if line == "" {
 			continue
 		}
-		if card == nil {
-			if !strings.EqualFold(line, "BEGIN:VCARD") {
-				return nil, errors.New("vcard: no BEGIN field found")
+		if strings.EqualFold(line, "BEGIN:VCARD") {
+			if body != nil {
+				dec.pending = line
+				return nil, errors.New("vcard: no END field found")
 			}
-			card = make(Card)
+			body = &wire
 			continue
 		}
-		if strings.EqualFold(line, "BEGIN:VCARD") {
-			dec.pending = line
-			return nil, errors.New("vcard: no END field found")
+		if body == nil {
+			return nil, errors.New("vcard: no BEGIN field found")
 		}
 		if strings.EqualFold(line, "END:VCARD") {
-			if invalid != nil {
-				return nil, invalid
-			}
-			if dec.single {
-				for {
-					tail, err := dec.readLine(false, false)
-					if err == io.EOF {
-						break
-					}
-					if err != nil {
-						return nil, err
-					}
-					if strings.TrimSpace(tail) != "" {
-						return nil, errors.New("vcard: extra content after END")
-					}
-				}
-			}
-			return card, nil
+			break
 		}
-		// A skipped property looks like a deletion to a synchronizing client.
-		// Drain the rest of this card so the next import starts at a boundary.
-		if invalid != nil {
-			continue
-		}
-		key, field, err := parseLine(line)
-		if err != nil {
-			invalid = err
-		} else if key == "BEGIN" || key == "END" {
-			invalid = errors.New("vcard: invalid card boundary")
-		} else {
-			if values, ok := field.Params["ENCODING"]; ok {
-				if len(values) != 1 {
-					invalid = errors.New("vcard: ambiguous encoding")
-					continue
-				}
-				if err := dec.decodeTransfer(field, card.Value(FieldVersion) == "2.1", values[0]); err != nil {
-					invalid = err
-					continue
-				}
-			}
-			card[key] = append(card[key], field)
+		key, value, _ := strings.Cut(line, ":")
+		if strings.EqualFold(key, FieldVersion) {
+			versions++
+			version = value
 		}
 	}
+	if dec.single {
+		for {
+			tail, err := dec.readLine(false, false, nil)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(tail) != "" {
+				return nil, errors.New("vcard: extra content after END")
+			}
+		}
+	}
+	// Keep all conflicting declarations for the resource identity check.
+	// Never select legacy transfer rules from one of several versions.
+	if versions != 1 {
+		version = ""
+	}
+	return NewDecoder(strings.NewReader(wire.String())).decodeProperties(version)
+}
+
+func (dec *Decoder) decodeProperties(version string) (Card, error) {
+	card := make(Card)
+	legacy := version == "2.1"
+	for {
+		line, err := dec.readLine(legacy, false, nil)
+		if err != nil {
+			return nil, errors.New("vcard: missing card boundary")
+		}
+		if line == "" {
+			continue
+		}
+		if strings.EqualFold(line, "END:VCARD") {
+			return card, nil
+		}
+		key, field, err := parseProperty(line)
+		if err != nil {
+			return nil, err
+		}
+		if key == "BEGIN" || key == "END" {
+			return nil, errors.New("vcard: invalid card boundary")
+		}
+		if values, ok := field.Params["ENCODING"]; ok {
+			if len(values) != 1 {
+				return nil, errors.New("vcard: ambiguous encoding")
+			}
+			if err := dec.decodeTransfer(field, legacy, values[0]); err != nil {
+				return nil, err
+			}
+		}
+		if err := decodeText(field); err != nil {
+			return nil, err
+		}
+		unescapeProperty(key, field)
+		if err := validateDataURI(key, field, version); err != nil {
+			return nil, err
+		}
+		card[key] = append(card[key], field)
+	}
+}
+
+// Transfer decoding restores octets, not characters. A declared charset
+// still applies when those octets happen to be well-formed UTF-8.
+func decodeText(field *Field) error {
+	if names, ok := field.Params["CHARSET"]; ok {
+		if len(names) != 1 {
+			return errors.New("vcard: ambiguous charset")
+		}
+		enc, err := ianaindex.MIME.Encoding(names[0])
+		if err != nil || enc == nil {
+			return errors.New("vcard: unsupported charset")
+		}
+		transfer := field.Params.Get("ENCODING")
+		if !strings.EqualFold(transfer, "b") && !strings.EqualFold(transfer, "base64") && enc != unicode.UTF8 {
+			value, err := enc.NewDecoder().String(field.Value)
+			// The charset decoders can substitute U+FFFD without an error.
+			if err != nil || strings.ContainsRune(value, utf8.RuneError) {
+				return errors.New("vcard: invalid encoded text")
+			}
+			field.Value = value
+			delete(field.Params, "CHARSET")
+		}
+	}
+	if !utf8.ValidString(field.Value) || strings.IndexByte(field.Value, 0) >= 0 {
+		return errors.New("vcard: invalid text")
+	}
+	return nil
+}
+
+// Validate embedded binary data before applying a member's field filter.
+// Keep the original URI for revision comparison. PathUnescape preserves '+'.
+func validateDataURI(key string, field *Field, version string) error {
+	scheme, data, ok := strings.Cut(field.Value, ":")
+	if !ok || !strings.EqualFold(scheme, "data") {
+		return nil
+	}
+	if values, specified := field.Params[ParamValue]; specified && (len(values) != 1 || values[0] == "") {
+		return errors.New("vcard: ambiguous data URI value type")
+	}
+	media := key == FieldPhoto || key == FieldLogo || key == FieldSound || key == FieldKey
+	if !isURIValue(key, field, version) && !(media && field.Params.Get(ParamValue) == "") {
+		return nil
+	}
+	header, payload, comma := strings.Cut(data, ",")
+	if !comma {
+		return errors.New("vcard: incomplete data URI")
+	}
+	decoded, err := url.PathUnescape(payload)
+	if err != nil {
+		return errors.New("vcard: invalid data URI escape")
+	}
+	// An independent base64 flag must occur once, after all parameters.
+	for {
+		_, rest, more := strings.Cut(header, ";")
+		if !more {
+			return nil
+		}
+		header = rest
+		parameter, _, followed := strings.Cut(header, ";")
+		if strings.EqualFold(parameter, "base64") {
+			if followed || strings.ContainsAny(decoded, "\r\n") {
+				return errors.New("vcard: invalid base64 URI")
+			}
+			return validateBase64(decoded)
+		}
+	}
+}
+
+func validateBase64(value string) error {
+	if value == "" {
+		return errors.New("vcard: missing base64 data")
+	}
+	// A streaming decoder may accept another block after padding.
+	if _, err := base64.StdEncoding.Strict().DecodeString(value); err != nil {
+		return errors.New("vcard: invalid base64 data")
+	}
+	return nil
 }
 
 // Only vCard 2.1 permits transfer encodings to continue without leading
@@ -174,7 +295,7 @@ func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) e
 	body.WriteString(field.Value)
 	if legacy {
 		for binary || strings.HasSuffix(body.String(), "=") {
-			next, err := dec.readLine(true, qp)
+			next, err := dec.readLine(true, qp, nil)
 			if err != nil {
 				return errors.New("vcard: truncated encoded property")
 			}
@@ -193,12 +314,8 @@ func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) e
 	}
 	value := body.String()
 	if binary {
-		if value == "" {
-			return errors.New("vcard: missing base64 data")
-		}
-		// A streaming decoder may accept another block after padding.
-		if _, err := base64.StdEncoding.Strict().DecodeString(value); err != nil {
-			return errors.New("vcard: invalid base64 data")
+		if err := validateBase64(value); err != nil {
+			return err
 		}
 		field.Value = value
 		return nil
@@ -274,7 +391,15 @@ func validToken(s string) bool {
 	return s != ""
 }
 
-func parseLine(l string) (key string, field *Field, err error) {
+func parseLine(l string) (string, *Field, error) {
+	key, field, err := parseProperty(l)
+	if err == nil {
+		unescapeProperty(key, field)
+	}
+	return key, field, err
+}
+
+func parseProperty(l string) (key string, field *Field, err error) {
 	field = new(Field)
 	if i := strings.IndexAny(l, ".;:"); i >= 0 && l[i] == '.' {
 		if !validToken(l[:i]) {
@@ -294,12 +419,17 @@ func parseLine(l string) (key string, field *Field, err error) {
 		}
 	}
 
+	field.Value = l
+	return
+}
+
+func unescapeProperty(key string, field *Field) {
+	l := field.Value
 	field.Value = parseValue(l)
 	if key == FieldOrganization {
 		// Preserve component boundaries before generic text unescaping loses them.
 		field.organization = &organizationValue{value: field.Value, components: parseOrganization(l)}
 	}
-	return
 }
 
 func parseKey(s string) (key string, params bool, tail string, err error) {
@@ -321,6 +451,11 @@ func parseParams(s string) (Params, string, error) {
 		key, delimiter := strings.ToUpper(s[:i]), s[i]
 		if delimiter != '=' {
 			// vCard 2.1 also allows bare type names, e.g. TEL;HOME;VOICE:...
+			// A missing assignment on a reserved parameter is not a type.
+			switch key {
+			case "ENCODING", "CHARSET", ParamValue, ParamType, ParamCalendarScale, ParamLanguage, ParamAltID, ParamPID, ParamMediaType, ParamSortAs, ParamGeolocation, ParamTimezone, "X-APPLE-OMIT-YEAR":
+				return nil, "", errors.New("vcard: missing parameter assignment")
+			}
 			params.Add(ParamType, s[:i])
 			s = s[i+1:]
 		} else {
@@ -329,6 +464,9 @@ func parseParams(s string) (Params, string, error) {
 				value, rest, err := parseParamValue(s)
 				if err != nil {
 					return nil, "", err
+				}
+				if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
+					return nil, "", errors.New("vcard: invalid parameter text")
 				}
 				// TYPE itself is a list. Some clients quote the entire
 				// list instead of each type separately.

@@ -3,6 +3,7 @@ package handlers_test
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,5 +172,42 @@ func TestMCPRenamePreservesFirstMeeting(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+func TestMonicaMeetingZone(t *testing.T) {
+	ts := setupTestServerWithStorage(t)
+	token, _ := ts.registerTestUser(t, "maple@example.org")
+	vault := ts.createTestVault(t, token, "Meetings").ID
+	for _, shape := range []string{"string", "object"} {
+		for i, offset := range []string{"+00:60", "-05:60", "+24:00", "+05:45", "-06:00"} {
+			id := fmt.Sprintf("%s-%d", shape, i)
+			stamp := fmt.Sprintf(`"2025-03-01T06:15:00.123456%s"`, offset)
+			if shape == "object" {
+				stamp = `{"date":` + stamp + `}`
+			}
+			data := fmt.Sprintf(`{"version":"1.0-preview.1","account":{"data":[{"type":"contacts","values":[{"uuid":%q,"properties":{"first_name":%q,"first_met_date":%s}}]}]}}`, id, id, stamp)
+			res := ts.doMultipartUpload(t, "/api/vaults/"+vault+"/settings/import/monica", token, "file", "maple.json", "application/json", []byte(data))
+			var result dto.MonicaImportResponse
+			if res.Code != 200 || json.Unmarshal(parseResponse(t, res).Data, &result) != nil || result.ImportedContacts != 1 {
+				t.Fatal(res.Body.String())
+			}
+			var c models.Contact
+			if err := ts.db.First(&c, "first_name=? AND vault_id=?", id, vault).Error; err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s %s date=%v errors=%v", shape, offset, c.FirstMetAt, result.Errors)
+			if offset == "+05:45" || offset == "-06:00" {
+				want := time.Date(2025, 3, 1, 0, 30, 0, 123456000, time.UTC)
+				if offset == "-06:00" {
+					want = time.Date(2025, 3, 1, 12, 15, 0, 123456000, time.UTC)
+				}
+				if len(result.Errors) > 0 || c.FirstMetAt == nil || !c.FirstMetAt.Equal(want) || c.FirstMetIsInstant == nil || !*c.FirstMetIsInstant {
+					t.Error("invalid imported instant")
+				}
+			} else if c.FirstMetAt != nil || c.FirstMetIsInstant != nil || len(result.Errors) != 1 || !strings.Contains(result.Errors[0], "invalid first_met_date") {
+				t.Error("invalid offset not isolated")
+			}
+		}
 	}
 }

@@ -27,7 +27,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 				"changed-multiple-cards", "report_changed-multiple-cards",
 				"changed-quoted", "report_changed-quoted",
 				"changed-scale", "report_changed-scale", "changed-type", "report_changed-type",
-				"damaged-property", "report_damaged-property", "damaged-encoding", "report_damaged-encoding",
+				"damaged-uri", "report_damaged-uri", "damaged-property", "report_damaged-property", "damaged-encoding", "report_damaged-encoding",
 				"changed-version-unsupported", "changed-version-group", "changed-version-parameter",
 				"v3", "report_v3", "confirm_v3", "changed-v3-scale",
 				"changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat",
@@ -110,6 +110,10 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;VALUE=text:", 1)
 						case "changed-scale":
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;CALSCALE=chinese:", 1)
+						case "damaged-uri":
+							if damaged {
+								return strings.Replace(payload.String(), "END:VCARD", "PHOTO:data:image/jpeg;base64,QUJ=REU=\r\nEND:VCARD", 1)
+							}
 						case "damaged-encoding":
 							if damaged {
 								return strings.Replace(payload.String(), "END:VCARD", "PHOTO;ENCODING=b:QUJ\r\nEND:VCARD", 1)

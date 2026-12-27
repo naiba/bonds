@@ -14,7 +14,19 @@ import (
 
 func TestDavBirthdayResourceReplacement(t *testing.T) {
 	const goodPhoto = "PHOTO;ENCODING=b:QUJD\r\n REU="
+	const photoURI = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
+	const august = "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815"
 	for _, tc := range []struct{ name, bad, good string }{
+		{"conflicting_value", "PHOTO;VALUE=text;VALUE=uri:data:image/jpeg;base64,QUJ=REU=", "PHOTO;GIF;ENCODING=BASE64:QUJDREU="},
+		{"duplicate_marker", "PHOTO:data:image/jpeg;base64;base64,QUJDREU=", "BDAY:"},
+		{"photo_uri", photoURI + "%3DAA%3D%3D", photoURI + "AAA%3D%3D"},
+		{"bad_padding", "PHOTO:data:image/jpeg;base64,QUJ=REU=", "PHOTO:data:image/jpeg;base64,QUJDREU="},
+		{"bare_encoding", "BDAY;ENCODING:20240815", august},
+		{"bare_photo_encoding", "PHOTO;ENCODING:QUJ", "TEL;HOME;VOICE:555"},
+		{"bare_calendar", "item2.BDAY;cAlScAlE;VALUE=date:20240815", august},
+		{"bare_value", "item2.BDAY;VaLuE:20240815", "BDAY;VALUE=text:"},
+		{"bare_charset", "FN;CHARSET:Name", "BDAY:"},
+		{"text", "BDAY;VALUE=text:20240815", "NOTE:data:image/jpeg;base64,QUJ=REU=\r\nPHOTO:https://example.org/photo"},
 		{"rename", "item7.uId:willow", ""},
 		{"photo", "PHOTO;ENCODING=b:QUJ=\r\n REU=", goodPhoto},
 	} {
@@ -35,6 +47,8 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 			check(err)
 			var original models.ContactReminder
 			check(db.First(&original, "important_date_id=?", date.ID).Error)
+			var prior models.ContactReminderScheduled
+			check(db.First(&prior, "contact_reminder_id=?", original.ID).Error)
 			const path = "/people/cedar.vcf"
 			destination, deleted := path, ""
 			if tc.name == "rename" {
@@ -55,7 +69,10 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 				}
 				select {
 				case property := <-properties:
-					data := strings.Replace(cedarResource, "VERSION:4.0", "VERSION:3.0", 1)
+					data := cedarResource
+					if tc.name == "rename" || tc.name == "photo" {
+						data = strings.Replace(data, "VERSION:4.0", "VERSION:3.0", 1)
+					}
 					data = strings.Replace(data, "BDAY:19920411", property, 1)
 					writeDavAddressResults(w, davAddressResult(destination, `"new"`, data))
 				default:
@@ -90,9 +107,18 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 				if n != 1 || state.RejectedEtag != "" || state.PushRequested || result.Created+result.Deleted != 0 {
 					t.Error("changed ownership or queued publication")
 				}
+				var owner models.Contact
+				check(db.First(&owner, "id=?", contact.ID).Error)
+				if i == 0 && (owner.FirstName == nil || *owner.FirstName != "Cedar") {
+					t.Error("bad revision changed name")
+				}
 				if i == 0 {
-					if result.Errors == 0 || *book.DistantSyncToken != "before" || state.DistantURI != path || state.DistantEtag != "old" || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Day != 11 || len(reminders) != 1 || reminders[0].ID != original.ID || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].ScheduledAt.Day() != 11 {
+					if result.Errors == 0 || *book.DistantSyncToken != "before" || state.DistantURI != path || state.DistantEtag != "old" || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Day != 11 || len(reminders) != 1 || reminders[0].ID != original.ID || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].ID != prior.ID || !rows[0].ScheduledAt.Equal(prior.ScheduledAt) || rows[0].ScheduledAt.Day() != 11 {
 						t.Error("invalid revision changed birthday or delivery")
+					}
+				} else if tc.good == august {
+					if result.Errors != 0 || *book.DistantSyncToken != "after" || state.DistantEtag != "new" || state.DistantURI != path || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Year != 2024 || *dates[0].Month != 8 || *dates[0].Day != 15 || len(reminders) != 1 || reminders[0].ID != original.ID || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].UserNotificationChannelID != prior.UserNotificationChannelID || rows[0].ScheduledAt.Month() != 8 || rows[0].ScheduledAt.Day() != 15 || i == 2 && result.Updated != 0 {
+						t.Fatal("corrected version did not reschedule once")
 					}
 				} else if result.Errors != 0 || *book.DistantSyncToken != "after" || state.DistantURI != destination || state.DistantEtag != "new" || len(dates)+len(reminders)+len(rows) != 0 || i == 2 && result.Updated != 0 {
 					t.Fatal("legitimate omission or replay failed")

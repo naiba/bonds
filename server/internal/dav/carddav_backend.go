@@ -319,95 +319,112 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		return nil, err
 	}
 
+	// GET exposes the local ID as UID, independently of a subscription's
+	// remote UUID. Lock both candidates in merge order, including contacts
+	// hidden by the member filter. A matching ETag only proves the target.
+	uid := strings.TrimSpace(card.Value(vcard.FieldUID))
+	var locked []models.Contact
+	if err := b.db.Unscoped().Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+		Where("id IN ?", []string{contactID, uid}).Order("id").Find(&locked).Error; err != nil {
+		return nil, err
+	}
 	var contact models.Contact
-	if contactID != "" {
-		err := b.db.Unscoped().Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&contact, "id = ?", contactID).Error
-		if err == nil {
-			// A global object ID must still belong to the DAV collection vault; otherwise a guessed ID could overwrite another vault's contact.
-			if contact.VaultID != vaultID {
-				return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
-			}
-			// Deleted contact IDs remain tombstones. An offline client must
-			// not recreate a merged source at its obsolete DAV object path.
-			if contact.DeletedAt.Valid {
-				return nil, webdav.NewHTTPError(http.StatusGone, fmt.Errorf("address object was deleted"))
-			}
-			var current models.Contact
-			if err := preloadContactForCardDAV(b.db).First(&current, "id = ?", contact.ID).Error; err != nil {
-				return nil, err
-			}
-			// Stale clients may still have excluded objects. Do not overwrite them or
-			// reinterpret their existing IDs as new contacts after the filter changes.
-			if !view.matches(&current) {
-				return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
-			}
-			if options != nil {
-				object, err := b.contactToAddressObject(&current, view, userID, nil)
-				if err != nil {
-					return nil, err
-				}
-				// Honor conditional writes while holding the same row lock as a
-				// merge. A stale ETag must not overwrite newly combined fields.
-				if options.IfMatch.IsSet() {
-					match, err := options.IfMatch.MatchETag(object.ETag)
-					if err != nil || !match {
-						return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("address object changed"))
-					}
-				}
-				if options.IfNoneMatch.IsSet() {
-					match, err := options.IfNoneMatch.MatchETag(object.ETag)
-					if err != nil || match {
-						return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("address object exists"))
-					}
-				}
-			}
-			// Fields excluded from this member's address book were never sent to
-			// the client; reconcile them against their stored values so they stay
-			// untouched even when other members do synchronize them.
-			card = view.restoreExcludedProperties(card, services.BuildContactCardDAVV3(&current))
-			firstName, lastName := extractNameFromCard(card)
-			contact.FirstName = strPtrOrNil(firstName)
-			contact.LastName = strPtrOrNil(lastName)
-			contact.Nickname = strPtrOrNil(card.Value(vcard.FieldNickname))
-			contact.LastUpdatedAt = &now
-			if err := b.db.Transaction(func(tx *gorm.DB) error {
-				if err := services.OrderContactProfileChanges(tx, &current, &contact); err != nil {
-					return err
-				}
-				// Preserve legacy employment before writing the new profile title.
-				err := services.ReplaceContactVCardFields(tx, card, contact.ID, vaultID, accountID)
-				if errors.Is(err, services.ErrVCardInvalidData) {
-					return webdav.NewHTTPError(http.StatusBadRequest, err)
-				}
-				if errors.Is(err, services.ErrVCardUnsafeReplacement) {
-					return webdav.NewHTTPError(http.StatusConflict, err)
-				}
-				if err != nil {
-					return err
-				}
-				// Reconciliation owns company_id; never restore its old selection.
-				return tx.Model(&contact).Select("first_name", "last_name", "nickname", "last_updated_at", "updated_at").Updates(&contact).Error
-			}); err != nil {
-				return nil, err
-			}
-
-			if err := preloadContactForCardDAV(b.db).First(&contact, "id = ?", contact.ID).Error; err != nil {
-				return nil, err
-			}
-			if !view.matches(&contact) {
-				return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("contact does not match the address book filters"))
-			}
-			return b.contactToAddressObject(&contact, view, userID, nil)
+	var conflict bool
+	for _, row := range locked {
+		if row.ID == contactID {
+			contact = row
+		} else if row.VaultID == vaultID && !row.DeletedAt.Valid {
+			conflict = true
 		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
+	}
+	if contact.ID != "" {
+		// A global object ID must still belong to the DAV collection vault; otherwise a guessed ID could overwrite another vault's contact.
+		if contact.VaultID != vaultID {
+			return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
+		}
+		// Deleted contact IDs remain tombstones. An offline client must
+		// not recreate a merged source at its obsolete DAV object path.
+		if contact.DeletedAt.Valid {
+			return nil, webdav.NewHTTPError(http.StatusGone, fmt.Errorf("address object was deleted"))
+		}
+		var current models.Contact
+		if err := preloadContactForCardDAV(b.db).First(&current, "id = ?", contact.ID).Error; err != nil {
 			return nil, err
 		}
+		// Stale clients may still have excluded objects. Do not overwrite them or
+		// reinterpret their existing IDs as new contacts after the filter changes.
+		if !view.matches(&current) {
+			return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
+		}
+		if options != nil {
+			object, err := b.contactToAddressObject(&current, view, userID, nil)
+			if err != nil {
+				return nil, err
+			}
+			// Honor conditional writes while holding the same row lock as a
+			// merge. A stale ETag must not overwrite newly combined fields.
+			if options.IfMatch.IsSet() {
+				match, err := options.IfMatch.MatchETag(object.ETag)
+				if err != nil || !match {
+					return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("address object changed"))
+				}
+			}
+			if options.IfNoneMatch.IsSet() {
+				match, err := options.IfNoneMatch.MatchETag(object.ETag)
+				if err != nil || match {
+					return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("address object exists"))
+				}
+			}
+		}
+		if conflict {
+			return nil, webdav.NewHTTPError(http.StatusConflict, services.ErrVCardUnsafeReplacement)
+		}
+		// Fields excluded from this member's address book were never sent to
+		// the client; reconcile them against their stored values so they stay
+		// untouched even when other members do synchronize them.
+		card = view.restoreExcludedProperties(card, services.BuildContactCardDAVV3(&current))
+		firstName, lastName := extractNameFromCard(card)
+		contact.FirstName = strPtrOrNil(firstName)
+		contact.LastName = strPtrOrNil(lastName)
+		contact.Nickname = strPtrOrNil(card.Value(vcard.FieldNickname))
+		contact.LastUpdatedAt = &now
+		if err := b.db.Transaction(func(tx *gorm.DB) error {
+			if err := services.OrderContactProfileChanges(tx, &current, &contact); err != nil {
+				return err
+			}
+			// Preserve legacy employment before writing the new profile title.
+			err := services.ReplaceContactVCardFields(tx, card, contact.ID, vaultID, accountID)
+			if errors.Is(err, services.ErrVCardInvalidData) {
+				return webdav.NewHTTPError(http.StatusBadRequest, err)
+			}
+			if errors.Is(err, services.ErrVCardUnsafeReplacement) {
+				return webdav.NewHTTPError(http.StatusConflict, err)
+			}
+			if err != nil {
+				return err
+			}
+			// Reconciliation owns company_id; never restore its old selection.
+			return tx.Model(&contact).Select("first_name", "last_name", "nickname", "last_updated_at", "updated_at").Updates(&contact).Error
+		}); err != nil {
+			return nil, err
+		}
+
+		if err := preloadContactForCardDAV(b.db).First(&contact, "id = ?", contact.ID).Error; err != nil {
+			return nil, err
+		}
+		if !view.matches(&contact) {
+			return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("contact does not match the address book filters"))
+		}
+		return b.contactToAddressObject(&contact, view, userID, nil)
 	}
 
 	if options != nil && options.IfMatch.IsSet() {
 		return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("address object does not exist"))
 	}
 
+	if conflict {
+		return nil, webdav.NewHTTPError(http.StatusConflict, services.ErrVCardUnsafeReplacement)
+	}
 	// New contacts may only receive the fields this address book exposes.
 	card = view.restoreExcludedProperties(card, nil)
 	firstName, lastName := extractNameFromCard(card)

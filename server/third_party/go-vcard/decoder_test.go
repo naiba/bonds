@@ -1,6 +1,7 @@
 package vcard
 
 import (
+	"encoding/base64"
 	"reflect"
 	"strings"
 	"testing"
@@ -202,6 +203,44 @@ func TestQuotedPrintableNoteWithPunctuation(t *testing.T) {
 		card, err := NewDecoder(strings.NewReader(data)).Decode()
 		if err != nil || card.Value("NOTE") != "Visit "+text || card.Value("BDAY") != "19920411" {
 			t.Errorf("%q: %v %v", text, card, err)
+		}
+	}
+}
+
+func TestLegacyVersionOrderAndCharset(t *testing.T) {
+	const version = "VERSION:2.1\r\n"
+	const fields = "N;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:;Andr=E9;;;\r\nORG;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Caf=C3=A9;Lab\r\nPHOTO;GIF;ENCODING=BASE64:\r\nQUJD\r\nREVG\r\n\r\nitem3.BDAY:19920411\r\nTEL;HOME;VOICE:555\r\n"
+	for _, body := range []string{fields + version, version + fields, fields + "VER\r\n SION:2.1\r\n"} {
+		card, err := NewDecoder(strings.NewReader("BEGIN:VCARD\r\n" + body + "END:VCARD\r\n")).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := base64.StdEncoding.DecodeString(card.Value("PHOTO"))
+		t.Logf("photo=%q name=%q birthday=%q", data, card.Value("N"), card.Value("BDAY"))
+		if err != nil || string(data) != "ABCDEF" || card.Value("N") != ";André;;;" || card.Value("BDAY") != "19920411" || !reflect.DeepEqual(card.Get("ORG").Organization(), []string{"Café", "Lab"}) || !card.Get("TEL").Params.HasType("voice") {
+			t.Error("incorrect legacy fields")
+		}
+	}
+}
+
+func TestCardTransferIntegrity(t *testing.T) {
+	for _, field := range []string{
+		"BDAY;ENCODING:20240815", "item1.BDAY;cAlScAlE;VALUE=date:20240815", "PHOTO;ENCODING:QUJ", "FN;CHARSET:Name",
+		"PHOTO:data:image/jpeg;base64,QUJ=REU=", "item1.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n %3DAA%3D%3D", "LOGO:data:image/jpeg;base64,%%%", "KEY:data:;base64,QUJ",
+		"FN;CHARSET=UTF-8;CHARSET=ASCII:A", "NOTE;CHARSET=unknown:Text", "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:A=C3", "ADR;ENCODING=QUOTED-PRINTABLE:;;A=00B;;;;",
+	} {
+		d := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:2.1\r\n" + field + "\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Other\r\nEND:VCARD\r\n"))
+		if _, err := d.Decode(); err == nil {
+			t.Errorf("accepted broken field %q", field)
+		}
+		if next, err := d.Decode(); err != nil || next.Value("FN") != "Other" {
+			t.Error("lost following contact", err)
+		}
+	}
+	for _, field := range []string{"PHOTO:data:image/png;base64,+/8AAA==", "PHOTO:data:image/png;name=base64,info", "NOTE:data:image/jpeg;base64,QUJ=REU=", "PHOTO:https://example.org/picture", "X-NOTE;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:hello=20world"} {
+		c, err := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:4.0\r\n" + field + "\r\nEND:VCARD\r\n")).Decode()
+		if err != nil || strings.HasPrefix(field, "X-NOTE") && c.Value("X-NOTE") != "hello=20world" {
+			t.Errorf("changed %q: %v", field, err)
 		}
 	}
 }

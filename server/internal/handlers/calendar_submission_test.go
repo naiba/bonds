@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/naiba/bonds/internal/models"
 )
@@ -207,6 +208,62 @@ func TestLunarSourceEndpoints(t *testing.T) {
 				t.Fatalf("%v: %+v", err, got)
 			}
 			t.Logf("%s lunar year %d accepted", collection, year)
+		}
+	}
+}
+
+func TestFirstMeetingOffsetBeforeReceipt(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "meeting@example.org")
+	vault := ts.createTestVault(t, token, "Meetings").ID
+	list := "/api/vaults/" + vault + "/contacts"
+	id := ts.createTestContact(t, token, vault, "Cedar").ID
+	path := list + "/" + id
+	var reservation struct {
+		ID string `json:"submission_id"`
+	}
+	reserve := ts.doRequest("POST", path+"/profile-submissions", `{"kind":"profile"}`, token)
+	if reserve.Code/100 != 2 || json.Unmarshal(parseResponse(t, reserve).Data, &reservation) != nil || reservation.ID == "" {
+		t.Fatal(reserve.Body.String())
+	}
+	payload := func(offset string) string {
+		return fmt.Sprintf(`{"first_name":"Oak","first_met_at":"2025-03-01T06:15:00.123456%s","submission_id":%q,"important_date_changes":{"create":[{"label":"Spring","month":3,"day":1,"year":2025,"date_precision":"full","remind_me":true}]}}`, offset, reservation.ID)
+	}
+	original := ts.doRequest("PUT", path, payload("+06:00"), token)
+	if original.Code != 200 {
+		t.Fatal(original.Body.String())
+	}
+	state := calendarState(t, ts)
+	var saved models.Contact
+	if err := ts.db.First(&saved, "id=?", id).Error; err != nil || saved.FirstMetIsInstant == nil || !*saved.FirstMetIsInstant || saved.FirstMetAt == nil || !saved.FirstMetAt.Equal(time.Date(2025, 3, 1, 0, 15, 0, 123456000, time.UTC)) {
+		t.Fatal(err, saved.FirstMetAt)
+	}
+	if len(*state[0].(*[]models.ContactImportantDate)) != 1 || len(*state[2].(*[]models.ContactReminderScheduled)) != 1 {
+		t.Fatal("expected one date and one pending reminder")
+	}
+	for _, offset := range []string{"+05:60", "+06:00"} {
+		res := ts.doRequest("PUT", path, payload(offset), token)
+		var current models.Contact
+		t.Logf("%s replay=%s status=%d saved=%s", ts.db.Dialector.Name(), offset, res.Code, saved.FirstMetAt)
+		if offset == "+05:60" && res.Code/100 != 4 || offset == "+06:00" && res.Code != 200 {
+			t.Errorf("wrong receipt result %d", res.Code)
+		}
+		if err := ts.db.First(&current, "id=?", id).Error; err != nil || !reflect.DeepEqual(saved, current) || !reflect.DeepEqual(state, calendarState(t, ts)) {
+			t.Fatal("replay changed contact, order, publication, feed or calendar", err)
+		}
+	}
+	for _, offset := range []string{"+00:60", "-05:60", "+24:00"} {
+		body := fmt.Sprintf(`{"first_name":"Invalid","first_met_at":"2025-01-01T01:00:00%s"}`, offset)
+		for _, target := range []struct{ method, url string }{{"POST", list}, {"PUT", path}} {
+			res := ts.doRequest(target.method, target.url, body, token)
+			var count int64
+			if err := ts.db.Model(&models.Contact{}).Where("vault_id=? AND first_name=?", vault, "Invalid").Count(&count).Error; err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s offset=%s status=%d invalid contacts=%d", target.method, offset, res.Code, count)
+			if res.Code/100 != 4 || offset == "+24:00" && res.Code != 422 || count != 0 || !reflect.DeepEqual(state, calendarState(t, ts)) {
+				t.Errorf("invalid offset changed profile")
+			}
 		}
 	}
 }

@@ -2,7 +2,7 @@
 
 Base: github.com/emersion/go-vcard v0.1.0 (MIT; original LICENSE retained).
 All original production and test files are included. Only card.go, decoder.go, decoder_test.go,
-encoder.go, encoder_test.go and the added organization.go/organization_test.go differ from that base.
+encoder.go, encoder_test.go, go.mod, go.sum and the added organization.go/organization_test.go differ from that base.
 
 The original decoder unescapes backslashes before a caller can distinguish a
 literal semicolon from a component separator. The encoder also lacks component
@@ -37,7 +37,15 @@ continuation, leaving the next card available after a truncated property.
 Transfer declarations must be unambiguous. Validate the whole encoded
 value, including escapes and final padding, and preserve binary data as
 base64. Later versions retain their own parameter semantics.
-The encoder quotes parameter values containing colons or semicolons.
+The decoder buffers physical lines for one card so VERSION can follow a
+legacy transfer. It distinguishes bare type names from incomplete reserved
+parameters. After transfer decoding it converts declared text charsets using
+the application's existing golang.org/x/text version (Go 1.26 minimum).
+Malformed text fails the card before database writes. Binary values bypass
+text conversion. For inline data URIs it checks percent escapes and base64
+padding without changing the URI used in revision comparisons or fetching
+external resources. The encoder quotes parameter values containing colons
+or semicolons.
 
 Remove this local replacement when upstream provides equivalent component-aware
 ORG handling, URI encoding and complete property and resource decoding. Keep the organization codec, import/subscription and

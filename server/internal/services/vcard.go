@@ -133,6 +133,11 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 				continue
 			}
 
+			if versions := card[vcard.FieldVersion]; len(versions) > 1 || len(versions) == 1 && (versions[0].Group != "" || len(versions[0].Params) != 0) {
+				skippedCount++
+				importErrors = append(importErrors, "decode error: ambiguous vCard version")
+				continue
+			}
 			// Only file import may omit a single unrepresentable optional birthday.
 			if _, _, _, err := parseVCardBirthday(card); err == errUnsupportedBirthday || err == errUnparsedBirthday {
 				delete(card, vcard.FieldBirthday)

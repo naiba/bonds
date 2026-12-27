@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/dto"
@@ -25,6 +26,12 @@ func TestImportedBirthdayDelivery(t *testing.T) {
 				testImportedBirthday(t, source, mode, "")
 			})
 		}
+	}
+}
+
+func TestBirthdayCharsetImportCommit(t *testing.T) {
+	for _, mode := range []string{"immediate", "rollback"} {
+		t.Run(mode, func(t *testing.T) { testImportedBirthday(t, "vcard", mode, "charset") })
 	}
 }
 
@@ -93,7 +100,10 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 		prefix := "/api/vaults/" + vault
 		if source == "vcard" {
 			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Pine Reader\r\nBDAY:1992-04-09\r\nADR:;;Grove;Town;;;\r\nEND:VCARD\r\n"
-			if continuation != "" {
+			if continuation == "charset" {
+				bad := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Bad\r\nADR;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:;;Broken=C3;Town;;;\r\nBDAY:19920411\r\nEND:VCARD\r\n"
+				card += bad + strings.Replace(card, "Pine Reader", "Ash Reader", 1)
+			} else if continuation != "" {
 				note := "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\n" + continuation + "//files.example.org/map"
 				a, b := note, "BDAY:1992-04-09"
 				if mode == "after" {
@@ -141,6 +151,7 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 		check(db.Model(&models.Contact{}).Count(&contacts).Error)
 		mu.Lock()
 		defer mu.Unlock()
+		t.Logf("rollback status=%d attempts=%d contacts=%d dates=%d mappings=%d writes=%v", result.Code, attempts, contacts, len(dates), n, writes)
 		if attempts != expectedWrites || contacts != 0 || len(dates) != 0 || n != 0 || len(writes) != 0 || source == "vcard" && result.Code != 500 || source == "monica" && (result.Code != 200 || !strings.Contains(result.Body.String(), "could not import contact")) {
 			t.Fatalf("partial import: attempts=%d status=%d contacts=%d dates=%d mappings=%d writes=%v", attempts, result.Code, contacts, len(dates), n, writes)
 		}
@@ -149,7 +160,18 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 	if result.Code/100 != 2 || !parseResponse(t, result).Success || len(dates) != datedCards || int(n) != expectedWrites {
 		t.Fatalf("status=%d dates=%d mappings=%d", result.Code, len(dates), n)
 	}
-	if continuation != "" {
+	if continuation == "charset" {
+		var imported dto.VCardImportResponse
+		check(json.Unmarshal(parseResponse(t, result).Data, &imported))
+		var addresses, persons, links int64
+		check(db.Model(&models.Address{}).Count(&addresses).Error)
+		check(db.Model(&models.Contact{}).Count(&persons).Error)
+		check(db.Model(&models.ContactVaultUser{}).Count(&links).Error)
+		t.Logf("imported=%d skipped=%d errors=%v contacts=%d addresses=%d links=%d", imported.ImportedCount, imported.SkippedCount, imported.Errors, persons, addresses, links)
+		if imported.ImportedCount != 2 || imported.SkippedCount != 1 || len(imported.Errors) != 1 || len(imported.Contacts) != 2 || persons != 2 || addresses != 2 || links != 2 || imported.Contacts[0].FirstName != "Pine Reader" || imported.Contacts[1].FirstName != "Ash Reader" {
+			t.Fatal("incorrect isolation", imported)
+		}
+	} else if continuation != "" {
 		var imported dto.VCardImportResponse
 		check(json.Unmarshal(parseResponse(t, result).Data, &imported))
 		if imported.ImportedCount != 2 || imported.SkippedCount != 0 || len(imported.Contacts) != 2 {
@@ -303,6 +325,9 @@ func TestTransferBirthdayFileIsolation(t *testing.T) {
 		{"duplicate", prefix + "BDAY;ENCODING=b;ENCODING=b:20240815" + end, "", ""},
 		{"unclosed", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\n", "", ""},
 		{"truncated", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=" + end, "", ""},
+		{"before_group", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nitem1.BDAY:19920411" + end, "", ""},
+		{"before_version", "BEGIN:VCARD\r\nFN:Bad\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nVERSION:2.1" + end, "", ""},
+		{"invalid_utf8", prefix + "ADR;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:;;Broken=C3;Town;;;\r\nBDAY:19920411" + end, "", ""},
 		{"escape", prefix + "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411" + end, "", ""},
 		{"utf8", "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Caf=\r\n=C3=A9\r\nBDAY;ENCODING=QUOTED-PRINTABLE:1992=2D04=2D11" + end, "Café", "19920411"},
 		{"fold", prefix + "BDAY:1992\r\n 0411" + end, "Cedar", "19920411"},
@@ -334,6 +359,61 @@ func TestTransferBirthdayFileIsolation(t *testing.T) {
 			}
 			if len(want) != 0 {
 				t.Fatal("missing", want)
+			}
+		})
+	}
+}
+
+func TestLegacyBirthdayTextAndVersion(t *testing.T) {
+	ts := setupTestServerWithStorage(t)
+	token, _ := ts.registerTestUser(t, "orchard@example.org")
+	const version = "VERSION:2.1\r\n"
+	for _, tc := range []struct {
+		name, charset, encoded, want string
+		late                         bool
+	}{
+		{"latin1", "ISO-8859-1", "Andr=E9", "André", false},
+		{"latin1_utf8_bytes", "ISO-8859-1", "Andr=C3=A9", "Andr\u00c3\u00a9", false},
+		{"utf8", "UTF-8", "Andr=C3=A9", "André", false},
+		{"version_last", "UTF-8", "Andr=C3=A9", "André", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "/api/vaults/" + ts.createTestVault(t, token, tc.name).ID + "/contacts"
+			param := ";CHARSET=" + tc.charset + ";ENCODING=QUOTED-PRINTABLE:"
+			body := "N" + param + ";" + tc.encoded + ";;;\r\nFN" + param + tc.encoded + "\r\n"
+			body += "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\nftp://files.example.org/map\r\nPHOTO;GIF;ENCODING=BASE64:\r\nQUJD\r\nREVG\r\n\r\nitem1.BDAY:1992-04-11\r\nTEL;HOME;VOICE:123\r\n"
+			if tc.late {
+				body += version
+			} else {
+				body = version + body
+			}
+			raw := "BEGIN:VCARD\r\n" + body + "END:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nBDAY:20050810\r\nEND:VCARD\r\n"
+			upload := ts.doMultipartUpload(t, path+"/import", token, "file", "orchard.vcf", "text/vcard", []byte(raw))
+			t.Logf("%s status=%d input=%q", ts.db.Dialector.Name(), upload.Code, raw)
+			var result dto.VCardImportResponse
+			if upload.Code != 201 || json.Unmarshal(parseResponse(t, upload).Data, &result) != nil || result.ImportedCount != 2 || result.SkippedCount != 0 || len(result.Errors) != 0 {
+				t.Fatal(upload.Body.String())
+			}
+			want := map[string]string{tc.want: "19920411", "Willow": "20050810"}
+			for _, person := range result.Contacts {
+				detail := path + "/" + person.ID
+				rec := ts.doRequest("GET", detail+"/vcard", "", token)
+				if rec.Code != 200 || !utf8.Valid(rec.Body.Bytes()) {
+					t.Fatalf("invalid export status=%d bytes=%x", rec.Code, rec.Body.Bytes())
+				}
+				card, err := vcard.NewDecoder(rec.Body).Decode()
+				name := card.Value("FN")
+				day, ok := want[name]
+				get := ts.doRequest("GET", detail, "", token)
+				var contact dto.ContactResponse
+				t.Logf("name=%q bytes=%x birthday=%s", name, name, card.Value("BDAY"))
+				if err != nil || !ok || strings.ReplaceAll(card.Value("BDAY"), "-", "") != day || person.FirstName != name || get.Code != 200 || json.Unmarshal(parseResponse(t, get).Data, &contact) != nil || contact.FirstName != name {
+					t.Fatalf("invalid contact or birthday %v %v", card, err)
+				}
+				delete(want, name)
+			}
+			if len(want) > 0 {
+				t.Fatal("missing contacts", want)
 			}
 		})
 	}
