@@ -315,7 +315,8 @@ func (s *MonicaImportService) importContact(
 	var firstMetAt *time.Time
 	if date := mc.Properties.FirstMetDate; date != nil && date.Date != "" {
 		if t, ok := date.ParsedDate(); ok && ValidCalendarYear(t.Year()) {
-			firstMetAt = &t
+			// Match profile edits for date-only midnights before storing timestamptz.
+			firstMetAt = new(contactFirstMetInput(t))
 		} else {
 			resp.Errors = append(resp.Errors, fmt.Sprintf("contact %s: invalid first_met_date", mc.UUID))
 		}

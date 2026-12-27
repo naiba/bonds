@@ -1,9 +1,25 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Locator } from "@playwright/test";
 import { pickCalendarOption } from "./calendar-picker";
 
 test.afterEach(async ({ page }) => {
   expect(await page.pageErrors()).toEqual([]);
 });
+
+async function selectJanuaryDay(page: Page, select: Locator, day: number) {
+  await expect(select).toHaveText("1");
+  await select.click();
+  const active = page.locator(
+    ".ant-select-dropdown:visible .ant-select-item-option-active",
+  );
+  await expect(active).toHaveText("1");
+  for (let current = 2; current <= day; current++) {
+    await page.keyboard.press("ArrowDown");
+    await expect(active).toHaveText(String(current));
+  }
+  await page.keyboard.press("Enter");
+  await expect(select).toHaveText(String(day));
+  await expect(active).toBeHidden();
+}
 
 async function setupEditor(page: Page) {
   const registration = await page.request.post("/api/auth/register", {
@@ -41,6 +57,7 @@ async function setupEditor(page: Page) {
     day: number,
     introducer?: string,
     firstMet?: string,
+    year = 2025,
   ) {
     const { id } = await api(contacts, {
       first_name: name,
@@ -50,7 +67,7 @@ async function setupEditor(page: Page) {
     });
     const path = contacts + "/" + id;
     await api(path + "/dates", {
-      year: 2025,
+      year,
       month: 1,
       day,
       remind_me: true,
@@ -59,7 +76,7 @@ async function setupEditor(page: Page) {
       calendar_type: "gregorian",
       contact_important_date_type_id: birthdate.id,
     });
-    return { id, path, name, day };
+    return { id, path, name, day, year };
   }
 
   const modal = page.getByRole("dialog", { name: "Edit Contact" });
@@ -82,7 +99,7 @@ async function setupEditor(page: Page) {
       })
       .last();
     await expect(birthday.locator(".ant-space-compact .ant-select")).toHaveText(
-      ["2025", "January", String(contact.day)],
+      [String(contact.year), "January", String(contact.day)],
     );
     await expect(yearly).toBeChecked();
   }
@@ -1170,25 +1187,7 @@ for (const delivered of [true, false]) {
           .locator(".ant-space-compact .ant-select");
       const met = fields(/^First met$/);
       await expect(met).toHaveText(["2025", "January", "1"]);
-      async function selectJanuaryDay(
-        select: ReturnType<typeof fields>,
-        day: number,
-      ) {
-        await expect(select).toHaveText("1");
-        await select.click();
-        const active = page.locator(
-          ".ant-select-dropdown:visible .ant-select-item-option-active",
-        );
-        await expect(active).toHaveText("1");
-        for (let current = 2; current <= day; current++) {
-          await page.keyboard.press("ArrowDown");
-          await expect(active).toHaveText(String(current));
-        }
-        await page.keyboard.press("Enter");
-        await expect(select).toHaveText(String(day));
-        await expect(active).toBeHidden();
-      }
-      await selectJanuaryDay(met.nth(2), 2);
+      await selectJanuaryDay(page, met.nth(2), 2);
       await firstName.fill("Blossom");
       const failure = failOnce(page, path, "PUT", delivered);
       await save.click();
@@ -1215,7 +1214,7 @@ for (const delivered of [true, false]) {
         await met.allTextContents(),
       );
       await page.screenshot({ path: info.outputPath("reopened.png") });
-      await selectJanuaryDay(fields(/^Birthdate$/).nth(2), 3);
+      await selectJanuaryDay(page, fields(/^Birthdate$/).nth(2), 3);
       await save.click();
       await expect(modal).toBeHidden();
       const after = await api(path),
@@ -1510,7 +1509,11 @@ async function delayCalendarList(page: Page, list: string) {
     list,
     async (route) => {
       const response = await route.fetch();
-      expect((await response.json()).data[0].day).toBe(1);
+      const { data } = await response.json();
+      const rows = list.endsWith("/edit-snapshot")
+        ? data.important_dates
+        : data;
+      expect(rows[0].day).toBe(1);
       arrived.resolve();
       await release.promise;
       await route.fulfill({ response });
@@ -1939,3 +1942,223 @@ for (const item of ["dates", "reminders"]) {
     ]);
   });
 }
+
+for (const { year, meeting } of [
+  { year: 2025, meeting: false },
+  { year: 2027, meeting: false },
+  { year: 2027, meeting: true },
+]) {
+  for (const delivered of [true, false]) {
+    test(`profile birthday after reopening and closing ${year} delivered=${delivered} meeting=${meeting}`, async ({
+      page,
+    }, info) => {
+      const { api, vault, createContact, modal, open, save } =
+        await setupEditor(page);
+      const contact = await createContact(
+        "Rowan",
+        1,
+        undefined,
+        meeting ? "2025-01-01T00:00:00Z" : undefined,
+        year,
+      );
+      const { path } = contact;
+      // The birthday picker intentionally caps edits at today.
+      await page.clock.setFixedTime(new Date("2027-01-03T12:00:00Z"));
+      await page.goto(path);
+      const card = page.locator(".ant-card").filter({
+        has: page
+          .locator(".ant-card-head-title")
+          .filter({ hasText: /^Important Dates$/ }),
+      });
+      const summary = page.getByTestId("contact-summary-card");
+      await expect(card).toContainText("Jan 1, " + year);
+      await expect(summary).toContainText("Jan 1, " + year);
+      let visits = 0;
+      let attempts = 0;
+      await page.route("**/api" + path, async (route) => {
+        if (route.request().method() !== "PUT") {
+          if (route.request().method() === "GET") visits++;
+          return route.continue();
+        }
+        attempts++;
+        if (delivered) expect((await route.fetch()).status()).toBe(200);
+        await route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "Lost response" } },
+        });
+      });
+      await open(contact);
+      const selectors = modal
+        .locator(".ant-form-item")
+        .filter({
+          has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+        })
+        .last()
+        .locator(".ant-space-compact .ant-select");
+      await selectJanuaryDay(page, selectors.nth(2), 2);
+      const firstMeeting = modal
+        .locator(".ant-form-item")
+        .filter({
+          has: page.locator("label").filter({ hasText: /^First met$/ }),
+        })
+        .last()
+        .locator(".ant-space-compact .ant-select");
+      if (meeting) await selectJanuaryDay(page, firstMeeting.nth(2), 2);
+      const reply = page.waitForResponse(
+        (r) => r.url().endsWith(path) && r.request().method() === "PUT",
+      );
+      await save.click();
+      expect((await reply).status()).toBe(502);
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      const day = delivered ? 2 : 1;
+      async function cancel() {
+        await modal.getByRole("button", { name: /cancel/i }).click();
+        await expect(modal).toBeHidden();
+      }
+      await cancel();
+      await open({ ...contact, day });
+      if (meeting) {
+        await expect(firstMeeting).toHaveText(["2025", "January", String(day)]);
+        expect(
+          (await api(path + "/edit-snapshot")).first_met_at.slice(0, 10),
+        ).toBe("2025-01-0" + day);
+      }
+      await cancel();
+      expect(attempts).toBe(1);
+      expect(visits).toBe(0);
+      expect(await api(path + "/dates")).toMatchObject([{ day }]);
+      expect(await api(path + "/reminders")).toMatchObject([{ day }]);
+      expect(await api(vault + "/reminders")).toMatchObject([
+        {
+          next_occurrence: expect.stringMatching(
+            new RegExp("-01-0" + day + "$"),
+          ),
+        },
+      ]);
+      await page.screenshot({
+        path: info.outputPath("after-profile-close.png"),
+        animations: "disabled",
+      });
+      console.log({
+        day,
+        attempts,
+        visits,
+        list: await card.innerText(),
+        summary: await summary.innerText(),
+      });
+      await expect.soft(card).toContainText("Jan " + day + ", " + year);
+      await expect(summary).toContainText("Jan " + day + ", " + year);
+      if (meeting) await expect(summary).toContainText("Jan " + day + ", 2025");
+    });
+  }
+}
+
+test("late profile opening cannot restore a removed birthday or replace a draft", async ({
+  page,
+}) => {
+  const { api, token, createContact, firstName, modal } =
+    await setupEditor(page);
+  const { path } = await createContact("Juniper", 1);
+  const [birthday] = await api(path + "/dates");
+  await page.goto(path);
+  const summary = page.getByTestId("contact-summary-card");
+  await expect(summary).toContainText("Jan 1, 2025");
+  await page.getByRole("button", { name: /star Favorite/i }).click();
+  const favorite = page.getByRole("button", { name: /Unfavorite/i });
+  await expect(favorite).toBeVisible();
+  const edit = page
+    .getByRole("button", { name: "edit Edit", exact: true })
+    .first();
+  const { arrived, release, done } = await delayCalendarList(
+    page,
+    "**/api" + path + "/edit-snapshot",
+  );
+  await edit.click();
+  await arrived.promise;
+  try {
+    const removed = await page.request.delete(
+      "/api" + path + "/dates/" + birthday.id,
+      { headers: { Authorization: "Bearer " + token } },
+    );
+    expect(removed.ok()).toBe(true);
+    await edit.click();
+    await expect(firstName).toHaveValue("Juniper");
+    await firstName.fill("Unsaved");
+  } finally {
+    release.resolve();
+  }
+  await done.promise;
+  await page.waitForLoadState("networkidle");
+  await expect(firstName).toHaveValue("Unsaved");
+  await modal.getByRole("button", { name: /cancel/i }).click();
+  await expect(modal).toBeHidden();
+  await expect(favorite).toBeVisible();
+  // Removing the only summary field hides the entire read-only card.
+  await expect(summary).toHaveCount(0);
+  await expect(page.getByText("Jan 1, 2025", { exact: true })).toHaveCount(0);
+  expect(await api(path + "/dates")).toEqual([]);
+  expect(await api(path + "/reminders")).toEqual([]);
+});
+
+test.describe("civil first meeting", () => {
+  test.use({ timezoneId: "Asia/Shanghai" });
+  test("reopen after creation and update", async ({ page }, info) => {
+    const { api, createContact, open, modal, save, token } =
+      await setupEditor(page);
+    const contact = await createContact(
+      "Cypress",
+      5,
+      undefined,
+      "2025-01-01T00:00:00Z",
+    );
+    for (const input of [
+      undefined,
+      { first_met_at: "2025-01-01T00:00:00+08:00" },
+      {
+        first_met_date_precision: "full",
+        first_met_year: 2025,
+        first_met_month: 1,
+        first_met_day: 1,
+      },
+    ]) {
+      if (input) {
+        const result = await page.request.put("/api" + contact.path, {
+          headers: { Authorization: "Bearer " + token },
+          data: { first_name: contact.name, ...input },
+        });
+        expect(result.status()).toBe(200);
+      }
+      const reloaded = await api(contact.path);
+      console.log("first met", input, reloaded.first_met_at);
+      await page.goto(contact.path);
+      await expect
+        .soft(page.getByTestId("contact-summary-card"))
+        .toContainText("Jan 1, 2025");
+      await open(contact);
+      const met = modal
+        .locator(".ant-form-item")
+        .filter({
+          has: page.locator("label").filter({ hasText: /^First met$/ }),
+        })
+        .last()
+        .locator(".ant-space-compact .ant-select");
+      await expect(met).toHaveCount(3);
+      await page.screenshot({
+        path: info.outputPath("first-meeting-after-save.png"),
+        animations: "disabled",
+      });
+      expect
+        .soft(await met.allTextContents())
+        .toEqual(["2025", "January", "1"]);
+      await modal.getByRole("button", { name: /cancel/i }).click();
+      await expect(modal).toBeHidden();
+      expect(reloaded.first_met_at.slice(0, 10)).toBe("2025-01-01");
+      await open(contact);
+      await save.click();
+      await expect(modal).toBeHidden();
+      expect((await api(contact.path)).first_met_at.slice(0, 10)).toBe(
+        "2025-01-01",
+      );
+    }
+  });
+});

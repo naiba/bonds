@@ -78,7 +78,11 @@ func (f *DefaultCardDAVClientFactory) NewClient(uri, username, password string, 
 			},
 		},
 	}
-	return carddav.NewClient(httpClient, uri)
+	client, err := carddav.NewClient(httpClient, uri)
+	if err != nil {
+		return nil, err
+	}
+	return davResourceClient{client}, nil
 }
 
 type fallbackAuthTransport struct {

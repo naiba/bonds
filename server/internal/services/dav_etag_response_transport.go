@@ -49,12 +49,29 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	if condition != nil && response != nil && (!condition.sent || write) {
 		condition.status = response.StatusCode
 	}
-	if err != nil || response == nil || response.Body == nil || !isXMLContentType(response.Header.Get("Content-Type")) {
+	if err != nil || response == nil || response.Body == nil {
 		return response, err
 	}
 
+	success := response.StatusCode >= 200 && response.StatusCode < 300
+	get := success && request.Method == http.MethodGet && request.Header.Get("Accept") == "text/vcard"
+	report, _ := request.Context().Value(davAddressReport{}).(bool)
+	report = report && success && request.Method == "REPORT"
+	if !get && !report && !isXMLContentType(response.Header.Get("Content-Type")) {
+		return response, nil
+	}
 	body, readErr := io.ReadAll(response.Body)
 	closeErr := response.Body.Close()
+	if (get || report) && (readErr != nil || closeErr != nil) {
+		return nil, errDavRevisionIncomplete
+	}
+	if get {
+		if err := checkDavAddressObject(response, body); err != nil {
+			return nil, err
+		}
+		response.Body = io.NopCloser(bytes.NewReader(body))
+		return response, nil
+	}
 	if readErr != nil {
 		return nil, fmt.Errorf("read DAV XML response body: %w", readErr)
 	}
@@ -69,6 +86,14 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		condition.cardRejected = rejectsDavCard(response.StatusCode, response.Header.Get("Content-Type"), body)
 	}
 	normalizedBody := normalizeDAVETags(body)
+	if report {
+		if response.StatusCode != http.StatusMultiStatus || response.Header.Get("Content-Range") != "" {
+			return nil, errDavRevisionIncomplete
+		}
+		if err := checkDavAddressReport(normalizedBody); err != nil {
+			return nil, err
+		}
+	}
 	response.Body = io.NopCloser(bytes.NewReader(normalizedBody))
 	if !bytes.Equal(body, normalizedBody) {
 		response.ContentLength = int64(len(normalizedBody))

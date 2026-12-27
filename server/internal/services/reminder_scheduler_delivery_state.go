@@ -114,7 +114,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	sendErr := s.sendReminder(channel, subject, htmlBody)
 	// SQLite orders timestamp text by wall time. Use the same UTC clock
 	// for success, failure, test messages and the failure reset boundary.
-	sentAt := time.Now().UTC()
+	sentAt := s.db.NowFunc().UTC()
 	if sendErr != nil {
 		if err := s.handleFailure(claim.id, channel, subject, htmlBody, sendErr, sentAt); err != nil {
 			log.Printf("[reminder-scheduler] Record failed delivery for scheduled reminder %d: %v", current.ID, err)
@@ -239,7 +239,7 @@ func sameDeliveryTarget(sent, current *models.UserNotificationChannel) bool {
 }
 
 func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.ContactReminderScheduled, receipt *reminderReceipt, confirm bool) error {
-	day, now := receipt.Day, receipt.SentAt
+	day, now := receipt.Day, time.Time(receipt.SentAt)
 	// Editors lock the parent before replacing pending rows. Lock the
 	// reminder, then channel, before touching the schedule too. Taking
 	// the schedule first can deadlock after the message has gone out.

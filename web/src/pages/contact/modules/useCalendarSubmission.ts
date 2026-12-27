@@ -6,7 +6,12 @@ import { useRef } from "react";
 import { App } from "antd";
 import { useTranslation } from "react-i18next";
 import { api } from "@/api";
-import { useQueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  replaceEqualDeep,
+  useQueryClient,
+  type QueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
 import {
   queryKeyPrefixes,
   type ContactQueryScope,
@@ -25,6 +30,47 @@ type PendingCalendarEdit = {
   resolving: boolean;
 };
 
+// The list and form must agree even if the save response was lost. Start
+// before reading the snapshot, and publish synchronously with seeding the
+// editor. A later write, refetch or navigation takes precedence.
+export async function prepareCalendarSnapshot(
+  client: QueryClient,
+  queryKey: QueryKey,
+  source: ContactQueryScope,
+  isCurrent: (opening: ContactQueryScope) => boolean,
+) {
+  await client.cancelQueries({ queryKey, exact: true });
+  if (!isCurrent(source)) throw new Error();
+  const previous = client.getQueryState(queryKey);
+  return (rows: readonly unknown[]) => {
+    if (!isCurrent(source)) throw new Error();
+    const latest = client.getQueryState(queryKey);
+    let current;
+    if (previous !== latest) {
+      // A second observer can mount during the opening. Keep its result
+      // only when the completed read agrees with the entire snapshot.
+      if (
+        latest?.status !== "success" ||
+        latest.fetchStatus !== "idle" ||
+        latest.isInvalidated ||
+        replaceEqualDeep(latest.data, rows) !== latest.data
+      )
+        throw new Error();
+      current = latest.data;
+    } else {
+      current = client.setQueryData(queryKey, rows);
+    }
+    if (current === previous?.data) return;
+    const { reminder, calendar } = queryKeyPrefixes;
+    for (const keys of [reminder, calendar]) {
+      void client.invalidateQueries({ queryKey: keys.vault(source.vaultId) });
+      const sibling = keys.contact(source);
+      if (sibling.at(-1) !== queryKey.at(-1))
+        void client.invalidateQueries({ queryKey: sibling });
+    }
+  };
+}
+
 // A cached row (or an older in-flight query) cannot tell us whether the
 // last submit committed. Only this opening's own read can seed its form.
 export function useCalendarEditor<Row extends { id?: number }>(
@@ -41,28 +87,14 @@ export function useCalendarEditor<Row extends { id?: number }>(
   async function openEdit({ id }: Row) {
     const source = editor.begin();
     try {
-      // The list and the form must agree even if a successful PUT lost
-      // its response. Detach older list reads before obtaining this snapshot.
-      await client.cancelQueries({ queryKey, exact: true });
-      if (!editor.isCurrent(source)) return;
-      const previous = client.getQueryState<Row[]>(queryKey);
+      const publish = await prepareCalendarSnapshot(
+        client,
+        queryKey,
+        source,
+        editor.isCurrent,
+      );
       const rows = await load();
-      if (!editor.isCurrent(source)) return;
-      // An intervening write or refetch owns the newer list. Never revive
-      // a removed row with the result of an earlier opening.
-      if (previous !== client.getQueryState(queryKey)) throw new Error();
-      const current = client.setQueryData(queryKey, rows);
-      if (current !== previous?.data) {
-        const { reminder, calendar } = queryKeyPrefixes;
-        for (const keys of [reminder, calendar]) {
-          void client.invalidateQueries({
-            queryKey: keys.vault(source.vaultId),
-          });
-          const sibling = keys.contact(source);
-          if (sibling.at(-1) !== queryKey.at(-1))
-            void client.invalidateQueries({ queryKey: sibling });
-        }
-      }
+      publish(rows);
       const row = rows.find((item) => item.id === id);
       if (!row || !id) throw new Error();
       reset();

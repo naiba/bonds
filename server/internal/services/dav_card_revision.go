@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -288,6 +289,14 @@ func strongDavRevision(tag string) bool {
 var errDavRevisionIncomplete = fmt.Errorf("%w: incomplete revision", errDavObjectChanged)
 var errDavIndependentRevision = fmt.Errorf("%w: independent revision", errDavObjectChanged)
 
+func (c *davWriteCondition) readbackError(state models.ContactSubscriptionState, err error) error {
+	if state.RetiringUID != nil && errors.Is(err, errDavIndependentRevision) {
+		c.withdrawal = davPathNeedsCheck
+		return errDavPublicationGone
+	}
+	return err
+}
+
 // A missing response can mean either the previous revision survived, or
 // our last write succeeded. Never borrow a new ETag from a same-UID edit.
 func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string, outgoing vcard.Card) error {
@@ -319,7 +328,7 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 	if (missing || reused) && uid != "" && state.CardDigest != "" {
 		obj, err = findPublishedDavCard(ctx, client, sub, uid)
 		if err != nil {
-			return err
+			return c.readbackError(state, err)
 		}
 		if obj == nil {
 			if state.RetiringUID != nil {
@@ -341,6 +350,9 @@ func (c *davWriteCondition) recoverRevision(ctx context.Context, client CardDAVC
 		}
 	}
 	if err != nil {
+		if errors.Is(err, errDavObjectChanged) || c.status >= 200 && c.status < 300 {
+			return c.readbackError(state, err)
+		}
 		// An optional lookup of a previously rejected conflict may fail. The
 		// last confirmed ETag still protects a conditional write in that case.
 		if state.CardDigest == "" && strongDavRevision(state.DistantEtag) {

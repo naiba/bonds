@@ -50,7 +50,7 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	if err := reconcilePendingForChannels(s.db, active); err != nil {
 		log.Printf("[reminder-scheduler] Reconcile pending reminders: %v", err)
 	}
-	now := time.Now().UTC().Truncate(time.Minute)
+	now := s.db.NowFunc().UTC().Truncate(time.Minute)
 
 	var scheduled []models.ContactReminderScheduled
 	// loadEligibleSchedule rechecks each row and its recipients. Preloading

@@ -702,12 +702,18 @@ func undeliveredReminderSchedule(db *gorm.DB, r *models.ContactReminder, ch *mod
 // would create a successor out of phase with the current series.
 func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *models.UserNotificationChannel, occurrence reminderOccurrence) (*models.ContactReminderScheduled, error) {
 	instant := occurrence.instant
-	if !ValidCalendarYear(occurrence.day.Year()) || !ValidCalendarYear(instant.Year()) || !ValidCalendarYear(instant.UTC().Year()) {
+	if !ValidCalendarYear(occurrence.day.Year()) {
 		return nil, nil
 	}
 	delivered, err := occurrenceAlreadyDelivered(db, r, ch, occurrence.day, instant.Location())
 	if err != nil || delivered {
 		return nil, err
+	}
+	// A valid western December 31 may be January 1 of UTC year 10000.
+	// PostgreSQL can store the instant. SQLite's timestamp scanner cannot
+	// read it back, so fail the entire edit instead of dropping a delivery.
+	if instant.UTC().Year() > 9999 && db.Dialector.Name() == "sqlite" {
+		return nil, ErrReminderInvalidDate
 	}
 	// Persist the civil day before converting to UTC. Otherwise every
 	// normal pending row looks like an unprocessed legacy schedule.

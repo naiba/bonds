@@ -11,6 +11,15 @@ import (
 )
 
 func TestCalendarAfterInteraction(t *testing.T) {
+	testCalendarAfterInteraction(t, nil, time.Date(2026, 8, 2, 10, 0, 0, 0, time.UTC))
+}
+
+func TestDelayedCalendarAcrossMidnight(t *testing.T) {
+	previous := time.Date(2026, 11, 2, 0, 10, 0, 0, time.UTC)
+	testCalendarAfterInteraction(t, &previous, previous.Add(2*time.Hour).In(time.FixedZone("west", -8*3600)))
+}
+
+func testCalendarAfterInteraction(t *testing.T, previous *time.Time, newer time.Time) {
 	for _, kind := range []string{"post", "activity", "independent"} {
 		t.Run(kind, func(t *testing.T) {
 			f := setupPostTestFull(t)
@@ -24,12 +33,12 @@ func TestCalendarAfterInteraction(t *testing.T) {
 			check(f.db.First(&user).Error)
 			v := f.vaultID
 			svc := NewContactService(f.db)
-			c, err := svc.CreateContact(v, user.ID, dto.CreateContactRequest{FirstName: "Oak", StayInTouchFrequencyDays: new(7)})
+			c, err := svc.CreateContact(v, user.ID, dto.CreateContactRequest{FirstName: "Oak", LastTalkedTo: previous, StayInTouchFrequencyDays: new(7)})
 			check(err)
 			dates := NewImportantDateService(f.db)
 			d, err := dates.Create(c.ID, v, dto.CreateImportantDateRequest{Label: "Day", Month: new(1), Day: new(1), RemindMe: new(true)})
 			check(err)
-			newer := time.Date(2026, 8, 2, 10, 0, 0, 0, time.UTC)
+
 			older := newer.AddDate(-1, 0, 0)
 			req := dto.UpdateContactRequest{FirstName: "Oak", LastTalkedTo: &older, StayInTouchFrequencyDays: new(7), ImportantDateChanges: &dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: d.ID, ImportantDate: dto.UpdateImportantDateRequest{Label: "Day", Day: new(2), Month: new(1), RemindMe: new(true)}}}}}
 			key, err := svc.PrepareProfileSubmission(c.ID, v, user.ID, "")
@@ -51,8 +60,8 @@ func TestCalendarAfterInteraction(t *testing.T) {
 			check(err)
 			var before, after models.Contact
 			check(f.db.First(&before, "id=?", c.ID).Error)
-			if before.LastTalkedTo == nil || !before.LastTalkedTo.Equal(newer) {
-				t.Fatalf("interaction did not update date: %+v", before.LastTalkedTo)
+			if before.StayInTouchTriggerDate == nil || !before.StayInTouchTriggerDate.Equal(newer.AddDate(0, 0, 7)) || before.LastTalkedTo == nil || !before.LastTalkedTo.Equal(newer) {
+				t.Errorf("interaction did not update date: %+v", before.LastTalkedTo)
 			}
 			_, late := svc.UpdateContact(c.ID, v, user.ID, req)
 			check(f.db.First(&after, "id=?", c.ID).Error)
@@ -64,11 +73,13 @@ func TestCalendarAfterInteraction(t *testing.T) {
 				t.Fatal(len(pending))
 			}
 			t.Logf("%s %s interaction=%v trigger=%v delayed error=%v final=%v trigger=%v calendar=%d pending=%s", f.db.Dialector.Name(), kind, before.LastTalkedTo, before.StayInTouchTriggerDate, late, after.LastTalkedTo, after.StayInTouchTriggerDate, *final.Day, pending[0].ScheduledAt)
+			var reminder models.ContactReminder
+			check(f.db.First(&reminder, pending[0].ContactReminderID).Error)
 			target := 1
 			if kind == "independent" {
 				target = 2
 			}
-			if (late == nil) != (kind == "independent") || late != nil && !errors.Is(late, ErrProfileSubmissionConflict) || !after.LastTalkedTo.Equal(newer) || *final.Day != target || pending[0].ScheduledAt.Day() != target {
+			if (late == nil) != (kind == "independent") || late != nil && !errors.Is(late, ErrProfileSubmissionConflict) || !after.LastTalkedTo.Equal(newer) || *reminder.Day != target || *final.Day != target || pending[0].ScheduledAt.Day() != target {
 				t.Error("delayed mixed request lost accepted interaction or rejected independent change")
 			}
 		})
@@ -291,4 +302,99 @@ func TestProfileActionOrderRollback(t *testing.T) {
 		}
 	}
 	calendarRowCount(t, svc.db, &models.ContactEditOrder{}, 1)
+}
+
+// A post and an activity can share participants but only a later instant
+// advances a contact's prompt or supersedes a pending profile edit.
+func TestInteractionParticipantOrder(t *testing.T) {
+	for _, kind := range []string{"activity", "post"} {
+		t.Run(kind, func(t *testing.T) {
+			f := setupPostTestFull(t)
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var user models.User
+			check(f.db.First(&user).Error)
+			contacts := NewContactService(f.db)
+			instant := time.Date(2026, 11, 2, 2, 10, 0, 0, time.UTC)
+			previous := instant.Add(-2 * time.Hour)
+			western := instant.In(time.FixedZone("west", -8*3600))
+			participant := func(name string, at *time.Time) string {
+				row, err := contacts.CreateContact(f.vaultID, user.ID, dto.CreateContactRequest{FirstName: name, LastTalkedTo: at, StayInTouchFrequencyDays: new(7)})
+				check(err)
+				_, err = contacts.PrepareProfileSubmission(row.ID, f.vaultID, user.ID, "")
+				check(err)
+				return row.ID
+			}
+			first := participant("Alder", &previous)
+			same := participant("Elm", &instant)
+			fresh := participant("Fir", nil)
+			checkContact := func(id string, want *time.Time, orders int64) {
+				t.Helper()
+				var c models.Contact
+				check(f.db.First(&c, "id=?", id).Error)
+				if want == nil && (c.LastTalkedTo != nil || c.StayInTouchTriggerDate != nil) || want != nil && (c.LastTalkedTo == nil || !c.LastTalkedTo.Equal(*want) || c.StayInTouchTriggerDate == nil || !c.StayInTouchTriggerDate.Equal(want.AddDate(0, 0, 7))) {
+					t.Fatalf("last %v trigger %v want %v + 7 days", c.LastTalkedTo, c.StayInTouchTriggerDate, want)
+				}
+				calendarRowCount(t, f.db.Where("contact_id=?", id), &models.ContactEditOrder{}, orders)
+			}
+			var update func(*gorm.DB, time.Time) error
+			if kind == "activity" {
+				var typ models.ActivityType
+				check(f.db.First(&typ).Error)
+				check(f.db.Model(&typ).Update("counts_as_interaction", false).Error)
+				req := dto.ActivityUpsertRequest{Title: "Walk", PrimaryContactID: first, ParticipantIDs: &[]string{same, fresh}, ActivityTypeID: typ.ID, StartDate: &western}
+				event, err := NewActivityService(f.db).Create(f.vaultID, req)
+				check(err)
+				check(f.db.Model(&typ).Update("counts_as_interaction", true).Error)
+				update = func(db *gorm.DB, when time.Time) error {
+					req.StartDate = &when
+					_, err := NewActivityService(db).Update(f.vaultID, event.ID, req)
+					return err
+				}
+			} else {
+				post, err := f.svc.Create(f.journalID, f.vaultID, dto.CreatePostRequest{Title: "Walk", WrittenAt: western, ContactIDs: []string{first, same, fresh}})
+				check(err)
+				update = func(db *gorm.DB, when time.Time) error {
+					_, err := NewPostService(db).Update(post.ID, f.journalID, f.vaultID, dto.UpdatePostRequest{Title: "Walk", WrittenAt: when, UpdateLastContacted: true})
+					return err
+				}
+			}
+			checkContact(first, &previous, 0)
+			checkContact(fresh, nil, 0)
+			failure := errors.New("interaction order unavailable")
+			blocked := true
+			check(f.db.Callback().Create().After("gorm:create").Register("test:interaction_order", func(tx *gorm.DB) {
+				if blocked && tx.Statement.Schema != nil && tx.Statement.Schema.Name == "ContactEditOrder" {
+					tx.AddError(failure)
+				}
+			}))
+			if err := update(f.db, western); !errors.Is(err, failure) {
+				t.Fatalf("expected registration failure, got %v", err)
+			}
+			blocked = false
+			checkContact(first, &previous, 0)
+			checkContact(fresh, nil, 0)
+			check(update(f.db, western))
+			checkContact(first, &instant, 1)
+			checkContact(fresh, &instant, 1)
+			checkContact(same, &instant, 0)
+			// Complete another writer after the old request begins, before it locks.
+			later := instant.Add(time.Hour)
+			pool, err := f.db.DB()
+			check(err)
+			pending := f.db.WithContext(t.Context())
+			pending.Statement.ConnPool = &editBeforeTransaction{pool, func() {
+				_, err := f.svc.Create(f.journalID, f.vaultID, dto.CreatePostRequest{Title: "Later", ContactIDs: []string{first}, WrittenAt: later, UpdateLastContacted: true})
+				check(err)
+			}}
+			check(update(pending, previous))
+			checkContact(first, &later, 1)
+			checkContact(same, &instant, 0)
+			checkContact(fresh, &instant, 1)
+		})
+	}
 }

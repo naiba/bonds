@@ -674,6 +674,8 @@ vi.mock("@tanstack/react-query", async () => {
       invalidateQueries: mockInvalidateQueries,
       fetchQuery: mockFetchQuery,
       getQueryData: () => [],
+      getQueryState: () => undefined,
+      cancelQueries: () => Promise.resolve(),
       setQueriesData: mockSetQueriesData,
       setQueryData: mockSetQueryData,
     }),
@@ -876,6 +878,21 @@ async function submitContactUpdate(): Promise<void> {
     if (!form) throw new Error("Edit form was not rendered");
     return form;
   });
+  // The opening publishes its own snapshot before we submit. A failed
+  // submission must not publish anything else.
+  expect(mockSetQueryData.mock.calls).toEqual([
+    [
+      [
+        "vaults",
+        String(mockRouteParams.id),
+        "contacts",
+        String(mockRouteParams.contactId),
+        "important-dates",
+      ],
+      [],
+    ],
+  ]);
+  mockSetQueryData.mockClear();
   fireEvent.submit(editForm);
 }
 
@@ -1477,9 +1494,11 @@ describe("ContactDetail", () => {
     mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
     const view = renderContactDetail();
     fireEvent.click(screen.getByRole("button", { name: /edit/i }));
-    expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledWith(
-      "1",
-      "2",
+    await waitFor(() =>
+      expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledWith(
+        "1",
+        "2",
+      ),
     );
     mockRouteParams = { id: "1", contactId: "3" };
     view.rerender(contactDetailView("/vaults/1/contacts/3"));
@@ -1487,6 +1506,7 @@ describe("ContactDetail", () => {
       dates.resolve([{ id: 1, label: "Previous birthday" }]);
       await dates.promise;
     });
+    expect(mockSetQueryData).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog", { name: "Edit Contact" })).toBeNull();
     expect(mockMutate).not.toHaveBeenCalled();
   });

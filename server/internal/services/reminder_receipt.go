@@ -12,13 +12,42 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// Preserve the original RFC3339 receipts. For instants outside its
+// four-digit range, store seconds and the fractional part separately:
+// a single Unix nanosecond count would already overflow in 2262.
+type receiptInstant time.Time
+
+func (i receiptInstant) MarshalJSON() ([]byte, error) {
+	t := time.Time(i)
+	if t.Year() >= 0 && t.Year() <= 9999 {
+		return t.MarshalJSON()
+	}
+	return json.Marshal([2]int64{t.Unix(), int64(t.Nanosecond())})
+}
+
+func (i *receiptInstant) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || data[0] != '[' {
+		return (*time.Time)(i).UnmarshalJSON(data)
+	}
+	var parts []int64
+	if err := json.Unmarshal(data, &parts); err != nil {
+		return err
+	}
+	if len(parts) != 2 || parts[1] < 0 || parts[1] >= 1e9 {
+		return fmt.Errorf("invalid reminder receipt instant")
+	}
+	*i = receiptInstant(time.Unix(parts[0], parts[1]).UTC())
+	return nil
+}
+
 // Only keep what a local retry cannot recover from mutable or deleted
 // rows. In particular, never serialize a channel, its URL or its user.
 type reminderReceipt struct {
 	ScheduleID             uint
-	ScheduledAt, CreatedAt time.Time
-	DueSince               *time.Time
-	Day, SentAt            time.Time
+	ScheduledAt, CreatedAt receiptInstant
+	DueSince               *receiptInstant
+	Day                    time.Time
+	SentAt                 receiptInstant
 	UserID                 string
 	Target                 [32]byte
 	Subject, Body          string
@@ -43,8 +72,8 @@ func reminderTarget(ch *models.UserNotificationChannel) [32]byte {
 func (c *reminderDeliveryClaim) confirm(row *models.ContactReminderScheduled, day time.Time, subject, body string, now time.Time) error {
 	ch, r := &row.UserNotificationChannel, &row.ContactReminder
 	receipt := reminderReceipt{
-		ScheduleID: row.ID, ScheduledAt: row.ScheduledAt, CreatedAt: row.CreatedAt, DueSince: row.DueSince,
-		Day: day, SentAt: now, UserID: *ch.UserID, Target: reminderTarget(ch), Subject: subject, Body: body,
+		ScheduleID: row.ID, ScheduledAt: receiptInstant(row.ScheduledAt), CreatedAt: receiptInstant(row.CreatedAt), DueSince: (*receiptInstant)(row.DueSince),
+		Day: day, SentAt: receiptInstant(now), UserID: *ch.UserID, Target: reminderTarget(ch), Subject: subject, Body: body,
 		Type: r.Type, CalendarType: r.CalendarType, Year: r.Year, Month: r.Month, Date: r.Day,
 		OriginalYear: r.OriginalYear, OriginalMonth: r.OriginalMonth, OriginalDay: r.OriginalDay,
 	}
@@ -111,7 +140,7 @@ func confirmChannelSuccess(tx *gorm.DB, channel *models.UserNotificationChannel,
 	if channel.UserID == nil || *channel.UserID != receipt.UserID || reminderTarget(channel) != receipt.Target {
 		return nil
 	}
-	at := receipt.SentAt.UTC()
+	at := time.Time(receipt.SentAt).UTC()
 	if channel.FailureResetAt != nil && at.Before(*channel.FailureResetAt) {
 		return nil
 	}
@@ -181,7 +210,7 @@ func consumeReminderReceipt(db *gorm.DB, claim *models.ContactReminderDeliveryCl
 		}
 		row := models.ContactReminderScheduled{
 			ID: receipt.ScheduleID, ContactReminderID: claim.ContactReminderID, UserNotificationChannelID: claim.UserNotificationChannelID,
-			ScheduledAt: receipt.ScheduledAt, CreatedAt: receipt.CreatedAt, DueSince: receipt.DueSince, StartDate: new(receipt.Day.Format(time.DateOnly)),
+			ScheduledAt: time.Time(receipt.ScheduledAt), CreatedAt: time.Time(receipt.CreatedAt), DueSince: (*time.Time)(receipt.DueSince), StartDate: new(receipt.Day.Format(time.DateOnly)),
 		}
 		return recordReminderSuccess(tx, claim.ID, &row, receipt, confirm)
 	})

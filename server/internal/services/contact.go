@@ -819,7 +819,7 @@ func toContactResponse(c *models.Contact, isFavorite bool, formatter *contactNam
 		FileID:                   c.FileID,
 		JobPosition:              ptrToStr(c.JobPosition),
 		LastTalkedTo:             c.LastTalkedTo,
-		FirstMetAt:               c.FirstMetAt,
+		FirstMetAt:               contactFirstMetResponse(c.FirstMetAt),
 		FirstMetDatePrecision:    responseContactFirstMetPrecision(c),
 		FirstMetYear:             c.FirstMetYear,
 		FirstMetMonth:            c.FirstMetMonth,

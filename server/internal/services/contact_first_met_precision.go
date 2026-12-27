@@ -16,9 +16,27 @@ const (
 
 var ErrContactInvalidFirstMetPrecision = errors.New("invalid contact first met precision")
 
+// A midnight input represents the selected calendar day, including when
+// the client sent a numeric offset. Other legacy inputs are instants.
+func contactFirstMetInput(at time.Time) time.Time {
+	if at.Hour() == 0 && at.Minute() == 0 && at.Second() == 0 && at.Nanosecond() == 0 {
+		return civilDay(at)
+	}
+	return at
+}
+
+// PostgreSQL returns timestamptz in the process zone. Only the UTC
+// midnight projection identifies a stored day, not local midnight.
+func contactFirstMetResponse(stored *time.Time) *time.Time {
+	if stored != nil && stored.Equal(civilDay(stored.UTC())) {
+		return new(stored.UTC())
+	}
+	return stored
+}
+
 func matchesContactFirstMet(contact *models.Contact, req dto.UpdateContactRequest) bool {
 	if contact.FirstMetAt != nil || req.FirstMetAt != nil {
-		return contact.FirstMetAt != nil && req.FirstMetAt != nil && *contact.FirstMetAt == *req.FirstMetAt
+		return contact.FirstMetAt != nil && req.FirstMetAt != nil && contact.FirstMetAt.Equal(contactFirstMetInput(*req.FirstMetAt))
 	}
 	samePart := func(a, b *int) bool {
 		return a == b || (a != nil && b != nil && *a == *b)
@@ -34,7 +52,7 @@ func applyContactFirstMet(reqFirstMetAt *time.Time, reqPrecision *string, reqYea
 		if !ValidCalendarYear(reqFirstMetAt.Year()) {
 			return ErrContactInvalidFirstMetPrecision
 		}
-		contact.FirstMetAt = reqFirstMetAt
+		contact.FirstMetAt = new(contactFirstMetInput(*reqFirstMetAt))
 		fullPrecision := contactFirstMetPrecisionFull
 		contact.FirstMetDatePrecision = &fullPrecision
 		contact.FirstMetYear = nil

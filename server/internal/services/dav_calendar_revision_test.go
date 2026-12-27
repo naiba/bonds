@@ -24,6 +24,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 				"report_v3-combined", "report_v3-relocated-combined", "confirm_v3-combined",
 				"changed-v3-email", "changed-v3-phone",
 				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
+				"changed-multiple-cards", "report_changed-multiple-cards",
 				"changed-version-unsupported", "changed-version-group", "changed-version-parameter",
 				"v3", "report_v3", "confirm_v3", "changed-v3-scale",
 				"changed-v3-group", "changed-v3-invalid", "changed-v3-extension", "changed-v3-repeat",
@@ -101,6 +102,11 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						const versionLine = "VERSION:4.0\r\n"
 						line := versionLine
 						switch strings.TrimPrefix(mode, "report_") {
+						case "changed-multiple-cards":
+							if clean(remote.Value("BDAY")) == "19920411" {
+								// The first card matches the lost PUT, but If-Match covers both.
+								return payload.String() + "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:second-identity\r\nFN:Willow\r\nBDAY:1983-04-15\r\nEMAIL:willow@example.org\r\nEND:VCARD\r\n"
+							}
 						case "changed-version-missing":
 							line = ""
 						case "changed-version-duplicate":
@@ -122,7 +128,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						defer mu.Unlock()
 						defer func() { seen <- true }()
 						if lookup && r.Method == "REPORT" && r.URL.Path == "/people/" {
-							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") {
+							if strings.Contains(mode, "relocated") || strings.Contains(mode, "changed-version") || strings.Contains(mode, "multiple-cards") {
 								filename = "server-assigned"
 							}
 							methods = append(methods, "REPORT("+filename+".vcf)")
@@ -351,7 +357,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					mu.Lock()
 					defer mu.Unlock()
 					t.Logf("%s requests=%v accepted writes=%v remote=%s/%s mapping=%q local=%d reminder=%d pending=%d", db.Dialector.Name(), methods, writes, remote.Value("BDAY"), remote.Value("ANNIVERSARY"), revision, *local.Day, *rem.Day, len(pending))
-					if *local.Day != wantDay || *rem.Day != wantDay || len(pending) != 1 {
+					if *local.Day != wantDay || *rem.Day != wantDay || len(pending) != 1 || pending[0].ScheduledAt.Day() != wantDay {
 						t.Error("local date or reminder lost")
 					}
 					want := "19920411"

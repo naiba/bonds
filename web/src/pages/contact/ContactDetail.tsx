@@ -102,6 +102,8 @@ import {
   contactCalendarMutationOptions,
   useContactEditSession,
 } from "./useContactEditSession";
+import { contactImportantDatesQuery } from "./contactImportantDatesQuery";
+import { prepareCalendarSnapshot } from "./modules/useCalendarSubmission";
 import NotesModule from "./modules/NotesModule";
 import RemindersModule from "./modules/RemindersModule";
 import ImportantDatesModule from "./modules/ImportantDatesModule";
@@ -1397,6 +1399,14 @@ export default function ContactDetail() {
     try {
       // A query already in flight can predate a committed save whose
       // response was lost. Each opening gets its own non-viewing read.
+      const publish = await prepareCalendarSnapshot(
+        queryClient,
+        contactImportantDatesQuery(source).queryKey,
+        source,
+        editor.isCurrent,
+      );
+      const detailKey = ["vaults", source.vaultId, "contacts", source.contactId];
+      const previous = queryClient.getQueryState<Contact>(detailKey);
       const [labels, detail] = await Promise.all([
         queryClient.fetchQuery(contactLabelAssignmentsQuery(source)),
         api.contacts.contactsEditSnapshotList(source.vaultId, source.contactId),
@@ -1404,6 +1414,17 @@ export default function ContactDetail() {
       if (!detail.data) throw new Error(t("common.error"));
       assignedLabels = labels;
       snapshot = detail.data;
+      if (previous !== queryClient.getQueryState(detailKey)) throw new Error();
+      publish(snapshot.important_dates ?? []);
+      // The first meeting and birthday can change in the same lost reply.
+      // EditSnapshot reads the same profile as the detail endpoint except
+      // for the viewer's favorite, which belongs to the detail query.
+      if (previous?.data) {
+        queryClient.setQueryData<Contact>(detailKey, {
+          ...snapshot,
+          is_favorite: previous.data.is_favorite,
+        });
+      }
     } catch (error) {
       if (!editor.isCurrent(source)) return;
       message.error(

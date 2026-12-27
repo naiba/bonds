@@ -29,6 +29,8 @@ func advanceContactsLastTalkedTo(tx *gorm.DB, vaultID string, contactIDs []strin
 		return err
 	}
 	for _, c := range contacts {
+		// Compare instants once under the participant lock. SQLite orders
+		// timestamp text by wall time, which reverses some offset changes.
 		if c.LastTalkedTo != nil && !c.LastTalkedTo.Before(when) {
 			continue
 		}
@@ -36,7 +38,7 @@ func advanceContactsLastTalkedTo(tx *gorm.DB, vaultID string, contactIDs []strin
 		if markUpdated {
 			values["last_updated_at"] = tx.NowFunc()
 		}
-		result := tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ? AND (last_talked_to IS NULL OR last_talked_to < ?)", c.ID, vaultID, when).Updates(values)
+		result := tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ?", c.ID, vaultID).Updates(values)
 		if result.Error != nil {
 			return result.Error
 		}
