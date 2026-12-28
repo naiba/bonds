@@ -89,6 +89,15 @@ func referenceValue(key, version, value string) string {
 	return value
 }
 
+// vCard 2.1 identifies a MIME part by an addr-spec or its cid URI.
+func legacyContentID(key string, field *Field, version string) bool {
+	if version != "2.1" || (key != FieldPhoto && key != FieldLogo && key != FieldSound) {
+		return false
+	}
+	location := field.Params.Get(ParamValue)
+	return strings.EqualFold(location, "cid") || strings.EqualFold(location, "content-id")
+}
+
 func validateMedia(key string, field *Field, version, kind string, binary bool) error {
 	params := field.Params
 	types := params[ParamType]
@@ -109,16 +118,15 @@ func validateMedia(key string, field *Field, version, kind string, binary bool) 
 		if key == FieldSound && len(types) == 1 && strings.EqualFold(types[0], "X-IRMC-N") && (kind == "" || kind == "text" || kind == "inline") {
 			return nil
 		}
-		switch kind {
-		case "cid", "content-id":
+		switch {
+		case legacyContentID(key, field, version):
 			if id, ok := strings.CutPrefix(field.Value, "<"); ok && strings.HasSuffix(id, ">") {
 				return validateContentID(strings.TrimSuffix(id, ">"))
 			}
 			if !strings.HasPrefix(strings.ToLower(field.Value), "cid:") {
 				return errors.New("vcard: expected content ID")
 			}
-		case "url", "", "uri":
-		default:
+		case kind != "url" && kind != "" && kind != "uri":
 			return errors.New("vcard: invalid media location")
 		}
 	} else if kind != "" && kind != "uri" {
@@ -149,7 +157,14 @@ func ValidateURI(value string) error {
 }
 
 func validateContentID(id string) error {
-	local, domain, _ := strings.Cut(id, "@")
+	// RFC 2392 uses the RFC 822 addr-spec. Only an @ after a complete
+	// dotted sequence of words separates the domain. Quoted words can
+	// themselves contain @, dots, spaces and escaped quotation marks.
+	prefix := contentLocalPrefix.FindString(id)
+	if prefix == "" {
+		return errors.New("vcard: invalid content ID")
+	}
+	domain := id[len(prefix):]
 	validDomain := contentDomain.MatchString(domain)
 	if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
 		literal := domain[1 : len(domain)-1]
@@ -161,7 +176,7 @@ func validateContentID(id string) error {
 		ip, err := netip.ParseAddr(literal)
 		validDomain = err == nil && ip.Zone() == "" && ip.Is6() == ipv6
 	}
-	if !contentLocal.MatchString(local) || !validDomain {
+	if !validDomain {
 		return errors.New("vcard: invalid content ID")
 	}
 	return nil
@@ -169,9 +184,14 @@ func validateContentID(id string) error {
 
 const contentAtom = "[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+"
 
+// Restrict quoted text and escaped bytes to printable ASCII. In
+// particular, percent-encoded line breaks cannot form a quoted-pair.
+const contentQuoted = `"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*"`
+const contentWord = "(?:" + contentAtom + "|" + contentQuoted + ")"
+
 var (
-	contentLocal  = regexp.MustCompile("^" + contentAtom + "([.]" + contentAtom + ")*$")
-	contentDomain = regexp.MustCompile(`^[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)*$`)
+	contentLocalPrefix = regexp.MustCompile("^" + contentWord + "(?:[.]" + contentWord + ")*@")
+	contentDomain      = regexp.MustCompile(`^[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)*$`)
 )
 
 var (

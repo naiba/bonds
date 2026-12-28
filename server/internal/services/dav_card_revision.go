@@ -143,14 +143,34 @@ func sameDavSubscriptionExport(state models.ContactSubscriptionState, card vcard
 	if sameDavExport(staged, current) {
 		return true
 	}
-	if staged == "" || state.UIDIsText != nil {
+	if staged == "" {
 		return false
+	}
+
+	// addSocialVCardFields always exports the handle. Older versions did
+	// not derive an IMPP for a cid with a quoted word, and classified the
+	// same value as text when the remote UID type was unknown. Recreate
+	// that producer as a whole, never remove properties from a receipt.
+	quotedCID := func(f *vcard.Field) bool {
+		return f != nil && len(f.Value) >= 4 && strings.EqualFold(f.Value[:4], "cid:") && strings.Contains(f.Value, "%22")
 	}
 	uid := card.Get(vcard.FieldUID)
-	if uid == nil || uid.Params.Get(vcard.ParamValue) != "text" {
+	inferred := state.UIDIsText == nil && uid != nil
+	wasText := inferred && uid.Params.Get(vcard.ParamValue) == "" && quotedCID(uid)
+	impps := card[vcard.FieldIMPP]
+	legacy := maps.Clone(card)
+	if slices.ContainsFunc(impps, quotedCID) || wasText {
+		legacy[vcard.FieldIMPP] = slices.DeleteFunc(slices.Clone(impps), quotedCID)
+		if wasText {
+			legacy.Set(vcard.FieldUID, &vcard.Field{Value: uid.Value, Params: vcard.Params{vcard.ParamValue: {"text"}}})
+		}
+		if sameDavExport(staged, davCardDigest(legacy)) {
+			return true
+		}
+	}
+	if !inferred || !wasText && uid.Params.Get(vcard.ParamValue) != "text" {
 		return false
 	}
-	legacy := maps.Clone(card)
 	legacy.SetValue(vcard.FieldUID, uid.Value)
 	return sameDavExport(staged, davCardDigest(legacy))
 }

@@ -255,7 +255,7 @@ func decodeProperty(key string, field *Field, version string) error {
 			separators = componentSeparators(text)
 		}
 		field.setComponents(parseComponents(text, separators))
-	} else {
+	} else if !legacyContentID(key, field, version) {
 		field.Value = parseValue(text)
 	}
 	if qp {

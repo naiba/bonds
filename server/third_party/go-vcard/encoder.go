@@ -80,6 +80,10 @@ func formatLine(key string, field *Field, version string) string {
 
 	if structuredProperty(key) {
 		s += ":" + formatComponents(field.components())
+	} else if legacyContentID(key, field, version) && !strings.ContainsAny(field.Value, "\r\n") {
+		// A quoted-pair belongs to the MIME address. Neither TEXT nor URI
+		// escaping preserves the bytes of a bracketed Content-ID.
+		s += ":" + field.Value
 	} else if isURIValue(key, field, version) || version == "4.0" && key == FieldClientPIDMap {
 		// URI values are not TEXT: escaping the comma breaks data: PHOTO URIs.
 		// Encode line breaks/backslashes as URI octets, never as content lines.
@@ -107,7 +111,7 @@ func defaultURIValue(key, version string) bool {
 	case FieldSource, FieldURL, FieldIMPP, FieldFreeOrBusyURL, FieldCalendarAddressURI, FieldCalendarURI:
 		return version == "3.0" || version == "4.0"
 	case FieldPhoto, FieldGeolocation, FieldLogo, FieldMember, FieldRelated,
-		FieldSound, FieldUID, FieldKey, "CONTACT-URI", "SOCIALPROFILE":
+		FieldSound, FieldUID, FieldKey, "CONTACT-URI", "ORG-DIRECTORY", "SOCIALPROFILE":
 		return version == "4.0"
 	default:
 		return false

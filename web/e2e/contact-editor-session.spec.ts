@@ -1375,130 +1375,151 @@ for (const delivered of [true, false]) {
     }
 }
 
+// The fading spinner may still add "loading" to the accessible name
+// after the submit button is enabled. Scope the visible caption to this form.
+async function submitCalendarEdit(dialog: Locator, profile = false) {
+  const submit = dialog
+    .getByRole("button")
+    .filter({ hasText: profile ? /^Save$/ : /^OK$/i });
+  await expect(submit).toHaveCount(1);
+  await expect(submit).toBeVisible();
+  await expect(submit).toBeEnabled();
+  await expect(submit).not.toHaveClass(/ant-btn-loading/);
+  await submit.click();
+}
+
+async function waitForCalendarSpinner(dialog: Locator) {
+  await expect(
+    dialog.locator(".ant-btn-loading .ant-btn-loading-icon"),
+  ).toHaveCSS("opacity", "1");
+}
+
 for (const entry of ["profile", "dates", "reminders"]) {
-  test(
-    "delayed " + entry + " request cannot revert a later session",
-    async ({ page }, info) => {
-      const editor = await setupEditor(page);
-      const { api, createContact, token, vault } = editor;
-      const contact = await createContact("Orchid", 1);
-      const path = contact.path;
-      const profile = entry === "profile",
-        rem = entry === "reminders";
-      const endpoint = profile
-        ? path
-        : path + "/" + entry + "/" + (await api(path + "/" + entry))[0].id;
-      let original: object | undefined;
-      await page.route("**/api" + endpoint, async (route) => {
-        if (route.request().method() !== "PUT" || original)
-          return route.continue();
-        original = route.request().postDataJSON();
-        await route.fulfill({
-          status: 502,
-          json: { success: false, error: { message: "Gateway lost" } },
+  for (const timing of ["immediate", "after loading"])
+    test(
+      "delayed " + entry + " request cannot revert a later session " + timing,
+      async ({ page }, info) => {
+        const editor = await setupEditor(page);
+        const { api, createContact, token, vault } = editor;
+        const contact = await createContact("Orchid", 1);
+        const path = contact.path;
+        const profile = entry === "profile",
+          rem = entry === "reminders";
+        const endpoint = profile
+          ? path
+          : path + "/" + entry + "/" + (await api(path + "/" + entry))[0].id;
+        let original: object | undefined;
+        await page.route("**/api" + endpoint, async (route) => {
+          if (route.request().method() !== "PUT" || original)
+            return route.continue();
+          original = route.request().postDataJSON();
+          if (timing === "after loading") await waitForCalendarSpinner(modal);
+          await route.fulfill({
+            status: 502,
+            json: { success: false, error: { message: "Gateway lost" } },
+          });
         });
-      });
-      await page.goto(path);
-      const modal = page.locator(".ant-modal:visible");
-      const card = page.locator(".ant-card").filter({
-        has: page
-          .locator(".ant-card-head-title")
-          .filter({ hasText: rem ? /^Reminders$/ : /^Important Dates$/ }),
-      });
-      if (!profile)
-        await page
-          .getByRole("navigation", { name: "Contact sections" })
-          .getByRole("button", {
-            name: rem ? "Notes and records" : "Profile and contact",
-            exact: true,
-          })
-          .click();
-      const picker = (
-        profile
-          ? modal
-              .locator(".ant-form-item")
-              .filter({
-                has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
-              })
-              .last()
-          : modal
-      ).locator(".ant-space-compact .ant-select");
-      async function change(day: number) {
-        if (profile) await editor.open(contact);
-        else await card.locator('[aria-label="edit"]').click();
-        await expect(modal).toHaveCSS("transform", "none");
-        await expect(picker).toHaveText(["2025", "January", "1"]);
-        await pickCalendarOption(
-          page,
-          picker.nth(2),
-          new RegExp("^" + day + "$"),
-        );
-        const response = page.waitForResponse(
-          (r) => r.url().endsWith(endpoint) && r.request().method() === "PUT",
-        );
-        await modal
-          .getByRole("button", { name: profile ? /^Save$/ : /^OK$/i })
-          .click();
-        await page.mouse.move(0, 0);
-        return (await response).status();
-      }
-      expect(await change(2)).toBe(502);
-      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
-      await modal.getByRole("button", { name: /cancel/i }).click();
-      await expect(modal).toBeHidden();
-      expect(await change(3)).toBe(200);
-      await expect(modal).toBeHidden();
-      async function read() {
-        const result = [];
-        for (const p of [
-          path + "/dates",
-          path + "/reminders",
-          vault + "/reminders",
-        ]) {
-          const rows = await api(p);
-          result.push(
-            rows.map(
-              (d: {
-                id: number;
-                month: number;
-                day: number;
-                next_occurrence: string;
-              }) => [d.id, d.day, d.next_occurrence],
-            ),
+        await page.goto(path);
+        const modal = page.locator(".ant-modal:visible");
+        const card = page.locator(".ant-card").filter({
+          has: page
+            .locator(".ant-card-head-title")
+            .filter({ hasText: rem ? /^Reminders$/ : /^Important Dates$/ }),
+        });
+        if (!profile)
+          await page
+            .getByRole("navigation", { name: "Contact sections" })
+            .getByRole("button", {
+              name: rem ? "Notes and records" : "Profile and contact",
+              exact: true,
+            })
+            .click();
+        const picker = (
+          profile
+            ? modal
+                .locator(".ant-form-item")
+                .filter({
+                  has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+                })
+                .last()
+            : modal
+        ).locator(".ant-space-compact .ant-select");
+        async function change(day: number) {
+          if (profile) await editor.open(contact);
+          else await card.locator('[aria-label="edit"]').click();
+          await expect(modal).toHaveCSS("transform", "none");
+          await expect(picker).toHaveText(["2025", "January", "1"]);
+          await pickCalendarOption(
+            page,
+            picker.nth(2),
+            new RegExp("^" + day + "$"),
           );
+          const response = page.waitForResponse(
+            (r) => r.url().endsWith(endpoint) && r.request().method() === "PUT",
+          );
+          await submitCalendarEdit(modal, profile);
+          await page.mouse.move(0, 0);
+          return (await response).status();
         }
-        return result;
-      }
-      const before = await read();
-      console.log("new session", entry, JSON.stringify(before));
-      expect(before[1][0][1]).toBe(3);
-      expect(before[2][0][1]).toBe(3);
-      expect(original).toBeDefined();
-      const late = await page.request.put("/api" + endpoint, {
-        headers: { Authorization: "Bearer " + token },
-        data: original,
-      });
-      const after = await read();
-      console.log(
-        "after delayed",
-        entry,
-        "status",
-        late.status(),
-        JSON.stringify(after),
-      );
-      await page.reload();
-      await expect(
-        page.getByRole("navigation", { name: "Contact sections" }),
-      ).toBeVisible();
-      await page.screenshot({
-        path: info.outputPath("after-delayed-request.png"),
-      });
-      expect(after).toEqual(before);
-      expect(late.status()).toBe(409);
-      expect(after[0][0][1]).toBe(rem ? 1 : 3);
-      expect(after[2][0][2]).toContain("2027-01-03");
-    },
-  );
+        expect(await change(2)).toBe(502);
+        await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+        await modal.getByRole("button", { name: /cancel/i }).click();
+        await expect(modal).toBeHidden();
+        expect(await change(3)).toBe(200);
+        await expect(modal).toBeHidden();
+        async function read() {
+          const result = [];
+          for (const p of [
+            path + "/dates",
+            path + "/reminders",
+            vault + "/reminders",
+          ]) {
+            const rows = await api(p);
+            result.push(
+              rows.map(
+                (d: {
+                  id: number;
+                  month: number;
+                  day: number;
+                  next_occurrence: string;
+                }) => [d.id, d.day, d.next_occurrence],
+              ),
+            );
+          }
+          return result;
+        }
+        const before = await read();
+        console.log("new session", entry, JSON.stringify(before));
+        expect(before[1][0][1]).toBe(3);
+        expect(before[2][0][1]).toBe(3);
+        expect(original).toBeDefined();
+        const late = await page.request.put("/api" + endpoint, {
+          headers: { Authorization: "Bearer " + token },
+          data: original,
+        });
+        const after = await read();
+        console.log(
+          "after delayed",
+          entry,
+          "status",
+          late.status(),
+          JSON.stringify(after),
+        );
+        await page.reload();
+        await expect(
+          page.getByRole("navigation", { name: "Contact sections" }),
+        ).toBeVisible();
+        await page.screenshot({
+          path: info.outputPath("after-delayed-request.png"),
+        });
+        expect(after).toEqual(before);
+        expect(await read()).toEqual(before);
+        expect(after.map((rows) => rows.length)).toEqual([1, 1, 1]);
+        expect(late.status()).toBe(409);
+        expect(after[0][0][1]).toBe(rem ? 1 : 3);
+        expect(after[2][0][2]).toContain("2027-01-03");
+      },
+    );
 }
 
 // Hold a real snapshot of day 1 until a later session has read or saved.
@@ -1556,7 +1577,7 @@ async function standaloneEditor(page: Page, item: string) {
     const response = page.waitForResponse(
       (r) => r.url().endsWith(endpoint) && r.request().method() === "PUT",
     );
-    await dialog.getByRole("button", { name: /^OK$/i }).click();
+    await submitCalendarEdit(dialog);
     const r = await response;
     console.log(
       item,
@@ -1599,68 +1620,104 @@ async function standaloneEditor(page: Page, item: string) {
 }
 for (const item of ["dates", "reminders"]) {
   for (const delivered of [true, false]) {
-    test(
-      "FreshStandaloneEditor " + item + " delivered=" + delivered,
-      async ({ page }, info) => {
-        const { endpoint, rem, dialog, fields, reopen, submit, state, card } =
-          await standaloneEditor(page, item);
-        expect(await reopen()).toBe("1");
-        await pickCalendarOption(page, fields.nth(2), /^2$/);
-        await page.route(
-          "**/api" + endpoint,
-          async (route) => {
-            if (delivered) {
-              const r = await route.fetch();
-              console.log("server accepted", r.status());
-              expect(r.status()).toBe(200);
-            }
-            await route.fulfill({
-              status: 502,
-              json: { success: false, error: { message: "lost reply" } },
-            });
-          },
-          { times: 1 },
-        );
-        expect(await submit()).toBe(502);
-        await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
-        const before = await state();
-        console.log(item, "after gateway", JSON.stringify(before));
-        const day = delivered ? 2 : 1;
-        expect(before).toEqual([rem ? 1 : day, day, "2027-01-0" + day, 1, 1]);
-        await dialog.getByRole("button", { name: /cancel/i }).click();
-        await expect(dialog).toBeHidden();
-        const shown = await reopen();
-        console.log(item, "reopened day", shown);
-        await page.screenshot({ path: info.outputPath("editor-reopened.png") });
-        // A second save would invalidate the stale list and hide a lost receipt.
-        await dialog.getByRole("button", { name: /cancel/i }).click();
-        await expect(dialog).toBeHidden();
-        await expect(card).toContainText("Jan " + day + ", 2025");
-        console.log(
-          item,
-          "list after closing unchanged editor",
-          await card.innerText(),
-        );
-        await page.screenshot({
-          path: info.outputPath("list-closed.png"),
-          animations: "disabled",
-        });
-        expect(await state()).toEqual(before);
-        if (!rem)
-          await expect(page.getByTestId("contact-summary-card")).toContainText(
-            "Jan " + day + ", 2025",
+    for (const timing of ["immediate", "after loading"])
+      test(
+        "FreshStandaloneEditor " +
+          item +
+          " delivered=" +
+          delivered +
+          " " +
+          timing,
+        async ({ page }, info) => {
+          let firstRequest: object | undefined;
+          const {
+            endpoint,
+            rem,
+            dialog,
+            fields,
+            reopen,
+            submit,
+            state,
+            card,
+            token,
+            section,
+          } = await standaloneEditor(page, item);
+          expect(await reopen()).toBe("1");
+          await pickCalendarOption(page, fields.nth(2), /^2$/);
+          await page.route(
+            "**/api" + endpoint,
+            async (route) => {
+              firstRequest = route.request().postDataJSON();
+              if (delivered) {
+                const r = await route.fetch();
+                console.log("server accepted", r.status());
+                expect(r.status()).toBe(200);
+              }
+              if (timing === "after loading")
+                await waitForCalendarSpinner(dialog);
+              await route.fulfill({
+                status: 502,
+                json: { success: false, error: { message: "lost reply" } },
+              });
+            },
+            { times: 1 },
           );
-        expect(await reopen()).toBe(String(day));
-        await dialog.locator("input.ant-input").first().fill("Birch renewed");
-        expect(await submit()).toBe(200);
-        await expect(dialog).toBeHidden();
-        await page.reload();
-        const after = await state();
-        console.log(item, "after label-only edit", JSON.stringify(after));
-        expect.soft(shown).toBe(String(day));
-        expect(after).toEqual(before);
-      },
-    );
+          expect(await submit()).toBe(502);
+          await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+          const before = await state();
+          console.log(item, "after gateway", JSON.stringify(before));
+          const day = delivered ? 2 : 1;
+          expect(before).toEqual([rem ? 1 : day, day, "2027-01-0" + day, 1, 1]);
+          await dialog.getByRole("button", { name: /cancel/i }).click();
+          await expect(dialog).toBeHidden();
+          const shown = await reopen();
+          console.log(item, "reopened day", shown);
+          await page.screenshot({
+            path: info.outputPath("editor-reopened.png"),
+          });
+          // A second save would invalidate the stale list and hide a lost receipt.
+          await dialog.getByRole("button", { name: /cancel/i }).click();
+          await expect(dialog).toBeHidden();
+          await expect(card).toContainText("Jan " + day + ", 2025");
+          console.log(
+            item,
+            "list after closing unchanged editor",
+            await card.innerText(),
+          );
+          await page.screenshot({
+            path: info.outputPath("list-closed.png"),
+            animations: "disabled",
+          });
+          expect(await state()).toEqual(before);
+          if (!rem)
+            await expect(
+              page.getByTestId("contact-summary-card"),
+            ).toContainText("Jan " + day + ", 2025");
+          expect(await reopen()).toBe(String(day));
+          await dialog.locator("input.ant-input").first().fill("Birch renewed");
+          expect(await submit()).toBe(200);
+          await expect(dialog).toBeHidden();
+          expect(firstRequest).toBeDefined();
+          const replay = await page.request.put("/api" + endpoint, {
+            headers: { Authorization: "Bearer " + token },
+            data: firstRequest,
+          });
+          console.log("first request replay", item, delivered, replay.status());
+          expect(replay.status()).toBe(delivered ? 200 : 409);
+          if (delivered)
+            expect((await replay.json()).data.label).toBe("Birch renewed");
+          await page.reload();
+          await expect(
+            page.getByRole("navigation", { name: "Contact sections" }),
+          ).toBeVisible();
+          await section.click();
+          await expect(card).toContainText("Birch renewed");
+          const after = await state();
+          console.log(item, "after label-only edit", JSON.stringify(after));
+          expect.soft(shown).toBe(String(day));
+          expect(after).toEqual(before);
+        },
+      );
   }
 
   test("DelayedCalendarRemoval " + item, async ({ page }, info) => {

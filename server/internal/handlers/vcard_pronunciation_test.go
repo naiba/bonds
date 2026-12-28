@@ -19,6 +19,9 @@ func TestBirthdaySoundImport(t *testing.T) {
 		name, property string
 		skipped        int
 	}{
+		{"quoted_part", "item8.PHOTO;VALUE=CONTENT-ID:<desk.\"voice+tag\"@example.org>\r\n", 0},
+		{"quoted_uri", "item8.PHOTO;VALUE=CONTENT-ID:cid:%22voice%20part%22%40example.org\r\n", 0},
+		{"quoted_unclosed", "item8.PHOTO;VALUE=CONTENT-ID:<\"voice part@example.org>\r\n", 1},
 		{"literal_mixed_uri", "item8.PHOTO;VALUE=CONTENT-ID:cid:Voice+tag%40%5BiPv6%3A2001%3A\r\n db8%3A%3Ab%5D\r\n", 0},
 		{"literal_mixed_part", "item8.PHOTO;VALUE=CONTENT-ID:<Voice+tag@[iPv6:2001:\r\n db8::b]>\r\n", 0},
 		{"literal_canonical_uri", "item8.PHOTO;VALUE=CONTENT-ID:cid:Voice+tag%40%5BIPv6%3A2001%3A\r\n db8%3A%3Ab%5D\r\n", 0},
@@ -46,7 +49,7 @@ func TestBirthdaySoundImport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cards := "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Sato;Hana;;;\r\nFN:Hana Sato\r\n" + tc.property + "BDAY:19920411\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:2.1\r\nN:Smith;Lee;;;\r\nFN:Lee Smith\r\nBDAY:20050810\r\nEND:VCARD\r\n"
-			if strings.HasPrefix(tc.name, "logo_") {
+			if strings.HasPrefix(tc.name, "logo_") || strings.HasPrefix(tc.name, "quoted_") {
 				cards = strings.Replace(strings.Replace(cards, "VERSION:2.1\r\n", "", 1), "BDAY:19920411", "BDAY:19920411\r\nVERSION:2.1", 1)
 				t.Logf("upload %q", cards)
 			}

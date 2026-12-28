@@ -23,6 +23,10 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 		hidden         bool
 		status         int
 	}{
+		{"directory_invalid", "item1.ORG-DIRECTORY:https://example.org/ok\r\nitem7.OrG-DiReCtOrY:https://directory.example.org:8\r\n x43/a,b;c", false, 400},
+		{"directory_valid", "item1.ORG-DIRECTORY:https://example.org/ok\r\nitem7.OrG-DiReCtOrY:https://directory.example.org:8\r\n 443/a,b;c", false, 201},
+		{"literal_quoted", "item4.SOUND;VALUE=uri:cid:desk.%22voice+tag%22%40example.org\r\nBDAY:19920412", false, 201},
+		{"literal_atom", "item4.SOUND;VALUE=uri:cid:desk.voice+tag%40example.org\r\nBDAY:19920412", false, 201},
 		{"contact_invalid", "item8.CONTACT-URI:https://contact.example.org/form%ZZ", false, 400},
 		{"contact_valid", "item8.CONTACT-URI:https://contact.example.org/form%25", false, 201},
 		{"social_invalid", "SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://example.org/@river%ZZ", false, 400},

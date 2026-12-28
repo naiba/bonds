@@ -17,6 +17,8 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 	const photoURI = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	const august = "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815"
 	for _, tc := range []struct{ name, bad, good string }{
+		{"directory", "item7.ORG-DIRECTORY:https://directory.example.org/list?ref=%3Z", "item7.ORG-DIRECTORY:https://directory.example.org/list?ref=%3A"},
+		{"quoted_content_id", "SOUND:cid:%22voice%20part%40example.org", "SOUND:cid:%22voice%20part%22%40example.org"},
 		{"contact", "item8.CONTACT-URI:https://contact.example.org/form%ZZ", "item8.CONTACT-URI:https://contact.example.org/form%25"},
 		{"social", "SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://example.org/@river%ZZ", "SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://example.org/@river%25"},
 		{"author", "item4.NOTE;AUTHOR=\"https://directory.example.org/a,b%ZZ\":Reviewed", "item4.NOTE;AUTHOR=\"https://directory.example.org/a,b%25\":Reviewed"},
