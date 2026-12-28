@@ -52,7 +52,9 @@ the application's existing golang.org/x/text version (Go 1.26 minimum).
 The input CHARSET stays in Params for VERSION and revision checks.
 The encoder labels converted text as UTF-8. Malformed text fails the
 card before database writes. Binary values bypass
-text conversion. Media URI validation checks the scheme and raw escapes
+text conversion. PHOTO, LOGO and SOUND declarations must agree with the
+actual transfer. IrMC 2.1 SOUND with the sole type X-IRMC-N supports
+phonetic text, including quoted-printable and charset conversion. Media URI validation checks the scheme and raw escapes
 before text unescaping or field filtering. In data URIs only literal
 delimiters identify parameters and a final base64 flag. Decoding the
 payload once preserves plus signs. Validation keeps the original URI

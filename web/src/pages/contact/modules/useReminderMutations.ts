@@ -1,7 +1,5 @@
-import {
-  reserveDeletion,
-  useCalendarSubmission,
-} from "./useCalendarSubmission";
+import { useCalendarDeletion } from "./useCalendarDeletion";
+import { useCalendarSubmission } from "./useCalendarSubmission";
 import { App } from "antd";
 import {
   useMutation,
@@ -38,11 +36,6 @@ type ReminderMutationContext = {
 export type ReminderSaveMutationOperation =
   ContactSaveMutationOperation<ReminderSaveFormValues> &
     ReminderMutationContext & { readonly baseline?: ReminderSaveFormValues };
-
-export type ReminderDeleteMutationOperation = ReminderMutationContext & {
-  readonly kind: "delete";
-  readonly id: number;
-};
 
 type ReminderMutationConfig = {
   readonly scope: ContactQueryScope;
@@ -130,33 +123,7 @@ export function useReminderMutations({
     onError: (error: APIError) => message.error(error.message),
   });
 
-  const deleteMutation = useMutation({
-    ...contactCalendarMutationOptions(scope),
-    mutationFn: async (operation: ReminderDeleteMutationOperation) =>
-      api.reminders.contactsRemindersDelete(
-        operation.source.vaultId,
-        operation.source.contactId,
-        operation.id,
-        await reserveDeletion(
-          "reminder",
-          operation.source,
-          operation.id,
-          t("common.error"),
-        ),
-      ),
-    onSuccess: async (_data, operation) => {
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: queryKeyPrefixes.reminder.vault(operation.source.vaultId),
-        }),
-        queryClient.invalidateQueries({ queryKey: operation.listQueryKey }),
-        invalidateCalendarQueries(queryClient, operation.affectedScopes),
-        invalidateFeedQueries(queryClient, operation.affectedScopes),
-      ]);
-      message.success(t("modules.reminders.deleted"));
-    },
-    onError: (error: APIError) => message.error(error.message),
-  });
+  const deleteMutation = useCalendarDeletion("reminder", scope);
 
   return { saveMutation, deleteMutation };
 }

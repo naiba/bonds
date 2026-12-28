@@ -2443,3 +2443,203 @@ test.describe("first meeting instants in the viewer's zone", () => {
     expect(await page.pageErrors()).toEqual([]);
   });
 });
+for (const target of ["dates", "reminders", "linked"]) {
+  test(
+    "retry committed deletion from the same list " + target,
+    async ({ page }, info) => {
+      const { api, createContact, vault } = await setupEditor(page);
+      const date = target === "dates";
+      const path =
+        target === "reminders"
+          ? vault +
+            "/contacts/" +
+            (await api(vault + "/contacts", { first_name: "Birch" })).id
+          : (await createContact("Birch", 1)).path;
+      if (target === "reminders")
+        await api(path + "/reminders", {
+          label: "Visit",
+          type: "one_time",
+          year: 2030,
+          month: 4,
+          day: 11,
+          calendar_type: "gregorian",
+        });
+
+      const list = path + (date ? "/dates" : "/reminders");
+      const endpoint = "/api" + list + "/" + (await api(list))[0].id;
+      const keys: string[] = [];
+      const statuses: number[] = [];
+      await page.route("**" + endpoint, async (route) => {
+        if (route.request().method() !== "DELETE") return route.continue();
+        keys.push(route.request().headers()["idempotency-key"]);
+        const response = await route.fetch();
+        statuses.push(response.status());
+        if (keys.length === 1) return route.abort("failed");
+        await route.fulfill({ response });
+      });
+      await page.goto(path);
+      const nav = page.getByRole("navigation", { name: "Contact sections" });
+      const profile = nav.getByRole("button", {
+        name: "Profile and contact",
+        exact: true,
+      });
+      if (target === "linked") {
+        await profile.click();
+        await expect(
+          page.locator(".ant-card").filter({ hasText: "Important Dates" }),
+        ).toContainText("Jan 1, 2025");
+      }
+      await (
+        date
+          ? profile
+          : nav.getByRole("button", { name: "Notes and records", exact: true })
+      ).click();
+      const card = page
+        .locator(".ant-card")
+        .filter({ hasText: date ? "Important Dates" : "Reminders" });
+      const remove = card.locator('[aria-label="delete"]');
+      async function confirm() {
+        await remove.click();
+        await page.locator(".ant-popconfirm:visible .ant-btn-primary").click();
+        await expect(page.locator(".ant-popconfirm:visible")).toHaveCount(0);
+      }
+      const lost = page.waitForEvent(
+        "requestfailed",
+        (r) => r.method() === "DELETE" && r.url().endsWith(endpoint),
+      );
+      await confirm();
+      await lost;
+      await expect(page.locator(".ant-message-error")).toBeVisible();
+      expect(statuses).toEqual([204]);
+      expect(keys[0]).toBeTruthy();
+      expect(await api(list)).toHaveLength(0);
+      expect(await api(path + "/reminders")).toHaveLength(0);
+      const retry = page.waitForResponse(
+        (r) => r.request().method() === "DELETE" && r.url().endsWith(endpoint),
+      );
+      await confirm();
+      await (await retry).finished();
+      console.log(
+        target,
+        "DELETE results",
+        statuses,
+        "same reservation",
+        keys[0] === keys[1],
+      );
+      expect.soft(statuses).toEqual([204, 204]);
+      expect.soft(keys).toEqual([keys[0], keys[0]]);
+      await expect(remove).toHaveCount(0);
+      await card.screenshot({
+        path: info.outputPath("confirmed-deletion.png"),
+        animations: "disabled",
+      });
+      expect(await api(vault + "/reminders")).toHaveLength(0);
+      const days = await api(path + "/dates");
+      const calendar = await api(vault + "/calendar");
+      expect(calendar.reminders).toEqual([]);
+      expect(calendar.important_dates).toMatchObject(
+        target === "linked" ? [{ id: days[0].id, day: 1, month: 1 }] : [],
+      );
+      if (target === "linked") {
+        expect(days).toHaveLength(1);
+        expect(days[0]).toMatchObject({ day: 1, remind_me: false });
+        await profile.click();
+        await page
+          .locator(".ant-card")
+          .filter({ hasText: "Important Dates" })
+          .locator('[aria-label="edit"]')
+          .click();
+        await expect(
+          page.locator(".ant-modal:visible").getByRole("switch").first(),
+        ).toHaveAttribute("aria-checked", "false");
+      } else expect(days).toHaveLength(0);
+    },
+  );
+}
+
+for (const item of ["dates", "reminders"]) {
+  test(
+    "confirm deletion after seeing a concurrent edit " + item,
+    async ({ page }) => {
+      const { path, endpoint, rem, card, token, state } =
+        await standaloneEditor(page, item);
+      const headers = { Authorization: "Bearer " + token };
+      const list = "/api" + path + "/" + item;
+      const original = (
+        await (await page.request.get(list, { headers })).json()
+      ).data[0];
+      const confirmed = { ...original, day: 3 };
+      const url = "/api" + endpoint;
+      // The other editor commits only after DELETE has acquired its position
+      // in the server's edit order. The original page never reloads.
+      await page.route(
+        "**" + url,
+        async (route) => {
+          expect(route.request().method()).toBe("DELETE");
+          const edit = await page.request.put(url, {
+            headers,
+            data: confirmed,
+          });
+          expect(edit.status()).toBe(200);
+          expect(await state()).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+          await route.continue();
+        },
+        { times: 1 },
+      );
+      const remove = card.locator('[aria-label="delete"]');
+      async function confirm() {
+        await remove.click();
+        const deleted = page.waitForResponse(
+          (r) => r.request().method() === "DELETE" && r.url().endsWith(url),
+        );
+        await page.locator(".ant-popconfirm:visible .ant-btn-primary").click();
+        return deleted;
+      }
+      const refused = await confirm();
+      expect(refused.status()).toBe(409);
+      const oldKey = refused.request().headers()["idempotency-key"];
+      expect(oldKey).toBeTruthy();
+      await expect(page.locator(".ant-message-error")).toBeVisible();
+      await expect(card).toContainText("Jan 3");
+      expect(await state()).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+      const accepted = await confirm();
+      expect(accepted.status()).toBe(204);
+      const newKey = accepted.request().headers()["idempotency-key"];
+      expect(newKey).toBeTruthy();
+      expect(newKey).not.toBe(oldKey);
+      await expect(remove).toHaveCount(0);
+      expect(await state()).toEqual([
+        rem ? 1 : undefined,
+        undefined,
+        undefined,
+        0,
+        0,
+      ]);
+      const replacement = await page.request.post(list, {
+        headers,
+        data: confirmed,
+      });
+      expect(replacement.status()).toBe(201);
+      const id = (await replacement.json()).data.id;
+      expect(id).not.toBe(original.id);
+      expect((await page.request.fetch(accepted.request())).status()).toBe(204);
+      const late = await page.request.fetch(refused.request());
+      expect([409, 404]).toContain(late.status());
+      expect(
+        (await (await page.request.get(list, { headers })).json()).data,
+      ).toMatchObject([{ id, day: 3 }]);
+      expect(await state()).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+      console.log(
+        item,
+        "conflict",
+        refused.status(),
+        "fresh key",
+        newKey !== oldKey,
+        "replacement",
+        id,
+        "old request",
+        late.status(),
+      );
+    },
+  );
+}

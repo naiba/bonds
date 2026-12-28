@@ -209,9 +209,6 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 func decodeProperty(key string, field *Field, version string) error {
 	transfer := field.Params.Get("ENCODING")
 	qp := version == "2.1" && strings.EqualFold(transfer, "quoted-printable")
-	if qp {
-		delete(field.Params, "ENCODING")
-	}
 	var decoder *encoding.Decoder
 	if names, ok := field.Params["CHARSET"]; ok {
 		if len(names) != 1 {
@@ -250,6 +247,9 @@ func decodeProperty(key string, field *Field, version string) error {
 			return err
 		}
 		field.Value = parseValue(text)
+	}
+	if qp {
+		delete(field.Params, "ENCODING")
 	}
 	return nil
 }

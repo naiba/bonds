@@ -22,7 +22,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 		for _, withdraw := range []bool{false, true} {
 			for _, mode := range []string{
 				"changed-version-charset", "report_changed-version-v3", "report_v3-relocated", "changed-birthday-charset", "report_changed-birthday-charset",
-				"damaged-header", "report_damaged-header", "confirm_damaged-header", "damaged-photo", "report_damaged-photo", "v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
+				"damaged-declaration", "report_damaged-declaration", "damaged-header", "report_damaged-header", "confirm_damaged-header", "damaged-photo", "report_damaged-photo", "v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
 				"report_v3-combined", "report_v3-relocated-combined", "confirm_v3-combined",
 				"changed-v3-email", "changed-v3-phone",
 				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
@@ -118,6 +118,11 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							return strings.Replace(payload.String(), "VERSION:3.0\r\n", "VERSION;CHARSET=\"ISO-\r\n 8859-1\":3.0\r\n", 1)
 						case "changed-birthday-charset":
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;CHARSET=US-ASCII:", 1)
+						case "damaged-declaration":
+							if damaged {
+								v3 := strings.Replace(payload.String(), versionLine, "VERSION:3.0\r\n", 1)
+								return strings.Replace(v3, "END:VCARD", "item7.PHOTO;VALUE=binary:https://example.org/portrait\r\nEND:VCARD", 1)
+							}
 						case "damaged-header":
 							if damaged {
 								return strings.Replace(payload.String(), "END:VCARD", "item7.PHOTO;VALUE=uri:data:image/png;name=A%ZZB;base64,QUJD\r\nEND:VCARD", 1)

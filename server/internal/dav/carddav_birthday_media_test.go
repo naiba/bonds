@@ -1,0 +1,145 @@
+package dav
+
+import (
+	"bytes"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/emersion/go-vcard"
+	"github.com/labstack/echo/v5"
+	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/services"
+	"github.com/naiba/bonds/internal/testutil"
+	"github.com/naiba/bonds/pkg/avatar"
+)
+
+func TestDeviceBirthdayMedia(t *testing.T) {
+	const logo = "item8.LOGO;VALUE=\"BiNaRy\":cid:logo@example.org"
+	for _, tc := range []struct {
+		name, property string
+		hidden         bool
+		status         int
+	}{
+		{"logo_binary", logo, false, 400},
+		{"logo_uri", strings.Replace(logo, "BiNaRy", "uri", 1), false, 201},
+		{"embedded", "", false, 201},
+		{"embedded_uri", "", false, 400},
+		{"hidden_invalid", logo, true, 400},
+		{"hidden_valid", strings.Replace(logo, "BiNaRy", "uri", 1), true, 201},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := testutil.SetupTestDB(t)
+			app := echo.New()
+			dir := t.TempDir()
+			SetupDAVRoutes(app, db, dir)
+			user, email, password := createDAVHTTPTestUser(t, db)
+			vault, id := createDAVHTTPTestContact(t, db, user, "Rowan", "House")
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			peer, err := services.NewContactService(db).CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Ash"})
+			check(err)
+			var birth models.ContactImportantDateType
+			check(db.First(&birth, "vault_id=? AND internal_type=?", vault, "birthdate").Error)
+			_, err = services.NewImportantDateService(db).Create(id, vault, dto.CreateImportantDateRequest{ContactImportantDateTypeID: &birth.ID, Label: "Birthday", Year: new(1992), Month: new(4), Day: new(11), DatePrecision: "full", RemindMe: new(true)})
+			check(err)
+			photo := avatar.GenerateInitials("Rowan House", 32)
+			if tc.property == "" {
+				_, err = services.NewVaultFileService(db, dir).UploadContactAvatar(id, vault, user, "portrait.png", "image/png", int64(len(photo)), bytes.NewReader(photo))
+			} else {
+				fields := []string{"birthday"}
+				if tc.hidden {
+					fields = []string{"address"}
+				}
+				_, err = services.NewCardDAVMemberSyncService(db).Update(vault, user, dto.UpdateCardDAVMemberSyncRequest{Match: "all", SyncFields: fields})
+			}
+			check(err)
+			send := func(target, body, tag string) *httptest.ResponseRecorder {
+				method := "GET"
+				if body != "" {
+					method = "PUT"
+				}
+				req := httptest.NewRequest(method, "/dav/addressbooks/"+user+"/"+vault+"/"+target+".vcf", strings.NewReader(body))
+				req.SetBasicAuth(email, password)
+				req.Header.Set("Content-Type", "text/vcard")
+				if tag != "" {
+					req.Header.Set("If-Match", tag)
+				}
+				w := httptest.NewRecorder()
+				app.ServeHTTP(w, req)
+				return w
+			}
+			read := func(target string) (string, string) {
+				r := send(target, "", "")
+				if r.Code != 200 || r.Header().Get("ETag") == "" || !strings.Contains(r.Body.String(), "UID:"+target) {
+					t.Fatal(r.Code, r.Body.String())
+				}
+				return r.Body.String(), r.Header().Get("ETag")
+			}
+			original, tag := read(id)
+			other, peerTag := read(peer.ID)
+			before := calendarSnapshot(t, db)
+			if len(before.Dates) != 1 || len(before.Reminders) != 1 || len(before.Schedules) != 1 || before.Schedules[0].ScheduledAt.Day() != 11 || strings.Contains(original, "BDAY:") == tc.hidden {
+				t.Fatal("unexpected starting calendar")
+			}
+			body := "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + id + "\r\nFN:Elm\r\nN:;Elm;;;\r\n" + tc.property + "\r\nEND:VCARD\r\n"
+			verifyPhoto := func(raw string) {
+				card, err := vcard.NewDecoder(strings.NewReader(raw)).Decode()
+				check(err)
+				assertCardDAVPhoto(t, card, photo, "PNG")
+			}
+			if tc.property == "" {
+				verifyPhoto(original)
+				body = strings.ReplaceAll(strings.ReplaceAll(original, "19920411", "19920412"), "1992-04-11", "1992-04-12")
+				if body == original {
+					t.Fatal("missing birthday")
+				}
+				if tc.status == 400 {
+					body = strings.Replace(body, "PHOTO;", "PHOTO;VALUE=uri;", 1)
+				}
+			}
+			response := send(id, body, tag)
+			after, now := read(id)
+			got := calendarSnapshot(t, db)
+			t.Logf("%s PUT If-Match=%s input=%q expected=%d HTTP=%d same tag=%t dates/reminders/pending=%d/%d/%d", db.Dialector.Name(), tag, body, tc.status, response.Code, tag == now, len(got.Dates), len(got.Reminders), len(got.Schedules))
+			if response.Code != tc.status {
+				t.Errorf("unexpected status %d", response.Code)
+			}
+			if second, later := read(peer.ID); second != other || later != peerTag {
+				t.Error("independent contact changed")
+			}
+			if tc.property == "" {
+				verifyPhoto(after)
+			}
+			if tc.status == 400 {
+				if original != after || now != tag || !reflect.DeepEqual(before, got) {
+					t.Error("invalid media authorized a replacement")
+				}
+				return
+			}
+			if now == tag || send(id, body, tag).Code != 412 {
+				t.Error("stale replacement succeeded")
+			}
+			switch {
+			case tc.hidden:
+				if !reflect.DeepEqual(before, got) {
+					t.Error("deleted hidden birthday")
+				}
+			case tc.property != "":
+				if len(got.Dates)+len(got.Reminders)+len(got.Schedules) != 0 {
+					t.Error("omission did not clear birthday")
+				}
+			default:
+				if len(got.Dates) != 1 || got.Dates[0].ID != before.Dates[0].ID || *got.Dates[0].Day != 12 || len(got.Reminders) != 1 || got.Reminders[0].ID != before.Reminders[0].ID || *got.Reminders[0].Day != 12 || len(got.Schedules) != 1 || got.Schedules[0].ContactReminderID != before.Reminders[0].ID || got.Schedules[0].ScheduledAt.Day() != 12 || got.Schedules[0].ScheduledAt.Month() != 4 {
+					t.Fatal("photo round trip lost birthday or schedule")
+				}
+			}
+		})
+	}
+}

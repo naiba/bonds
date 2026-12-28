@@ -8,35 +8,58 @@ import (
 	"strings"
 )
 
+// Decide the representation while the complete transfer declaration is
+// still available. A syntactically valid URI cannot satisfy VALUE=binary.
+func mediaReference(key string, params Params, version string) (bool, error) {
+	kind := strings.ToLower(params.Get(ParamValue))
+	if values, ok := params[ParamValue]; ok && (len(values) != 1 || kind == "") {
+		return false, errors.New("vcard: ambiguous media value type")
+	}
+	encoding := strings.ToLower(params.Get("ENCODING"))
+	types := params[ParamType]
+	if encoding == "b" || encoding == "base64" {
+		// decodeTransfer already validated the bytes. Mixed-version
+		// v4 exports support only the typed, implicit 2.1 BASE64 form.
+		if version == "4.0" {
+			if encoding == "base64" && params.Get(ParamType) != "" && kind == "" {
+				return false, nil
+			}
+		} else if kind == "" || kind == "binary" {
+			return false, nil
+		}
+		return false, errors.New("vcard: conflicting media encoding")
+	}
+	// IrMC phones put a phonetic name in SOUND. Only an unambiguous
+	// 2.1 name reading is text. Other sound types still require media.
+	if version == "2.1" && key == FieldSound && len(types) == 1 && strings.EqualFold(types[0], "X-IRMC-N") && (kind == "" || kind == "text") {
+		return false, nil
+	}
+	if kind == "" || kind == "uri" || version == "2.1" && (kind == "url" || kind == "content-id") {
+		return true, nil
+	}
+	return false, errors.New("vcard: invalid media value type")
+}
+
 // Check the unfolded value before TEXT unescaping or member filtering.
 // A damaged photo must not authorize a whole-card birthday replacement.
 func validateMediaURI(key string, field *Field, version string) error {
-	media := key == FieldPhoto || key == FieldLogo || key == FieldSound
-	kind := field.Params.Get(ParamValue)
-	if media {
-		if values, ok := field.Params[ParamValue]; ok && (len(values) != 1 || kind == "" || version == "4.0" && !strings.EqualFold(kind, "uri")) {
-			return errors.New("vcard: invalid media value type")
-		}
-		encoding := field.Params.Get("ENCODING")
-		if strings.EqualFold(encoding, "b") || strings.EqualFold(encoding, "base64") {
-			// decodeTransfer checked the bytes. Only the typed 2.1 BASE64
-			// form is supported on mixed-version cards. ENCODING=b alone
-			// cannot replace the default URI required by v4.
-			legacy := strings.EqualFold(encoding, "base64") && field.Params.Get(ParamType) != ""
-			if kind != "" && !strings.EqualFold(kind, "binary") || version == "4.0" && !legacy {
-				return errors.New("vcard: conflicting media encoding")
-			}
-			return nil
-		}
-	}
 	value := field.Value
 	scheme, body, _ := strings.Cut(value, ":")
 	data := strings.EqualFold(scheme, "data")
-	if !media && (!data || !isURIValue(key, field, version) && !(key == FieldKey && kind == "")) {
-		return nil
-	}
-	if values, ok := field.Params[ParamValue]; ok && (len(values) != 1 || kind == "") {
-		return errors.New("vcard: ambiguous data URI value type")
+	switch key {
+	case FieldPhoto, FieldLogo, FieldSound:
+		reference, err := mediaReference(key, field.Params, version)
+		if err != nil || !reference {
+			return err
+		}
+	default:
+		kind := field.Params.Get(ParamValue)
+		if !data || !isURIValue(key, field, version) && !(key == FieldKey && kind == "") {
+			return nil
+		}
+		if values, ok := field.Params[ParamValue]; ok && (len(values) != 1 || kind == "") {
+			return errors.New("vcard: ambiguous data URI value type")
+		}
 	}
 	if !validAbsoluteURI(value) {
 		return errors.New("vcard: invalid media URI")

@@ -19,12 +19,27 @@ import (
 // recovers the publication at a new href. Only the remote's accepted writes
 // establish what actually happened.
 func TestDavRelocatedBirthdayTakeover(t *testing.T) {
+	t.Run("photo", func(t *testing.T) { testRelocatedBirthday(t, false) })
+	t.Run("pronunciation", func(t *testing.T) { testRelocatedBirthday(t, true) })
+}
+func testRelocatedBirthday(t *testing.T, pronunciation bool) {
 	for _, move := range []bool{false, true} {
 		for _, independent := range []bool{false, true} {
 			t.Run(fmt.Sprintf("move_%t/independent_%t", move, independent), func(t *testing.T) {
 				pull, books, cards, vault, user, account := setupDavSyncTest(t)
 				db := pull.db
-				id := createPublishedBirthday(t, db, vault, user)
+				var id string
+				if pronunciation {
+					const input = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Hana Sato\r\nN:Sato;Hana;;;\r\nSOUND;X-IRMC-N:SATO;HANA;;;\r\nBDAY:19920409\r\nEND:VCARD\r\n"
+					imported, err := cards.ImportVCard(vault, user, strings.NewReader(input))
+					checkDavPublication(t, err)
+					if len(imported.Contacts) != 1 || imported.Contacts[0].FirstName != "Hana" {
+						t.Fatal("missing pronunciation card", imported)
+					}
+					id = imported.Contacts[0].ID
+				} else {
+					id = createPublishedBirthday(t, db, vault, user)
+				}
 				editPublishedBirthday(t, db, id, vault, 10)
 				const assigned = "/people/assigned.vcf"
 				original := "/people/" + id + ".vcf"
@@ -80,7 +95,11 @@ func TestDavRelocatedBirthdayTakeover(t *testing.T) {
 							t.Error("expected UID lookup", string(data))
 						}
 						tag, body := "initial", stored
-						if damaged {
+						if damaged && pronunciation {
+							body = strings.Replace(body, "VERSION:4.0", "VERSION:3.0", 1)
+							body = strings.Replace(body, "END:VCARD", "SOUND;TYPE=X-IRMC-N;VALUE=binary:cid:voice@example.org\r\nEND:VCARD", 1)
+							t.Logf("UID query at %s: %q", assigned, body)
+						} else if damaged {
 							body = strings.Replace(body, "END:VCARD", "PHOTO:data:image/png;base64,QUJ=REU=\r\nEND:VCARD", 1)
 						} else if independent {
 							tag = "independent"

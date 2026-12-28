@@ -26,6 +26,8 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 		{"version_order", "VERSION;LANGUAGE=en;CHARSET=US-ASCII:4.0", august},
 		{"grouped_version", "item.VERSION:4.0", august},
 		{"duplicate_version", "VERSION:4.0\r\nVERSION:4.0", august},
+		{"legacy_media_move_text", "PHOTO;VALUE=text:https://example.org/portrait", "PHOTO;VALUE=uri:https://example.org/portrait\r\n" + august},
+		{"legacy_media_move_binary", "PHOTO;VALUE=binary:data:image/png;base64,QUJD", "PHOTO;VALUE=uri:data:image/png;base64,QUJD\r\n" + august},
 		{"legacy_media_text", "PHOTO;VALUE=text:data:image/jpeg;base64,QUJ=REU=", "PHOTO;VALUE=uri:https://example.org/portrait"},
 		{"legacy_media_binary", "PHOTO;VALUE=binary:data:image/jpeg;base64,QUJ=REU=", "PHOTO;VALUE=binary;ENCODING=b:QUJDREU="},
 		{"text_photo", "PHOTO;VALUE=text:data:image/jpeg;base64,QUJ=REU=", "PHOTO;VALUE=uri:data:image/png;base64,+/8%3D"},
@@ -65,7 +67,7 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 			check(db.First(&prior, "contact_reminder_id=?", original.ID).Error)
 			const path = "/people/cedar.vcf"
 			destination, deleted := path, ""
-			if tc.name == "rename" {
+			if tc.name == "rename" || strings.HasPrefix(tc.name, "legacy_media_move") {
 				destination = "/people/leaf.vcf"
 				deleted = `<d:response><d:href>/people/cedar.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>`
 			}
@@ -133,8 +135,8 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 					if result.Errors == 0 || *book.DistantSyncToken != "before" || state.DistantURI != path || state.DistantEtag != "old" || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Day != 11 || len(reminders) != 1 || reminders[0].ID != original.ID || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].ID != prior.ID || !rows[0].ScheduledAt.Equal(prior.ScheduledAt) || rows[0].ScheduledAt.Day() != 11 {
 						t.Error("invalid revision changed birthday or delivery")
 					}
-				} else if tc.good == august {
-					if result.Errors != 0 || *book.DistantSyncToken != "after" || state.DistantEtag != "new" || state.DistantURI != path || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Year != 2024 || *dates[0].Month != 8 || *dates[0].Day != 15 || len(reminders) != 1 || reminders[0].ID != original.ID || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].UserNotificationChannelID != prior.UserNotificationChannelID || rows[0].ScheduledAt.Month() != 8 || rows[0].ScheduledAt.Day() != 15 || i == 2 && result.Updated != 0 {
+				} else if strings.HasSuffix(tc.good, august) {
+					if result.Errors != 0 || *book.DistantSyncToken != "after" || state.DistantEtag != "new" || state.DistantURI != destination || len(dates) != 1 || dates[0].ID != date.ID || *dates[0].Year != 2024 || *dates[0].Month != 8 || *dates[0].Day != 15 || len(reminders) != 1 || reminders[0].ID != original.ID || len(rows) != 1 || rows[0].ContactReminderID != original.ID || rows[0].UserNotificationChannelID != prior.UserNotificationChannelID || rows[0].ScheduledAt.Month() != 8 || rows[0].ScheduledAt.Day() != 15 || i == 2 && result.Updated != 0 {
 						t.Fatal("corrected version did not reschedule once")
 					}
 				} else if result.Errors != 0 || *book.DistantSyncToken != "after" || state.DistantURI != destination || state.DistantEtag != "new" || len(dates)+len(reminders)+len(rows) != 0 || i == 2 && result.Updated != 0 {

@@ -122,21 +122,6 @@ export function useCalendarEditor<Row extends { id?: number }>(
   return { ...editor, openEdit };
 }
 
-export async function reserveDeletion(
-  kind: CalendarKind,
-  source: ContactQueryScope,
-  id: number,
-  errorMessage: string,
-) {
-  const { data } = await api.contacts.contactsProfileSubmissionsCreate(
-    source.vaultId,
-    source.contactId,
-    { kind: kind === "date" ? "del_date" : "del_reminder", target_id: id },
-  );
-  if (!data?.submission_id) throw new Error(errorMessage);
-  return { headers: { "Idempotency-Key": data.submission_id } };
-}
-
 // Mutation scopes serialize sends, but a gateway can lose the response
 // after commit. Only the server can decide whether to POST or edit that row.
 export function useCalendarSubmission(kind: CalendarKind) {
