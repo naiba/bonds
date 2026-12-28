@@ -383,9 +383,7 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		// the client; reconcile them against their stored values so they stay
 		// untouched even when other members do synchronize them.
 		card = view.restoreExcludedProperties(card, services.BuildContactCardDAVV3(&current))
-		firstName, lastName := extractNameFromCard(card)
-		contact.FirstName = strPtrOrNil(firstName)
-		contact.LastName = strPtrOrNil(lastName)
+		applyDeviceName(&contact, card)
 		contact.Nickname = strPtrOrNil(card.Value(vcard.FieldNickname))
 		contact.LastUpdatedAt = &now
 		if err := b.db.Transaction(func(tx *gorm.DB) error {
@@ -404,7 +402,7 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 				return err
 			}
 			// Reconciliation owns company_id; never restore its old selection.
-			return tx.Model(&contact).Select("first_name", "last_name", "nickname", "last_updated_at", "updated_at").Updates(&contact).Error
+			return tx.Model(&contact).Select("first_name", "last_name", "middle_name", "prefix", "suffix", "nickname", "last_updated_at", "updated_at").Updates(&contact).Error
 		}); err != nil {
 			return nil, err
 		}
@@ -427,15 +425,13 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	}
 	// New contacts may only receive the fields this address book exposes.
 	card = view.restoreExcludedProperties(card, nil)
-	firstName, lastName := extractNameFromCard(card)
 	contact = models.Contact{
 		VaultID:       vaultID,
-		FirstName:     strPtrOrNil(firstName),
-		LastName:      strPtrOrNil(lastName),
 		Nickname:      strPtrOrNil(card.Value(vcard.FieldNickname)),
 		JobPosition:   strPtrOrNil(card.Value(vcard.FieldTitle)),
 		LastUpdatedAt: &now,
 	}
+	applyDeviceName(&contact, card)
 	if err := b.db.Create(&contact).Error; err != nil {
 		return nil, err
 	}
@@ -647,17 +643,23 @@ func preloadContactForCardDAV(db *gorm.DB) *gorm.DB {
 		Preload("File")
 }
 
-// extractNameFromCard extracts first name and last name from a vCard.
-func extractNameFromCard(card vcard.Card) (string, string) {
-	name := card.Name()
-	if name != nil && (name.GivenName != "" || name.FamilyName != "") {
-		return name.GivenName, name.FamilyName
+// Devices send either a complete structured name or just the fields
+// they support. Update supplied components (including explicit blanks)
+// without dropping stored names on an FN-only or shortened PUT.
+func applyDeviceName(contact *models.Contact, card vcard.Card) {
+	name := services.ContactNameFromVCard(card)
+	contact.FirstName = strPtrOrNil(name.GivenName)
+	contact.LastName = strPtrOrNil(name.FamilyName)
+	count := name.ComponentCount()
+	if count >= 3 {
+		contact.MiddleName = strPtrOrNil(name.AdditionalName)
 	}
-	fn := card.Value(vcard.FieldFormattedName)
-	if fn != "" {
-		return fn, ""
+	if count >= 4 {
+		contact.Prefix = strPtrOrNil(name.HonorificPrefix)
 	}
-	return "", ""
+	if count >= 5 {
+		contact.Suffix = strPtrOrNil(name.HonorificSuffix)
+	}
 }
 
 // matchesQuery checks if a vCard matches a CardDAV address book query.

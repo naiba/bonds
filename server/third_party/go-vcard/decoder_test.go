@@ -244,3 +244,26 @@ func TestCardTransferIntegrity(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaValueTypes(t *testing.T) {
+	for _, tc := range []struct {
+		version, property string
+		valid             bool
+	}{
+		{"4.0", "item9.PHOTO;VALUE=\"TeXt\":DaTa:image/png;base64,+/8%3D", false},
+		{"4.0", "LOGO;VALUE=binary:data:image/png;base64,QUJ=REU=", false},
+		{"4.0", "SOUND;VALUE=text:data:audio/basic;base64,QUJ=REU=", false},
+		{"4.0", "PHOTO;VALUE=uri;VALUE=uri:data:image/png;base64,+/8%3D", false},
+		{"4.0", "KEY;VALUE=text:data:text/plain;base64,QUJ=REU=", true},
+		{"4.0", "PHOTO;VALUE=uri:data:image/png;base64,+/8%3D", true},
+		{"3.0", "PHOTO;VALUE=binary;ENCODING=b:QUJDREU=", true},
+		{"3.0", "PHOTO;VALUE=binary:data:image/png;base64,QUJ=REU=", false},
+		{"3.0", "PHOTO;VALUE=text:data:image/png;base64,QUJ=REU=", false},
+		{"2.1", "PHOTO;GIF;ENCODING=BASE64:QUJDREU=", true},
+	} {
+		_, err := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:" + tc.version + "\r\n" + tc.property + "\r\nEND:VCARD\r\n")).Decode()
+		if (err == nil) != tc.valid {
+			t.Errorf("%s %q valid=%v err=%v", tc.version, tc.property, tc.valid, err)
+		}
+	}
+}

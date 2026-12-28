@@ -106,8 +106,15 @@ END:VCARD
 	if replace(peer.ID, "", `"stale"`) != 412 {
 		t.Error("lost conditional status")
 	}
+	const note = "\r\nNOTE:data:image/jpeg;base64,QUJ=REU="
+	const filtered = "item9.PHOTO;VALUE=\"UrI\":DaTa:image/png;base64,+/8%3D" + note
 	const photo = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	for _, tc := range []struct{ uid, field string }{
+		{id, strings.Replace(filtered, "UrI", "TeXt", 1)},
+		{id, "PHOTO;VALUE=binary:data:image/jpeg;base64,QUJ=REU="},
+		{id, "PHOTO;VALUE=text:data:image/jpeg;base64,QUJ=REU="},
+		{id, "PHOTO;VALUE=uri:data:image/png;base64,+/8%253D"},
+		{id, "VERSION;CHARSET=US-ASCII:4.0"},
 		{peer.ID, ""}, {id, "PHOTO;ENCODING:QUJ"}, {id, "BDAY;ENCODING:20240815"}, {id, "item2.BDAY;cAlScAlE;VALUE=date:20240815"}, {id, "PHOTO:data:image/jpeg;base64,QUJ=REU="}, {id, photo + "%3DAA%3D%3D"},
 	} {
 		code := replace(tc.uid, tc.field, tag)
@@ -116,6 +123,10 @@ END:VCARD
 			t.Fatalf("unsafe replacement %s %q status=%d tag=%q birthday=%q", tc.uid, tc.field, code, now, after.Value("BDAY"))
 		}
 	}
+	if replace(id, photo+"AAA%3D%3D\r\nBDAY:19920411", tag)/100 != 2 {
+		t.Fatal("valid folded data URI rejected")
+	}
+	_, tag = read(id)
 	if replace(id, "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815", tag)/100 != 2 {
 		t.Fatal("valid date rejected")
 	}
@@ -126,7 +137,13 @@ END:VCARD
 	if next == tag || strings.ReplaceAll(edited.Value("BDAY"), "-", "") != "20240815" || updated.ID != reminder.ID || len(rows) != 1 || rows[0].ScheduledAt.Month() != 8 || rows[0].ScheduledAt.Day() != 15 {
 		t.Fatal("incorrect reschedule", edited, rows)
 	}
-	if replace(id, photo+"AAA%3D%3D", next)/100 != 2 {
+	if replace(id, strings.Replace(filtered, "UrI", "TeXt", 1), next)/100 != 4 {
+		t.Fatal("accepted conflicting photo type")
+	}
+	if after, current := read(id); current != next || !reflect.DeepEqual(edited, after) || !reflect.DeepEqual(rows, pending()) {
+		t.Fatal("invalid replacement changed the current revision")
+	}
+	if replace(id, filtered, next)/100 != 2 || replace(id, filtered, next) != 412 {
 		t.Fatal("legal omission rejected")
 	}
 	final, last := read(id)

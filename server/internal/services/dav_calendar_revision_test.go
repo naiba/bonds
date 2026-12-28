@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,8 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		for _, withdraw := range []bool{false, true} {
 			for _, mode := range []string{
-				"v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
+				"changed-version-charset", "report_changed-version-v3", "report_v3-relocated", "changed-birthday-charset", "report_changed-birthday-charset",
+				"damaged-photo", "report_damaged-photo", "v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
 				"report_v3-combined", "report_v3-relocated-combined", "confirm_v3-combined",
 				"changed-v3-email", "changed-v3-phone",
 				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
@@ -110,6 +112,16 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;VALUE=text:", 1)
 						case "changed-scale":
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;CALSCALE=chinese:", 1)
+						case "changed-version-charset":
+							line = "VERSION;CHARSET=US-ASCII:4.0\r\n"
+						case "changed-version-v3":
+							return strings.Replace(payload.String(), "VERSION:3.0\r\n", "VERSION;CHARSET=\"ISO-\r\n 8859-1\":3.0\r\n", 1)
+						case "changed-birthday-charset":
+							return strings.Replace(payload.String(), "BDAY:", "BDAY;CHARSET=US-ASCII:", 1)
+						case "damaged-photo":
+							if damaged {
+								return strings.Replace(payload.String(), "END:VCARD", "PHOTO;VALUE=text:data:image/jpeg;base64,QUJ=REU=\r\nEND:VCARD", 1)
+							}
 						case "damaged-uri":
 							if damaged {
 								return strings.Replace(payload.String(), "END:VCARD", "PHOTO:data:image/jpeg;base64,QUJ=REU=\r\nEND:VCARD", 1)
@@ -596,5 +608,45 @@ func TestDavEmailProjectionUpgrade(t *testing.T) {
 	card.Get("EMAIL").Params.Add("TYPE", "work")
 	if matchesDavCard(staged, card) {
 		t.Fatal("lost an independent v3 type")
+	}
+}
+
+// A digest staged by the previous encoder can acknowledge an unchanged
+// card. It must not authorize a change of component ownership on readback.
+func TestDavStructuredRevision(t *testing.T) {
+	decode := func(wire string) vcard.Card {
+		t.Helper()
+		card, err := vcard.NewDecoder(strings.NewReader(wire)).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return card
+	}
+	const previous = "BEGIN:VCARD\r\nVERSION:4.0\r\nBDAY:19920411\r\nFN:Ana\r\nKIND:individual\r\nN:Grove;Ana;;;\r\nUID:ana\r\nEND:VCARD\r\n"
+	staged := fmt.Sprintf("%x", sha256.Sum256([]byte(previous)))
+	for _, readback := range []string{previous, strings.Replace(previous, "BDAY:19920411", "BDAY;CALSCALE=gregorian:1992-04-11", 1)} {
+		if !matchesDavCard(staged, decode(readback)) {
+			t.Fatalf("cannot acknowledge earlier publication: %q", readback)
+		}
+	}
+	for _, tc := range []struct{ left, right string }{
+		{`N:Grove\;West;Ana;;;`, `N:Grove;West\;Ana;;;`},
+		{`ADR:;;Oak\;West;Town;;;`, `ADR:;;Oak;West\;Town;;;`},
+		{`ORG:Garden\;West;Sales`, `ORG:Garden;West\;Sales`},
+	} {
+		wire := func(line string) string {
+			base := previous
+			if strings.HasPrefix(line, "N:") {
+				base = strings.Replace(base, "N:Grove;Ana;;;\r\n", "", 1)
+			}
+			return strings.Replace(base, "UID:ana", line+"\r\nUID:ana", 1)
+		}
+		a, b := decode(wire(tc.left)), decode(wire(tc.right))
+		key, _, _ := strings.Cut(tc.left, ":")
+		digest := davExportDigest(a)
+		t.Logf("staged=%q readback=%q same flat value=%t match=%t", tc.left, tc.right, a.Value(key) == b.Value(key), matchesDavCard(digest, b))
+		if a.Value(key) != b.Value(key) || !matchesDavCard(digest, a) || matchesDavCard(digest, b) {
+			t.Error("component boundary missing from revision", key)
+		}
 	}
 }

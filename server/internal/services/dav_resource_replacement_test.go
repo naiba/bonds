@@ -17,6 +17,15 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 	const photoURI = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	const august = "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815"
 	for _, tc := range []struct{ name, bad, good string }{
+		{"version_charset", "VERSION;CHARSET=US-ASCII:4.0", august},
+		{"version_order", "VERSION;LANGUAGE=en;CHARSET=US-ASCII:4.0", august},
+		{"grouped_version", "item.VERSION:4.0", august},
+		{"duplicate_version", "VERSION:4.0\r\nVERSION:4.0", august},
+		{"legacy_media_text", "PHOTO;VALUE=text:data:image/jpeg;base64,QUJ=REU=", "PHOTO;VALUE=uri:https://example.org/portrait"},
+		{"legacy_media_binary", "PHOTO;VALUE=binary:data:image/jpeg;base64,QUJ=REU=", "PHOTO;VALUE=binary;ENCODING=b:QUJDREU="},
+		{"text_photo", "PHOTO;VALUE=text:data:image/jpeg;base64,QUJ=REU=", "PHOTO;VALUE=uri:data:image/png;base64,+/8%3D"},
+		{"binary_photo", "PHOTO;VALUE=binary:data:image/jpeg;base64,QUJ=REU=", "NOTE:data:image/jpeg;base64,QUJ=REU="},
+		{"encoded_twice", "PHOTO;VALUE=uri:data:image/png;base64,+/8%253D", "PHOTO:https://example.org/picture"},
 		{"conflicting_value", "PHOTO;VALUE=text;VALUE=uri:data:image/jpeg;base64,QUJ=REU=", "PHOTO;GIF;ENCODING=BASE64:QUJDREU="},
 		{"duplicate_marker", "PHOTO:data:image/jpeg;base64;base64,QUJDREU=", "BDAY:"},
 		{"photo_uri", photoURI + "%3DAA%3D%3D", photoURI + "AAA%3D%3D"},
@@ -70,8 +79,11 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 				select {
 				case property := <-properties:
 					data := cedarResource
-					if tc.name == "rename" || tc.name == "photo" {
+					if tc.name == "rename" || tc.name == "photo" || strings.HasPrefix(tc.name, "legacy_media") {
 						data = strings.Replace(data, "VERSION:4.0", "VERSION:3.0", 1)
+					}
+					if strings.Contains(property, "VERSION") {
+						data = strings.Replace(data, "VERSION:4.0\r\n", "", 1)
 					}
 					data = strings.Replace(data, "BDAY:19920411", property, 1)
 					writeDavAddressResults(w, davAddressResult(destination, `"new"`, data))

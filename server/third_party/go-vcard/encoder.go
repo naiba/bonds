@@ -69,12 +69,17 @@ func formatLine(key string, field *Field, version string) string {
 	sort.Strings(keys)
 	for _, pk := range keys {
 		for _, pv := range field.Params[pk] {
+			// Params keeps the source declaration for revision checks. The
+			// encoded value after conversion is always UTF-8.
+			if pk == "CHARSET" && field.convertedCharset {
+				pv = "UTF-8"
+			}
 			s += ";" + formatParam(pk, pv)
 		}
 	}
 
-	if strings.EqualFold(key, FieldOrganization) {
-		s += ":" + formatOrganization(field.Organization())
+	if structuredProperty(key) {
+		s += ":" + formatComponents(field.components())
 	} else if isURIValue(key, field, version) {
 		// URI values are not TEXT: escaping the comma breaks data: PHOTO URIs.
 		// Encode line breaks/backslashes as URI octets, never as content lines.

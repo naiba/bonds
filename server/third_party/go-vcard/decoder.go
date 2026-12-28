@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"mime/quotedprintable"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -72,7 +71,7 @@ func (dec *Decoder) readLine(legacy, continuingQP bool, wire *strings.Builder) (
 			if continuingQP {
 				break
 			}
-			if _, field, err := parseLine(sb.String()); err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable") {
+			if _, field, err := parseProperty(sb.String()); err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable") {
 				break
 			}
 		}
@@ -135,9 +134,15 @@ func (dec *Decoder) Decode() (Card, error) {
 			break
 		}
 		key, value, _ := strings.Cut(line, ":")
-		if strings.EqualFold(key, FieldVersion) {
+		property, _, _ := strings.Cut(key, ";")
+		if _, grouped, ok := strings.Cut(property, "."); ok {
+			property = grouped
+		}
+		if strings.EqualFold(property, FieldVersion) {
 			versions++
-			version = value
+			if key == property {
+				version = value
+			}
 		}
 	}
 	if dec.single {
@@ -191,10 +196,9 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 				return nil, err
 			}
 		}
-		if err := decodeText(field); err != nil {
+		if err := decodeProperty(key, field, legacy); err != nil {
 			return nil, err
 		}
-		unescapeProperty(key, field)
 		if err := validateDataURI(key, field, version); err != nil {
 			return nil, err
 		}
@@ -202,9 +206,15 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 	}
 }
 
-// Transfer decoding restores octets, not characters. A declared charset
-// still applies when those octets happen to be well-formed UTF-8.
-func decodeText(field *Field) error {
+// Retain original parameter evidence for VERSION validation and for
+// identifying edits on readback. Transcoding changes the text only.
+func decodeProperty(key string, field *Field, legacy bool) error {
+	transfer := field.Params.Get("ENCODING")
+	qp := legacy && strings.EqualFold(transfer, "quoted-printable")
+	if qp {
+		delete(field.Params, "ENCODING")
+	}
+	var convert func(string) (string, error)
 	if names, ok := field.Params["CHARSET"]; ok {
 		if len(names) != 1 {
 			return errors.New("vcard: ambiguous charset")
@@ -213,19 +223,43 @@ func decodeText(field *Field) error {
 		if err != nil || enc == nil {
 			return errors.New("vcard: unsupported charset")
 		}
-		transfer := field.Params.Get("ENCODING")
 		if !strings.EqualFold(transfer, "b") && !strings.EqualFold(transfer, "base64") && enc != unicode.UTF8 {
-			value, err := enc.NewDecoder().String(field.Value)
-			// The charset decoders can substitute U+FFFD without an error.
+			convert = enc.NewDecoder().String
+			field.convertedCharset = true
+		}
+	}
+	structured := structuredProperty(key)
+	parts := []string{field.Value}
+	if structured {
+		parts = splitComponents(field.Value)
+	}
+	for i, value := range parts {
+		if qp {
+			var err error
+			value, err = decodeQuotedPrintable(value)
+			if err != nil {
+				return err
+			}
+		}
+		if convert != nil {
+			var err error
+			value, err = convert(value)
+			// A decoder can substitute U+FFFD without reporting an error.
 			if err != nil || strings.ContainsRune(value, utf8.RuneError) {
 				return errors.New("vcard: invalid encoded text")
 			}
-			field.Value = value
-			delete(field.Params, "CHARSET")
+		}
+		if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
+			return errors.New("vcard: invalid text")
+		}
+		if structured {
+			parts[i] = componentParser.Replace(value)
+		} else {
+			field.Value = parseValue(value)
 		}
 	}
-	if !utf8.ValidString(field.Value) || strings.IndexByte(field.Value, 0) >= 0 {
-		return errors.New("vcard: invalid text")
+	if structured {
+		field.setComponents(parts)
 	}
 	return nil
 }
@@ -233,6 +267,13 @@ func decodeText(field *Field) error {
 // Validate embedded binary data before applying a member's field filter.
 // Keep the original URI for revision comparison. PathUnescape preserves '+'.
 func validateDataURI(key string, field *Field, version string) error {
+	// In v4 these media properties only admit URI values. An explicit
+	// VALUE cannot turn a photo into ordinary text, even with a valid payload.
+	// KEY also admits text. Older cards can contain inline binary media.
+	mediaURI := key == FieldPhoto || key == FieldLogo || key == FieldSound
+	if values, ok := field.Params[ParamValue]; ok && version == "4.0" && mediaURI && (len(values) != 1 || !strings.EqualFold(values[0], "uri")) {
+		return errors.New("vcard: invalid media value type")
+	}
 	scheme, data, ok := strings.Cut(field.Value, ":")
 	if !ok || !strings.EqualFold(scheme, "data") {
 		return nil
@@ -240,8 +281,9 @@ func validateDataURI(key string, field *Field, version string) error {
 	if values, specified := field.Params[ParamValue]; specified && (len(values) != 1 || values[0] == "") {
 		return errors.New("vcard: ambiguous data URI value type")
 	}
-	media := key == FieldPhoto || key == FieldLogo || key == FieldSound || key == FieldKey
-	if !isURIValue(key, field, version) && !(media && field.Params.Get(ParamValue) == "") {
+	// Older cards also embed data URIs in media properties. A legacy
+	// binary or text label cannot vouch for the integrity of that payload.
+	if !mediaURI && !isURIValue(key, field, version) && !(key == FieldKey && field.Params.Get(ParamValue) == "") {
 		return nil
 	}
 	header, payload, comma := strings.Cut(data, ",")
@@ -323,35 +365,41 @@ func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) e
 	if strings.HasSuffix(value, "=") {
 		return errors.New("vcard: truncated quoted-printable data")
 	}
-	// mime/quotedprintable tolerates stray equals signs in text.
-	// In a replacement a damaged field would look like an omission.
-	for rest := value; ; {
-		_, tail, found := strings.Cut(rest, "=")
+	// Join soft lines before locating structured separators. Keep encoded
+	// octets intact until each component has been isolated.
+	if legacy {
+		field.Value = strings.ReplaceAll(value, "=\r\n", "")
+		return nil
+	}
+	// Later versions retain their extension parameter and wire text.
+	_, err := decodeQuotedPrintable(value)
+	return err
+}
+
+// A replacement cannot silently tolerate a partial escape. Decoding one
+// component at a time also preserves spaces immediately before separators.
+func decodeQuotedPrintable(value string) (string, error) {
+	var decoded strings.Builder
+	for {
+		prefix, tail, found := strings.Cut(value, "=")
 		if !found {
-			break
+			if decoded.Len() == 0 {
+				return value, nil
+			}
+			decoded.WriteString(value)
+			return decoded.String(), nil
 		}
 		if len(tail) < 2 {
-			return errors.New("vcard: truncated quoted-printable data")
+			return "", errors.New("vcard: truncated quoted-printable data")
 		}
-		if !strings.HasPrefix(tail, "\r\n") {
-			var octet [1]byte
-			if _, err := hex.Decode(octet[:], []byte(tail[:2])); err != nil {
-				return errors.New("vcard: invalid quoted-printable escape")
-			}
+		var octet [1]byte
+		if _, err := hex.Decode(octet[:], []byte(tail[:2])); err != nil {
+			return "", errors.New("vcard: invalid quoted-printable escape")
 		}
-		rest = tail[2:]
+		decoded.WriteString(prefix)
+		decoded.WriteByte(octet[0])
+		value = tail[2:]
 	}
-	decoded, err := io.ReadAll(quotedprintable.NewReader(strings.NewReader(value)))
-	if err != nil {
-		return errors.New("vcard: invalid quoted-printable data")
-	}
-	// A later version's extension parameter participates in revision
-	// comparison. Only a 2.1 card declares this transfer syntax.
-	if legacy {
-		field.Value = string(decoded)
-		delete(field.Params, "ENCODING")
-	}
-	return nil
 }
 
 // A soft break continues free text including times and URI schemes.
@@ -374,7 +422,7 @@ func startsProperty(line string) bool {
 		return true
 	}
 	if strings.ContainsAny(header, ".;") {
-		_, _, err := parseLine(line)
+		_, _, err := parseProperty(line)
 		return err == nil
 	}
 	return false
@@ -394,7 +442,7 @@ func validToken(s string) bool {
 func parseLine(l string) (string, *Field, error) {
 	key, field, err := parseProperty(l)
 	if err == nil {
-		unescapeProperty(key, field)
+		err = decodeProperty(key, field, false)
 	}
 	return key, field, err
 }
@@ -421,15 +469,6 @@ func parseProperty(l string) (key string, field *Field, err error) {
 
 	field.Value = l
 	return
-}
-
-func unescapeProperty(key string, field *Field) {
-	l := field.Value
-	field.Value = parseValue(l)
-	if key == FieldOrganization {
-		// Preserve component boundaries before generic text unescaping loses them.
-		field.organization = &organizationValue{value: field.Value, components: parseOrganization(l)}
-	}
 }
 
 func parseKey(s string) (key string, params bool, tail string, err error) {

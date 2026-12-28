@@ -324,10 +324,11 @@ func (c Card) SetRevision(t time.Time) {
 
 // A field contains a value and some parameters.
 type Field struct {
-	organization *organizationValue
-	Value        string
-	Params       Params
-	Group        string
+	structured       *structuredValue
+	convertedCharset bool
+	Value            string
+	Params           Params
+	Group            string
 }
 
 // Params is a set of field parameters.
@@ -436,7 +437,7 @@ type Name struct {
 }
 
 func newName(field *Field) *Name {
-	components := strings.Split(field.Value, ";")
+	components := field.components()
 	return &Name{
 		field,
 		maybeGet(components, 0),
@@ -447,17 +448,26 @@ func newName(field *Field) *Name {
 	}
 }
 
+// ComponentCount distinguishes an explicitly empty component of N from
+// a trailing component omitted by a client sending a shortened name.
+func (n *Name) ComponentCount() int {
+	if n.Field == nil {
+		return 0
+	}
+	return len(n.Field.components())
+}
+
 func (n *Name) field() *Field {
 	if n.Field == nil {
 		n.Field = new(Field)
 	}
-	n.Field.Value = strings.Join([]string{
+	n.Field.setComponents([]string{
 		n.FamilyName,
 		n.GivenName,
 		n.AdditionalName,
 		n.HonorificPrefix,
 		n.HonorificSuffix,
-	}, ";")
+	})
 	return n.Field
 }
 
@@ -487,7 +497,7 @@ type Address struct {
 }
 
 func newAddress(field *Field) *Address {
-	components := strings.Split(field.Value, ";")
+	components := field.components()
 	return &Address{
 		field,
 		maybeGet(components, 0),
@@ -504,7 +514,7 @@ func (a *Address) field() *Field {
 	if a.Field == nil {
 		a.Field = new(Field)
 	}
-	a.Field.Value = strings.Join([]string{
+	a.Field.setComponents([]string{
 		a.PostOfficeBox,
 		a.ExtendedAddress,
 		a.StreetAddress,
@@ -512,6 +522,6 @@ func (a *Address) field() *Field {
 		a.Region,
 		a.PostalCode,
 		a.Country,
-	}, ";")
+	})
 	return a.Field
 }

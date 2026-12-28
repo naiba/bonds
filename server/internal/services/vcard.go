@@ -142,7 +142,7 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			if _, _, _, err := parseVCardBirthday(card); err == errUnsupportedBirthday || err == errUnparsedBirthday {
 				delete(card, vcard.FieldBirthday)
 			}
-			nameComponents := extractFullNameFromCard(card)
+			nameComponents := ContactNameFromVCard(card)
 			nickname := card.Value(vcard.FieldNickname)
 
 			title := card.Value(vcard.FieldTitle)
@@ -150,11 +150,11 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			now := time.Now()
 			contact := models.Contact{
 				VaultID:       vaultID,
-				FirstName:     strPtrOrNil(nameComponents.firstName),
-				LastName:      strPtrOrNil(nameComponents.lastName),
-				MiddleName:    strPtrOrNil(nameComponents.middleName),
-				Prefix:        strPtrOrNil(nameComponents.prefix),
-				Suffix:        strPtrOrNil(nameComponents.suffix),
+				FirstName:     strPtrOrNil(nameComponents.GivenName),
+				LastName:      strPtrOrNil(nameComponents.FamilyName),
+				MiddleName:    strPtrOrNil(nameComponents.AdditionalName),
+				Prefix:        strPtrOrNil(nameComponents.HonorificPrefix),
+				Suffix:        strPtrOrNil(nameComponents.HonorificSuffix),
 				Nickname:      strPtrOrNil(nickname),
 				JobPosition:   strPtrOrNil(title),
 				LastUpdatedAt: &now,
@@ -642,30 +642,18 @@ func buildVCardFormattedName(prefix, firstName, middleName, lastName, suffix str
 	return strings.Join(filled, " ")
 }
 
-type vcardNameComponents struct {
-	firstName  string
-	lastName   string
-	middleName string
-	prefix     string
-	suffix     string
-}
-
-func extractFullNameFromCard(card vcard.Card) vcardNameComponents {
+// ContactNameFromVCard uses FN as a fallback for missing given and family
+// names. Keep any additional components and the original N field so that
+// a device omitting those components cannot erase them on a birthday edit.
+func ContactNameFromVCard(card vcard.Card) *vcard.Name {
 	name := card.Name()
-	if name != nil && (name.GivenName != "" || name.FamilyName != "") {
-		return vcardNameComponents{
-			firstName:  name.GivenName,
-			lastName:   name.FamilyName,
-			middleName: name.AdditionalName,
-			prefix:     name.HonorificPrefix,
-			suffix:     name.HonorificSuffix,
-		}
+	if name == nil {
+		name = new(vcard.Name)
 	}
-	fn := card.Value(vcard.FieldFormattedName)
-	if fn != "" {
-		return vcardNameComponents{firstName: fn}
+	if name.GivenName == "" && name.FamilyName == "" {
+		name.GivenName = card.Value(vcard.FieldFormattedName)
 	}
-	return vcardNameComponents{}
+	return name
 }
 
 // UpsertContactFromVCard supports direct imports without a subscription.
@@ -708,13 +696,13 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		}
 
 		before := existing
-		nameComponents := extractFullNameFromCard(card)
+		nameComponents := ContactNameFromVCard(card)
 		nickname := card.Value(vcard.FieldNickname)
-		existing.FirstName = strPtrOrNil(nameComponents.firstName)
-		existing.LastName = strPtrOrNil(nameComponents.lastName)
-		existing.MiddleName = strPtrOrNil(nameComponents.middleName)
-		existing.Prefix = strPtrOrNil(nameComponents.prefix)
-		existing.Suffix = strPtrOrNil(nameComponents.suffix)
+		existing.FirstName = strPtrOrNil(nameComponents.GivenName)
+		existing.LastName = strPtrOrNil(nameComponents.FamilyName)
+		existing.MiddleName = strPtrOrNil(nameComponents.AdditionalName)
+		existing.Prefix = strPtrOrNil(nameComponents.HonorificPrefix)
+		existing.Suffix = strPtrOrNil(nameComponents.HonorificSuffix)
 		existing.Nickname = strPtrOrNil(nickname)
 		existing.DistantEtag = strPtrOrNil(distantEtag)
 		if err := OrderContactProfileChanges(tx, &before, &existing); err != nil {
@@ -733,18 +721,18 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		return existing.ID, "updated", nil
 	}
 
-	nameComponents := extractFullNameFromCard(card)
+	nameComponents := ContactNameFromVCard(card)
 	nickname := card.Value(vcard.FieldNickname)
 	title := card.Value(vcard.FieldTitle)
 	uid := card.Value("UID")
 
 	contact := models.Contact{
 		VaultID:     vaultID,
-		FirstName:   strPtrOrNil(nameComponents.firstName),
-		LastName:    strPtrOrNil(nameComponents.lastName),
-		MiddleName:  strPtrOrNil(nameComponents.middleName),
-		Prefix:      strPtrOrNil(nameComponents.prefix),
-		Suffix:      strPtrOrNil(nameComponents.suffix),
+		FirstName:   strPtrOrNil(nameComponents.GivenName),
+		LastName:    strPtrOrNil(nameComponents.FamilyName),
+		MiddleName:  strPtrOrNil(nameComponents.AdditionalName),
+		Prefix:      strPtrOrNil(nameComponents.HonorificPrefix),
+		Suffix:      strPtrOrNil(nameComponents.HonorificSuffix),
 		Nickname:    strPtrOrNil(nickname),
 		JobPosition: strPtrOrNil(title),
 		DistantUUID: strPtrOrNil(uid),

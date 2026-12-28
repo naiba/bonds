@@ -8,22 +8,25 @@ The original decoder unescapes backslashes before a caller can distinguish a
 literal semicolon from a component separator. The encoder also lacks component
 escaping. Application-only splitting cannot recover that lost information.
 
-This patch preserves decoded ORG components in private Field metadata while
-keeping Value's existing text representation. Field.Organization and
-NewOrganization expose unescaped components; the encoder escapes each component
-individually. No protocol-visible
-private marker or runtime monkey patch is used.
+The decoder splits N, ADR and ORG before restoring quoted-printable
+octets or unescaping text. Both an encoded semicolon and an escaped one
+belong to their component. Empty components still occupy a position.
+Field.Value retains the flat representation. Private metadata preserves
+ambiguous boundaries until the caller replaces the value. The encoder
+escapes each component individually. Name.ComponentCount lets device
+updates distinguish omitted trailing components from explicit blanks.
 
 The encoder also preserves commas in URI values, using explicit VALUE first and
 then the property default for the card version (RFC 6350 for v4; SOURCE/URL
 and RFC 4770 IMPP for v3). In particular, v4 PHOTO defaults to URI even without
 VALUE=uri, while v3 PHOTO retains its existing binary encoding. Explicit
-VALUE=text overrides a URI default. Applying TEXT
+VALUE=text selects text during serialization. During decoding, v4 PHOTO,
+LOGO and SOUND allow only URI values. Older media properties can carry
+inline binary data. Their data URIs still require intact payloads. Applying TEXT
 escaping to a data URI produces `data:image/png;base64\,` and breaks vCard 4.0
 photos in clients that follow RFC 6350's URI value grammar. CR, LF and backslash
 are percent-encoded to avoid introducing content lines. Other TEXT values retain
-their original escaping. This is a codec correction, not a runtime monkey patch
-or a separate CardDAV serialization layer.
+their original escaping.
 
 The decoder reads each parameter value with its own quoting and delimiters.
 It rejects incomplete properties because skipping one can erase a birthday
@@ -41,13 +44,16 @@ The decoder buffers physical lines for one card so VERSION can follow a
 legacy transfer. It distinguishes bare type names from incomplete reserved
 parameters. After transfer decoding it converts declared text charsets using
 the application's existing golang.org/x/text version (Go 1.26 minimum).
-Malformed text fails the card before database writes. Binary values bypass
+The input CHARSET stays in Params for VERSION and revision checks.
+The encoder labels converted text as UTF-8. Malformed text fails the
+card before database writes. Binary values bypass
 text conversion. For inline data URIs it checks percent escapes and base64
 padding without changing the URI used in revision comparisons or fetching
 external resources. The encoder quotes parameter values containing colons
 or semicolons.
 
 Remove this local replacement when upstream provides equivalent component-aware
-ORG handling, URI encoding and complete property and resource decoding. Keep the organization codec, import/subscription and
-HTTP regression tests when upgrading. Run this module's upstream and added tests
+N, ADR and ORG handling, URI encoding and complete property and resource
+decoding. Keep the codec, import, subscription and HTTP regression tests
+when upgrading. Run this module's upstream and added tests
 with `go test ./...`, as well as the application's dual-database vCard/DAV suites.

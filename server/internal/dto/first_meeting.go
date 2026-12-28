@@ -2,6 +2,7 @@ package dto
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"time"
 )
@@ -24,25 +25,28 @@ func ValidFirstMeetingOffset(s string) bool {
 
 type firstMeetingTime time.Time
 
-func (at *firstMeetingTime) UnmarshalJSON(data []byte) error {
-	var text string
-	if err := json.Unmarshal(data, &text); err != nil {
-		return err
-	}
+// Both decoders first resolve their own escapes (including XML entities
+// and CDATA). Validate that text before time.Parse loses the zone spelling.
+func (at *firstMeetingTime) UnmarshalText(data []byte) error {
+	text := string(data)
 	if !ValidFirstMeetingOffset(text) {
 		return ErrFirstMeetingOffset
 	}
 	t, err := time.Parse(time.RFC3339Nano, text)
-	*at = firstMeetingTime(t)
+	if err == nil {
+		*at = firstMeetingTime(t)
+	}
 	return err
 }
 
+type createContactFields CreateContactRequest
+type createContactInput struct {
+	*createContactFields
+	FirstMetAt *firstMeetingTime `json:"first_met_at" xml:"FirstMetAt"`
+}
+
 func (r *CreateContactRequest) UnmarshalJSON(data []byte) error {
-	type fields CreateContactRequest
-	input := struct {
-		*fields
-		FirstMetAt *firstMeetingTime `json:"first_met_at"`
-	}{(*fields)(r), (*firstMeetingTime)(r.FirstMetAt)}
+	input := createContactInput{(*createContactFields)(r), (*firstMeetingTime)(r.FirstMetAt)}
 	if err := json.Unmarshal(data, &input); err != nil {
 		return err
 	}
@@ -50,13 +54,33 @@ func (r *CreateContactRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *CreateContactRequest) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	input := createContactInput{(*createContactFields)(r), (*firstMeetingTime)(r.FirstMetAt)}
+	if err := d.DecodeElement(&input, &start); err != nil {
+		return err
+	}
+	r.FirstMetAt = (*time.Time)(input.FirstMetAt)
+	return nil
+}
+
+type updateContactFields UpdateContactRequest
+type updateContactInput struct {
+	*updateContactFields
+	FirstMetAt *firstMeetingTime `json:"first_met_at" xml:"FirstMetAt"`
+}
+
 func (r *UpdateContactRequest) UnmarshalJSON(data []byte) error {
-	type fields UpdateContactRequest
-	input := struct {
-		*fields
-		FirstMetAt *firstMeetingTime `json:"first_met_at"`
-	}{(*fields)(r), (*firstMeetingTime)(r.FirstMetAt)}
+	input := updateContactInput{(*updateContactFields)(r), (*firstMeetingTime)(r.FirstMetAt)}
 	if err := json.Unmarshal(data, &input); err != nil {
+		return err
+	}
+	r.FirstMetAt = (*time.Time)(input.FirstMetAt)
+	return nil
+}
+
+func (r *UpdateContactRequest) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	input := updateContactInput{(*updateContactFields)(r), (*firstMeetingTime)(r.FirstMetAt)}
+	if err := d.DecodeElement(&input, &start); err != nil {
 		return err
 	}
 	r.FirstMetAt = (*time.Time)(input.FirstMetAt)

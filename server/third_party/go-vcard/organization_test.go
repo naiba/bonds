@@ -58,3 +58,25 @@ func TestOrganizationValueMutationInvalidatesComponents(t *testing.T) {
 		t.Fatalf("stale components: %q", got)
 	}
 }
+
+func TestStructuredComponentEscapes(t *testing.T) {
+	const name = `N:Grove\\\;West;June;;Dr;II`
+	const address = `ADR:;;Building A\; Floor 2;Town\\;Region;AB12;UK`
+	wire := "BEGIN:VCARD\r\nVERSION:4.0\r\n" + name + "\r\n" + address + "\r\nNOTE:first;second\r\nEND:VCARD\r\n"
+	card, err := NewDecoder(strings.NewReader(wire)).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, a := card.Name(), card.Addresses()[0]
+	if n.FamilyName != `Grove\;West` || n.GivenName != "June" || n.AdditionalName != "" || n.HonorificPrefix != "Dr" || n.HonorificSuffix != "II" || a.StreetAddress != "Building A; Floor 2" || a.Locality != `Town\` || a.Region != "Region" || a.PostalCode != "AB12" || a.Country != "UK" || card.Value("NOTE") != "first;second" {
+		t.Errorf("shifted components: %+v %+v", n, a)
+	}
+	var out bytes.Buffer
+	if err := NewEncoder(&out).Encode(card); err != nil || !strings.Contains(out.String(), name+"\r\n") || !strings.Contains(out.String(), address+"\r\n") {
+		t.Errorf("export %q: %v", out.String(), err)
+	}
+	card.Get(FieldName).Value = "Tree;Ash;;;"
+	if n = card.Name(); n.GivenName != "Ash" || n.FamilyName != "Tree" {
+		t.Fatal("stale components after replacing Value", n)
+	}
+}
