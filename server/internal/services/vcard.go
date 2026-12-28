@@ -128,6 +128,12 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 				break
 			}
 			if err != nil {
+				// Invalid TEL and BDAY values abort the import transaction even
+				// when detected before vcardInformationValue or parseVCardBirthday.
+				var invalid *vcard.ValueError
+				if errors.As(err, &invalid) && (invalid.Property == vcard.FieldTelephone || invalid.Property == vcard.FieldBirthday) {
+					return ErrVCardInvalidData
+				}
 				skippedCount++
 				importErrors = append(importErrors, fmt.Sprintf("decode error: %v", err))
 				continue
@@ -521,9 +527,12 @@ func addSocialVCardFields(card vcard.Card, info *models.ContactInformation) {
 	}
 
 	card.Add(vcardFieldSocialProfile, &vcard.Field{Value: info.Data, Params: params})
-	if isVCardURI(info.Data) {
-		card.Add(vcard.FieldIMPP, &vcard.Field{Value: info.Data, Params: params})
+	// A handle is free text. Derive reference properties only if they
+	// can be read back as complete URIs by another client.
+	if vcard.ValidateURI(info.Data) != nil {
+		return
 	}
+	card.Add(vcard.FieldIMPP, &vcard.Field{Value: info.Data, Params: params})
 	if isWebURL(info.Data) {
 		card.Add(vcard.FieldURL, &vcard.Field{Value: info.Data, Params: params})
 	}
@@ -551,15 +560,6 @@ func normalizeVCardToken(value string) string {
 func isWebURL(value string) bool {
 	value = strings.ToLower(strings.TrimSpace(value))
 	return strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://")
-}
-
-func isVCardURI(value string) bool {
-	value = strings.TrimSpace(value)
-	if value == "" || strings.ContainsAny(value, " \t\r\n") {
-		return false
-	}
-	colon := strings.Index(value, ":")
-	return colon > 0
 }
 
 func contactPhotoVCardValue(file *models.File) (string, string) {

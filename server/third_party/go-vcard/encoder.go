@@ -83,7 +83,7 @@ func formatLine(key string, field *Field, version string) string {
 	} else if isURIValue(key, field, version) {
 		// URI values are not TEXT: escaping the comma breaks data: PHOTO URIs.
 		// Encode line breaks/backslashes as URI octets, never as content lines.
-		s += ":" + uriValueFormatter.Replace(field.Value)
+		s += ":" + uriValueFormatter.Replace(referenceValue(key, version, field.Value))
 	} else {
 		s += ":" + formatValue(field.Value)
 	}
@@ -97,6 +97,10 @@ func isURIValue(key string, field *Field, version string) bool {
 	if valueType := field.Params.Get(ParamValue); valueType != "" {
 		return strings.EqualFold(valueType, "uri")
 	}
+	return defaultURIValue(key, version)
+}
+
+func defaultURIValue(key, version string) bool {
 	switch strings.ToUpper(key) {
 	case FieldSource, FieldURL, FieldIMPP:
 		return version == "3.0" || version == "4.0"

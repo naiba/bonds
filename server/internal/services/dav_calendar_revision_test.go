@@ -22,7 +22,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 		for _, withdraw := range []bool{false, true} {
 			for _, mode := range []string{
 				"changed-version-charset", "report_changed-version-v3", "report_v3-relocated", "changed-birthday-charset", "report_changed-birthday-charset",
-				"damaged-declaration", "report_damaged-declaration", "damaged-header", "report_damaged-header", "confirm_damaged-header", "damaged-photo", "report_damaged-photo", "v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
+				"damaged-references", "report_damaged-references", "confirm_damaged-references", "changed-public-key", "changed-body-note", "social", "damaged-declaration", "report_damaged-declaration", "damaged-header", "report_damaged-header", "confirm_damaged-header", "damaged-photo", "report_damaged-photo", "v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
 				"report_v3-combined", "report_v3-relocated-combined", "confirm_v3-combined",
 				"changed-v3-email", "changed-v3-phone",
 				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
@@ -76,6 +76,10 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							check(err)
 						}
 					}
+					if mode == "social" {
+						addDetail("social", "https://example.org/%ZZ", true)
+						addDetail("social", "https://example.org/%25", false)
+					}
 					if strings.HasSuffix(mode, "email") || strings.HasSuffix(mode, "combined") {
 						addDetail("email", "cedar@example.com", mode != "v3-email")
 					}
@@ -100,6 +104,7 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 					version := func() string { return fmt.Sprintf("\"date%s\"", clean(remote.Value("BDAY"))) }
 					// Modify the encoded response. The encoder itself supplies VERSION.
 					damaged := strings.Contains(mode, "damaged-")
+					missingDomain := false
 					wireCard := func() string {
 						var payload strings.Builder
 						if err := vcard.NewEncoder(&payload).Encode(remote); err != nil {
@@ -118,6 +123,15 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							return strings.Replace(payload.String(), "VERSION:3.0\r\n", "VERSION;CHARSET=\"ISO-\r\n 8859-1\":3.0\r\n", 1)
 						case "changed-birthday-charset":
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;CHARSET=US-ASCII:", 1)
+						case "damaged-references":
+							if damaged {
+								extra := "KEY;VALUE=text;VALUE=uri:data:;base64,QUJD"
+								if missingDomain {
+									extra = "LOGO;VALUE=uri:cid:voice%40"
+								}
+								t.Logf("incomplete readback %s", extra)
+								return strings.Replace(payload.String(), "END:VCARD", extra+"\r\nEND:VCARD", 1)
+							}
 						case "damaged-declaration":
 							if damaged {
 								v3 := strings.Replace(payload.String(), versionLine, "VERSION:3.0\r\n", 1)
@@ -234,6 +248,11 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 								w.WriteHeader(400)
 								return
 							}
+							if mode == "social" {
+								if len(card["URL"]) != 1 || len(card["IMPP"]) != 1 || card.Value("URL") != "https://example.org/%25" || card.Value("IMPP") != "https://example.org/%25" || len(card["X-SOCIALPROFILE"]) != 2 {
+									t.Error("invalid social projection", card)
+								}
+							}
 							if mode == "v3-email" && card.Get("EMAIL").Params.Get("PREF") != "" {
 								t.Error("expected non-preferred email")
 							}
@@ -307,6 +326,10 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 										field.Group = "family"
 									case "changed-calendar", "report_changed-calendar":
 										field.Params = vcard.Params{"CALSCALE": {"x-lunar"}}
+									case "changed-public-key":
+										remote.SetValue("KEY", "https://example.org/public")
+									case "changed-body-note":
+										remote.SetValue("NOTE", "Revised elsewhere")
 									case "changed-note":
 										field.Params = vcard.Params{"X-BIRTHPLACE": {"North"}}
 									case "changed-kind":
@@ -394,6 +417,15 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 						mu.Lock()
 						if deletes != 0 || remote == nil || clean(remote.Value("BDAY")) != "19920411" {
 							t.Error("damaged readback authorized a write")
+						}
+						if strings.HasSuffix(mode, "damaged-references") {
+							missingDomain = true
+							mu.Unlock()
+							check(NewDavSyncService(db, books, cards).SyncAllDue(context.Background()))
+							mu.Lock()
+							if deletes != 0 || remote == nil || clean(remote.Value("BDAY")) != "19920411" {
+								t.Error("bad CID authorized a write")
+							}
 						}
 						damaged = false
 						mu.Unlock()

@@ -8,67 +8,143 @@ import (
 	"strings"
 )
 
-// Decide the representation while the complete transfer declaration is
-// still available. A syntactically valid URI cannot satisfy VALUE=binary.
-func mediaReference(key string, params Params, version string) (bool, error) {
+// Check declarations before any property-specific shortcut. Even properties
+// ignored by a caller contribute to the completeness of a replacement card.
+func validateRepresentation(key string, field *Field, version string) error {
+	params := field.Params
+	if values, ok := params[ParamValue]; ok && (len(values) != 1 || !validToken(values[0])) {
+		return errors.New("vcard: ambiguous value type")
+	}
 	kind := strings.ToLower(params.Get(ParamValue))
-	if values, ok := params[ParamValue]; ok && (len(values) != 1 || kind == "") {
-		return false, errors.New("vcard: ambiguous media value type")
-	}
 	encoding := strings.ToLower(params.Get("ENCODING"))
-	types := params[ParamType]
-	if encoding == "b" || encoding == "base64" {
-		// decodeTransfer already validated the bytes. Mixed-version
-		// v4 exports support only the typed, implicit 2.1 BASE64 form.
-		if version == "4.0" {
-			if encoding == "base64" && params.Get(ParamType) != "" && kind == "" {
-				return false, nil
-			}
-		} else if kind == "" || kind == "binary" {
-			return false, nil
-		}
-		return false, errors.New("vcard: conflicting media encoding")
-	}
-	// IrMC phones put a phonetic name in SOUND. Only an unambiguous
-	// 2.1 name reading is text. Other sound types still require media.
-	if version == "2.1" && key == FieldSound && len(types) == 1 && strings.EqualFold(types[0], "X-IRMC-N") && (kind == "" || kind == "text") {
-		return false, nil
-	}
-	if kind == "" || kind == "uri" || version == "2.1" && (kind == "url" || kind == "content-id") {
-		return true, nil
-	}
-	return false, errors.New("vcard: invalid media value type")
-}
-
-// Check the unfolded value before TEXT unescaping or member filtering.
-// A damaged photo must not authorize a whole-card birthday replacement.
-func validateMediaURI(key string, field *Field, version string) error {
+	binary := encoding == "b" || encoding == "base64"
 	value := field.Value
-	scheme, body, _ := strings.Cut(value, ":")
-	data := strings.EqualFold(scheme, "data")
 	switch key {
 	case FieldPhoto, FieldLogo, FieldSound:
-		reference, err := mediaReference(key, field.Params, version)
-		if err != nil || !reference {
-			return err
-		}
-	default:
-		kind := field.Params.Get(ParamValue)
-		if !data || !isURIValue(key, field, version) && !(key == FieldKey && kind == "") {
+		return validateMedia(key, field, version, kind, binary)
+	case FieldUID:
+		// Existing devices and Bonds itself use opaque UIDs without a scheme.
+		if kind == "" && !strings.Contains(value, ":") && !binary {
 			return nil
 		}
-		if values, ok := field.Params[ParamValue]; ok && (len(values) != 1 || kind == "") {
-			return errors.New("vcard: ambiguous data URI value type")
+	case FieldKey:
+		if version != "4.0" {
+			if binary && (kind == "" || kind == "binary") {
+				return nil // validated by decodeTransfer
+			}
+			if kind == "binary" {
+				return errors.New("vcard: missing key encoding")
+			}
+			if kind == "" && strings.HasPrefix(strings.ToLower(value), "data:") {
+				return ValidateURI(value)
+			}
 		}
 	}
-	if !validAbsoluteURI(value) {
-		return errors.New("vcard: invalid media URI")
+	if binary && (kind == "uri" || kind == "text" || defaultURIValue(key, version)) {
+		return errors.New("vcard: conflicting transfer encoding")
 	}
-	if data {
-		return validateDataURI(body)
+	if defaultURIValue(key, version) && kind != "" && kind != "uri" {
+		if kind == "text" && (key == FieldKey || key == FieldRelated || key == FieldUID) {
+			return nil
+		}
+		return errors.New("vcard: incompatible URI value type")
+	}
+	if isURIValue(key, field, version) {
+		return ValidateURI(referenceValue(key, version, value))
 	}
 	return nil
 }
+
+// Google v3 cards may escape the scheme separator. Normalize only for
+// validation and output. Keep the input unchanged for revision matching.
+func referenceValue(key, version, value string) string {
+	if version == "3.0" && key == FieldURL {
+		if scheme, rest, ok := strings.Cut(value, "\\:"); ok && uriScheme.MatchString(scheme) {
+			return scheme + ":" + rest
+		}
+	}
+	return value
+}
+
+func validateMedia(key string, field *Field, version, kind string, binary bool) error {
+	params := field.Params
+	types := params[ParamType]
+	if binary {
+		// Mixed-version v4 exports support the typed, implicit 2.1 BASE64 form.
+		if version == "4.0" {
+			if strings.EqualFold(params.Get("ENCODING"), "base64") && params.Get(ParamType) != "" && kind == "" {
+				return nil
+			}
+		} else if kind == "" || kind == "binary" || version == "2.1" && kind == "inline" {
+			return nil
+		}
+		return errors.New("vcard: conflicting media encoding")
+	}
+	if version == "2.1" {
+		// IrMC name readings are text. For media, VALUE specifies the
+		// storage location, including separate MIME body parts.
+		if key == FieldSound && len(types) == 1 && strings.EqualFold(types[0], "X-IRMC-N") && (kind == "" || kind == "text" || kind == "inline") {
+			return nil
+		}
+		switch kind {
+		case "cid", "content-id":
+			if id, ok := strings.CutPrefix(field.Value, "<"); ok && strings.HasSuffix(id, ">") {
+				return validateContentID(strings.TrimSuffix(id, ">"))
+			}
+			if !strings.HasPrefix(strings.ToLower(field.Value), "cid:") {
+				return errors.New("vcard: expected content ID")
+			}
+		case "url", "", "uri":
+		default:
+			return errors.New("vcard: invalid media location")
+		}
+	} else if kind != "" && kind != "uri" {
+		return errors.New("vcard: invalid media value type")
+	}
+	return ValidateURI(field.Value)
+}
+
+// ValidateURI checks a vCard reference without dereferencing or rewriting it.
+func ValidateURI(value string) error {
+	if !validAbsoluteURI(value) {
+		return errors.New("vcard: invalid URI")
+	}
+	scheme, body, _ := strings.Cut(value, ":")
+	switch strings.ToLower(scheme) {
+	case "data":
+		return validateDataURI(body)
+	case "cid":
+		// RFC 2392 encodes an addr-spec, not a form field. Decode once
+		// and preserve literal plus signs in the local part.
+		id, err := url.PathUnescape(body)
+		if err != nil || strings.ContainsAny(body, "/?#") {
+			return errors.New("vcard: invalid cid URI")
+		}
+		return validateContentID(id)
+	}
+	return nil
+}
+
+func validateContentID(id string) error {
+	local, domain, _ := strings.Cut(id, "@")
+	validDomain := contentDomain.MatchString(domain)
+	if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
+		literal := domain[1 : len(domain)-1]
+		ip, err := netip.ParseAddr(strings.TrimPrefix(literal, "IPv6:"))
+		validDomain = err == nil && ip.Zone() == "" && ip.Is6() == strings.HasPrefix(literal, "IPv6:")
+	}
+	if !contentLocal.MatchString(local) || !validDomain {
+		return errors.New("vcard: invalid content ID")
+	}
+	return nil
+}
+
+const contentAtom = "[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+"
+
+var (
+	contentLocal  = regexp.MustCompile("^" + contentAtom + "([.]" + contentAtom + ")*$")
+	contentDomain = regexp.MustCompile(`^[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)*$`)
+)
 
 var (
 	uriScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)

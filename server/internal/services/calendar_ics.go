@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,6 +76,16 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 	for i := range activities {
 		cal.Children = append(cal.Children, icsActivityEvent(&activities[i]))
 	}
+
+	// The feed has no filenames. Only components actually emitted by
+	// this snapshot compete for a UID, across all four source types.
+	counts := make(map[string]int, len(cal.Children))
+	for _, child := range cal.Children {
+		counts[child.Props.Get(ical.PropUID).Value]++
+	}
+	cal.Children = slices.DeleteFunc(cal.Children, func(child *ical.Component) bool {
+		return counts[child.Props.Get(ical.PropUID).Value] > 1
+	})
 
 	if len(cal.Children) == 0 {
 		// The go-ical encoder refuses a childless VCALENDAR, but a vault with no

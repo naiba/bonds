@@ -255,10 +255,33 @@ func (b *CalDAVBackend) calendarCollection(userID, vaultID string, persistUIDs b
 		return nil, false, err
 	}
 
+	// GET resolves a filename against both tables, even when a date
+	// cannot be projected. Never advertise an ambiguous href or choose
+	// between two resources with the same UID by database row order.
+	names, uids := make(map[string]int), make(map[string]int)
+	count := func(uid string, custom *string) {
+		names[services.CalendarFileName(uid, custom)]++
+		uids[uid]++
+	}
+	unique := func(uid string, custom *string) bool {
+		return uids[uid] == 1 && names[services.CalendarFileName(uid, custom)] == 1
+	}
+	for i := range dates {
+		date := &dates[i]
+		count(services.CalendarUID(date.UUID, "important-date", date.ID), date.CalendarName)
+	}
+	for i := range tasks {
+		task := &tasks[i]
+		count(services.CalendarUID(task.UUID, "task", task.ID), task.CalendarName)
+	}
+
 	var assigned bool
 	var objects []caldav.CalendarObject
 	for i := range dates {
 		date := &dates[i]
+		if !unique(services.CalendarUID(date.UUID, "important-date", date.ID), date.CalendarName) {
+			continue
+		}
 		object, err := importantDateToCalendarObject(date, viewer)
 		if errors.Is(err, services.ErrImportantDateNotFound) {
 			continue
@@ -278,6 +301,9 @@ func (b *CalDAVBackend) calendarCollection(userID, vaultID string, persistUIDs b
 	}
 	for i := range tasks {
 		task := &tasks[i]
+		if !unique(services.CalendarUID(task.UUID, "task", task.ID), task.CalendarName) {
+			continue
+		}
 		if persistUIDs && (task.UUID == nil || *task.UUID == "") {
 			assigned = true
 			scope := services.CalendarTasks(b.db, vaultID).Where("id = ?", task.ID)

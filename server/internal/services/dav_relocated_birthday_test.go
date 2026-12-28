@@ -19,24 +19,39 @@ import (
 // recovers the publication at a new href. Only the remote's accepted writes
 // establish what actually happened.
 func TestDavRelocatedBirthdayTakeover(t *testing.T) {
-	t.Run("photo", func(t *testing.T) { testRelocatedBirthday(t, false) })
-	t.Run("pronunciation", func(t *testing.T) { testRelocatedBirthday(t, true) })
+	t.Run("photo", func(t *testing.T) { testRelocatedBirthday(t, "photo") })
+	t.Run("pronunciation", func(t *testing.T) { testRelocatedBirthday(t, "pronunciation") })
+	t.Run("recording", func(t *testing.T) { testRelocatedBirthday(t, "recording") })
 }
-func testRelocatedBirthday(t *testing.T, pronunciation bool) {
+func testRelocatedBirthday(t *testing.T, source string) {
 	for _, move := range []bool{false, true} {
 		for _, independent := range []bool{false, true} {
 			t.Run(fmt.Sprintf("move_%t/independent_%t", move, independent), func(t *testing.T) {
 				pull, books, cards, vault, user, account := setupDavSyncTest(t)
 				db := pull.db
-				var id string
-				if pronunciation {
-					const input = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Hana Sato\r\nN:Sato;Hana;;;\r\nSOUND;X-IRMC-N:SATO;HANA;;;\r\nBDAY:19920409\r\nEND:VCARD\r\n"
+				var id, peer string
+				if source != "photo" {
+					input := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Hana Sato\r\nN:Sato;Hana;;;\r\nSOUND;X-IRMC-N:SATO;HANA;;;\r\nBDAY:19920409\r\nEND:VCARD\r\n"
+					count := 1
+					if source == "recording" {
+						input = strings.Replace(input, "SOUND;X-IRMC-N:SATO;HANA;;;", "SOUND;TYPE=PCM;VALUE=CID:<voice.part.\r\n token@example.org>", 1) + "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Lee Smith\r\nN:Smith;Lee;;;\r\nBDAY:20050810\r\nEND:VCARD\r\n"
+						count++
+						t.Logf("input %q", input)
+					}
 					imported, err := cards.ImportVCard(vault, user, strings.NewReader(input))
 					checkDavPublication(t, err)
-					if len(imported.Contacts) != 1 || imported.Contacts[0].FirstName != "Hana" {
+					if len(imported.Contacts) != count || imported.Contacts[0].FirstName != "Hana" {
 						t.Fatal("missing pronunciation card", imported)
 					}
 					id = imported.Contacts[0].ID
+					if count == 2 {
+						peer = imported.Contacts[1].ID
+					}
+					var initial models.ContactImportantDate
+					checkDavPublication(t, db.First(&initial, "contact_id=?", id).Error)
+					if *initial.Day != 9 || *initial.Month != 4 || *initial.Year != 1992 {
+						t.Fatal("incorrect imported birthday", initial)
+					}
 				} else {
 					id = createPublishedBirthday(t, db, vault, user)
 				}
@@ -62,7 +77,12 @@ func testRelocatedBirthday(t *testing.T, pronunciation bool) {
 						mu.Unlock()
 						if hold {
 							<-release
-							w.WriteHeader(502)
+							if source == "recording" {
+								w.Header().Set("ETag", `"stale"`)
+								w.WriteHeader(201)
+							} else {
+								w.WriteHeader(502)
+							}
 						}
 					}()
 					match := r.Header.Get("If-Match")
@@ -95,7 +115,10 @@ func testRelocatedBirthday(t *testing.T, pronunciation bool) {
 							t.Error("expected UID lookup", string(data))
 						}
 						tag, body := "initial", stored
-						if damaged && pronunciation {
+						if damaged && source == "recording" {
+							body = strings.Replace(body, "END:VCARD", "KEY;VALUE=uri:cid:%40example.org\r\nEND:VCARD", 1)
+							t.Logf("REPORT %s %q", assigned, body)
+						} else if damaged && source == "pronunciation" {
 							body = strings.Replace(body, "VERSION:4.0", "VERSION:3.0", 1)
 							body = strings.Replace(body, "END:VCARD", "SOUND;TYPE=X-IRMC-N;VALUE=binary:cid:voice@example.org\r\nEND:VCARD", 1)
 							t.Logf("UID query at %s: %q", assigned, body)
@@ -195,6 +218,20 @@ func testRelocatedBirthday(t *testing.T, pronunciation bool) {
 				var contact models.Contact
 				var reminder models.ContactReminder
 				var date models.ContactImportantDate
+				if peer != "" {
+					var second models.Contact
+					checkDavPublication(t, db.First(&second, "id=?", peer).Error)
+					var other []models.ContactImportantDate
+					checkDavPublication(t, db.Find(&other, "contact_id=?", peer).Error)
+					if second.VaultID != vault || *second.FirstName != "Lee" || len(other) != 1 || *other[0].Day != 10 || *other[0].Month != 8 || *other[0].Year != 2005 {
+						t.Fatal("peer changed", other)
+					}
+					var count int64
+					checkDavPublication(t, db.Model(&models.Contact{}).Count(&count).Error)
+					if count != 2 {
+						t.Fatal("imported occupant", count)
+					}
+				}
 				var pending []models.ContactReminderScheduled
 				checkDavPublication(t, db.First(&contact, "id=?", id).Error)
 				checkDavPublication(t, db.First(&date, "contact_id=?", id).Error)

@@ -14,10 +14,25 @@ func TestBirthdaySoundImport(t *testing.T) {
 	const reading = "item9.SoUnD;TYPE=\"x-IrMc-N\";CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Andr=\r\n=E9;Hana;;;\r\n"
 	// Mono PCM WAV with two samples, split without continuation whitespace.
 	const wave = "SOUND;WAVE;ENCODING=BASE64:UklGRiYAAABXQVZF\r\nZm10IBAAAAABAAEAgB8AAIAf\r\nAAABAAgAZGF0YQIAAACAgA==\r\n"
+	const logo = "item3.LOGO;TYPE=GIF;VALUE=InLiNe;ENCODING=BASE64:R0lGODlhAQABAIAAAAAA\r\nAP///ywAAAAAAQABAAAC\r\nAUwAOw==\r\n"
 	for _, tc := range []struct {
 		name, property string
 		skipped        int
 	}{
+		{"logo_inline", logo, 0},
+		{"logo_default", strings.Replace(logo, ";VALUE=InLiNe", "", 1), 0},
+		{"reference_literal", "PHOTO;VALUE=CONTENT-ID:<portrait@[127.0.0.1]>\r\n", 0},
+		{"reference_wave", strings.Replace(wave, ";WAVE", ";VALUE=INLINE;WAVE", 1), 0},
+		{"reference_photo", "PHOTO;VALUE=CONTENT-ID:<recording@example.org>\r\n", 0},
+		{"reference_sound", "SOUND;VALUE=CONTENT-ID:<recording@example.org>\r\n", 0},
+		{"reference_folded", "SOUND;TYPE=PCM;VALUE=CID:<voice.part.\r\n token@example.org>\r\n", 0},
+		{"reference_link", "SOUND;VALUE=CONTENT-ID:cid:recording@example.org\r\n", 0},
+		{"reference_web", "SOUND;VALUE=URL:https://example.org/recording\r\n", 0},
+		{"reference_empty", "PHOTO;VALUE=CONTENT-ID:<>\r\n", 1},
+		{"reference_open", "SOUND;VALUE=CID:<recording@example.org\r\n", 1},
+		{"reference_repeated", "LOGO;VALUE=URL;VALUE=URL:https://example.org/logo\r\n", 1},
+		{"reference_truncated", strings.Replace(logo, "Ow==", "Ow=", 1), 1},
+		{"reference_encoded", strings.Replace(wave, ";WAVE", ";VALUE=CID;WAVE", 1), 1},
 		{"reading", reading, 0}, {"absent", "", 0}, {"audio", wave, 0}, {"wrong_type", strings.Replace(reading, "x-IrMc-N", "WAVE", 1), 1},
 		{"bare", "SOUND;X-IRMC-N:SATO;HANA;;;\r\n", 0},
 		{"japanese", "SOUND;X-IRMC-N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E3=82=B5=E3=83=88=E3=82=A6;=E3=83=8F=E3=83=8A;;;\r\n", 0},
@@ -26,6 +41,10 @@ func TestBirthdaySoundImport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cards := "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Sato;Hana;;;\r\nFN:Hana Sato\r\n" + tc.property + "BDAY:19920411\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:2.1\r\nN:Smith;Lee;;;\r\nFN:Lee Smith\r\nBDAY:20050810\r\nEND:VCARD\r\n"
+			if strings.HasPrefix(tc.name, "logo_") {
+				cards = strings.Replace(strings.Replace(cards, "VERSION:2.1\r\n", "", 1), "BDAY:19920411", "BDAY:19920411\r\nVERSION:2.1", 1)
+				t.Logf("upload %q", cards)
+			}
 			path := "/api/vaults/" + ts.createTestVault(t, token, tc.name).ID + "/contacts"
 			r := ts.doMultipartUpload(t, path+"/import", token, "file", "family.vcf", "text/vcard", []byte(cards))
 			var result dto.VCardImportResponse

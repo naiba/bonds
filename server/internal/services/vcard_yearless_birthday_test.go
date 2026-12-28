@@ -222,3 +222,30 @@ func TestBirthdayImportTransaction(t *testing.T) {
 	}
 	check(2, 1)
 }
+
+func TestVCardImportInvalidValueRollsBackBatch(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	const good = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:First\r\nBDAY:--0229\r\nEND:VCARD\r\n"
+	for _, property := range []string{
+		"BDAY;VALUE=date;VALUE=text:--0229",
+		"BDAY;VALUE=:--0229",
+		"TEL;VALUE=uri,text:tel:+15550101010",
+		"TEL;VALUE=uri:tel:+1555;ext=%ZZ",
+	} {
+		t.Run(property, func(t *testing.T) {
+			var before, after int64
+			contacts := svc.db.Model(&models.Contact{}).Where("vault_id = ?", vault)
+			if err := contacts.Count(&before).Error; err != nil {
+				t.Fatal(err)
+			}
+			bad := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Second\r\n" + property + "\r\nEND:VCARD\r\n"
+			_, err := svc.ImportVCard(vault, user, strings.NewReader(good+bad))
+			if dbErr := contacts.Count(&after).Error; dbErr != nil {
+				t.Fatal(dbErr)
+			}
+			if !errors.Is(err, ErrVCardInvalidData) || before != after {
+				t.Fatalf("expected invalid data and full rollback, got %v, contacts %d -> %d", err, before, after)
+			}
+		})
+	}
+}

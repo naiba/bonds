@@ -23,6 +23,26 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 		hidden         bool
 		status         int
 	}{
+		{"related_list", "item7.RELATED;VALUE=TeXt,uRi:https://example.org/person", false, 400},
+		{"related_text", "item7.RELATED;VALUE=TeXt:https://example.org/person", false, 201},
+		{"cid_missing", "item8.SOUND;VALUE=uri:CiD:voice+part%40", false, 400},
+		{"cid_complete", "item8.SOUND;VALUE=uri:CiD:voice+part%40example.org", false, 201},
+		{"cid_ip", "KEY:cid:voice+part%40%5B127.0.0.1%5D", false, 201},
+		{"key_duplicate", "KEY;VALUE=text;VALUE=uri:data:;base64,QUJD", false, 400},
+		{"key_reverse", "KEY;VALUE=uri;VALUE=text:data:;base64,QUJD", false, 400},
+		{"key_repeated", "KEY;VALUE=uri;VALUE=uri:data:;base64,QUJD", false, 400},
+		{"key_empty", "KEY;VALUE=:data:;base64,QUJD", false, 400},
+		{"key_quoted", "KEY;VALUE=\"text,uri\":data:;base64,QUJD", false, 400},
+		{"key_relative", "KEY;VALUE=uri:QUJD", false, 400},
+		{"key_escape", "KEY:https://example.org/%ZZ", false, 400},
+		{"key_text", "KEY;VALUE=text:https://example.org/%ZZ", false, 201},
+		{"key_data", "KEY;VALUE=uri:data:;base64,QUJD", false, 201},
+		{"key_url", "URL:https://example.org/%ZZ", false, 400},
+		{"key_url_text", "URL;VALUE=text:https://example.org/person", false, 400},
+		{"key_percent", "URL:https://example.org/%25", false, 201},
+		{"key_note", "NOTE:https://example.org/%ZZ", false, 201},
+		{"key_encoding", "KEY;ENCODING=b:QUJD", false, 400},
+		{"key_hidden", "KEY;VALUE=text;VALUE=uri:data:;base64,QUJD", true, 400},
 		{"logo_binary", logo, false, 400},
 		{"logo_uri", strings.Replace(logo, "BiNaRy", "uri", 1), false, 201},
 		{"embedded", "", false, 201},
@@ -89,6 +109,9 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 				t.Fatal("unexpected starting calendar")
 			}
 			body := "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + id + "\r\nFN:Elm\r\nN:;Elm;;;\r\n" + tc.property + "\r\nEND:VCARD\r\n"
+			if tc.property != "" && !strings.Contains(tc.property, "LOGO;") {
+				body = strings.Replace(body, "VERSION:3.0", "VERSION:4.0", 1)
+			}
 			verifyPhoto := func(raw string) {
 				card, err := vcard.NewDecoder(strings.NewReader(raw)).Decode()
 				check(err)
@@ -118,6 +141,11 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 				verifyPhoto(after)
 			}
 			if tc.status == 400 {
+				var requests int64
+				check(db.Model(&models.ContactSubscriptionState{}).Where("push_requested = ?", true).Count(&requests).Error)
+				if requests != 0 {
+					t.Fatal("unexpected publication", requests)
+				}
 				if original != after || now != tag || !reflect.DeepEqual(before, got) {
 					t.Error("invalid media authorized a replacement")
 				}

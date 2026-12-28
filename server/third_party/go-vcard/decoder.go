@@ -15,6 +15,16 @@ import (
 	"golang.org/x/text/transform"
 )
 
+// ValueError identifies the property whose declared representation is
+// invalid, without exposing the card's contents.
+type ValueError struct {
+	Property string
+	Err      error
+}
+
+func (e *ValueError) Error() string { return e.Err.Error() }
+func (e *ValueError) Unwrap() error { return e.Err }
+
 // A Decoder parses cards.
 type Decoder struct {
 	r       *bufio.Reader
@@ -236,16 +246,16 @@ func decodeProperty(key string, field *Field, version string) error {
 	if !utf8.ValidString(text) || strings.IndexByte(text, 0) >= 0 {
 		return errors.New("vcard: invalid text")
 	}
+	field.Value = text
+	if err := validateRepresentation(key, field, version); err != nil {
+		return &ValueError{Property: key, Err: err}
+	}
 	if structured {
 		if decoder == nil && !qp {
 			separators = componentSeparators(text)
 		}
 		field.setComponents(parseComponents(text, separators))
 	} else {
-		field.Value = text
-		if err := validateMediaURI(key, field, version); err != nil {
-			return err
-		}
 		field.Value = parseValue(text)
 	}
 	if qp {

@@ -17,6 +17,12 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 	const photoURI = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	const august = "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815"
 	for _, tc := range []struct{ name, bad, good string }{
+		{"cid_domain", "item8.SOUND;VALUE=uri:CiD:voice+part%40", "item8.SOUND;VALUE=uri:CiD:voice+part%40example.org"},
+		{"legacy_media_google", "item1.URL:http\\://example.org/%ZZ", "item1.URL:http\\://example.org/visit"},
+		{"reference_move_key", "KEY;VALUE=text;VALUE=uri:data:;base64,QUJD", august},
+		{"reference_move_escape", "KEY:https://example.org/%ZZ", august},
+		{"reference_move_empty", "item4.LOGO;VALUE=uri:cid:", august},
+		{"reference_move_tag", august, august},
 		{"header_escape", "item7.PHOTO;VALUE=uri:data:image/png;name=A%ZZB;base64,QUJD", "item7.PHOTO;VALUE=uri:data:image/png;name=A%25B;base64,QUJD"},
 		{"bare_parameter", "PHOTO:data:image/png;size;base64,QUJD", "PHOTO:data:image/png;size=3;base64,QUJD"},
 		{"flag_space", "LOGO:data:image/png;base64 ,QUJD", "LOGO:data:image/png;base64,QUJD"},
@@ -67,11 +73,12 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 			check(db.First(&prior, "contact_reminder_id=?", original.ID).Error)
 			const path = "/people/cedar.vcf"
 			destination, deleted := path, ""
-			if tc.name == "rename" || strings.HasPrefix(tc.name, "legacy_media_move") {
+			if tc.name == "rename" || strings.HasPrefix(tc.name, "reference_move") || strings.HasPrefix(tc.name, "legacy_media_move") {
 				destination = "/people/leaf.vcf"
 				deleted = `<d:response><d:href>/people/cedar.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>`
 			}
 			properties := make(chan string, 3)
+			first := true
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, err := io.ReadAll(r.Body)
 				if err != nil || r.Method != "REPORT" {
@@ -93,7 +100,13 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 						data = strings.Replace(data, "VERSION:4.0\r\n", "", 1)
 					}
 					data = strings.Replace(data, "BDAY:19920411", property, 1)
-					writeDavAddressResults(w, davAddressResult(destination, `"new"`, data))
+					reply := davAddressResult(destination, `"new"`, data)
+					if tc.name == "reference_move_tag" && first {
+						// A tag for this href and a body for another one cannot be paired.
+						reply = strings.Replace(reply, "<c:address-data>", "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/people/other.vcf</d:href><d:propstat><d:prop><c:address-data>", 1)
+						first = false
+					}
+					writeDavAddressResults(w, reply)
 				default:
 					t.Error("unexpected extra read")
 					w.WriteHeader(500)

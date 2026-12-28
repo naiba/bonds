@@ -114,3 +114,86 @@ func TestIrMCNameReading(t *testing.T) {
 		}
 	}
 }
+
+func TestReferenceDeclarations(t *testing.T) {
+	for _, key := range []string{"KEY", "RELATED", "URL", "IMPP", "SOURCE", "MEMBER", "FBURL", "CALADRURI", "CALURI", "X-LINK;VALUE=uri"} {
+		for _, tc := range []struct {
+			suffix string
+			ok     bool
+		}{
+			{":https://example.org/person%25", true}, {":person", false}, {":https://example.org/%ZZ", false},
+			{":data:;base64,QUJ", false}, {";ENCODING=b:QUJD", false},
+			{":CiD:voice+part%40example.org", true}, {":cid:", false}, {":cid:%40example.org", false}, {":cid:user%40", false},
+			{":cid:voice%2540example.org", false}, {":cid:voice@@example.org", false}, {":cid:voice@example.org/part", false},
+		} {
+			line := "item7." + key + tc.suffix
+			card, err := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:4.0\r\n" + line + "\r\nEND:VCARD\r\n")).Decode()
+			t.Logf("property=%s valid=%t error=%v", line, tc.ok, err)
+			if (err == nil) != tc.ok {
+				t.Error("incorrect classification", line)
+				continue
+			}
+			if tc.ok {
+				name, _, _ := strings.Cut(key, ";")
+				if card.Value(name) != tc.suffix[1:] {
+					t.Error("reference rewritten", card)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		version, line string
+		ok            bool
+	}{
+		{"3.0", "KEY;ENCODING=b:QUJD", true}, {"3.0", "KEY;ENCODING=b:QUJ", false},
+		{"3.0", "item1.URL:http\\://example.org/visit", true},
+		{"4.0", "RELATED;VALUE=text:data:;base64,QUJ", true},
+		{"4.0", "KEY;VALUE=text:https://example.org/%ZZ", true},
+		{"4.0", "KEY;VALUE=text;ENCODING=b:QUJD", false},
+		{"4.0", "KEY;VALUE=text;VALUE=uri:data:;base64,QUJD", false},
+		{"4.0", "KEY;VALUE=\"text,uri\":data:;base64,QUJD", false},
+		{"4.0", "URL;VALUE=text:https://example.org", false},
+		{"4.0", "NOTE;VALUE=text;VALUE=text:hello", false},
+		{"4.0", "N;VALUE=text;VALUE=uri:Rose;April;;;", false},
+		{"4.0", "UID:existing-remote", true},
+		{"4.0", "UID;VALUE=uri:relative", false},
+		{"4.0", "PHOTO;GIF;ENCODING=BASE64:QUJDREU=", true},
+		{"2.1", "PHOTO;VALUE=CID:<photo@example.org>", true},
+		{"2.1", "PHOTO;VALUE=CID:<photo@>", false},
+		{"2.1", "PHOTO;VALUE=CID:https://example.org/image", false},
+		{"2.1", "SOUND;VALUE=INLINE:cid:voice@example.org", false},
+	} {
+		card, err := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:" + tc.version + "\r\n" + tc.line + "\r\nEND:VCARD\r\n")).Decode()
+		t.Logf("version=%s property=%s valid=%t error=%v", tc.version, tc.line, tc.ok, err)
+		if (err == nil) != tc.ok {
+			t.Error("incorrect classification", tc.line)
+		}
+		if strings.HasPrefix(tc.line, "item1.URL") && card.Value("URL") != `http\://example.org/visit` {
+			t.Error("old URL changed", card)
+		}
+	}
+}
+
+func TestLegacyReferenceRoundTrip(t *testing.T) {
+	for _, sample := range []struct{ version, property, reference string }{
+		{"3.0", "item1.URL:http\\://example.org/visit", "http://example.org/visit"},
+		{"4.0", "KEY:cid:voice+part%40%5B127.0.0.1%5D", "cid:voice+part%40%5B127.0.0.1%5D"},
+		{"2.1", "PHOTO;VALUE=CONTENT-ID:<portrait@[127.0.0.1]>", "<portrait@[127.0.0.1]>"},
+	} {
+		wire := "BEGIN:VCARD\r\nVERSION:" + sample.version + "\r\nUID:existing-remote\r\n" + sample.property + "\r\nBDAY:19920411\r\nEND:VCARD\r\n"
+		card, err := NewDecoder(strings.NewReader(wire)).Decode()
+		if err != nil {
+			t.Errorf("cannot decode %s: %v", sample.property, err)
+			continue
+		}
+		var output strings.Builder
+		if err := NewEncoder(&output).Encode(card); err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewDecoder(strings.NewReader(output.String())).Decode()
+		t.Logf("input=%q expected reference=%q encoded=%q err=%v", wire, sample.reference, output.String(), err)
+		if err != nil || !strings.Contains(output.String(), ":"+sample.reference+"\r\n") || got.Value(FieldUID) != "existing-remote" || got.Value(FieldBirthday) != "19920411" {
+			t.Error("lost reference or identity")
+		}
+	}
+}

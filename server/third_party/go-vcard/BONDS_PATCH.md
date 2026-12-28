@@ -54,7 +54,17 @@ The encoder labels converted text as UTF-8. Malformed text fails the
 card before database writes. Binary values bypass
 text conversion. PHOTO, LOGO and SOUND declarations must agree with the
 actual transfer. IrMC 2.1 SOUND with the sole type X-IRMC-N supports
-phonetic text, including quoted-printable and charset conversion. Media URI validation checks the scheme and raw escapes
+phonetic text, including quoted-printable and charset conversion. In 2.1 an explicit INLINE uses the same transfer checks as an implicit
+inline value. CID and CONTENT-ID can refer to a separate MIME body part.
+
+Check the entire VALUE declaration before selecting a representation.
+ValueError identifies the rejected property so file import can preserve
+batch rollback for invalid telephone and birthday values.
+The decoder and encoder share the version-specific URI defaults.
+For a v3 URL with an escaped scheme separator, validate and emit the
+plain separator while retaining the source value for comparison.
+For cid references, check the content ID after one round of percent
+decoding. URI validation checks the scheme and raw escapes
 before text unescaping or field filtering. In data URIs only literal
 delimiters identify parameters and a final base64 flag. Decoding the
 payload once preserves plus signs. Validation keeps the original URI
