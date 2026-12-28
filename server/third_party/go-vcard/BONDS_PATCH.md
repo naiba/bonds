@@ -80,6 +80,13 @@ separates the domain. Preserve quoted pairs in v2.1 bracketed
 addresses without applying TEXT escaping or URI decoding. Only
 the IPv6 address label is case insensitive.
 
+Each Params entry contains decoded elements. Keep the existing backslash
+convention for commas, newlines and backslashes and use `\"` for a literal
+parameter quote. This is a compatibility extension for Bonds clients.
+It leaves historical caret sequences untouched. Inside a quoted TYPE
+list only unescaped commas separate elements. Keep other quoted values
+intact and compare revisions before mapping types to contact labels.
+
 Remove this local replacement when upstream provides equivalent component-aware
 N, ADR and ORG handling, URI encoding and complete property and resource
 decoding. Keep the codec, import, subscription and HTTP regression tests

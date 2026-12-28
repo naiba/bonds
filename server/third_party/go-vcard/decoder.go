@@ -500,26 +500,12 @@ func parseParams(s string) (Params, string, error) {
 			s = s[i+1:]
 		} else {
 			s = s[i+1:]
-			for {
-				value, rest, err := parseParamValue(s)
-				if err != nil {
-					return nil, "", err
-				}
-				if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
-					return nil, "", errors.New("vcard: invalid parameter text")
-				}
-				// TYPE itself is a list. Some clients quote the entire
-				// list instead of each type separately.
-				if key == ParamType {
-					params[key] = append(params[key], strings.Split(value, ",")...)
-				} else {
-					params.Add(key, value)
-				}
-				delimiter, s = rest[0], rest[1:]
-				if delimiter != ',' {
-					break
-				}
+			var err error
+			params[key], s, err = parseParamValues(s, key == ParamType, params[key])
+			if err != nil {
+				return nil, "", err
 			}
+			delimiter, s = s[0], s[1:]
 		}
 		if delimiter == ':' {
 			return params, s, nil
@@ -527,29 +513,62 @@ func parseParams(s string) (Params, string, error) {
 	}
 }
 
-// Each value may be quoted separately. Keep the delimiter for the
-// caller to distinguish the next value, parameter or property body.
-func parseParamValue(s string) (string, string, error) {
-	quoted := strings.HasPrefix(s, "\"")
-	if quoted {
-		s = s[1:]
-	}
+// Some devices quote a whole TYPE list. Split it while escapes are
+// still visible: "cell,home" is a list, "desk\,pref" is a single label.
+// Other quoted parameters (including URIs) keep their commas.
+func parseParamValues(s string, typeList bool, values []string) ([]string, string, error) {
+	var value strings.Builder
+	quoted := false
+	start := true
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			i++ // escaped delimiters are part of the value
-		case '"':
-			if quoted && i+1 < len(s) && strings.IndexByte(",;:", s[i+1]) >= 0 {
-				return parseValue(s[:i]), s[i+1:], nil
+		c := s[i]
+		if c == '"' && start {
+			quoted = true
+			start = false
+			continue
+		}
+		start = false
+		if c == '"' {
+			if !quoted || i+1 == len(s) || strings.IndexByte(",;:", s[i+1]) < 0 {
+				return nil, "", errors.New("vcard: malformed quoted parameter")
 			}
-			return "", "", errors.New("vcard: malformed quoted parameter")
-		case ',', ';', ':':
-			if !quoted {
-				return parseValue(s[:i]), s[i:], nil
+			quoted = false
+			continue
+		}
+		if c == ',' && (!quoted || typeList) || !quoted && (c == ';' || c == ':') {
+			if !utf8.ValidString(value.String()) {
+				return nil, "", errors.New("vcard: invalid parameter text")
+			}
+			values = append(values, value.String())
+			if c != ',' {
+				return values, s[i:], nil
+			}
+			value.Reset()
+			start = !quoted
+			continue
+		}
+		if c == '\\' {
+			i++
+			if i == len(s) {
+				break
+			}
+			c = s[i]
+			switch c {
+			case 'n':
+				value.WriteByte('\n')
+				continue
+			case '\\', '"', ',':
+			default:
+				// Preserve unknown escapes used by legacy clients.
+				value.WriteByte('\\')
 			}
 		}
+		if c < 0x20 && c != '\t' || c == 0x7f {
+			return nil, "", errors.New("vcard: invalid parameter text")
+		}
+		value.WriteByte(c)
 	}
-	return "", "", errors.New("vcard: unterminated parameter")
+	return nil, "", errors.New("vcard: unterminated parameter")
 }
 
 var valueParser = strings.NewReplacer("\\\\", "\\", "\\n", "\n", "\\,", ",")

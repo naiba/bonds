@@ -198,10 +198,10 @@ func normalizedInformationKind(info *models.ContactInformation, group string) st
 func vcardInformationMetadata(field *vcard.Field, group string) (string, bool) {
 	types := map[string]bool{}
 	preferred := field.Params.Get(vcard.ParamPreferred) == "1"
+	// Only the wire decoder knows which commas separated TYPE values.
+	// A literal suffix such as ",pref" must not make a number preferred.
 	for _, value := range field.Params[vcard.ParamType] {
-		for _, token := range strings.Split(value, ",") {
-			types[strings.ToLower(strings.TrimSpace(token))] = true
-		}
+		types[strings.ToLower(strings.TrimSpace(value))] = true
 	}
 	preferred = preferred || types["pref"]
 	delete(types, "pref")

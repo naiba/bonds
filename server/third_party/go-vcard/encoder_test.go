@@ -229,3 +229,58 @@ func TestParameterListRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// A literal comma belongs to its element even in clients that quote a
+// complete TYPE list. Decoding first would erase that distinction.
+func TestContactParameterBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		wire  string
+		types []string
+	}{
+		{`TYPE=home,work;TYPE="cell","voice"`, []string{"home", "work", "cell", "voice"}},
+		{`TYPE="cell,home"`, []string{"cell", "home"}},
+		{`TYPE="zeta\,pref"`, []string{"zeta,pref"}},
+		{`TYPE=one\\,two`, []string{`one\`, "two"}},
+		{`TYPE=one\\\,two`, []string{`one\,two`}},
+		{`TYPE="north\\,desk\,room"`, []string{`north\`, "desk,room"}},
+		{`TYPE=office \"direct\"`, []string{`office "direct"`}},
+		{`TYPE=\"office direct\"`, []string{`"office direct"`}},
+		{`TYPE="北区;desk:\"a\\b\""`, []string{`北区;desk:"a\b"`}},
+		{`TYPE=^',^^,^n`, []string{"^'", "^^", "^n"}},
+		{"TYPE=zeta\\\r\n ,pref", []string{"zeta,pref"}},
+		{`TYPE=a\nb`, []string{"a\nb"}},
+		{`HOME;VOICE`, []string{"HOME", "VOICE"}},
+	} {
+		t.Run(tc.wire, func(t *testing.T) {
+			version := "3.0"
+			if tc.wire == "HOME;VOICE" {
+				version = "2.1"
+			}
+			raw := []byte("BEGIN:VCARD\r\nVERSION:" + version + "\r\nFN:River\r\nTEL;" + tc.wire + ";X-SOURCE=\"one,two\":123\r\nEND:VCARD\r\n")
+			for pass := 0; pass < 2; pass++ {
+				card, err := NewDecoder(bytes.NewReader(raw)).Decode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				params := card.Get(FieldTelephone).Params
+				if !reflect.DeepEqual(params[ParamType], tc.types) || !reflect.DeepEqual(params["X-SOURCE"], []string{"one,two"}) {
+					t.Fatalf("pass %d expected %q, got %#v", pass, tc.types, params)
+				}
+				var buf bytes.Buffer
+				if err = NewEncoder(&buf).Encode(card); err != nil {
+					t.Fatal(err)
+				}
+				raw = buf.Bytes()
+				t.Logf("pass=%d params=%q encoded=%q", pass, params, raw)
+			}
+		})
+	}
+}
+
+func TestBrokenContactParameter(t *testing.T) {
+	for _, bad := range []string{`"unfinished`, `"home"suffix`, `un"quoted`, "one\x7ftwo", "one\x01two", `trailing\`} {
+		if _, _, err := parseLine("TEL;PREF=1;TYPE=" + bad + ":123"); err == nil {
+			t.Errorf("accepted malformed parameter %q", bad)
+		}
+	}
+}

@@ -128,7 +128,7 @@ func formatParam(k, v, version string) string {
 	if uriParameter(k, version) {
 		return k + `="` + uriValueFormatter.Replace(v) + `"`
 	}
-	value := formatValue(v)
+	value := paramFormatter.Replace(v)
 	// A colon or semicolon inside a value cannot delimit a property.
 	if strings.ContainsAny(value, ":;") {
 		value = `"` + value + `"`
@@ -137,6 +137,10 @@ func formatParam(k, v, version string) string {
 }
 
 var uriValueFormatter = strings.NewReplacer("\r", "%0D", "\n", "%0A", "\\", "%5C")
+
+// A contact label can contain literal quotes even when no outer
+// quotes are needed. Property TEXT has different escaping rules.
+var paramFormatter = strings.NewReplacer(`\`, `\\`, `"`, `\"`, ",", `\,`, "\r\n", `\n`, "\n", `\n`, "\r", `\n`)
 
 var valueFormatter = strings.NewReplacer("\\", "\\\\", "\n", "\\n", ",", "\\,")
 
