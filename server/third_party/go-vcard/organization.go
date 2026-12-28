@@ -47,28 +47,35 @@ func (f *Field) components() []string {
 	if f.structured != nil && f.structured.value == f.Value {
 		return f.structured.components
 	}
-	parts := splitComponents(f.Value)
-	for i, value := range parts {
-		parts[i] = componentParser.Replace(value)
-	}
-	return parts
+	return parseComponents(f.Value, componentSeparators(f.Value))
 }
 
-// Split the wire text, before =3B becomes a semicolon. Each backslash
-// quotes the next byte, so an even run leaves a real delimiter.
-func splitComponents(value string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(value); i++ {
-		switch value[i] {
-		case '\\':
-			i++
-		case ';':
-			parts = append(parts, value[start:i])
-			start = i + 1
+func escapedSeparator(text string, pos int) bool {
+	i := pos
+	for i > 0 && text[i-1] == '\\' {
+		i--
+	}
+	return (pos-i)%2 != 0
+}
+
+func componentSeparators(text string) []int {
+	var separators []int
+	for i, r := range text {
+		if r == ';' && !escapedSeparator(text, i) {
+			separators = append(separators, i)
 		}
 	}
-	return append(parts, value[start:])
+	return separators
+}
+
+func parseComponents(text string, separators []int) []string {
+	parts := make([]string, 0, len(separators)+1)
+	start := 0
+	for _, end := range separators {
+		parts = append(parts, componentParser.Replace(text[start:end]))
+		start = end + 1
+	}
+	return append(parts, componentParser.Replace(text[start:]))
 }
 
 var componentParser = strings.NewReplacer("\\\\", "\\", "\\;", ";", "\\,", ",", "\\n", "\n", "\\N", "\n")

@@ -2,6 +2,7 @@ package dav
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -66,6 +67,13 @@ func TestCalDAVSnapshotDuringReplacement(t *testing.T) {
 			var dates []models.ContactImportantDate
 			if e := db.Find(&dates).Error; e != nil || len(dates) != 0 {
 				t.Fatal("old dates", e, len(dates))
+			}
+			// The same href now names a different object. A cached event
+			// version must not allow a client to remove the replacement task.
+			calendarRequest(t, b, ctx, "DELETE", file, "", 412, http.Header{"If-Match": {event.Header().Get("ETag")}})
+			current := calendarRequest(t, b, ctx, "GET", file, "", 200)
+			if taskTag == "" || current.Header().Get("ETag") != taskTag || !strings.Contains(current.Body.String(), "UID:replacement") {
+				t.Fatal("replacement task or version changed")
 			}
 			after := calendarRequest(t, b, ctx, "REPORT", root, body, 207)
 			if strings.Count(after.Body.String(), file) != 1 || !strings.Contains(after.Body.String(), "BEGIN:VTODO") || strings.Contains(after.Body.String(), "BEGIN:VEVENT") {

@@ -16,6 +16,11 @@ import (
 )
 
 func TestDeviceBirthdayOwnership(t *testing.T) {
+	t.Run("text_note", func(t *testing.T) { checkDeviceBirthdayOwnership(t, false) })
+	t.Run("encoded_parameter", func(t *testing.T) { checkDeviceBirthdayOwnership(t, true) })
+}
+
+func checkDeviceBirthdayOwnership(t *testing.T, withEncodedParameter bool) {
 	app, db := setupDAVHTTPTestWithDB(t)
 	user, email, password := createDAVHTTPTestUser(t, db)
 	vault, id := createDAVHTTPTestContact(t, db, user, "Rowan", "House")
@@ -107,6 +112,7 @@ END:VCARD
 		t.Error("lost conditional status")
 	}
 	const note = "\r\nNOTE:data:image/jpeg;base64,QUJ=REU="
+	const incomplete = "item8.PHOTO;VALUE=uri:data:image/png;name=A%3Bbase64;size;base64,+/8%3D"
 	const filtered = "item9.PHOTO;VALUE=\"UrI\":DaTa:image/png;base64,+/8%3D" + note
 	const photo = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	for _, tc := range []struct{ uid, field string }{
@@ -122,6 +128,12 @@ END:VCARD
 		if code/100 != 4 || now != tag || !reflect.DeepEqual(original, after) || !reflect.DeepEqual(start, pending()) {
 			t.Fatalf("unsafe replacement %s %q status=%d tag=%q birthday=%q", tc.uid, tc.field, code, now, after.Value("BDAY"))
 		}
+	}
+	if withEncodedParameter {
+		if replace(id, filtered+"\r\nBDAY:19920411", tag)/100 != 2 {
+			t.Fatal("valid filtered photo rejected")
+		}
+		_, tag = read(id)
 	}
 	if replace(id, photo+"AAA%3D%3D\r\nBDAY:19920411", tag)/100 != 2 {
 		t.Fatal("valid folded data URI rejected")
@@ -143,7 +155,34 @@ END:VCARD
 	if after, current := read(id); current != next || !reflect.DeepEqual(edited, after) || !reflect.DeepEqual(rows, pending()) {
 		t.Fatal("invalid replacement changed the current revision")
 	}
-	if replace(id, filtered, next)/100 != 2 || replace(id, filtered, next) != 412 {
+	// Photo is excluded by the member filter. An incomplete card still
+	// cannot authorize omission of the visible birthday.
+	for _, property := range []string{incomplete,
+		"item7.PHOTO;VALUE=uri:data:image/png;name=A%ZZB;base64,QUJD",
+		"LOGO:data:image/png;base64 ,QUJD",
+		"PHOTO;VALUE=uri:images/portrait",
+		"SOUND:https://example.org/file?clip=%2G",
+		"LOGO:https://a@b@gallery.example.org/drawing",
+		"PHOTO;ENCODING=b:QUJD",
+	} {
+		t.Run(property, func(t *testing.T) {
+			if code := replace(id, property, next); code != 400 {
+				t.Errorf("invalid media returned %d", code)
+			}
+			after, current := read(id)
+			also, later := read(peer.ID)
+			var states []models.ContactSubscriptionState
+			check(db.Find(&states).Error)
+			if current != next || !reflect.DeepEqual(after, edited) || !reflect.DeepEqual(rows, pending()) || later != peerTag || !reflect.DeepEqual(other, also) || len(states) != 1 || !reflect.DeepEqual(states[0], mapping) {
+				t.Error("malformed media changed birthday, schedule, peer or publication")
+			}
+		})
+	}
+	valid := filtered
+	if withEncodedParameter {
+		valid = strings.Replace(incomplete, ";size;", ";size=2;", 1)
+	}
+	if replace(id, valid, next)/100 != 2 || replace(id, valid, next) != 412 {
 		t.Fatal("legal omission rejected")
 	}
 	final, last := read(id)

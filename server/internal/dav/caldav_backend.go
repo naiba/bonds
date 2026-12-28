@@ -172,14 +172,25 @@ func (b *CalDAVBackend) GetCalendarObject(ctx context.Context, path string, _ *c
 	if vaultID == "" {
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("calendar object not found"))
 	}
-	if err := b.verifyVaultAccess(userID, vaultID); err != nil {
+	// The viewer's name order contributes to SUMMARY and the ETag. Reading
+	// it after the event snapshot can manufacture a revision that never existed.
+	var object *caldav.CalendarObject
+	err := services.ReadCalendarSnapshot(b.db, func(tx *gorm.DB) error {
+		snapshot := NewCalDAVBackend(tx)
+		if err := snapshot.verifyVaultAccess(userID, vaultID); err != nil {
+			return err
+		}
+		date, task, err := snapshot.calendarObject(vaultID, name, calendarNameQuery)
+		if err != nil {
+			return calendarObjectError(err)
+		}
+		object, err = snapshot.calendarRepresentation(date, task, userID)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	date, task, err := b.readCalendarObject(vaultID, name)
-	if err != nil {
-		return nil, calendarObjectError(err)
-	}
-	return b.calendarRepresentation(date, task, userID)
+	return object, nil
 }
 
 func (b *CalDAVBackend) calendarRepresentation(date *models.ContactImportantDate, task *models.ContactTask, userID string) (*caldav.CalendarObject, error) {

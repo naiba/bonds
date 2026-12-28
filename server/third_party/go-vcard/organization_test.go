@@ -80,3 +80,16 @@ func TestStructuredComponentEscapes(t *testing.T) {
 		t.Fatal("stale components after replacing Value", n)
 	}
 }
+
+func TestOrganizationStatefulCharset(t *testing.T) {
+	// In ISO-2022-JP the first byte of 山 is ';' and the last byte of
+	// 本 is '\'. Neither has its ASCII meaning until the shift back.
+	const wire = "BEGIN:VCARD\r\nVERSION:2.1\r\nORG;CHARSET=ISO-2022-JP:\x1b$B;3K\\\x1b(B;Sales\r\nEND:VCARD\r\n"
+	card, err := NewDecoder(strings.NewReader(wire)).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := card.Get(FieldOrganization).Organization(); !reflect.DeepEqual(got, []string{"山本", "Sales"}) {
+		t.Fatalf("shifted company or department: %q", got)
+	}
+}

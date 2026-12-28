@@ -6,12 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"net/url"
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/ianaindex"
 	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 // A Decoder parses cards.
@@ -196,10 +197,7 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 				return nil, err
 			}
 		}
-		if err := decodeProperty(key, field, legacy); err != nil {
-			return nil, err
-		}
-		if err := validateDataURI(key, field, version); err != nil {
+		if err := decodeProperty(key, field, version); err != nil {
 			return nil, err
 		}
 		card[key] = append(card[key], field)
@@ -208,13 +206,13 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 
 // Retain original parameter evidence for VERSION validation and for
 // identifying edits on readback. Transcoding changes the text only.
-func decodeProperty(key string, field *Field, legacy bool) error {
+func decodeProperty(key string, field *Field, version string) error {
 	transfer := field.Params.Get("ENCODING")
-	qp := legacy && strings.EqualFold(transfer, "quoted-printable")
+	qp := version == "2.1" && strings.EqualFold(transfer, "quoted-printable")
 	if qp {
 		delete(field.Params, "ENCODING")
 	}
-	var convert func(string) (string, error)
+	var decoder *encoding.Decoder
 	if names, ok := field.Params["CHARSET"]; ok {
 		if len(names) != 1 {
 			return errors.New("vcard: ambiguous charset")
@@ -224,91 +222,84 @@ func decodeProperty(key string, field *Field, legacy bool) error {
 			return errors.New("vcard: unsupported charset")
 		}
 		if !strings.EqualFold(transfer, "b") && !strings.EqualFold(transfer, "base64") && enc != unicode.UTF8 {
-			convert = enc.NewDecoder().String
+			decoder = enc.NewDecoder()
 			field.convertedCharset = true
 		}
 	}
 	structured := structuredProperty(key)
-	parts := []string{field.Value}
-	if structured {
-		parts = splitComponents(field.Value)
-	}
-	for i, value := range parts {
-		if qp {
-			var err error
-			value, err = decodeQuotedPrintable(value)
-			if err != nil {
-				return err
-			}
-		}
-		if convert != nil {
-			var err error
-			value, err = convert(value)
-			// A decoder can substitute U+FFFD without reporting an error.
-			if err != nil || strings.ContainsRune(value, utf8.RuneError) {
-				return errors.New("vcard: invalid encoded text")
-			}
-		}
-		if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
-			return errors.New("vcard: invalid text")
-		}
-		if structured {
-			parts[i] = componentParser.Replace(value)
-		} else {
-			field.Value = parseValue(value)
+	text := field.Value
+	var separators []int
+	if decoder != nil || qp {
+		var err error
+		text, separators, err = decodeText(text, qp, structured, decoder)
+		if err != nil {
+			return err
 		}
 	}
+	if !utf8.ValidString(text) || strings.IndexByte(text, 0) >= 0 {
+		return errors.New("vcard: invalid text")
+	}
 	if structured {
-		field.setComponents(parts)
+		if decoder == nil && !qp {
+			separators = componentSeparators(text)
+		}
+		field.setComponents(parseComponents(text, separators))
+	} else {
+		field.Value = text
+		if err := validateMediaURI(key, field, version); err != nil {
+			return err
+		}
+		field.Value = parseValue(text)
 	}
 	return nil
 }
 
-// Validate embedded binary data before applying a member's field filter.
-// Keep the original URI for revision comparison. PathUnescape preserves '+'.
-func validateDataURI(key string, field *Field, version string) error {
-	// In v4 these media properties only admit URI values. An explicit
-	// VALUE cannot turn a photo into ordinary text, even with a valid payload.
-	// KEY also admits text. Older cards can contain inline binary media.
-	mediaURI := key == FieldPhoto || key == FieldLogo || key == FieldSound
-	if values, ok := field.Params[ParamValue]; ok && version == "4.0" && mediaURI && (len(values) != 1 || !strings.EqualFold(values[0], "uri")) {
-		return errors.New("vcard: invalid media value type")
+// Only literal wire semicolons can separate components. Feed those bytes
+// through the same decoder as the surrounding text: a Shift_JIS trail byte
+// can look like a backslash, and =3B is always data.
+func decodeText(wire string, qp, structured bool, decoder *encoding.Decoder) (string, []int, error) {
+	var text strings.Builder
+	var out io.Writer = &text
+	var writer io.WriteCloser
+	if decoder != nil {
+		writer = transform.NewWriter(&text, decoder)
+		out = writer
 	}
-	scheme, data, ok := strings.Cut(field.Value, ":")
-	if !ok || !strings.EqualFold(scheme, "data") {
-		return nil
-	}
-	if values, specified := field.Params[ParamValue]; specified && (len(values) != 1 || values[0] == "") {
-		return errors.New("vcard: ambiguous data URI value type")
-	}
-	// Older cards also embed data URIs in media properties. A legacy
-	// binary or text label cannot vouch for the integrity of that payload.
-	if !mediaURI && !isURIValue(key, field, version) && !(key == FieldKey && field.Params.Get(ParamValue) == "") {
-		return nil
-	}
-	header, payload, comma := strings.Cut(data, ",")
-	if !comma {
-		return errors.New("vcard: incomplete data URI")
-	}
-	decoded, err := url.PathUnescape(payload)
-	if err != nil {
-		return errors.New("vcard: invalid data URI escape")
-	}
-	// An independent base64 flag must occur once, after all parameters.
+	var separators []int
 	for {
-		_, rest, more := strings.Cut(header, ";")
-		if !more {
-			return nil
+		part, rest, more := wire, "", false
+		if structured {
+			part, rest, more = strings.Cut(wire, ";")
 		}
-		header = rest
-		parameter, _, followed := strings.Cut(header, ";")
-		if strings.EqualFold(parameter, "base64") {
-			if followed || strings.ContainsAny(decoded, "\r\n") {
-				return errors.New("vcard: invalid base64 URI")
+		if qp {
+			var err error
+			part, err = decodeQuotedPrintable(part)
+			if err != nil {
+				return "", nil, err
 			}
-			return validateBase64(decoded)
+		}
+		if _, err := io.WriteString(out, part); err != nil {
+			return "", nil, err
+		}
+		if !more {
+			break
+		}
+		before := text.Len()
+		if _, err := io.WriteString(out, ";"); err != nil {
+			return "", nil, err
+		}
+		if text.Len() > before && strings.HasSuffix(text.String(), ";") && !escapedSeparator(text.String(), text.Len()-1) {
+			separators = append(separators, text.Len()-1)
+		}
+		wire = rest
+	}
+	if writer != nil {
+		// Some decoders substitute U+FFFD for truncated input on Close.
+		if err := writer.Close(); err != nil || strings.ContainsRune(text.String(), utf8.RuneError) {
+			return "", nil, errors.New("vcard: invalid encoded text")
 		}
 	}
+	return text.String(), separators, nil
 }
 
 func validateBase64(value string) error {
@@ -442,7 +433,7 @@ func validToken(s string) bool {
 func parseLine(l string) (string, *Field, error) {
 	key, field, err := parseProperty(l)
 	if err == nil {
-		err = decodeProperty(key, field, false)
+		err = decodeProperty(key, field, "")
 	}
 	return key, field, err
 }

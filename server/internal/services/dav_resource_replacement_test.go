@@ -17,6 +17,11 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 	const photoURI = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	const august = "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815"
 	for _, tc := range []struct{ name, bad, good string }{
+		{"header_escape", "item7.PHOTO;VALUE=uri:data:image/png;name=A%ZZB;base64,QUJD", "item7.PHOTO;VALUE=uri:data:image/png;name=A%25B;base64,QUJD"},
+		{"bare_parameter", "PHOTO:data:image/png;size;base64,QUJD", "PHOTO:data:image/png;size=3;base64,QUJD"},
+		{"flag_space", "LOGO:data:image/png;base64 ,QUJD", "LOGO:data:image/png;base64,QUJD"},
+		{"relative_media", "SOUND:relative.wav", "SOUND:https://example.org/relative.wav"},
+		{"link_escape", "PHOTO:https://example.org/A%ZZB", "PHOTO:https://example.org/A%25B"},
 		{"version_charset", "VERSION;CHARSET=US-ASCII:4.0", august},
 		{"version_order", "VERSION;LANGUAGE=en;CHARSET=US-ASCII:4.0", august},
 		{"grouped_version", "item.VERSION:4.0", august},
