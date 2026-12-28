@@ -22,7 +22,8 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 		for _, withdraw := range []bool{false, true} {
 			for _, mode := range []string{
 				"changed-version-charset", "report_changed-version-v3", "report_v3-relocated", "changed-birthday-charset", "report_changed-birthday-charset",
-				"damaged-references", "report_damaged-references", "confirm_damaged-references", "changed-public-key", "changed-body-note", "social", "damaged-declaration", "report_damaged-declaration", "damaged-header", "report_damaged-header", "confirm_damaged-header", "damaged-photo", "report_damaged-photo", "v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
+				"changed-uid", "report_changed-uid",
+				"damaged-map", "report_damaged-map", "damaged-calendar", "report_damaged-calendar", "damaged-references", "report_damaged-references", "confirm_damaged-references", "changed-public-key", "changed-body-note", "social", "damaged-declaration", "report_damaged-declaration", "damaged-header", "report_damaged-header", "confirm_damaged-header", "damaged-photo", "report_damaged-photo", "v3-email", "v3-preferred-email", "v3-internet-email", "v3-mixed-combined", "v3-legacy-mixed-combined", "confirm_v3-mixed-combined", "report_v3-mixed-combined", "v3-preferred-phone", "v3-combined",
 				"report_v3-combined", "report_v3-relocated-combined", "confirm_v3-combined",
 				"changed-v3-email", "changed-v3-phone",
 				"changed-version-missing", "changed-version-duplicate", "report_changed-version-missing", "report_changed-version-duplicate",
@@ -123,6 +124,16 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 							return strings.Replace(payload.String(), "VERSION:3.0\r\n", "VERSION;CHARSET=\"ISO-\r\n 8859-1\":3.0\r\n", 1)
 						case "changed-birthday-charset":
 							return strings.Replace(payload.String(), "BDAY:", "BDAY;CHARSET=US-ASCII:", 1)
+						case "damaged-map", "damaged-calendar":
+							if damaged {
+								extra := "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2G"
+								body := payload.String()
+								if strings.HasSuffix(mode, "calendar") {
+									body = strings.Replace(body, versionLine, "VERSION:3.0\r\n", 1)
+									extra = "item3.CaLuRI:https://example.org/a,b%\r\n 4"
+								}
+								return strings.Replace(body, "END:VCARD", extra+"\r\nEND:VCARD", 1)
+							}
 						case "damaged-references":
 							if damaged {
 								extra := "KEY;VALUE=text;VALUE=uri:data:;base64,QUJD"
@@ -326,6 +337,10 @@ func TestDavRecoveredCalendarRevision(t *testing.T) {
 										field.Group = "family"
 									case "changed-calendar", "report_changed-calendar":
 										field.Params = vcard.Params{"CALSCALE": {"x-lunar"}}
+									case "changed-uid", "report_changed-uid":
+										// The bytes match, but an independent UID parameter
+										// change must not count as a receipt for our PUT.
+										remote.Get("UID").Params = vcard.Params{"VALUE": {"text"}}
 									case "changed-public-key":
 										remote.SetValue("KEY", "https://example.org/public")
 									case "changed-body-note":

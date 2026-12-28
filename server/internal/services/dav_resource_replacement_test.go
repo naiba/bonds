@@ -17,6 +17,13 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 	const photoURI = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	const august = "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815"
 	for _, tc := range []struct{ name, bad, good string }{
+		{"map", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2\r\n G", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2\r\n F"},
+		{"location", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2\r\n G\":;;River;Forest;;;", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2\r\n F\":;;River;Forest;;;"},
+		{"legacy_media_caluri", "item3.CaLuRI:https://example.org/a,b%\r\n 4", "item3.CaLuRI:https://example.org/a,b%\r\n 41"},
+		{"legacy_media_caladruri", "item3.calAdrURI:https://example.org/a,b%\r\n 4", "item3.calAdrURI:https://example.org/a,b%\r\n 41"},
+		{"legacy_media_fburl", "item3.fBuRl:https://example.org/a,b%\r\n 4", "item3.fBuRl:https://example.org/a,b%\r\n 41"},
+		{"legacy_media_capuri", "item3.cAPurI:https://example.org/a,b%\r\n 4", "item3.cAPurI:https://example.org/a,b%\r\n 41"},
+		{"literal_family", "item4.LOGO:cid:Voice+tag%40%5BiPv6%3A127.0.0.1%5D", "item4.LOGO:cid:Voice+tag%40%5BiPv6%3A2001%3Adb8%3A%3Ab%5D"},
 		{"cid_domain", "item8.SOUND;VALUE=uri:CiD:voice+part%40", "item8.SOUND;VALUE=uri:CiD:voice+part%40example.org"},
 		{"legacy_media_google", "item1.URL:http\\://example.org/%ZZ", "item1.URL:http\\://example.org/visit"},
 		{"reference_move_key", "KEY;VALUE=text;VALUE=uri:data:;base64,QUJD", august},

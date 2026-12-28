@@ -23,6 +23,20 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 		hidden         bool
 		status         int
 	}{
+		{"map_invalid", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2\r\n G", false, 400},
+		{"map_valid", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2\r\n F", false, 201},
+		{"location_invalid", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2\r\n G\":;;River;Forest;;;", false, 400},
+		{"location_valid", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2\r\n F\":;;River;Forest;;;", false, 201},
+		{"legacy_media_caluri_invalid", "item3.CaLuRI:https://example.org/a,b%\r\n 4", false, 400},
+		{"legacy_media_caluri_valid", "item3.CaLuRI:https://example.org/a,b%\r\n 41", false, 201},
+		{"legacy_media_caladruri_invalid", "item3.calAdrURI:https://example.org/a,b%\r\n 4", false, 400},
+		{"legacy_media_caladruri_valid", "item3.calAdrURI:https://example.org/a,b%\r\n 41", false, 201},
+		{"legacy_media_fburl_invalid", "item3.fBuRl:https://example.org/a,b%\r\n 4", false, 400},
+		{"legacy_media_fburl_valid", "item3.fBuRl:https://example.org/a,b%\r\n 41", false, 201},
+		{"legacy_media_capuri_invalid", "item3.cAPurI:https://example.org/a,b%\r\n 4", false, 400},
+		{"legacy_media_capuri_valid", "item3.cAPurI:https://example.org/a,b%\r\n 41", false, 201},
+		{"literal_mixed", "item4.SOUND;VALUE=uri:cid:Voice+tag%40%5BiPv6%3A2001%3A\r\n db8%3A%3Ab%5D\r\nBDAY:19920412", false, 201},
+		{"literal_canonical", "item4.SOUND;VALUE=uri:cid:Voice+tag%40%5BIPv6%3A2001%3A\r\n db8%3A%3Ab%5D\r\nBDAY:19920412", false, 201},
 		{"related_list", "item7.RELATED;VALUE=TeXt,uRi:https://example.org/person", false, 400},
 		{"related_text", "item7.RELATED;VALUE=TeXt:https://example.org/person", false, 201},
 		{"cid_missing", "item8.SOUND;VALUE=uri:CiD:voice+part%40", false, 400},
@@ -109,7 +123,7 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 				t.Fatal("unexpected starting calendar")
 			}
 			body := "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + id + "\r\nFN:Elm\r\nN:;Elm;;;\r\n" + tc.property + "\r\nEND:VCARD\r\n"
-			if tc.property != "" && !strings.Contains(tc.property, "LOGO;") {
+			if tc.property != "" && !strings.Contains(tc.property, "LOGO;") && !strings.HasPrefix(tc.name, "legacy_media_") {
 				body = strings.Replace(body, "VERSION:3.0", "VERSION:4.0", 1)
 			}
 			verifyPhoto := func(raw string) {
@@ -159,7 +173,7 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 				if !reflect.DeepEqual(before, got) {
 					t.Error("deleted hidden birthday")
 				}
-			case tc.property != "":
+			case tc.property != "" && !strings.HasPrefix(tc.name, "literal_"):
 				if len(got.Dates)+len(got.Reminders)+len(got.Schedules) != 0 {
 					t.Error("omission did not clear birthday")
 				}

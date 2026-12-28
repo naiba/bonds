@@ -19,6 +19,11 @@ func TestBirthdaySoundImport(t *testing.T) {
 		name, property string
 		skipped        int
 	}{
+		{"literal_mixed_uri", "item8.PHOTO;VALUE=CONTENT-ID:cid:Voice+tag%40%5BiPv6%3A2001%3A\r\n db8%3A%3Ab%5D\r\n", 0},
+		{"literal_mixed_part", "item8.PHOTO;VALUE=CONTENT-ID:<Voice+tag@[iPv6:2001:\r\n db8::b]>\r\n", 0},
+		{"literal_canonical_uri", "item8.PHOTO;VALUE=CONTENT-ID:cid:Voice+tag%40%5BIPv6%3A2001%3A\r\n db8%3A%3Ab%5D\r\n", 0},
+		{"literal_canonical_part", "item8.PHOTO;VALUE=CONTENT-ID:<Voice+tag@[IPv6:2001:\r\n db8::b]>\r\n", 0},
+		{"literal_family", "PHOTO;VALUE=CONTENT-ID:<Voice+tag@[iPv6:127.0.0.1]>\r\n", 1},
 		{"logo_inline", logo, 0},
 		{"logo_default", strings.Replace(logo, ";VALUE=InLiNe", "", 1), 0},
 		{"reference_literal", "PHOTO;VALUE=CONTENT-ID:<portrait@[127.0.0.1]>\r\n", 0},

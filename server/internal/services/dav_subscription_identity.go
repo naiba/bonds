@@ -2,6 +2,7 @@ package services
 
 import (
 	"errors"
+	"maps"
 	"net/url"
 	"slices"
 	"sort"
@@ -318,6 +319,49 @@ func moveDavMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state *mod
 		return errDavObjectChanged
 	}
 	return nil
+}
+
+// The same UID bytes can represent text in one address book and a URI in
+// another. Only an accepted card can tell us which representation to use.
+func davUIDIsText(card vcard.Card) *bool {
+	uid := card.Get(vcard.FieldUID)
+	if uid == nil || uid.Value == "" {
+		return nil
+	}
+	kind := uid.Params.Get(vcard.ParamValue)
+	if kind == "" {
+		if davCardVersion(card) == "3.0" {
+			return new(true)
+		}
+		// We also accept opaque v4 IDs. Treating one as a confirmed URI
+		// can turn a literal backslash into "%5C" and change the UID.
+		if !strings.Contains(uid.Value, ":") {
+			return nil
+		}
+	}
+	return new(strings.EqualFold(kind, "text"))
+}
+
+// Use the same v4 projection for the wire, staging and receipt checks. An
+// older mapping can contain a text UID that cannot be encoded as a URI.
+// Preserve bare local identifiers and the exact spelling of real URIs.
+func davSubscriptionCard(base vcard.Card, owner *models.Contact, state models.ContactSubscriptionState) vcard.Card {
+	uid := ptrToStr(owner.DistantUUID)
+	if strings.TrimSpace(uid) == "" {
+		// A remote book can explicitly declare our local UUID as text.
+		if state.UIDIsText == nil || !*state.UIDIsText {
+			return base
+		}
+		uid = base.Value(vcard.FieldUID)
+	}
+	card := maps.Clone(base)
+	field := &vcard.Field{Value: uid}
+	text := state.UIDIsText
+	if text != nil && *text || text == nil && strings.ContainsAny(uid, ": ,\\\t\r\n") && vcard.ValidateURI(uid) != nil {
+		field.Params = vcard.Params{vcard.ParamValue: {"text"}}
+	}
+	card.Set(vcard.FieldUID, field)
+	return card
 }
 
 func davOwnerUID(owner *models.Contact) string {

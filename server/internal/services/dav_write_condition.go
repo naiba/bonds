@@ -103,7 +103,9 @@ func checkDavExport(current, exported *models.Contact) error {
 }
 
 func reserveDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time) (models.ContactSubscriptionState, bool, error) {
-	return claimDavPush(db, sub, contact, digest, deadline, 0, false)
+	return claimDavPush(db, sub, contact, func(state models.ContactSubscriptionState) bool {
+		return sameDavExport(state.CardDigest, digest)
+	}, deadline, 0, false)
 }
 
 // A strong receipt can arrive through REPORT while the original HTTP
@@ -142,7 +144,7 @@ func claimDavLease(tx *gorm.DB, state *models.ContactSubscriptionState, deadline
 
 // A queued edit belongs to one mapping. Recheck its identity and request
 // under the book lock so a competing worker cannot replay it after success.
-func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, digest string, deadline time.Time, queuedID uint, scheduled bool) (models.ContactSubscriptionState, bool, error) {
+func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, matchesActive func(models.ContactSubscriptionState) bool, deadline time.Time, queuedID uint, scheduled bool) (models.ContactSubscriptionState, bool, error) {
 	var state models.ContactSubscriptionState
 	var create bool
 	err := withPushOwner(db, sub, contact.ID, func(tx *gorm.DB, current *models.Contact) error {
@@ -178,7 +180,7 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 		// Claim this mapping only for the duration of the bounded request.
 		// A second publisher must not replace its digest or release it on 412.
 		if active {
-			if !state.PushRequested && !sameDavExport(state.CardDigest, digest) {
+			if !state.PushRequested && !matchesActive(state) {
 				if err := tx.Exec("UPDATE contact_subscription_states SET push_requested = ?, scheduled_attempts = 0 WHERE id = ?", true, state.ID).Error; err != nil {
 					return err
 				}
@@ -249,16 +251,13 @@ func (c davWriteCondition) putFailure() davPushOutcome {
 
 // A contact timestamp alone cannot tell whether the exported card
 // changed. For example an anniversary lives only in important dates.
-func davExportChanged(tx *gorm.DB, id, vault, digest string) (bool, error) {
+func davExportChanged(tx *gorm.DB, state models.ContactSubscriptionState, vault, digest string) (bool, error) {
 	var latest models.Contact
-	if err := preloadContactVCardRelations(tx).Take(&latest, "id = ? AND vault_id = ?", id, vault).Error; err != nil {
+	if err := preloadContactVCardRelations(tx).Take(&latest, "id = ? AND vault_id = ?", state.ContactID, vault).Error; err != nil {
 		return false, err
 	}
-	card := BuildContactVCard(&latest)
-	if uid := ptrToStr(latest.DistantUUID); uid != "" {
-		card.SetValue(vcard.FieldUID, uid)
-	}
-	return !sameDavExport(davCardDigest(card), digest), nil
+	card := davSubscriptionCard(BuildContactVCard(&latest), &latest, state)
+	return !sameDavSubscriptionExport(state, card, digest, davCardDigest(card)), nil
 }
 
 type davPushReceipt struct {
@@ -328,7 +327,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 		// edit marker and must not be echoed back as a new edit.
 		if owned && row.RetiringUID == nil && (localDavEdit(&owner, exported) || checkDavExport(&owner, exported) == nil) && (!row.PushRequested || receipt != nil) {
 			var err error
-			newer, err = davExportChanged(tx, owner.ID, owner.VaultID, digest)
+			newer, err = davExportChanged(tx, row, owner.VaultID, digest)
 			if err != nil {
 				return err
 			}
@@ -479,7 +478,7 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 		// Even a first PUT may already include a second edit, such as
 		// an anniversary added before export. Consume it at staging or
 		// rejecting the combined card would leave it queued for replay.
-		newer, err := davExportChanged(tx, state.ContactID, sub.VaultID, digest)
+		newer, err := davExportChanged(tx, *state, sub.VaultID, digest)
 		if err != nil {
 			return err
 		}

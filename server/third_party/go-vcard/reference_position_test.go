@@ -1,0 +1,62 @@
+package vcard
+
+import (
+	"strings"
+	"testing"
+)
+
+// A property ignored by the address book can still invalidate the whole
+// replacement. Check wire spelling as well as matching encoder/decoder output.
+func TestReferencePositions(t *testing.T) {
+	for _, tc := range []struct {
+		version, line string
+		valid         bool
+	}{
+		{"4.0", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2G", false},
+		{"4.0", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b,c?x=%2F", true},
+		{"4.0", "CLIENTPIDMAP:1", false},
+		{"4.0", "CLIENTPIDMAP:1\\;https://cal.example.org/", false},
+		{"4.0", "CLIENTPIDMAP:;https://cal.example.org/", false},
+		{"4.0", "CLIENTPIDMAP:1;", false},
+		{"4.0", "CLIENTPIDMAP;VALUE=text:1;https://example.org/%ZZ", false},
+		{"4.0", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2G\":;;River;Forest;;;", false},
+		{"4.0", "ADR;GEO=\"geo:40,5\",\"geo:41,5%ZZ\":;;;;;;", false},
+		{"4.0", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2F\":;;River;Forest;;;", true},
+		{"3.0", "GEO:40.1;5.2", true},
+		{"3.0", "UID:Desk: Spring 17", true},
+		{"4.0", "UID;VALUE=text:Desk: Spring 17", true},
+		{"4.0", "UID;VALUE=uri:https://example.org/%ZZ", false},
+		{"4.0", "NOTE:Desk: %ZZ", true},
+		{"4.0", "RELATED;VALUE=text:Desk: %ZZ", true},
+		{"4.0", "X-UNKNOWN:Desk: %ZZ", true},
+		{"4.0", "LOGO:cid:Voice+tag%40%5BiPv6%3A2001%3Adb8%3A%3Ab%5D", true},
+		{"2.1", "PHOTO;VALUE=CONTENT-ID:<Voice+tag@[iPv6:2001:db8::b]>", true},
+	} {
+		t.Run(tc.line, func(t *testing.T) { checkReferencePosition(t, tc.version, tc.line, tc.valid) })
+	}
+	for _, key := range []string{"CALURI", "CALADRURI", "FBURL", "CAPURI"} {
+		t.Run(key, func(t *testing.T) {
+			checkReferencePosition(t, "3.0", key+":https://example.org/x,y%4", false)
+			checkReferencePosition(t, "3.0", key+":https://example.org/x,y%41", true)
+		})
+	}
+}
+
+func checkReferencePosition(t *testing.T, version, line string, valid bool) {
+	t.Helper()
+	wire := "BEGIN:VCARD\r\nVERSION:" + version + "\r\n" + line + "\r\nEND:VCARD\r\n"
+	card, err := NewDecoder(strings.NewReader(wire)).Decode()
+	if (err == nil) != valid {
+		t.Fatalf("line %q valid=%t err=%v", line, valid, err)
+	}
+	if !valid {
+		return
+	}
+	var out strings.Builder
+	if err := NewEncoder(&out).Encode(card); err != nil || out.String() != wire {
+		t.Fatalf("changed reference %q -> %q: %v", wire, out.String(), err)
+	}
+	if _, err := NewDecoder(strings.NewReader(out.String())).Decode(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -183,23 +183,18 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 		return
 	}
 
-	// Reuse a single projection across books. For a durable request,
+	// Share the contact data across books, but bind the UID to each mapping. For a durable request,
 	// defer even the export until a worker has claimed this attempt.
-	var card vcard.Card
-	var digest string
+	var base vcard.Card
 	export := func() error {
-		if card != nil {
+		if base != nil {
 			return nil
 		}
 		var err error
-		card, err = s.vcardService.ExportContactToVCard(contactID, vaultID)
+		base, err = s.vcardService.ExportContactToVCard(contactID, vaultID)
 		if err != nil {
 			return fmt.Errorf("export contact to vCard: %w", err)
 		}
-		if contact.DistantUUID != nil && strings.TrimSpace(*contact.DistantUUID) != "" {
-			card.SetValue("UID", *contact.DistantUUID)
-		}
-		digest = davExportDigest(card)
 		return nil
 	}
 	if only == nil {
@@ -241,7 +236,11 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			defer cancel()
 
 			deadline, _ := ctx.Deadline()
-			state, create, err := claimDavPush(s.db, &sub, &contact, digest, deadline, only[sub.ID], s.scheduled)
+			matchesActive := func(mapping models.ContactSubscriptionState) bool {
+				card := davSubscriptionCard(base, &contact, mapping)
+				return sameDavSubscriptionExport(mapping, card, mapping.CardDigest, davCardDigest(card))
+			}
+			state, create, err := claimDavPush(s.db, &sub, &contact, matchesActive, deadline, only[sub.ID], s.scheduled)
 			if errors.Is(err, errDavExportOutdated) && only[sub.ID] != 0 {
 				requeue(sub.ID, only[sub.ID])
 				return
@@ -256,6 +255,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			// Until staging succeeds, a failed lookup or transaction must
 			// leave the previous attempt available for verification.
 			outcome := davPushPreparationFailed
+			var digest string
 			var receipt *davPushReceipt
 			var refusalUnrecorded bool
 			defer func() {
@@ -297,6 +297,8 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 					return
 				}
 			}
+			card := davSubscriptionCard(base, &contact, state)
+			digest = davExportDigest(card)
 			putPath, err := davPushPath(s.db, &sub, state, contactID)
 			if err != nil {
 				s.logPushAction(sub.ID, &contactID, state.DistantURI, "", "error", err.Error())
@@ -310,7 +312,7 @@ func (s *DavPushService) pushContactRevision(contactID, vaultID string, only map
 			}
 			// A takeover may be reading the result of a successful write
 			// whose response was lost. A newer export still needs its own PUT.
-			if err == nil && only[sub.ID] != 0 && condition.confirmed && sameDavExport(state.CardDigest, digest) {
+			if err == nil && only[sub.ID] != 0 && condition.confirmed && sameDavSubscriptionExport(state, card, state.CardDigest, digest) {
 				receipt = &davPushReceipt{book: &sub, path: condition.path, etag: condition.etag, recovered: true}
 				outcome = davPushFinished
 				return
@@ -409,6 +411,19 @@ func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBoo
 		}
 		if origin.ContactID == contact.ID {
 			state = origin
+		}
+	}
+	// A first publication to another book can inherit the source type
+	// only when the existing mappings agree. Never replace a known mapping.
+	if state.ID == 0 && state.ContactID == "" && ptrToStr(contact.DistantUUID) != "" {
+		var types []bool
+		if err := db.Model(&models.ContactSubscriptionState{}).
+			Where("contact_id = ? AND retiring_uid IS NULL AND uid_is_text IS NOT NULL", contact.ID).
+			Distinct().Pluck("uid_is_text", &types).Error; err != nil {
+			return state, err
+		}
+		if len(types) == 1 {
+			state.UIDIsText = &types[0]
 		}
 	}
 	return state, nil

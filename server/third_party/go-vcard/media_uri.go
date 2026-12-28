@@ -19,6 +19,24 @@ func validateRepresentation(key string, field *Field, version string) error {
 	encoding := strings.ToLower(params.Get("ENCODING"))
 	binary := encoding == "b" || encoding == "base64"
 	value := field.Value
+	if version == "4.0" {
+		// RFC 6350 embeds URIs in parameters and in the second component
+		// of CLIENTPIDMAP. Validate before TEXT unescaping or field filtering.
+		for _, geo := range params[ParamGeolocation] {
+			if err := ValidateURI(geo); err != nil {
+				return err
+			}
+		}
+		if key == FieldClientPIDMap {
+			// Only the first semicolon separates the decimal identifier. All
+			// subsequent semicolons and commas belong to the URI.
+			id, uri, ok := strings.Cut(value, ";")
+			if binary || kind != "" || !ok || id == "" || strings.Trim(id, "0123456789") != "" {
+				return errors.New("vcard: invalid client PID mapping")
+			}
+			return ValidateURI(uri)
+		}
+	}
 	switch key {
 	case FieldPhoto, FieldLogo, FieldSound:
 		return validateMedia(key, field, version, kind, binary)
@@ -130,8 +148,13 @@ func validateContentID(id string) error {
 	validDomain := contentDomain.MatchString(domain)
 	if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
 		literal := domain[1 : len(domain)-1]
-		ip, err := netip.ParseAddr(strings.TrimPrefix(literal, "IPv6:"))
-		validDomain = err == nil && ip.Zone() == "" && ip.Is6() == strings.HasPrefix(literal, "IPv6:")
+		label, address, _ := strings.Cut(literal, ":")
+		ipv6 := strings.EqualFold(label, "IPv6")
+		if ipv6 {
+			literal = address
+		}
+		ip, err := netip.ParseAddr(literal)
+		validDomain = err == nil && ip.Zone() == "" && ip.Is6() == ipv6
 	}
 	if !contentLocal.MatchString(local) || !validDomain {
 		return errors.New("vcard: invalid content ID")

@@ -637,7 +637,14 @@ func (s *DavSyncService) upsertFromObject(
 			if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) && !echo {
 				contactID, action = state.ContactID, "skipped"
 				if state.ID == 0 {
-					return upsertContactSubscriptionState(tx, contactID, subID, obj.Path, obj.ETag)
+					return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, "", davUIDIsText(obj.Card))
+				}
+				// Backfill a legacy type only from its accepted revision. A
+				// rejected edit or an in-flight PUT is not evidence of the type.
+				if state.UIDIsText == nil && incoming != "" && (uid == "" || uid == incoming) &&
+					state.DistantEtag == obj.ETag && strongDavRevision(obj.ETag) && state.RejectedEtag != obj.ETag &&
+					state.CardDigest == "" && state.PushLeaseUntil == nil && !state.PendingCreate {
+					return matchingDavState(tx, state).Where("uid_is_text IS NULL").UpdateColumn("uid_is_text", davUIDIsText(obj.Card)).Error
 				}
 				return nil
 			}
@@ -654,7 +661,7 @@ func (s *DavSyncService) upsertFromObject(
 				// original request returns or expires. With no digest or
 				// request it cannot cause another PUT on takeover.
 				if state.PushRequested || state.PushLeaseUntil != nil {
-					changed, err := davExportChanged(tx, contactID, vaultID, state.CardDigest)
+					changed, err := davExportChanged(tx, state, vaultID, state.CardDigest)
 					if err != nil {
 						return err
 					}
@@ -699,7 +706,7 @@ func (s *DavSyncService) upsertFromObject(
 			}).Create(&mapping).Error
 		}
 
-		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest)
+		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest, davUIDIsText(obj.Card))
 	})
 	if errors.Is(err, errAwaitDavCollection) {
 		collection[0].deferred = append(collection[0].deferred, obj)
@@ -737,12 +744,13 @@ func (s *DavSyncService) upsertFromObject(
 }
 
 func upsertContactSubscriptionState(db *gorm.DB, contactID, subID, distantURI, distantEtag string) error {
-	return acceptDavRevision(db, contactID, subID, distantURI, distantEtag, "")
+	return acceptDavRevision(db, contactID, subID, distantURI, distantEtag, "", nil)
 }
 
 // An accepted pull supersedes pending publications and prior conflicts.
-func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, digest string) error {
+func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, digest string, uidIsText *bool) error {
 	state := models.ContactSubscriptionState{
+		UIDIsText:                 uidIsText,
 		CardDigest:                digest,
 		ContactID:                 contactID,
 		AddressBookSubscriptionID: subID,
@@ -751,7 +759,7 @@ func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, d
 	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "rejected_etag", "pending_create", "card_digest", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "rejected_etag", "pending_create", "card_digest", "updated_at"}),
 	}).Create(&state).Error
 }
 

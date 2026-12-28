@@ -136,6 +136,25 @@ func sameDavExport(a, b string) bool {
 	return left != "" && left == right
 }
 
+// Compare local exports only. Before UID types were recorded we emitted
+// opaque text IDs without VALUE=text. That encoding change alone must not
+// resend an accepted PUT. Remote receipts still require matchesDavCard.
+func sameDavSubscriptionExport(state models.ContactSubscriptionState, card vcard.Card, staged, current string) bool {
+	if sameDavExport(staged, current) {
+		return true
+	}
+	if staged == "" || state.UIDIsText != nil {
+		return false
+	}
+	uid := card.Get(vcard.FieldUID)
+	if uid == nil || uid.Params.Get(vcard.ParamValue) != "text" {
+		return false
+	}
+	legacy := maps.Clone(card)
+	legacy.SetValue(vcard.FieldUID, uid.Value)
+	return sameDavExport(staged, davCardDigest(legacy))
+}
+
 // Keep the original digest readable for already staged exports. Only
 // reverse the lossless EMAIL and TEL conversions in BuildContactCardDAVV3.
 // The normalized copy must still match the entire staged card.

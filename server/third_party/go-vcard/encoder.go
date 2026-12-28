@@ -74,13 +74,13 @@ func formatLine(key string, field *Field, version string) string {
 			if pk == "CHARSET" && field.convertedCharset {
 				pv = "UTF-8"
 			}
-			s += ";" + formatParam(pk, pv)
+			s += ";" + formatParam(pk, pv, version)
 		}
 	}
 
 	if structuredProperty(key) {
 		s += ":" + formatComponents(field.components())
-	} else if isURIValue(key, field, version) {
+	} else if isURIValue(key, field, version) || version == "4.0" && key == FieldClientPIDMap {
 		// URI values are not TEXT: escaping the comma breaks data: PHOTO URIs.
 		// Encode line breaks/backslashes as URI octets, never as content lines.
 		s += ":" + uriValueFormatter.Replace(referenceValue(key, version, field.Value))
@@ -102,17 +102,22 @@ func isURIValue(key string, field *Field, version string) bool {
 
 func defaultURIValue(key, version string) bool {
 	switch strings.ToUpper(key) {
-	case FieldSource, FieldURL, FieldIMPP:
+	case "CAPURI":
+		return version == "3.0"
+	case FieldSource, FieldURL, FieldIMPP, FieldFreeOrBusyURL, FieldCalendarAddressURI, FieldCalendarURI:
 		return version == "3.0" || version == "4.0"
 	case FieldPhoto, FieldGeolocation, FieldLogo, FieldMember, FieldRelated,
-		FieldSound, FieldUID, FieldKey, FieldFreeOrBusyURL, FieldCalendarAddressURI, FieldCalendarURI:
+		FieldSound, FieldUID, FieldKey:
 		return version == "4.0"
 	default:
 		return false
 	}
 }
 
-func formatParam(k, v string) string {
+func formatParam(k, v, version string) string {
+	if version == "4.0" && k == ParamGeolocation {
+		return k + `="` + uriValueFormatter.Replace(v) + `"`
+	}
 	value := formatValue(v)
 	// A colon or semicolon inside a value cannot delimit a property.
 	if strings.ContainsAny(value, ":;") {

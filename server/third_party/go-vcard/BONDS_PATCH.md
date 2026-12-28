@@ -70,6 +70,10 @@ delimiters identify parameters and a final base64 flag. Decoding the
 payload once preserves plus signs. Validation keeps the original URI
 for revision comparisons and never fetches external resources. The encoder
 quotes parameter values containing colons or semicolons.
+Keep RFC 2739 calendar references in the v3 URI defaults. In v4,
+check the URI after the CLIENTPIDMAP identifier and each GEO parameter
+before accepting the card. Preserve URI punctuation on output. For
+content IDs, only the IPv6 address label is case insensitive.
 
 Remove this local replacement when upstream provides equivalent component-aware
 N, ADR and ORG handling, URI encoding and complete property and resource

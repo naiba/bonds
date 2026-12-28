@@ -253,7 +253,7 @@ func TestDavPublicationPreparationFences(t *testing.T) {
 			interrupted := fault == "expired" || fault == "confirmed"
 			if interrupted {
 				// Crash after the last claim, then optionally acknowledge via REPORT.
-				claim, _, err := claimDavPush(db, &sub, &owner, "", time.Now().Add(-time.Minute), state.ID, true)
+				claim, _, err := claimDavPush(db, &sub, &owner, nil, time.Now().Add(-time.Minute), state.ID, true)
 				checkDavPublication(t, err)
 				if claim.ID != state.ID {
 					t.Fatal("last lease missing")

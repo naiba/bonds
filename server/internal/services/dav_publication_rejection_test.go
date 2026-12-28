@@ -332,7 +332,7 @@ func TestDavRejectionAttemptIdentity(t *testing.T) {
 		checkDavPublication(t, db.First(&queued, "contact_id=?", id).Error)
 		checkDavPublication(t, preloadContactVCardRelations(db).Take(&contact, "id=?", id).Error)
 		digest := davCardDigest(BuildContactVCard(&contact))
-		held, create, err := claimDavPush(db, &sub, &contact, digest, deadline, queued.ID, true)
+		held, create, err := claimDavPush(db, &sub, &contact, nil, deadline, queued.ID, true)
 		checkDavPublication(t, err)
 		if !create || held.ID != queued.ID {
 			t.Fatal("queued edit lost on takeover")
