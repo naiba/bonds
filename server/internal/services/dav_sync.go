@@ -706,7 +706,13 @@ func (s *DavSyncService) upsertFromObject(
 			}).Create(&mapping).Error
 		}
 
-		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest, davUIDIsText(obj.Card))
+		uidType := davUIDIsText(obj.Card)
+		// applyVCard keeps the known UID when an update omits it. Keep the
+		// same book's accepted type too. A reused href has a different owner.
+		if incoming == "" && state.ContactID == contactID {
+			uidType = state.UIDIsText
+		}
+		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest, uidType)
 	})
 	if errors.Is(err, errAwaitDavCollection) {
 		collection[0].deferred = append(collection[0].deferred, obj)

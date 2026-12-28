@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/database"
@@ -25,6 +26,7 @@ func TestDavBirthdayUIDProjection(t *testing.T) {
 		text                             bool
 	}{
 		{"local", "4.0", ";VALUE=text", "", "", true},
+		{"omitted", "4.0", ";VALUE=text", directory, directory, true},
 		{"text", "4.0", ";VALUE=text", directory, directory, true},
 		{"uri", "4.0", ";VALUE=uri", directory, directory, false},
 		{"legacy", "3.0", "", "Desk: Spring 17", "Desk: Spring 17", true},
@@ -50,6 +52,9 @@ func TestDavBirthdayUIDProjection(t *testing.T) {
 			}
 			body := fmt.Sprintf("BEGIN:VCARD\r\nVERSION:%s\r\nUID%s:%s\r\nFN:Spring\r\nN:;Spring;;;\r\nBDAY:19920411\r\nEND:VCARD\r\n", tc.version, tc.params, tc.wire)
 			tag := "old"
+			if tc.name == "omitted" {
+				tag = "original"
+			}
 			var mu sync.Mutex
 			writes, accepted := 0, 0
 			t.Logf("%s input=%q", db.Dialector.Name(), body)
@@ -103,6 +108,18 @@ func TestDavBirthdayUIDProjection(t *testing.T) {
 			if result.Errors != 0 || local && result.Updated != 1 || !local && result.Created != 1 {
 				t.Fatal(result)
 			}
+			if tc.name == "omitted" {
+				mu.Lock()
+				body = strings.Replace(body, "UID;VALUE=text:"+directory+"\r\n", "", 1)
+				tag = "old"
+				t.Logf("same owner, no UID: %q", body)
+				mu.Unlock()
+				result, err = syncer.SyncSubscription(t.Context(), sub.ID, vault)
+				check(err)
+				if result.Errors != 0 || result.Updated != 1 {
+					t.Fatal(result)
+				}
+			}
 			var contact models.Contact
 			check(db.First(&contact, "vault_id=?", vault).Error)
 			var date models.ContactImportantDate
@@ -120,6 +137,9 @@ func TestDavBirthdayUIDProjection(t *testing.T) {
 			check(err)
 			var state models.ContactSubscriptionState
 			check(db.First(&state, "contact_id=?", contact.ID).Error)
+			if tc.name == "omitted" && (state.UIDIsText == nil || !*state.UIDIsText) {
+				t.Error("an omitted UID erased the accepted text type")
+			}
 			if !state.PushRequested || state.DistantEtag != "old" {
 				t.Fatal("missing request", state)
 			}
@@ -130,8 +150,11 @@ func TestDavBirthdayUIDProjection(t *testing.T) {
 					t.Fatal(result)
 				}
 			}
+			// The async publisher must actually queue before releasing the lock.
+			// Reacquiring it here could run ahead of the worker and tear down its DB.
+			waitForContactDAVLockReferences(t, &push.operationLocks, contact.ID, 2)
 			unlock()
-			push.operationLocks.lock(contact.ID)()
+			waitForContactDAVLockRemoval(t, &push.operationLocks, contact.ID)
 			check(db.First(&state, state.ID).Error)
 			check(db.First(&date, date.ID).Error)
 			var reminders []models.ContactReminder
@@ -228,6 +251,24 @@ func TestDavUIDTypePerBookAfterUpgrade(t *testing.T) {
 	if rows := states(); len(rows) != 2 || rows[0].UIDIsText != nil || rows[1].UIDIsText != nil {
 		t.Fatal("upgrade guessed identity types", rows)
 	}
+	// The same bytes from a rejected revision or an unconfirmed PUT
+	// cannot establish the missing type. Only a later accepted read can.
+	mapping := db.Model(&models.ContactSubscriptionState{}).Where("contact_id=? AND address_book_subscription_id=?", owner.ID, spring.id)
+	for _, phase := range []string{"rejected", "in-flight"} {
+		if phase == "rejected" {
+			check(mapping.Updates(map[string]any{"distant_etag": "older", "rejected_etag": spring.tag}).Error)
+		} else {
+			check(mapping.Updates(map[string]any{"distant_etag": spring.tag, "rejected_etag": "", "push_lease_until": time.Now().Add(time.Minute)}).Error)
+		}
+		result, err := NewDavSyncService(db, books, cards).SyncSubscription(t.Context(), spring.id, vault)
+		check(err)
+		rows := states()
+		t.Logf("%s %s skipped=%d types=%v/%v", db.Dialector.Name(), phase, result.Skipped, rows[0].UIDIsText, rows[1].UIDIsText)
+		if result.Skipped != 1 || result.Errors != 0 || rows[0].UIDIsText != nil || rows[1].UIDIsText != nil {
+			t.Fatal("learned unconfirmed type", result)
+		}
+	}
+	check(mapping.UpdateColumn("push_lease_until", nil).Error)
 	for _, book := range []*addressBook{summer, spring} {
 		result, err := NewDavSyncService(db, books, cards).SyncSubscription(t.Context(), book.id, vault)
 		check(err)
@@ -297,5 +338,39 @@ func TestDavLegacyUIDReceipt(t *testing.T) {
 	t.Logf("%s prior=%q GET=%d PUT=%d tag=%s queued=%t", db.Dialector.Name(), original, gets, puts, state.DistantEtag, state.PushRequested)
 	if gets != 1 || puts != 0 || state.DistantEtag != "confirmed" || state.CardDigest != "" || state.PushRequested {
 		t.Fatal("wrong settlement for previously accepted UID")
+	}
+}
+
+// A peer can spell out a default type. Only the corresponding export is
+// evidence of acceptance, even when the UID bytes are identical.
+func TestDavUIDReceiptTypes(t *testing.T) {
+	const uid = "https://directory.example.org/people/A%2FB"
+	card := func(version, key string) vcard.Card {
+		t.Helper()
+		wire := "BEGIN:VCARD\r\nVERSION:" + version + "\r\n" + key + ":" + uid + "\r\nFN:River\r\nBDAY:19920411\r\nEND:VCARD\r\n"
+		c, err := vcard.NewDecoder(strings.NewReader(wire)).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	text := davExportDigest(card("4.0", "UID;VALUE=text"))
+	uri := davExportDigest(card("4.0", "UID"))
+	for _, tc := range []struct {
+		version, key            string
+		matchesText, matchesURI bool
+	}{
+		{"4.0", "UID;VALUE=TeXt", true, false},
+		{"4.0", "UID;VALUE=URI", false, true},
+		{"4.0", "item7.UID;VALUE=TEXT", false, false},
+		{"4.0", "UID;X-SOURCE=peer;VALUE=URI", false, false},
+		{"3.0", "UID;VALUE=TEXT", true, false},
+		{"3.0", "item7.UID", false, false},
+	} {
+		c := card(tc.version, tc.key)
+		original := davCardDigest(c)
+		if matchesDavCard(text, c) != tc.matchesText || matchesDavCard(uri, c) != tc.matchesURI || davCardDigest(c) != original {
+			t.Errorf("incorrect receipt or modified input for %s %s", tc.version, tc.key)
+		}
 	}
 }

@@ -14,7 +14,7 @@ import (
 )
 
 func TestDavSubscriptionBirthdayOwnership(t *testing.T) {
-	for _, scenario := range []string{"same_tag", "missing_birthday", "other_birthday", "unmapped_delete", "unlink_then_reuse", "replace_uid", "push_then_delete", "change_book", "remove_book", "same_book"} {
+	for _, scenario := range []string{"same_tag", "missing_birthday", "other_birthday", "unmapped_delete", "unlink_then_reuse", "replace_uid", "replace_typed_uid", "push_then_delete", "change_book", "remove_book", "same_book"} {
 		t.Run(scenario, func(t *testing.T) {
 			svc, subs, cards, vault, user, _ := setupDavSyncTest(t)
 			db := svc.db
@@ -101,6 +101,10 @@ func TestDavSubscriptionBirthdayOwnership(t *testing.T) {
 				}
 			}
 			initial := card("Maple", "first", 10)
+			if scenario == "replace_typed_uid" {
+				initial.Card.SetValue("VERSION", "4.0")
+				initial.Card.Get("UID").Params = vcard.Params{"VALUE": {"text"}}
+			}
 			if pull(first, initial).Created != 1 {
 				t.Fatal("initial import failed")
 			}
@@ -169,6 +173,15 @@ func TestDavSubscriptionBirthdayOwnership(t *testing.T) {
 				case "replace_uid":
 					second = first
 					other.ETag = initial.ETag
+				case "replace_typed_uid":
+					second = first
+					if state := mapping(first, path); state.UIDIsText == nil || !*state.UIDIsText {
+						t.Fatal("initial text UID missing")
+					}
+					other.Card.SetValue("VERSION", "4.0")
+					other.Card.Get("UID").Params = vcard.Params{"VALUE": {"uri"}}
+					other.Card.Get("UID").Value = "https://directory.example.org/cedar"
+					other.ETag = initial.ETag
 				case "change_book":
 					_, err := subs.Update(first, vault, dto.UpdateDavSubscriptionRequest{URI: "https://oak.example.test/contacts/", Password: "synthetic", AddressBookPath: "/contacts/"})
 					check(err)
@@ -184,7 +197,15 @@ func TestDavSubscriptionBirthdayOwnership(t *testing.T) {
 					t.Fatal("mapping or replay mismatch")
 				}
 				verify(mapped.ContactID, "Cedar", day, false)
-				if pull(second, card("Cedar", "later", 20)).Updated != 1 {
+				later := card("Cedar", "later", 20)
+				if scenario == "replace_typed_uid" {
+					if mapped.UIDIsText == nil || *mapped.UIDIsText {
+						t.Fatal("new owner inherited previous UID type")
+					}
+					later.Card.SetValue("VERSION", "4.0")
+					later.Card.Set("UID", other.Card.Get("UID"))
+				}
+				if pull(second, later).Updated != 1 {
 					t.Fatal("normal remote change was lost")
 				}
 				verify(mapped.ContactID, "Cedar", 20, false)

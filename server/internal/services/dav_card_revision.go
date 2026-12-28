@@ -155,9 +155,8 @@ func sameDavSubscriptionExport(state models.ContactSubscriptionState, card vcard
 	return sameDavExport(staged, davCardDigest(legacy))
 }
 
-// Keep the original digest readable for already staged exports. Only
-// reverse the lossless EMAIL and TEL conversions in BuildContactCardDAVV3.
-// The normalized copy must still match the entire staged card.
+// Keep historical digests readable. A receipt must match the entire
+// export, including UID group, value and any independent parameters.
 func matchesDavCard(staged string, card vcard.Card) bool {
 	digest, projected, _ := strings.Cut(staged, ":")
 	// Digest normalization erases VERSION. It cannot establish that
@@ -166,6 +165,35 @@ func matchesDavCard(staged string, card vcard.Card) bool {
 	if digest == "" || version == "" {
 		return false
 	}
+	if matchesDavProjection(card, version, digest, projected) {
+		return true
+	}
+	// Servers can change the case of VALUE or spell out a default. Our
+	// v4 writer marks text explicitly and leaves a URI unmarked. Rebuild
+	// only that spelling, without guessing a type from the UID bytes.
+	uid := card.Get(vcard.FieldUID)
+	if uid == nil {
+		return false
+	}
+	values, declared := uid.Params[vcard.ParamValue]
+	copy := *uid
+	copy.Params = cloneVCardParams(uid.Params)
+	switch {
+	case !declared && version == "3.0",
+		len(values) == 1 && strings.EqualFold(values[0], "text") && values[0] != "text":
+		copy.Params.Set(vcard.ParamValue, "text")
+	case version == "4.0" && len(values) == 1 && strings.EqualFold(values[0], "uri") && vcard.ValidateURI(uid.Value) == nil:
+		delete(copy.Params, vcard.ParamValue)
+	default:
+		return false
+	}
+	original := maps.Clone(card)
+	original.Set(vcard.FieldUID, &copy)
+	return matchesDavProjection(original, version, digest, projected)
+}
+
+// Reverse the lossless EMAIL and TEL conversions in BuildContactCardDAVV3.
+func matchesDavProjection(card vcard.Card, version, digest, projected string) bool {
 	if digest == davCardDigest(card) {
 		return true
 	}

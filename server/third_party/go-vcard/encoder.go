@@ -107,15 +107,21 @@ func defaultURIValue(key, version string) bool {
 	case FieldSource, FieldURL, FieldIMPP, FieldFreeOrBusyURL, FieldCalendarAddressURI, FieldCalendarURI:
 		return version == "3.0" || version == "4.0"
 	case FieldPhoto, FieldGeolocation, FieldLogo, FieldMember, FieldRelated,
-		FieldSound, FieldUID, FieldKey:
+		FieldSound, FieldUID, FieldKey, "CONTACT-URI", "SOCIALPROFILE":
 		return version == "4.0"
 	default:
 		return false
 	}
 }
 
+// URI parameters can contain commas and semicolons. Use the same wire
+// representation for GEO (RFC 6350) and AUTHOR (RFC 9554).
+func uriParameter(key, version string) bool {
+	return version == "4.0" && (key == ParamGeolocation || key == "AUTHOR")
+}
+
 func formatParam(k, v, version string) string {
-	if version == "4.0" && k == ParamGeolocation {
+	if uriParameter(k, version) {
 		return k + `="` + uriValueFormatter.Replace(v) + `"`
 	}
 	value := formatValue(v)

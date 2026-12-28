@@ -1,5 +1,5 @@
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
-import { contactCalendarMutationOptions } from "@/pages/contact/useContactEditSession";
+import { contactCalendarWriter } from "@/pages/contact/useContactEditSession";
 import { describe, expect, it } from "vitest";
 import { createContactSaveMutationOperation } from "@/pages/contact/modules/contactSaveMutationOperation";
 
@@ -30,7 +30,7 @@ it("continues queued contact saves after a failed write and observer replacement
   const contact = { vaultId: "home", contactId: "orchid" };
   const writes: string[] = [];
   const options = (target: typeof contact) => ({
-    ...contactCalendarMutationOptions(target),
+    ...contactCalendarWriter(target).options,
     mutationFn: async (value: string) => {
       writes.push(value);
       if (value === "earlier") await first;

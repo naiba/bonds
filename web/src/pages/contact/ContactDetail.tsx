@@ -99,7 +99,7 @@ import { sortLabelsByName } from "@/utils/labelSort";
 import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManager";
 
 import {
-  contactCalendarMutationOptions,
+  contactCalendarWriter,
   useContactEditSession,
 } from "./useContactEditSession";
 import { contactImportantDatesQuery } from "./contactImportantDatesQuery";
@@ -978,6 +978,11 @@ export default function ContactDetail() {
     return dates;
   }
 
+  const writer = contactCalendarWriter(contactScope);
+  function requireCurrentWriter() {
+    if (!writer.current()) throw new Error(t("common.error"));
+  }
+
   async function saveProfile(operation: SaveProfileOperation) {
     // Retrying a label alone must not emit another profile update or DAV push.
     if (!operation.request) return;
@@ -993,6 +998,7 @@ export default function ContactDetail() {
         contactId,
         { previous_submission_id: save?.request.submission_id },
       );
+      requireCurrentWriter();
       if (!data?.submission_id) throw new Error(t("common.error"));
       const request = {
         ...operation.request,
@@ -1019,6 +1025,7 @@ export default function ContactDetail() {
       contactId,
       save.request,
     );
+    requireCurrentWriter();
     acceptProfileSave(save, response.data?.created_important_date_ids ?? []);
     pendingSaves.current.delete(contact);
   }
@@ -1031,6 +1038,7 @@ export default function ContactDetail() {
       ...contactLabelAssignmentsQuery(operation.contact),
       staleTime: Infinity,
     });
+    requireCurrentWriter();
     const syncPlan = buildContactLabelSyncPlan(
       currentAssignments,
       operation.labelIds,
@@ -1056,14 +1064,16 @@ export default function ContactDetail() {
   }
 
   const updateContactMutation = useMutation({
-    ...contactCalendarMutationOptions(contactScope),
+    ...writer.options,
     mutationFn: async (operation: SaveProfileOperation) => {
+      requireCurrentWriter();
       try {
         await saveProfile(operation);
       } catch (error) {
         // Network failures and unstructured gateway responses can hide a
         // commit. Mark just the source detail stale, without recording a
         // visit. Local validation and explicit API denials leave it alone.
+        requireCurrentWriter();
         const failure = error as APIError | undefined;
         if (
           failure &&
@@ -1081,13 +1091,15 @@ export default function ContactDetail() {
         }
         throw error;
       }
+      requireCurrentWriter();
       try {
         await saveLabels(operation);
       } finally {
-        await refreshProfile(operation.contact.vaultId);
+        if (writer.current()) await refreshProfile(operation.contact.vaultId);
       }
     },
     onSuccess: (_, operation) => {
+      if (!writer.current()) return;
       message.success(t("contact.detail.edit_success"));
       if (editRevision.current === operation.revision) {
         editor.closeSaved(operation.contact);
@@ -1097,19 +1109,23 @@ export default function ContactDetail() {
       if (saving.current === operation.contact) saving.current = undefined;
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("common.error"));
     },
   });
 
   const promoteRelationshipContactMutation = useMutation({
-    ...contactCalendarMutationOptions(contactScope),
-    mutationFn: (operation: UpdateContactMutationOperation) =>
-      api.contacts.contactsUpdate(
+    ...writer.options,
+    mutationFn: (operation: UpdateContactMutationOperation) => {
+      requireCurrentWriter();
+      return api.contacts.contactsUpdate(
         operation.contact.vaultId,
         operation.contact.contactId,
         operation.request,
-      ),
+      );
+    },
     onSuccess: async (_, operation) => {
+      if (!writer.current()) return;
       await Promise.all([
         invalidateContactQueries(queryClient, [operation.contact.vaultId]),
         invalidateFeedQueries(queryClient, {
@@ -1120,9 +1136,11 @@ export default function ContactDetail() {
           { vaultId: operation.contact.vaultId },
         ]),
       ]);
+      if (!writer.current()) return;
       message.success(t("contact.needs_verification.promoted"));
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("common.error"));
     },
   });
@@ -1162,13 +1180,16 @@ export default function ContactDetail() {
   });
 
   const deleteMutation = useMutation({
-    ...contactCalendarMutationOptions(contactScope),
-    mutationFn: (operation: DeleteContactMutationOperation) =>
-      api.contacts.contactsDelete(
+    ...writer.options,
+    mutationFn: (operation: DeleteContactMutationOperation) => {
+      requireCurrentWriter();
+      return api.contacts.contactsDelete(
         operation.contact.vaultId,
         operation.contact.contactId,
-      ),
+      );
+    },
     onSuccess: async (_, operation) => {
+      if (!writer.current()) return;
       const invalidationFilters = { refetchType: "none" } as const;
 
       removeContactFromVaultListCaches(queryClient, operation.contact);
@@ -1194,10 +1215,12 @@ export default function ContactDetail() {
           invalidationFilters,
         ),
       ]);
+      if (!writer.current()) return;
       message.success(t("contact.detail.deleted_success"));
       navigate(operation.contactListUrl);
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("contact.detail.delete_failed"));
     },
   });
@@ -1296,16 +1319,19 @@ export default function ContactDetail() {
   });
 
   const moveContactMutation = useMutation({
-    ...contactCalendarMutationOptions(contactScope),
-    mutationFn: (operation: MoveContactMutationOperation) =>
-      api.contacts.contactsMoveCreate(
+    ...writer.options,
+    mutationFn: (operation: MoveContactMutationOperation) => {
+      requireCurrentWriter();
+      return api.contacts.contactsMoveCreate(
         operation.source.vaultId,
         operation.source.contactId,
         {
           target_vault_id: operation.target.vaultId,
         },
-      ),
+      );
+    },
     onSuccess: async (_, operation) => {
+      if (!writer.current()) return;
       const affectedScopes = {
         vaultIds: [operation.source.vaultId, operation.target.vaultId],
         contacts: [operation.source, operation.target],
@@ -1354,6 +1380,7 @@ export default function ContactDetail() {
           moveInvalidationFilters,
         ),
       ]);
+      if (!writer.current()) return;
       message.success(t("contact.detail.move_success"));
       setIsMoveModalOpen(false);
       navigate(
@@ -1361,6 +1388,7 @@ export default function ContactDetail() {
       );
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("common.error"));
     },
   });

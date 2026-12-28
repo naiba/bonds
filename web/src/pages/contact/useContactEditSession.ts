@@ -1,12 +1,29 @@
+import {
+  captureAuthenticationSubjectRevision,
+  isAuthenticationSubjectRevisionCurrent,
+} from "@/utils/authenticationSubjectRevision";
 import { useLayoutEffect, useRef, useState } from "react";
-import { queryKeyPrefixes, type ContactQueryScope } from "@/utils/queryInvalidation";
+import {
+  queryKeyPrefixes,
+  type ContactQueryScope,
+} from "@/utils/queryInvalidation";
 
 // Profile, date and reminder writes can all change the same schedule.
 // The QueryClient outlives the editor. A distinct key also detaches its
 // observer on navigation so a pending write keeps its original scope.
-export function contactCalendarMutationOptions(contact: ContactQueryScope) {
+export function contactCalendarWriter(contact: ContactQueryScope) {
   const mutationKey = queryKeyPrefixes.calendar.contact(contact);
-  return { mutationKey, scope: { id: JSON.stringify(mutationKey) } };
+  const subject = captureAuthenticationSubjectRevision();
+  // Keep serialization per contact, but detach observers on account change.
+  // Otherwise an old queued request can acquire the new writer's callbacks.
+  return {
+    subject,
+    current: () => isAuthenticationSubjectRevisionCurrent(subject),
+    options: {
+      mutationKey: [...mutationKey, subject.value],
+      scope: { id: JSON.stringify(mutationKey) },
+    },
+  };
 }
 
 export function useContactEditSession<T>(
@@ -14,7 +31,9 @@ export function useContactEditSession<T>(
   resetFields?: () => void,
 ) {
   const { vaultId, contactId } = scope;
+  const subject = captureAuthenticationSubjectRevision();
   const [session, setSession] = useState<{
+    subject: typeof subject;
     contact: ContactQueryScope;
     value: T;
   }>();
@@ -24,7 +43,8 @@ export function useContactEditSession<T>(
   // the new contact and remount the modal to avoid a stale exit animation.
   if (
     session &&
-    (session.contact.vaultId !== vaultId ||
+    (session.subject !== subject ||
+      session.contact.vaultId !== vaultId ||
       session.contact.contactId !== contactId)
   ) {
     setSession(undefined);
@@ -33,7 +53,7 @@ export function useContactEditSession<T>(
     return () => {
       current.current = undefined;
     };
-  }, [vaultId, contactId]);
+  }, [vaultId, contactId, subject]);
 
   function begin() {
     // Each opening owns a distinct scope, even when reopening the same contact.
@@ -43,11 +63,14 @@ export function useContactEditSession<T>(
   }
 
   function isCurrent(source: ContactQueryScope) {
-    return current.current === source;
+    return (
+      current.current === source &&
+      isAuthenticationSubjectRevisionCurrent(subject)
+    );
   }
 
   function open(value: T, source = begin()) {
-    if (isCurrent(source)) setSession({ contact: source, value });
+    if (isCurrent(source)) setSession({ subject, contact: source, value });
   }
 
   function close() {
@@ -63,7 +86,7 @@ export function useContactEditSession<T>(
 
   return {
     session,
-    modalKey: `${vaultId}/${contactId}`,
+    modalKey: subject.value + "/" + `${vaultId}/${contactId}`,
     begin,
     isCurrent,
     open,

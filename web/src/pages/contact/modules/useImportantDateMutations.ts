@@ -16,7 +16,7 @@ import {
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
-import { contactCalendarMutationOptions } from "../useContactEditSession";
+import { contactCalendarWriter } from "../useContactEditSession";
 import type { ContactSaveMutationOperation } from "./contactSaveMutationOperation";
 
 type ImportantDateMutationContext = {
@@ -45,10 +45,12 @@ export function useImportantDateMutations({
   const { message } = App.useApp();
   const { t } = useTranslation();
 
+  const { current, options } = contactCalendarWriter(scope);
   const reserve = useCalendarSubmission("date");
   const saveMutation = useMutation({
-    ...contactCalendarMutationOptions(scope),
+    ...options,
     mutationFn: async (operation: ImportantDateSaveMutationOperation) => {
+      if (!current()) throw new Error(t("common.error"));
       const { source } = operation;
       const payload = {
         ...operation.request,
@@ -62,6 +64,7 @@ export function useImportantDateMutations({
         operation.values,
         operation.baseline,
       );
+      if (!current()) throw new Error(t("common.error"));
       const request = {
         ...payload,
         submission_id: edit.key,
@@ -83,6 +86,7 @@ export function useImportantDateMutations({
           );
     },
     onSuccess: async (_data, operation) => {
+      if (!current()) return;
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: queryKeyPrefixes.calendar.vault(operation.source.vaultId),
@@ -90,6 +94,7 @@ export function useImportantDateMutations({
         queryClient.invalidateQueries({ queryKey: operation.listQueryKey }),
         invalidateReminderQueries(queryClient, operation.affectedScopes),
       ]);
+      if (!current()) return;
       closeSaveForm(operation.source);
       message.success(
         operation.kind === "update"
@@ -97,7 +102,9 @@ export function useImportantDateMutations({
           : t("modules.important_dates.added"),
       );
     },
-    onError: (error: APIError) => message.error(error.message),
+    onError: (error: APIError) => {
+      if (current()) message.error(error.message);
+    },
   });
 
   const deleteMutation = useCalendarDeletion("date", scope);

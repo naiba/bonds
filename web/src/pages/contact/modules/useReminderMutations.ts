@@ -18,7 +18,7 @@ import {
   type ContactQueryScope,
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
-import { contactCalendarMutationOptions } from "../useContactEditSession";
+import { contactCalendarWriter } from "../useContactEditSession";
 import type { ContactSaveMutationOperation } from "./contactSaveMutationOperation";
 
 export type ReminderSaveFormValues = {
@@ -72,10 +72,12 @@ export function useReminderMutations({
   const { message } = App.useApp();
   const { t } = useTranslation();
 
+  const { current, options } = contactCalendarWriter(scope);
   const reserve = useCalendarSubmission("reminder");
   const saveMutation = useMutation({
-    ...contactCalendarMutationOptions(scope),
+    ...options,
     mutationFn: async (operation: ReminderSaveMutationOperation) => {
+      if (!current()) throw new Error(t("common.error"));
       const { source } = operation;
       const payload = buildReminderRequest(operation);
       const edit = await reserve(
@@ -85,6 +87,7 @@ export function useReminderMutations({
         operation.values,
         operation.baseline,
       );
+      if (!current()) throw new Error(t("common.error"));
       const request = { ...payload, submission_id: edit.key };
       return edit.target === undefined
         ? api.reminders.contactsRemindersCreate(
@@ -100,6 +103,7 @@ export function useReminderMutations({
           );
     },
     onSuccess: async (_data, operation) => {
+      if (!current()) return;
       const invalidations = [
         queryClient.invalidateQueries({
           queryKey: queryKeyPrefixes.reminder.vault(operation.source.vaultId),
@@ -113,6 +117,7 @@ export function useReminderMutations({
         );
       }
       await Promise.all(invalidations);
+      if (!current()) return;
       closeSaveForm(operation.source);
       message.success(
         operation.kind === "update"
@@ -120,7 +125,9 @@ export function useReminderMutations({
           : t("modules.reminders.added"),
       );
     },
-    onError: (error: APIError) => message.error(error.message),
+    onError: (error: APIError) => {
+      if (current()) message.error(error.message);
+    },
   });
 
   const deleteMutation = useCalendarDeletion("reminder", scope);

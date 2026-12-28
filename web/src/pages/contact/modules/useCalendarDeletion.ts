@@ -8,17 +8,13 @@ import {
 } from "@tanstack/react-query";
 import { api, type APIError } from "@/api";
 import {
-  captureAuthenticationSubjectRevision,
-  isAuthenticationSubjectRevisionCurrent,
-} from "@/utils/authenticationSubjectRevision";
-import {
   invalidateCalendarQueries,
   invalidateFeedQueries,
   invalidateReminderQueries,
   type ContactQueryScope,
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
-import { contactCalendarMutationOptions } from "../useContactEditSession";
+import { contactCalendarWriter } from "../useContactEditSession";
 
 type CalendarDeletion = {
   readonly kind: "delete";
@@ -41,9 +37,7 @@ export function useCalendarDeletion(
   const client = useQueryClient();
   const { message } = App.useApp();
   const { t } = useTranslation();
-  const subject = captureAuthenticationSubjectRevision();
-  const current = () => isAuthenticationSubjectRevisionCurrent(subject);
-  const options = contactCalendarMutationOptions(scope);
+  const { subject, current, options } = contactCalendarWriter(scope);
   const pending = useRef(new Map<string, Reservation | "reload">());
   const active = useRef(new Set<string>());
   function identity({ source, id }: CalendarDeletion) {
@@ -69,8 +63,6 @@ export function useCalendarDeletion(
 
   const deletion = useMutation({
     ...options,
-    // Detach queued mutations on a change of subject, just as on navigation.
-    mutationKey: [...options.mutationKey, subject.value],
     mutationFn: async (operation: CalendarDeletion) => {
       if (!current()) throw new Error(t("common.error"));
       const {

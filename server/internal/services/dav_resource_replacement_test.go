@@ -17,6 +17,9 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 	const photoURI = "item5.PHOTO;VALUE=uri:DaTa:image/png;BaSe64,+/8\r\n "
 	const august = "item2.BDAY;cAlScAlE=gregorian;VALUE=date:20240815"
 	for _, tc := range []struct{ name, bad, good string }{
+		{"contact", "item8.CONTACT-URI:https://contact.example.org/form%ZZ", "item8.CONTACT-URI:https://contact.example.org/form%25"},
+		{"social", "SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://example.org/@river%ZZ", "SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://example.org/@river%25"},
+		{"author", "item4.NOTE;AUTHOR=\"https://directory.example.org/a,b%ZZ\":Reviewed", "item4.NOTE;AUTHOR=\"https://directory.example.org/a,b%25\":Reviewed"},
 		{"map", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2\r\n G", "item1.CLIENTPIDMAP:7;https://cal.example.org/a;b?x=%2\r\n F"},
 		{"location", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2\r\n G\":;;River;Forest;;;", "item2.ADR;GEO=\"geo:40.1,5.2;u=1;ref=x%2\r\n F\":;;River;Forest;;;"},
 		{"legacy_media_caluri", "item3.CaLuRI:https://example.org/a,b%\r\n 4", "item3.CaLuRI:https://example.org/a,b%\r\n 41"},

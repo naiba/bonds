@@ -22,9 +22,14 @@ func validateRepresentation(key string, field *Field, version string) error {
 	if version == "4.0" {
 		// RFC 6350 embeds URIs in parameters and in the second component
 		// of CLIENTPIDMAP. Validate before TEXT unescaping or field filtering.
-		for _, geo := range params[ParamGeolocation] {
-			if err := ValidateURI(geo); err != nil {
-				return err
+		for name, values := range params {
+			if !uriParameter(name, version) {
+				continue
+			}
+			for _, uri := range values {
+				if err := ValidateURI(uri); err != nil {
+					return err
+				}
 			}
 		}
 		if key == FieldClientPIDMap {
@@ -62,7 +67,7 @@ func validateRepresentation(key string, field *Field, version string) error {
 		return errors.New("vcard: conflicting transfer encoding")
 	}
 	if defaultURIValue(key, version) && kind != "" && kind != "uri" {
-		if kind == "text" && (key == FieldKey || key == FieldRelated || key == FieldUID) {
+		if kind == "text" && (key == FieldKey || key == FieldRelated || key == FieldUID || key == "SOCIALPROFILE") {
 			return nil
 		}
 		return errors.New("vcard: incompatible URI value type")
