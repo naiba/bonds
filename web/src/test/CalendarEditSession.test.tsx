@@ -43,6 +43,39 @@ function validationGate() {
   return { promise, resolve };
 }
 
+it("mounts only the active calendar dialog and removes it after closing", async () => {
+  list.mockResolvedValue({ data: [] });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ConfigProvider>
+        <App>
+          <MemoryRouter>
+            <ImportantDatesModule vaultId="garden" contactId="cedar" />
+            <RemindersModule vaultId="garden" contactId="cedar" />
+          </MemoryRouter>
+        </App>
+      </ConfigProvider>
+    </QueryClientProvider>,
+  );
+  const add = await screen.findAllByText("Add");
+  expect(add).toHaveLength(2);
+  for (const button of add) {
+    fireEvent.click(button);
+    const dialog = await screen.findByRole("dialog");
+    // Include hidden shells, whose submit buttons still target a form ID.
+    expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1);
+    const fields = within(dialog);
+    const input = fields.getByRole("textbox");
+    fireEvent.click(fields.getByRole("button", { name: "Cancel" }));
+    expect(input).not.toBeInTheDocument();
+    // jsdom does not finish CSS animations on its own.
+    await waitFor(() => expect(dialog).toHaveClass("ant-zoom-leave-active"));
+    fireEvent.transitionEnd(dialog);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  }
+  expect(reserve).not.toHaveBeenCalled();
+});
+
 for (const Module of [ImportantDatesModule, RemindersModule]) {
   it.each([0, 1])(
     Module.name + " discards pending validation on reopening row %i",

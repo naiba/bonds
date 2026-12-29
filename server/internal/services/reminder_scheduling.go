@@ -726,6 +726,10 @@ func undeliveredReminderOccurrence(db *gorm.DB, r *models.ContactReminder, ch *m
 	return &row, nil
 }
 
+// Both migration and calendar reads use the latest receipt first, then
+// pending channels in scheduled order to recover a missing recipient year.
+const recipientScheduleOrder = "s.triggered_at IS NULL, s.triggered_at DESC, s.scheduled_at ASC"
+
 // A new channel shares this recipient's one-off date. Before start_date,
 // an edit could be years after creation and preferred hours could split
 // the same event across two years. The latest matching delivery can
@@ -737,10 +741,13 @@ func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.U
 		Preload("UserNotificationChannel.User").
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("s.contact_reminder_id = ? AND c.user_id = ?", r.ID, user.ID).
-		Order("s.triggered_at IS NULL, s.triggered_at DESC, s.scheduled_at ASC").Find(&rows).Error; err != nil {
+		Order(recipientScheduleOrder).Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	loc := userLocation(user)
+	return legacyOneTimeDate(r, rows, userLocation(user)), nil
+}
+
+func legacyOneTimeDate(r *models.ContactReminder, rows []models.ContactReminderScheduled, loc *time.Location) *string {
 	// An annual series converted to a one-off keeps all earlier years.
 	// Compare a pending row with this recipient's latest delivery, even
 	// if another member has since received the new one-off. A same-day
@@ -756,7 +763,7 @@ func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.U
 			edited.DateChangedAt = &row.CreatedAt
 			target := reminderSeriesStart(&edited, row.CreatedAt.In(loc))
 			if scheduledReminderDay(row, loc).Equal(target) {
-				return new(target.Format(time.DateOnly)), nil
+				return new(target.Format(time.DateOnly))
 			}
 		}
 	}
@@ -765,10 +772,10 @@ func recipientOneTimeDate(db *gorm.DB, r *models.ContactReminder, user *models.U
 			continue
 		}
 		if day, ok := deliveredReminderDay(r, &rows[i], loc); ok {
-			return new(day.Format(time.DateOnly)), nil
+			return new(day.Format(time.DateOnly))
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 // The original timezone of pre-migration history is unknown. Read

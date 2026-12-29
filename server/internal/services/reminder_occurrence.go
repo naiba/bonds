@@ -81,7 +81,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 	for i := range saved {
 		starts[saved[i].ContactReminderID] = &saved[i].StartDate
 	}
-	// Project the two channel fields needed to interpret legacy history
+	// Project the channel fields needed to interpret legacy schedules
 	// from the existing recipient join, without loading each channel.
 	// A disabled channel can already have delivered today's occurrence
 	// before the default hour. Older recurring history cannot affect a
@@ -89,15 +89,15 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 	today := civilDay(now)
 	var rows []models.ContactReminderScheduled
 	if err := db.Table("contact_reminder_scheduled AS s").
-		Select(`s.contact_reminder_id, s.scheduled_at, s.triggered_at, s.start_date, s.created_at,
-			c.preferred_time AS "UserNotificationChannel__preferred_time",
+		Select(`s.contact_reminder_id, s.user_notification_channel_id, s.scheduled_at, s.triggered_at, s.start_date, s.created_at,
+			c.active AS "UserNotificationChannel__active", c.preferred_time AS "UserNotificationChannel__preferred_time",
 			c.updated_at AS "UserNotificationChannel__updated_at"`).
 		Joins("JOIN user_notification_channels AS c ON c.id = s.user_notification_channel_id").
 		Where("c.user_id = ? AND s.contact_reminder_id IN ?", user.ID, ids).
-		Where(`(s.triggered_at IS NULL AND c.active = ?) OR
-			(s.triggered_at IS NOT NULL AND (s.contact_reminder_id IN ? OR s.start_date >= ?
-				OR (s.start_date IS NULL AND s.scheduled_at >= ?)))`, true, oneTime, today.Format(time.DateOnly), today.Add(-14*time.Hour)).
-		Order("s.triggered_at IS NOT NULL, s.triggered_at DESC, s.scheduled_at ASC").
+		Where(`s.contact_reminder_id IN ? OR (s.triggered_at IS NULL AND c.active = ?) OR
+			(s.triggered_at IS NOT NULL AND (s.start_date >= ?
+				OR (s.start_date IS NULL AND s.scheduled_at >= ?)))`, oneTime, true, today.Format(time.DateOnly), today.Add(-14*time.Hour)).
+		Order("s.contact_reminder_id, " + recipientScheduleOrder).
 		Find(&rows).Error; err != nil {
 		return err
 	}
@@ -117,14 +117,30 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			}
 		}
 	}
-	for i := range rows {
-		row := &rows[i]
-		r := byID[row.ContactReminderID]
-		if row.TriggeredAt != nil && r.Type != "one_time" {
+	for first := 0; first < len(rows); {
+		r := byID[rows[first].ContactReminderID]
+		end := first
+		for end < len(rows) && rows[end].ContactReminderID == r.ID {
+			row := &rows[end]
 			row.UserNotificationChannel.User = user
-			day, _ := deliveredReminderDay(r, row, loc)
-			delivered[occurrence{r.ID, day}] = true
+			if r.Type != "one_time" && row.TriggeredAt != nil {
+				day, _ := deliveredReminderDay(r, row, loc)
+				delivered[occurrence{r.ID, day}] = true
+			}
+			end++
 		}
+		if r.Type == "one_time" {
+			channels := rows[first:end]
+			// Match ensureReminderStart before backfill, without writing on
+			// read. Even a disabled channel can establish the original year.
+			if starts[r.ID] == nil && reminderSeriesYear(r) == nil && r.DateChangedAt == nil {
+				starts[r.ID] = legacyOneTimeDate(r, channels, loc)
+			}
+			if next, ok := oneTimeChannelSchedule(r, starts[r.ID], channels, now); ok {
+				dates[r.ID] = next
+			}
+		}
+		first = end
 	}
 	project := func(r *models.ContactReminder, preferredTime *string, start time.Time) reminderOccurrence {
 		next := scheduleFromStart(r, preferredTime, now, start)
@@ -143,22 +159,16 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 	projected := make(map[uint]reminderSchedule)
 	for _, row := range rows {
 		r := byID[row.ContactReminderID]
-		if row.TriggeredAt != nil && r.Type != "one_time" {
+		if row.TriggeredAt != nil || r.Type == "one_time" {
 			continue
 		}
-		// Pending rows are ordered by send time. A failed
-		// morning attempt stays pending but cannot hide a later delivery.
-		if prev, ok := dates[row.ContactReminderID]; ok {
-			if !prev.instant.Before(now) || row.TriggeredAt != nil || row.ScheduledAt.Before(now) {
-				continue
-			}
-		}
 		local := row.ScheduledAt.In(loc)
-		// A rolled-back upgrade leaves the old send time unverified.
-		// Project from the source, just as for a retry with no successor.
-		// Confirmed pending deliveries and actual history take precedence.
-		if row.TriggeredAt == nil && (row.StartDate == nil || (r.Type != "one_time" && local.Before(now))) {
-			start := storedSeriesStart(r, starts[r.ID], local)
+		// Confirmed upcoming rows are already ordered by send time.
+		if _, ok := dates[r.ID]; ok {
+			continue
+		}
+		start := storedSeriesStart(r, starts[r.ID], local)
+		if row.StartDate == nil || local.Before(now) {
 			next := project(r, row.UserNotificationChannel.PreferredTime, start)
 			// A zero date means the series has reached its last year.
 			if prev, ok := projected[r.ID]; !ok || prev.instant.IsZero() || (!next.instant.IsZero() && next.instant.Before(prev.instant)) {
@@ -166,26 +176,7 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 			}
 			continue
 		}
-		day := scheduledReminderDay(&row, loc)
-		var start time.Time
-		if r.Type == "one_time" {
-			// A past delivery is history only for its own definition. In
-			// particular, turning off a channel must not hide a date edit.
-			start = day
-			if row.TriggeredAt != nil {
-				var matches bool
-				row.UserNotificationChannel.User = user
-				start, matches = deliveredReminderDay(r, &row, loc)
-				// History from an earlier series can have the same month
-				// and day as this recipient's new one-off.
-				if !matches || (starts[r.ID] != nil && !start.Equal(storedSeriesStart(r, starts[r.ID], now))) {
-					continue
-				}
-			}
-		} else {
-			start = storedSeriesStart(r, starts[r.ID], local)
-		}
-		dates[row.ContactReminderID] = reminderSchedule{reminderOccurrence: reminderOccurrence{day, local}, start: start, delivered: row.TriggeredAt != nil}
+		dates[r.ID] = reminderSchedule{reminderOccurrence: reminderOccurrence{scheduledReminderDay(&row, loc), local}, start: start}
 	}
 	for i := range reminders {
 		r := &reminders[i]
@@ -204,6 +195,53 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		dates[r.ID] = reminderSchedule{reminderOccurrence: date, start: start}
 	}
 	return nil
+}
+
+// A morning receipt or retry cannot consume another channel's evening
+// delivery. Resolve receipts and confirmed rows per channel before using
+// an unconverted row, whose old send time may no longer be trustworthy.
+func oneTimeChannelSchedule(r *models.ContactReminder, saved *string, rows []models.ContactReminderScheduled, now time.Time) (reminderSchedule, bool) {
+	loc := now.Location()
+	start := storedSeriesStart(r, saved, now)
+	resolved := make(map[uint]bool)
+	var best reminderSchedule
+	found := false
+	consider := func(next reminderOccurrence) {
+		// Keep a past day for the calendar, but prefer the earliest
+		// pending delivery at or after now, regardless of SQL order.
+		if found && !best.delivered && (next.instant.Before(now) ||
+			(!best.instant.Before(now) && !next.instant.Before(best.instant))) {
+			return
+		}
+		best = reminderSchedule{reminderOccurrence: next, start: next.day}
+		found = true
+	}
+	for i := range rows {
+		row := &rows[i]
+		id := row.UserNotificationChannelID
+		if row.TriggeredAt != nil {
+			day, matches := deliveredReminderDay(r, row, loc)
+			// A previous series can share the same month and day.
+			if !matches || (saved != nil && !day.Equal(start)) {
+				continue
+			}
+			resolved[id] = true
+			if !found {
+				best = reminderSchedule{reminderOccurrence: reminderOccurrence{day, row.ScheduledAt.In(loc)}, start: day, delivered: true}
+				found = true
+			}
+		} else if row.UserNotificationChannel.Active && row.StartDate != nil && !resolved[id] {
+			resolved[id] = true
+			consider(reminderOccurrence{scheduledReminderDay(row, loc), row.ScheduledAt.In(loc)})
+		}
+	}
+	for i := range rows {
+		row := &rows[i]
+		if row.TriggeredAt == nil && row.UserNotificationChannel.Active && !resolved[row.UserNotificationChannelID] {
+			consider(scheduleFromStart(r, row.UserNotificationChannel.PreferredTime, now, start))
+		}
+	}
+	return best, found
 }
 
 // An import can retain a reminder without an initial date. Calendar

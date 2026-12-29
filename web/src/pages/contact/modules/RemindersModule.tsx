@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { Card, Button, Modal, Form, Input, Select, theme } from "antd";
+import { Card, Button, Form, Input, Select, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
@@ -18,6 +18,7 @@ import {
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import { useSourceRecordReveal } from "../contactSourceRecord";
+import CalendarEditorModal from "./CalendarEditorModal";
 import { useCalendarEditor } from "./useCalendarSubmission";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ReminderList from "./ReminderList";
@@ -150,10 +151,8 @@ export default function RemindersModule({
         }}
       />
 
-      <Modal
+      <CalendarEditorModal
         key={editor.modalKey}
-        // Ant Design otherwise retains the old fields through the exit animation.
-        forceRender
         title={
           editingId
             ? t("modules.reminders.modal_edit")
@@ -219,7 +218,7 @@ export default function RemindersModule({
             </Form.Item>
           </Form>
         )}
-      </Modal>
+      </CalendarEditorModal>
     </Card>
   );
 }
