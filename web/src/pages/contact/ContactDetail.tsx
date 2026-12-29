@@ -36,6 +36,7 @@ import {
   Tag,
   Modal,
   Form,
+  type FormInstance,
   Input,
   InputNumber,
   Select,
@@ -201,6 +202,7 @@ type UpdateContactMutationOperation = ContactMutationOperation & {
 };
 
 type ProfileBaseline = {
+  readonly initialValues?: ContactEditFormValues;
   readonly profile: UpdateContactRequest;
   readonly dates: readonly ContactImportantDateDraft[];
   readonly savedRevision?: number;
@@ -844,7 +846,7 @@ export default function ContactDetail() {
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
   const [isLayoutDrawerOpen, setIsLayoutDrawerOpen] = useState(false);
   const [avatarKey, setAvatarKey] = useState(0);
-  const [editForm] = Form.useForm();
+  const editForm = useRef<FormInstance<ContactEditFormValues>>(null);
   const [moveForm] = Form.useForm();
   const [templateForm] = Form.useForm();
   const contactListUrl = buildContactListUrl(vaultId, location.search);
@@ -965,12 +967,12 @@ export default function ContactDetail() {
         { dates, profile: save.request, savedRevision: save.profileRevision },
         save.contact,
       );
-      if (ids.length) {
-        editForm.setFieldValue(
+      if (ids.length && editForm.current) {
+        editForm.current.setFieldValue(
           "important_dates",
           restoreImportantDateIDs(
             dates,
-            editForm.getFieldValue("important_dates") ?? [],
+            editForm.current.getFieldValue("important_dates") ?? [],
           ),
         );
       }
@@ -1226,12 +1228,21 @@ export default function ContactDetail() {
   });
 
   const toggleFavoriteMutation = useMutation({
-    mutationFn: () =>
-      api.contacts.contactsFavoriteUpdate(String(vaultId), String(cId)),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["vaults", vaultId, "contacts", cId],
-      });
+    mutationFn: (source: ContactQueryScope) =>
+      api.contacts.contactsFavoriteUpdate(source.vaultId, source.contactId),
+    onMutate: () => writer.current,
+    onSuccess: ({ data }, source, isCurrent) => {
+      if (!isCurrent()) return;
+      const queryKey = ["vaults", source.vaultId, "contacts", source.contactId];
+      // An edit snapshot may supersede the refetch below. Keep the viewer's
+      // confirmed favorite without replacing newer profile or calendar data.
+      const favorite = data?.is_favorite;
+      if (favorite !== undefined) {
+        queryClient.setQueryData<Contact>(queryKey, (detail) =>
+          detail && { ...detail, is_favorite: favorite },
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey });
     },
     onError: (err: APIError) => {
       message.error(err.message || t("contact.detail.delete_failed"));
@@ -1448,6 +1459,10 @@ export default function ContactDetail() {
       // EditSnapshot reads the same profile as the detail endpoint except
       // for the viewer's favorite, which belongs to the detail query.
       if (previous?.data) {
+        // setQueryData alone lets a pre-snapshot refresh overwrite this read.
+        // Cancel only the unchanged request, once both snapshots are usable.
+        if (previous.fetchStatus !== "idle")
+          void queryClient.cancelQueries({ queryKey: detailKey, exact: true });
         queryClient.setQueryData<Contact>(detailKey, {
           ...snapshot,
           is_favorite: previous.data.is_favorite,
@@ -1485,9 +1500,12 @@ export default function ContactDetail() {
         label.label_id === undefined ? [] : [label.label_id],
       ),
     };
-    editForm.setFieldsValue(values);
     editor.open(
-      { dates: drafts, profile: buildUpdateContactRequest(values, drafts) },
+      {
+        initialValues: values,
+        dates: drafts,
+        profile: buildUpdateContactRequest(values, drafts),
+      },
       source,
     );
   }
@@ -2000,7 +2018,7 @@ export default function ContactDetail() {
             icon={contact.is_favorite ? <StarFilled /> : <StarOutlined />}
             type="text"
             size="small"
-            onClick={() => toggleFavoriteMutation.mutate()}
+            onClick={() => toggleFavoriteMutation.mutate(contactScope)}
           >
             {contact.is_favorite
               ? t("contact.detail.unfavorite")
@@ -2116,8 +2134,10 @@ export default function ContactDetail() {
         footer={null}
         destroyOnClose
       >
-        <Form
-          form={editForm}
+        <Form<ContactEditFormValues>
+          key={editSession?.key}
+          ref={editForm}
+          initialValues={editSession?.value.initialValues}
           layout="vertical"
           onValuesChange={(changed) => {
             editRevision.current += 1;
@@ -2171,9 +2191,9 @@ export default function ContactDetail() {
               style={{ flex: 2 }}
               dependencies={["nickname"]}
               rules={[
-                {
+                ({ getFieldValue }) => ({
                   validator: (_, value) => {
-                    const nickname = editForm.getFieldValue("nickname");
+                    const nickname = getFieldValue("nickname");
                     if (!value?.trim() && !nickname?.trim()) {
                       return Promise.reject(
                         new Error(t("contact.form.name_or_nickname_required")),
@@ -2181,7 +2201,7 @@ export default function ContactDetail() {
                     }
                     return Promise.resolve();
                   },
-                },
+                }),
               ]}
             >
               <Input />
@@ -2217,9 +2237,9 @@ export default function ContactDetail() {
               style={{ flex: 1 }}
               dependencies={["first_name"]}
               rules={[
-                {
+                ({ getFieldValue }) => ({
                   validator: (_, value) => {
-                    const firstName = editForm.getFieldValue("first_name");
+                    const firstName = getFieldValue("first_name");
                     if (!value?.trim() && !firstName?.trim()) {
                       return Promise.reject(
                         new Error(t("contact.form.name_or_nickname_required")),
@@ -2227,7 +2247,7 @@ export default function ContactDetail() {
                     }
                     return Promise.resolve();
                   },
-                },
+                }),
               ]}
             >
               <Input />

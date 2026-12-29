@@ -189,6 +189,36 @@ describe("ContactEdit Validation", () => {
     vi.mocked(api.contactLabels.contactsLabelsDelete).mockResolvedValue({});
   });
 
+  it("never submits a reopened profile from the previous form validation", async () => {
+    renderWithProviders();
+    await screen.findByRole("heading", { name: "John" });
+    const edit = await screen.findByRole("button", { name: /edit/i });
+    fireEvent.click(edit);
+    const name = await screen.findByLabelText("First name");
+    fireEvent.change(name, { target: { value: "Cancelled" } });
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValueOnce({
+      data: { id: "c1", first_name: "New profile" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+    fireEvent.click(edit);
+    const reopened = await screen.findByDisplayValue("New profile");
+    expect(
+      api.contacts.contactsProfileSubmissionsCreate,
+    ).not.toHaveBeenCalled();
+    expect(api.contacts.contactsUpdate).not.toHaveBeenCalled();
+    fireEvent.change(reopened, { target: { value: "Approved" } });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() =>
+      expect(api.contacts.contactsUpdate).toHaveBeenCalledTimes(1),
+    );
+    expect(api.contacts.contactsUpdate).toHaveBeenCalledWith(
+      "v1",
+      "c1",
+      expect.objectContaining({ first_name: "Approved" }),
+    );
+  });
+
   it.each([0, 10000])(
     "echoes first meeting year %i on rename and leaves current dates untouched",
     async (year) => {

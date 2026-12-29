@@ -87,13 +87,11 @@ export async function prepareCalendarSnapshot(
 // last submit committed. Only this opening's own read can seed its form.
 export function useCalendarEditor<Row extends { id?: number }>(
   scope: ContactQueryScope,
-  reset: () => void,
   queryKey: QueryKey,
   load: () => Promise<Row[]>,
-  populate: (row: Row) => void,
 ) {
   const client = useQueryClient();
-  const editor = useContactEditSession<Row | null>(scope, reset);
+  const editor = useContactEditSession<Row | null>(scope);
   const { message } = App.useApp();
   const { t } = useTranslation();
   async function openEdit({ id }: Row) {
@@ -109,9 +107,7 @@ export function useCalendarEditor<Row extends { id?: number }>(
       publish(rows);
       const row = rows.find((item) => item.id === id);
       if (!row || !id) throw new Error();
-      reset();
       editor.open(row, source);
-      populate(row);
     } catch {
       if (editor.isCurrent(source)) {
         editor.close();

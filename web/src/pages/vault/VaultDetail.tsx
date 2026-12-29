@@ -1577,6 +1577,9 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
       return res.data ?? [];
     },
     enabled: !!vaultId,
+    // Delivery advances next_occurrence on the server's minute schedule.
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: true,
   });
 
   const upcoming = reminders.filter((r) => r.next_occurrence).slice(0, 5);

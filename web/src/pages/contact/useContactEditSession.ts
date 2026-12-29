@@ -26,17 +26,16 @@ export function contactCalendarWriter(contact: ContactQueryScope) {
   };
 }
 
-export function useContactEditSession<T>(
-  scope: ContactQueryScope,
-  resetFields?: () => void,
-) {
+export function useContactEditSession<T>(scope: ContactQueryScope) {
   const { vaultId, contactId } = scope;
   const subject = captureAuthenticationSubjectRevision();
   const [session, setSession] = useState<{
+    key: number;
     subject: typeof subject;
     contact: ContactQueryScope;
     value: T;
   }>();
+  const opening = useRef(0);
   const current = useRef<ContactQueryScope | undefined>(undefined);
 
   // Hiding the draft would revive it on Back. Discard it before rendering
@@ -58,6 +57,9 @@ export function useContactEditSession<T>(
   function begin() {
     // Each opening owns a distinct scope, even when reopening the same contact.
     const source = Object.freeze({ vaultId, contactId });
+    // resetFields cannot revoke an in-flight validation. Give each opening
+    // its own form, keeping the same key when a save updates its baseline.
+    opening.current++;
     current.current = source;
     return source;
   }
@@ -70,13 +72,13 @@ export function useContactEditSession<T>(
   }
 
   function open(value: T, source = begin()) {
-    if (isCurrent(source)) setSession({ subject, contact: source, value });
+    if (isCurrent(source))
+      setSession({ key: opening.current, subject, contact: source, value });
   }
 
   function close() {
     current.current = undefined;
     setSession(undefined);
-    resetFields?.();
   }
 
   function closeSaved(source: ContactQueryScope) {

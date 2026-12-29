@@ -1,4 +1,5 @@
-import { Card, Button, Modal, Form, theme } from "antd";
+import { useId } from "react";
+import { Card, Button, Modal, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
@@ -10,13 +11,8 @@ import type {
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import { useDateFormat } from "@/utils/dateFormat";
-import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import ImportantDatesModuleForm from "./ImportantDatesModuleForm";
-import {
-  buildImportantDateRequest,
-  canScheduleImportantDateReminder,
-} from "@/utils/importantDatePrecision";
-import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
+import { buildImportantDateRequest } from "@/utils/importantDatePrecision";
 import {
   buildDefaultImportantDatePickerValue,
   buildImportantDatePickerValue,
@@ -39,7 +35,7 @@ export default function ImportantDatesModule({
   vaultId: string | number;
   contactId: string | number;
 }) {
-  const [form] = Form.useForm<ImportantDateFormValues>();
+  const formId = useId();
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const dateFormats = useDateFormat();
@@ -58,10 +54,8 @@ export default function ImportantDatesModule({
   }
   const editor = useCalendarEditor<ImportantDate>(
     scope,
-    form.resetFields,
     datesQuery.queryKey,
     datesQuery.queryFn,
-    (d) => form.setFieldsValue(formValues(d)),
   );
   const { session, openEdit } = editor;
   const editingId = session?.value?.id ?? null;
@@ -89,15 +83,6 @@ export default function ImportantDatesModule({
     },
   });
 
-  const selectedTypeId = Form.useWatch("contact_important_date_type_id", form);
-  const selectedType = dateTypes.find((dt) => dt.id === selectedTypeId);
-  const isLabelRequired = !selectedType?.internal_type;
-  const selectedCalendarDate = Form.useWatch<
-    CalendarDatePickerValue | undefined
-  >("calendarDate", form);
-  const canScheduleReminder =
-    canScheduleImportantDateReminder(selectedCalendarDate);
-
   const { data: dates = [], isLoading } = useQuery(datesQuery);
 
   const selectableDateTypes = dateTypes.filter((dateType) => {
@@ -115,16 +100,6 @@ export default function ImportantDatesModule({
       (date) => date.contact_important_date_type_id === dateType.id,
     );
   });
-
-  function openAdd() {
-    form.resetFields();
-    editor.open(null);
-    const defaultCalendarDate = buildDefaultImportantDatePickerValue(dayjs());
-    form.setFieldsValue({
-      calendarDate: defaultCalendarDate,
-      remind_me: false,
-    });
-  }
 
   const { saveMutation, deleteMutation } = useImportantDateMutations({
     scope,
@@ -146,7 +121,7 @@ export default function ImportantDatesModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
-          onClick={openAdd}
+          onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
           {t("modules.important_dates.add")}
@@ -173,6 +148,8 @@ export default function ImportantDatesModule({
 
       <Modal
         key={editor.modalKey}
+        // Ant Design otherwise retains the old fields through the exit animation.
+        forceRender
         title={
           editingId
             ? t("modules.important_dates.modal_edit")
@@ -180,45 +157,54 @@ export default function ImportantDatesModule({
         }
         open={session !== undefined}
         onCancel={editor.close}
-        onOk={() => form.submit()}
+        okButtonProps={{ htmlType: "submit", form: formId }}
         confirmLoading={
           saveMutation.isPending &&
           saveMutation.variables?.source === session?.contact
         }
       >
-        <ImportantDatesModuleForm
-          form={form}
-          dateTypes={selectableDateTypes}
-          isLabelRequired={isLabelRequired}
-          altCalendar={altCalendar}
-          canScheduleReminder={canScheduleReminder}
-          labels={{
-            dateType: t("modules.important_dates.date_type"),
-            selectType: t("modules.important_dates.select_type"),
-            label: t("modules.important_dates.label"),
-            date: t("modules.important_dates.date"),
-            remindMe: t("modules.important_dates.remind_me"),
-          }}
-          onSubmit={(values) => {
-            if (!session || !editor.isCurrent(session.contact)) return;
-            const matchedType = dateTypes.find(
-              (dateType) =>
-                dateType.id === values.contact_important_date_type_id,
-            );
-            saveMutation.mutate({
-              ...createContactSaveMutationOperation(editingId, values),
-              source: session.contact,
-              baseline: session.value ? formValues(session.value) : undefined,
-              listQueryKey: datesQuery.queryKey,
-              affectedScopes,
-              request: buildImportantDateRequest(
-                values,
-                matchedType?.label ?? "",
-                session.value,
-              ),
-            });
-          }}
-        />
+        {session && (
+          <ImportantDatesModuleForm
+            key={session.key}
+            formId={formId}
+            initialValues={
+              session.value
+                ? formValues(session.value)
+                : {
+                    calendarDate: buildDefaultImportantDatePickerValue(dayjs()),
+                    remind_me: false,
+                  }
+            }
+            dateTypes={selectableDateTypes}
+            altCalendar={altCalendar}
+            labels={{
+              dateType: t("modules.important_dates.date_type"),
+              selectType: t("modules.important_dates.select_type"),
+              label: t("modules.important_dates.label"),
+              date: t("modules.important_dates.date"),
+              remindMe: t("modules.important_dates.remind_me"),
+            }}
+            onSubmit={(values) => {
+              if (!editor.isCurrent(session.contact)) return;
+              const matchedType = dateTypes.find(
+                (dateType) =>
+                  dateType.id === values.contact_important_date_type_id,
+              );
+              saveMutation.mutate({
+                ...createContactSaveMutationOperation(editingId, values),
+                source: session.contact,
+                baseline: session.value ? formValues(session.value) : undefined,
+                listQueryKey: datesQuery.queryKey,
+                affectedScopes,
+                request: buildImportantDateRequest(
+                  values,
+                  matchedType?.label ?? "",
+                  session.value,
+                ),
+              });
+            }}
+          />
+        )}
       </Modal>
     </Card>
   );

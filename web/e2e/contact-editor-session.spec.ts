@@ -2111,6 +2111,159 @@ for (const { year, meeting } of [
   }
 }
 
+for (const trigger of ["reconnect", "favorite"] as const) {
+  test(`a late detail refresh after ${trigger} cannot replace the meeting day in the edit snapshot`, async ({
+    page,
+  }, info) => {
+    const { createContact, token, open, modal, api } = await setupEditor(page);
+    const contact = await createContact(
+      "Linden",
+      5,
+      undefined,
+      "2025-01-01T00:00:00Z",
+    );
+    const endpoint = "/api" + contact.path;
+    await page.goto(contact.path);
+    const summary = page.getByTestId("contact-summary-card");
+    await expect(summary).toContainText("Jan 1, 2025");
+    const markFavorite = page.getByRole("button", { name: /star Favorite/i });
+    const favorite = page.getByRole("button", { name: /Unfavorite/i });
+    if (trigger === "reconnect") {
+      await markFavorite.click();
+      await expect(favorite).toBeVisible();
+      await page.waitForLoadState("networkidle");
+    }
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    await page.route(
+      "**" + endpoint,
+      async (route) => {
+        const response = await route.fetch();
+        expect((await response.json()).data.first_met_at).toMatch(
+          /^2025-01-01/,
+        );
+        held.resolve();
+        await release.promise;
+        await route.fulfill({ response });
+        finished.resolve();
+      },
+      { times: 1 },
+    );
+    if (trigger === "reconnect") {
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+      });
+    } else {
+      // The favorite receipt has arrived, but its detail refetch is still pending.
+      await markFavorite.click();
+    }
+    await held.promise;
+    try {
+      const updated = await page.request.put(endpoint, {
+        headers: { Authorization: "Bearer " + token },
+        data: {
+          first_name: contact.name,
+          first_met_date_precision: "full",
+          first_met_year: 2025,
+          first_met_month: 1,
+          first_met_day: 2,
+        },
+      });
+      expect(updated.status()).toBe(200);
+      await open(contact);
+      await expect(summary).toContainText("Jan 2, 2025");
+    } finally {
+      release.resolve();
+    }
+    await finished.promise;
+    await page.waitForLoadState("networkidle");
+    const meeting = modal
+      .locator(".ant-form-item")
+      .filter({ has: page.locator("label").filter({ hasText: /^First met$/ }) })
+      .locator(".ant-space-compact .ant-select");
+    await expect(meeting).toHaveText(["2025", "January", "2"]);
+    await modal.getByRole("button", { name: /cancel/i }).click();
+    await expect(modal).toBeHidden();
+    await expect(favorite).toBeVisible();
+    expect(await api(contact.path)).toMatchObject({
+      first_met_at: expect.stringMatching(/^2025-01-02/),
+      is_favorite: true,
+    });
+    await expect(summary).toContainText("Jan 2, 2025");
+    await summary.screenshot({ path: info.outputPath("meeting-summary.png") });
+  });
+}
+
+test("upcoming reminders refresh the first five after delivery without navigation", async ({
+  page,
+}, info) => {
+  const { vault } = await setupEditor(page);
+  await page.clock.install();
+  const once = { id: 1, label: "Parcel", type: "one_time" };
+  const weekly = { id: 2, label: "Workshop", type: "recurring_week" };
+  const later = ["Garden", "Rehearsal", "Lunch", "Trip", "Picnic"].map(
+    (label, index) => ({
+      id: index + 3,
+      type: "one_time",
+      label,
+      next_occurrence: "2027-01-1" + (index + 1),
+    }),
+  );
+  let delivered = false;
+  let reads = 0;
+  await page.route("**/api" + vault + "/reminders", async (route) => {
+    expect(route.request().method()).toBe("GET");
+    reads++;
+    const data = delivered
+      ? [{ ...weekly, next_occurrence: "2027-01-09" }, ...later, once]
+      : [
+          { ...once, next_occurrence: "2027-01-02" },
+          { ...weekly, next_occurrence: "2027-01-02" },
+          ...later,
+        ];
+    await route.fulfill({ json: { success: true, data } });
+  });
+  await page.goto(vault);
+  const widget = page
+    .getByText("Upcoming Reminders", { exact: true })
+    .locator("xpath=ancestor::div[2]");
+  await expect(widget).toContainText("Parcel");
+  await expect(widget.getByText("Workshop").locator("..")).toContainText(
+    "Jan 2",
+  );
+  await expect(widget).not.toContainText("Trip");
+  await widget.screenshot({ path: info.outputPath("upcoming-before.png") });
+  const initial = reads;
+  delivered = true;
+  await page.clock.fastForward(60_000);
+  await expect(widget).not.toContainText("Parcel");
+  await expect(widget.getByText("Workshop").locator("..")).toContainText(
+    "Jan 9",
+  );
+  await expect(widget).toContainText("Trip");
+  await expect(widget).not.toContainText("Picnic");
+  expect(reads).toBe(initial + 1);
+  await widget.screenshot({ path: info.outputPath("upcoming-after.png") });
+  // The list renders the shared cache before its own mount request completes.
+  // Count that read separately from any later dashboard polling.
+  const listRead = page.waitForResponse(
+    (res) =>
+      res.url().endsWith("/api" + vault + "/reminders") &&
+      res.request().method() === "GET",
+  );
+  await widget.getByRole("button").click();
+  await expect(page).toHaveURL(vault + "/reminders");
+  expect((await listRead).status()).toBe(200);
+  await expect(page.getByRole("table")).toContainText("Parcel");
+  const left = reads;
+  expect(left).toBe(initial + 2);
+  await page.clock.fastForward(120_000);
+  await page.waitForLoadState("networkidle");
+  expect(reads).toBe(left);
+});
+
 test("late profile opening cannot restore a removed birthday or replace a draft", async ({
   page,
 }) => {

@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { Card, Button, Modal, Form, Input, Select, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
@@ -46,7 +47,7 @@ export default function RemindersModule({
   contactId: string | number;
   target?: Extract<NormalizedFeedSource, { readonly module: "reminders" }>;
 }) {
-  const [form] = Form.useForm<ReminderSaveFormValues>();
+  const formId = useId();
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const dateFormats = useDateFormat();
@@ -69,13 +70,7 @@ export default function RemindersModule({
       frequency: r.type ?? "",
     };
   }
-  const editor = useCalendarEditor<Reminder>(
-    scope,
-    form.resetFields,
-    qk,
-    load,
-    (r) => form.setFieldsValue(formValues(r)),
-  );
+  const editor = useCalendarEditor<Reminder>(scope, qk, load);
   const editing = editor.session?.value;
   const { session, openEdit } = editor;
   const editingId = session?.value?.id ?? null;
@@ -110,11 +105,6 @@ export default function RemindersModule({
 
   useSourceRecordReveal(target, targetAvailable);
 
-  function openAdd() {
-    form.resetFields();
-    editor.open(null);
-  }
-
   const { saveMutation, deleteMutation } = useReminderMutations({
     scope,
     closeSaveForm: editor.closeSaved,
@@ -135,7 +125,7 @@ export default function RemindersModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
-          onClick={openAdd}
+          onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
           {t("modules.reminders.add")}
@@ -162,6 +152,8 @@ export default function RemindersModule({
 
       <Modal
         key={editor.modalKey}
+        // Ant Design otherwise retains the old fields through the exit animation.
+        forceRender
         title={
           editingId
             ? t("modules.reminders.modal_edit")
@@ -169,60 +161,64 @@ export default function RemindersModule({
         }
         open={session !== undefined}
         onCancel={editor.close}
-        onOk={() => form.submit()}
+        okButtonProps={{ htmlType: "submit", form: formId }}
         confirmLoading={
           saveMutation.isPending &&
           saveMutation.variables?.source === session?.contact
         }
       >
-        <Form
-          form={form}
-          layout="vertical"
-          onFinish={(values) => {
-            if (!session || !editor.isCurrent(session.contact)) return;
-            // The interval is not editable here. Sending the original
-            // value would overwrite another client's newer interval.
-            saveMutation.mutate({
-              ...createContactSaveMutationOperation(editingId, values),
-              source: session.contact,
-              baseline: session.value ? formValues(session.value) : undefined,
-              listQueryKey: qk,
-              affectedScopes,
-            });
-          }}
-        >
-          <Form.Item
-            name="label"
-            label={t("modules.reminders.label")}
-            rules={[{ required: true }]}
+        {session && (
+          <Form<ReminderSaveFormValues>
+            key={session.key}
+            id={formId}
+            initialValues={editing ? formValues(editing) : undefined}
+            layout="vertical"
+            onFinish={(values) => {
+              if (!editor.isCurrent(session.contact)) return;
+              // The interval is not editable here. Sending the original
+              // value would overwrite another client's newer interval.
+              saveMutation.mutate({
+                ...createContactSaveMutationOperation(editingId, values),
+                source: session.contact,
+                baseline: session.value ? formValues(session.value) : undefined,
+                listQueryKey: qk,
+                affectedScopes,
+              });
+            }}
           >
-            <Input />
-          </Form.Item>
-          <Form.Item
-            name="calendarDate"
-            label={t("modules.reminders.date")}
-            rules={[
-              { required: !editing || !!reminderPickerDate(editing) },
-              calendarDateRule(
-                t("calendar.year_required"),
-                t("calendar.invalid_lunar_day"),
-              ),
-            ]}
-          >
-            <CalendarDatePicker
-              enableAlternativeCalendar={altCalendar}
-              enableDatePrecision
-              allowedDatePrecisions={CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS}
-            />
-          </Form.Item>
-          <Form.Item
-            name="frequency"
-            label={t("modules.reminders.frequency")}
-            rules={[{ required: true }]}
-          >
-            <Select options={frequencyOptions} />
-          </Form.Item>
-        </Form>
+            <Form.Item
+              name="label"
+              label={t("modules.reminders.label")}
+              rules={[{ required: true }]}
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item
+              name="calendarDate"
+              label={t("modules.reminders.date")}
+              rules={[
+                { required: !editing || !!reminderPickerDate(editing) },
+                calendarDateRule(
+                  t("calendar.year_required"),
+                  t("calendar.invalid_lunar_day"),
+                ),
+              ]}
+            >
+              <CalendarDatePicker
+                enableAlternativeCalendar={altCalendar}
+                enableDatePrecision
+                allowedDatePrecisions={CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS}
+              />
+            </Form.Item>
+            <Form.Item
+              name="frequency"
+              label={t("modules.reminders.frequency")}
+              rules={[{ required: true }]}
+            >
+              <Select options={frequencyOptions} />
+            </Form.Item>
+          </Form>
+        )}
       </Modal>
     </Card>
   );
