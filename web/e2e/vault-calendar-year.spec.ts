@@ -226,3 +226,68 @@ test("calendar definitions preserve an imported reminder with no date", async ({
     });
   }
 });
+
+for (const [timezone, clock, day, following] of [
+  ["Asia/Shanghai", "2026-01-14T18:00:00Z", "2026-01-15", "2026-02-15"],
+  ["Asia/Shanghai", "2026-01-31T18:00:00Z", "2026-02-01", "2026-03-01"],
+  ["America/New_York", "2026-01-01T03:00:00Z", "2025-12-31", "2026-01-31"],
+]) {
+  test(`viewer calendar starts on ${day} in ${timezone}`, async ({
+    page,
+    request,
+  }, info) => {
+    const { vault, token, save } = await calendarReader(request);
+    await save("/settings/preferences", { timezone }, "PUT");
+    await page.addInitScript(
+      (value) => localStorage.setItem("token", value),
+      token,
+    );
+    await page.clock.setFixedTime(new Date(clock));
+    const gate = Promise.withResolvers<void>();
+    await page.route("/api/settings/preferences", async (route) => {
+      await gate.promise;
+      await route.continue();
+    });
+    const calls: string[] = [];
+    const calendar = "/api" + vault + "/calendar/years/";
+    page.on("request", (req) => {
+      const path = new URL(req.url()).pathname;
+      if (path.startsWith(calendar)) calls.push(path);
+    });
+    const ready = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/settings/preferences" && res.ok(),
+    );
+    try {
+      await page.goto(vault + "/calendar");
+      await expect(
+        page.getByRole("heading", { name: "Calendar", exact: true }),
+      ).toBeVisible();
+      expect.soft(calls).toEqual([]);
+    } finally {
+      gate.resolve();
+    }
+    await ready;
+    const selected = page.locator("td.ant-picker-cell-selected");
+    await expect(selected).toHaveAttribute("title", day);
+    await expect(page.locator("td.ant-picker-cell-today")).toHaveAttribute(
+      "title",
+      day,
+    );
+    function monthPath(date: string) {
+      const [year, month] = date.split("-").map(Number);
+      return calendar + year + "/months/" + month;
+    }
+    await expect.poll(() => calls).toEqual([monthPath(day)]);
+    await page.screenshot({
+      path: info.outputPath("viewer-calendar.png"),
+      animations: "disabled",
+    });
+    await page.getByRole("button", { name: "Next month" }).click();
+    await expect(selected).toHaveAttribute("title", following);
+    await expect
+      .poll(() => calls)
+      .toEqual([monthPath(day), monthPath(following)]);
+    expect(await page.pageErrors()).toEqual([]);
+  });
+}

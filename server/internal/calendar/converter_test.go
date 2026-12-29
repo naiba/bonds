@@ -267,3 +267,34 @@ func TestLunarGregorianCalendarGap(t *testing.T) {
 		t.Fatalf("next new year = %+v, %v, want %+v, %v", next, err, want, wantErr)
 	}
 }
+
+func TestLunarGregorianLeapDay(t *testing.T) {
+	converter, _ := Get(Lunar)
+	// lunar-go uses the Julian leap rule before the Gregorian reform.
+	// 1500-02-29 must not become March 1, already occupied by lunar 2/2.
+	for _, tc := range []struct {
+		source DateInfo
+		want   GregorianDate
+	}{
+		{DateInfo{Year: 1500, Month: 1, Day: 29}, GregorianDate{Year: 1500, Month: 2, Day: 28}},
+		{DateInfo{Year: 1500, Month: 2, Day: 2}, GregorianDate{Year: 1500, Month: 3, Day: 1}},
+		{DateInfo{Year: 1600, Month: 1, Day: 16}, GregorianDate{Year: 1600, Month: 2, Day: 29}},
+	} {
+		if got, err := converter.ToGregorian(tc.source); err != nil || got != tc.want {
+			t.Errorf("%+v projected to %+v, %v, want %+v", tc.source, got, err, tc.want)
+		}
+	}
+	source := DateInfo{Year: 1500, Month: 2, Day: 1}
+	if got, err := converter.ToGregorian(source); err == nil || got != (GregorianDate{}) {
+		t.Errorf("accepted missing Gregorian day: %+v, %v", got, err)
+	}
+	want := GregorianDate{Year: 1501, Month: 2, Day: 18}
+	for _, after := range []time.Time{
+		time.Date(1499, 3, 12, 0, 0, 0, 0, time.UTC),
+		time.Date(1500, 2, 28, 0, 0, 0, 0, time.UTC),
+	} {
+		if got, err := converter.NextOccurrence(source, after); err != nil || got != want {
+			t.Errorf("next after %v: %+v, %v, want %+v", after, got, err, want)
+		}
+	}
+}

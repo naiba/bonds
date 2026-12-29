@@ -31,7 +31,7 @@ func validCalendarParts(year, month, day *int) bool {
 	if day == nil {
 		return true
 	}
-	if month == nil || *day < 1 {
+	if month == nil {
 		return false
 	}
 	// A yearless February 29 recurs even in a non-leap reference year.
@@ -39,7 +39,7 @@ func validCalendarParts(year, month, day *int) bool {
 	if year != nil {
 		y = *year
 	}
-	return *day <= time.Date(y, time.Month(*month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	return calendarPkg.ValidGregorianDay(y, *month, *day)
 }
 
 // A lunar anniversary may fall twice in a Gregorian year or skip it.

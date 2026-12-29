@@ -709,3 +709,62 @@ func TestCalendarDefinitionScheduleReads(t *testing.T) {
 		t.Errorf("export after recovery: %s err=%v", feed, err)
 	}
 }
+
+func TestCalendarLunarAnniversaryProjection(t *testing.T) {
+	svc, vault, user, contact := setupCalendarTest(t)
+	// Both definitions are valid in the source year. Only lunar 2/2 has
+	// a real March 1 occurrence in 1500, even though 2/1 maps to Feb 29.
+	for day, label := range []string{"Missing", "March"} {
+		d := models.ContactImportantDate{
+			ContactID: contact, Label: label, CalendarType: "lunar",
+			Year: new(1499), Month: new(3), Day: new(12 + day),
+			OriginalYear: new(1499), OriginalMonth: new(2), OriginalDay: new(1 + day),
+		}
+		if err := svc.db.Create(&d).Error; err != nil {
+			t.Fatal(err)
+		}
+		r := models.ContactReminder{
+			ContactID: contact, ImportantDateID: &d.ID, Label: label, Type: "recurring_year",
+			CalendarType: d.CalendarType, Year: d.Year, Month: d.Month, Day: d.Day,
+			OriginalYear: d.OriginalYear, OriginalMonth: d.OriginalMonth, OriginalDay: d.OriginalDay,
+		}
+		if err := svc.db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+		if day == 0 {
+			event := ImportantDateEvent(&d, "Calendar", 1499, 3)
+			if event == nil {
+				t.Fatal("lost valid start")
+			}
+			if dates := event.Props.Get("RDATE"); dates == nil || dates.Value != "14990312,15010218" {
+				t.Errorf("invalid exported anniversary list: %+v", dates)
+			}
+		}
+	}
+	for _, scope := range []string{"year", "month", "day"} {
+		t.Run(scope, func(t *testing.T) {
+			var result *dto.CalendarResponse
+			var err error
+			switch scope {
+			case "year":
+				result, err = svc.GetCalendar(vault, user, 0, 1500, "en")
+			case "month":
+				result, err = svc.GetCalendarMonth(vault, user, 1500, 3, "en")
+			case "day":
+				result, err = svc.GetCalendarDay(vault, user, 1500, 3, 1, "en")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.ImportantDates) != 1 || result.ImportantDates[0].Label != "March" ||
+				len(result.Reminders) != 1 || result.Reminders[0].Label != "March" {
+				t.Errorf("expected only March and its reminder: %+v", result)
+			}
+		})
+	}
+	next, err := svc.GetCalendarDay(vault, user, 1501, 2, 18, "en")
+	if err != nil || len(next.ImportantDates) != 1 || next.ImportantDates[0].Label != "Missing" ||
+		len(next.Reminders) != 1 || next.Reminders[0].Label != "Missing" {
+		t.Errorf("next valid occurrence: %+v, %v", next, err)
+	}
+}

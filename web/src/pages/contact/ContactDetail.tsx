@@ -2014,6 +2014,7 @@ export default function ContactDetail() {
             icon={<EditOutlined />}
             type="text"
             size="small"
+            disabled={dateFormats.isPending}
             onClick={() => void openEditContactModal()}
           >
             {t("common.edit")}

@@ -2942,3 +2942,72 @@ for (const scenario of ["default", "custom", "unsent"]) {
     },
   );
 }
+
+for (const first of ["contact", "preferences"]) {
+  test(`first meeting uses the viewer day when ${first} arrives first`, async ({
+    page,
+  }, info) => {
+    const { token, api, createContact, modal, firstName, save } =
+      await setupEditor(page);
+    const instant = "2026-01-01T18:00:00Z";
+    const contact = await createContact("Orchid", 5, undefined, instant);
+    const preferences = await page.request.put("/api/settings/preferences", {
+      headers: { Authorization: "Bearer " + token },
+      data: { timezone: "Asia/Shanghai", date_format: "YYYY-MM-DD" },
+    });
+    expect(preferences.ok()).toBeTruthy();
+    const prefs = "/api/settings/preferences";
+    const detail = "/api" + contact.path;
+    const [early, late] =
+      first === "contact" ? [detail, prefs] : [prefs, detail];
+    const gate = Promise.withResolvers<void>();
+    await page.route(late, async (route) => {
+      await gate.promise;
+      await route.continue();
+    });
+    const ready = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === early && res.ok(),
+    );
+    const summary = page.getByTestId("contact-summary-card");
+    const edit = page
+      .getByRole("button", { name: "edit Edit", exact: true })
+      .first();
+    try {
+      await page.goto(contact.path);
+      await ready;
+      if (first === "contact") {
+        await expect(summary).toBeVisible();
+        await expect(edit).toBeVisible();
+        // Attempt to open before the zone is available. A premature
+        // snapshot would keep the UTC date even after the detail updates.
+        if (await edit.isEnabled()) {
+          await edit.click();
+          await expect(modal).toBeVisible();
+        }
+      }
+    } finally {
+      gate.resolve();
+    }
+    await expect(summary).toContainText("2026-01-02");
+    if (!(await modal.isVisible())) await edit.click();
+    const met = modal
+      .locator(".ant-form-item")
+      .filter({ has: page.locator("label").filter({ hasText: /^First met$/ }) })
+      .last()
+      .locator(".ant-space-compact .ant-select");
+    await expect(met).toHaveText(["2026", "January", "2"]);
+    await expect(modal).toHaveCSS("transform", "none");
+    await expect(modal).toHaveCSS("opacity", "1");
+    await met.last().scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: info.outputPath("first-meeting.png"),
+      animations: "disabled",
+    });
+    await firstName.fill("Poppy");
+    await save.click();
+    await expect(modal).toBeHidden();
+    const latest = await api(contact.path);
+    expect(latest.first_name).toBe("Poppy");
+    expect(Date.parse(latest.first_met_at)).toBe(Date.parse(instant));
+  });
+}

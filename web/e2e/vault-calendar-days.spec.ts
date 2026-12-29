@@ -52,7 +52,12 @@ for (const timezoneId of ["Pacific/Apia", "UTC", "Asia/Shanghai"]) {
           (value) => localStorage.setItem("token", value),
           token,
         );
-        // Start on local December 1 even when UTC is in a different month.
+        // The grid follows the saved zone even when UTC is in November.
+        const preferences = await request.put(apiUrl("/settings/preferences"), {
+          headers: { Authorization: `Bearer ${token}` },
+          data: { timezone: timezoneId },
+        });
+        expect(preferences.ok()).toBeTruthy();
         const offset =
           timezoneId === "Pacific/Apia"
             ? year === 2011

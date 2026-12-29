@@ -51,11 +51,17 @@ func (l *lunarConverter) ToGregorian(date DateInfo) (result GregorianDate, err e
 	}
 	lunar := lunarCalendar.NewLunarFromYmd(date.Year, month, day)
 	solar := lunar.GetSolar()
-	return GregorianDate{
+	result = GregorianDate{
 		Day:   solar.GetDay(),
 		Month: solar.GetMonth(),
 		Year:  solar.GetYear(),
-	}, nil
+	}
+	// Before the Gregorian reform lunar-go can return Julian leap days.
+	// Neither time.Date nor an exported RDATE can represent those as-is.
+	if !ValidGregorianDay(result.Year, result.Month, result.Day) {
+		return GregorianDate{}, fmt.Errorf("invalid Gregorian projection %d-%02d-%02d", result.Year, result.Month, result.Day)
+	}
+	return result, nil
 }
 
 func lunarFromGregorian(date GregorianDate) (result *lunarCalendar.Lunar, err error) {
@@ -96,7 +102,8 @@ func (l *lunarConverter) NextOccurrence(originalDate DateInfo, after time.Time) 
 	// The lunar year containing after starts in this Gregorian year or
 	// the previous one. Compare the candidate days directly so even a
 	// cutoff in the Gregorian reform gap can be used.
-	for lunarYear := max(0, after.Year()-1); lunarYear <= after.Year()+1; lunarYear++ {
+	// Allow one more year when the next anniversary is a Julian-only leap day.
+	for lunarYear := max(0, after.Year()-1); lunarYear <= after.Year()+2; lunarYear++ {
 		originalDate.Year = lunarYear
 		gd, err := l.ToGregorian(originalDate)
 		if err != nil {

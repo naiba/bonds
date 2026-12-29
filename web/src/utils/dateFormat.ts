@@ -94,8 +94,8 @@ function buildVariants(fmt: string, tz?: string): DateFormatVariants {
  * Hook that returns the user's date format preference and pre-built variants.
  * Shares the same query cache as Preferences page (queryKey: ["settings", "preferences"]).
  */
-export function useDateFormat(): DateFormatVariants {
-  const { data } = useQuery({
+export function useDateFormat(): DateFormatVariants & { isPending: boolean } {
+  const { data, isPending } = useQuery({
     queryKey: ["settings", "preferences"],
     queryFn: async () => {
       const res = await api.preferences.preferencesList();
@@ -105,10 +105,15 @@ export function useDateFormat(): DateFormatVariants {
     gcTime: 30 * 60 * 1000,
   });
 
-  return buildVariants(
-    data?.date_format || DEFAULT_DATE_FORMAT,
-    data?.timezone || DEFAULT_TIMEZONE,
-  );
+  // Rendering can use the defaults immediately. Wait for the first result
+  // before capturing a date in a form or requesting a calendar month.
+  return {
+    ...buildVariants(
+      data?.date_format || DEFAULT_DATE_FORMAT,
+      data?.timezone || DEFAULT_TIMEZONE,
+    ),
+    isPending,
+  };
 }
 
 // Lists usually format many instants for one viewer. Keep just that formatter.
@@ -165,7 +170,7 @@ export function viewerTime(instant: Dayjs, zone = DEFAULT_TIMEZONE): Dayjs {
 
 // Only the reference day for age changes with the viewer's zone. The
 // birthday itself stays a calendar date, including in zones west of UTC.
-export function viewerToday(variants: DateFormatVariants): Dayjs {
+export function viewerToday(variants: Pick<DateFormatVariants, "tz">): Dayjs {
   return viewerTime(dayjs(), variants.tz);
 }
 
