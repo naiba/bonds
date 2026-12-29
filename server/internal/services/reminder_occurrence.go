@@ -14,6 +14,17 @@ import (
 type reminderOccurrence struct {
 	day     time.Time
 	instant time.Time
+	// Both times can equal Go's zero time on 0001-01-01. Only an
+	// absent occurrence means that the series has no next delivery.
+	valid bool
+}
+
+func occurrenceAt(day, instant time.Time) reminderOccurrence {
+	return reminderOccurrence{day: day, instant: instant, valid: true}
+}
+
+func (o reminderOccurrence) on(day time.Time) bool {
+	return o.valid && o.day.Equal(day)
 }
 
 func scheduledReminderDay(row *models.ContactReminderScheduled, loc *time.Location) time.Time {
@@ -144,9 +155,9 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 	}
 	project := func(r *models.ContactReminder, preferredTime *string, start time.Time) reminderOccurrence {
 		next := scheduleFromStart(r, preferredTime, now, start)
-		for !next.instant.IsZero() && delivered[occurrence{r.ID, next.day}] {
+		for next.valid && delivered[occurrence{r.ID, next.day}] {
 			later := nextScheduleFromStart(r, preferredTime, next.day, loc, start)
-			if !later.instant.After(next.instant) {
+			if !later.valid || !later.instant.After(next.instant) {
 				return reminderOccurrence{}
 			}
 			next = later
@@ -170,13 +181,13 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		start := storedSeriesStart(r, starts[r.ID], local)
 		if row.StartDate == nil || local.Before(now) {
 			next := project(r, row.UserNotificationChannel.PreferredTime, start)
-			// A zero date means the series has reached its last year.
-			if prev, ok := projected[r.ID]; !ok || prev.instant.IsZero() || (!next.instant.IsZero() && next.instant.Before(prev.instant)) {
+			// Keep the series start for calendar history even after its last delivery.
+			if prev := projected[r.ID]; !prev.valid || (next.valid && next.instant.Before(prev.instant)) {
 				projected[r.ID] = reminderSchedule{reminderOccurrence: next, start: start}
 			}
 			continue
 		}
-		dates[r.ID] = reminderSchedule{reminderOccurrence: reminderOccurrence{scheduledReminderDay(&row, loc), local}, start: start}
+		dates[r.ID] = reminderSchedule{reminderOccurrence: occurrenceAt(scheduledReminderDay(&row, loc), local), start: start}
 	}
 	for i := range reminders {
 		r := &reminders[i]
@@ -205,16 +216,17 @@ func oneTimeChannelSchedule(r *models.ContactReminder, saved *string, rows []mod
 	start := storedSeriesStart(r, saved, now)
 	resolved := make(map[uint]bool)
 	var best reminderSchedule
-	found := false
 	consider := func(next reminderOccurrence) {
+		if !next.valid {
+			return
+		}
 		// Keep a past day for the calendar, but prefer the earliest
 		// pending delivery at or after now, regardless of SQL order.
-		if found && !best.delivered && (next.instant.Before(now) ||
+		if best.valid && !best.delivered && (next.instant.Before(now) ||
 			(!best.instant.Before(now) && !next.instant.Before(best.instant))) {
 			return
 		}
 		best = reminderSchedule{reminderOccurrence: next, start: next.day}
-		found = true
 	}
 	for i := range rows {
 		row := &rows[i]
@@ -226,13 +238,12 @@ func oneTimeChannelSchedule(r *models.ContactReminder, saved *string, rows []mod
 				continue
 			}
 			resolved[id] = true
-			if !found {
-				best = reminderSchedule{reminderOccurrence: reminderOccurrence{day, row.ScheduledAt.In(loc)}, start: day, delivered: true}
-				found = true
+			if !best.valid {
+				best = reminderSchedule{reminderOccurrence: occurrenceAt(day, row.ScheduledAt.In(loc)), start: day, delivered: true}
 			}
 		} else if row.UserNotificationChannel.Active && row.StartDate != nil && !resolved[id] {
 			resolved[id] = true
-			consider(reminderOccurrence{scheduledReminderDay(row, loc), row.ScheduledAt.In(loc)})
+			consider(occurrenceAt(scheduledReminderDay(row, loc), row.ScheduledAt.In(loc)))
 		}
 	}
 	for i := range rows {
@@ -241,7 +252,7 @@ func oneTimeChannelSchedule(r *models.ContactReminder, saved *string, rows []mod
 			consider(scheduleFromStart(r, row.UserNotificationChannel.PreferredTime, now, start))
 		}
 	}
-	return best, found
+	return best, best.valid
 }
 
 // An import can retain a reminder without an initial date. Calendar
@@ -442,7 +453,7 @@ func deliveredReminderDay(r *models.ContactReminder, row *models.ContactReminder
 		// A birthday's year is the start of its series. Check the actual
 		// occurrence, including intervals, instead of requiring that year.
 		start := reminderSeriesStart(r, local)
-		return scheduleFromStart(r, nil, candidate, start).day.Equal(candidate)
+		return scheduleFromStart(r, nil, candidate, start).on(candidate)
 	}
 	if row.StartDate != nil {
 		if stored, err := time.Parse(time.DateOnly, *row.StartDate); err == nil {

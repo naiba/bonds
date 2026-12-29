@@ -310,6 +310,39 @@ func TestEncodedVCardBirthdayImport(t *testing.T) {
 	}
 }
 
+func TestInvalidContactTransferAbortsUpload(t *testing.T) {
+	const prefix = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Cedar\r\n"
+	const end = "\r\nEND:VCARD\r\n"
+	const good = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nBDAY:--0229" + end
+	for _, tc := range []struct{ name, field string }{
+		{"escape", "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411"},
+		{"grouped", "item1.tel;ENCODING=b:%%%"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := setupTestServerWithStorage(t)
+			token, _ := ts.registerTestUser(t, "garden@example.org")
+			vault := ts.createTestVault(t, token, tc.name).ID
+			path := "/api/vaults/" + vault + "/contacts/import"
+			upload := func(body string) int {
+				return ts.doMultipartUpload(t, path, token, "file", "garden.vcf", "text/vcard", []byte(body)).Code
+			}
+			check := func(status, want int, count int64) {
+				t.Helper()
+				for _, model := range []any{&models.Contact{}, &models.ContactVaultUser{}, &models.ContactImportantDate{}} {
+					var n int64
+					if err := ts.db.Model(model).Count(&n).Error; err != nil || n != count || status != want {
+						t.Fatalf("HTTP %d, %T count=%d, error=%v, expected %d and %d", status, model, n, err, want, count)
+					}
+				}
+			}
+			bad := prefix + tc.field + end
+			check(upload(bad+good), 400, 0)
+			check(upload(good+bad), 400, 0)
+			check(upload(good+prefix+"BDAY:19920411"+end), 201, 2)
+		})
+	}
+}
+
 func TestTransferBirthdayFileIsolation(t *testing.T) {
 	ts := setupTestServerWithStorage(t)
 	token, _ := ts.registerTestUser(t, "grove@example.org")
@@ -328,7 +361,6 @@ func TestTransferBirthdayFileIsolation(t *testing.T) {
 		{"before_group", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nitem1.BDAY:19920411" + end, "", ""},
 		{"before_version", "BEGIN:VCARD\r\nFN:Bad\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nVERSION:2.1" + end, "", ""},
 		{"invalid_utf8", prefix + "ADR;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:;;Broken=C3;Town;;;\r\nBDAY:19920411" + end, "", ""},
-		{"escape", prefix + "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411" + end, "", ""},
 		{"utf8", "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Caf=\r\n=C3=A9\r\nBDAY;ENCODING=QUOTED-PRINTABLE:1992=2D04=2D11" + end, "Café", "19920411"},
 		{"fold", prefix + "BDAY:1992\r\n 0411" + end, "Cedar", "19920411"},
 		{"apple", prefix + "BDAY;X-APPLE-OMIT-YEAR=1604:16040229" + end, "Cedar", "--0229"},

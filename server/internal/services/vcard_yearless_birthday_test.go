@@ -231,6 +231,12 @@ func TestVCardImportInvalidValueRollsBackBatch(t *testing.T) {
 		"BDAY;VALUE=:--0229",
 		"TEL;VALUE=uri,text:tel:+15550101010",
 		"TEL;VALUE=uri:tel:+1555;ext=%ZZ",
+		"TEL;ENCODING=BASE64:%%%",
+		"item7.bday;ENCODING=b:QUJ",
+		"BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411",
+		"TEL;ENCODING=QUOTED-PRINTABLE:555=",
+		"TEL;CHARSET=UTF-8:\xff",
+		"BDAY;CHARSET=UTF-16LE:1",
 	} {
 		t.Run(property, func(t *testing.T) {
 			var before, after int64

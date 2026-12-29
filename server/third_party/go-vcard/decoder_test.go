@@ -2,6 +2,7 @@ package vcard
 
 import (
 	"encoding/base64"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -342,5 +343,32 @@ func TestHistoricalParameterQuotes(t *testing.T) {
 	got := card.Get("ADR").Params
 	if !reflect.DeepEqual(got["X-ROOM"], []string{"North, East", "\"A\"^"}) || !reflect.DeepEqual(got["LABEL"], []string{"C:\\", "West"}) {
 		t.Fatalf("unexpected parameters %q", got)
+	}
+}
+
+func TestInvalidPropertyPayload(t *testing.T) {
+	const end = "\r\nEND:VCARD\r\n"
+	const next = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow" + end
+	for _, tc := range []struct{ version, line, property string }{
+		{"4.0", "TEL;ENCODING=BASE64:%%%", "TEL"},
+		{"3.0", "item1.bday;ENCODING=b:QUJ", "BDAY"},
+		{"2.1", "item2.TeL;ENCODING=BASE64:\r\n%%%", "TEL"},
+		{"2.1", "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411", "BDAY"},
+		{"2.1", "TEL;ENCODING=QUOTED-PRINTABLE:555=", "TEL"},
+		{"4.0", "NOTE;ENCODING=QUOTED-PRINTABLE:bad=ZZ", "NOTE"},
+		{"3.0", "TEL;CHARSET=UTF-8:\xff", "TEL"},
+		{"2.1", "BDAY;CHARSET=UTF-16LE:1", "BDAY"},
+	} {
+		t.Run(tc.version+"/"+tc.line, func(t *testing.T) {
+			dec := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:" + tc.version + "\r\n" + tc.line + end + next))
+			card, err := dec.Decode()
+			var invalid *ValueError
+			if card != nil || !errors.As(err, &invalid) || invalid.Property != tc.property || errors.Unwrap(invalid) == nil {
+				t.Fatalf("expected %s value error, got %T %v", tc.property, err, err)
+			}
+			if card, err = dec.Decode(); err != nil || card.Value("FN") != "Willow" {
+				t.Fatalf("lost following card: %v %v", card, err)
+			}
+		})
 	}
 }

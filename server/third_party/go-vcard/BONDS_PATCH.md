@@ -58,8 +58,10 @@ phonetic text, including quoted-printable and charset conversion. In 2.1 an expl
 inline value. CID and CONTENT-ID can refer to a separate MIME body part.
 
 Check the entire VALUE declaration before selecting a representation.
-ValueError identifies the rejected property so file import can preserve
-batch rollback for invalid telephone and birthday values.
+ValueError identifies the rejected property throughout transfer decoding,
+text conversion and representation validation so file import rolls back
+the batch for corrupt telephone and birthday values. Ambiguous or
+unsupported transfer declarations remain card-level errors.
 The decoder and encoder share the version-specific URI defaults.
 For a v3 URL with an escaped scheme separator, validate and emit the
 plain separator while retaining the source value for comparison.

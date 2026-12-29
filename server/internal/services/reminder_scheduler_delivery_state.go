@@ -436,7 +436,7 @@ func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderS
 
 func nextRecurringSchedule(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location) (time.Time, bool) {
 	next := nextScheduleFromStart(reminder, preferredTime, civilDay(base.In(location)), location, reminderSeriesStart(reminder, base))
-	return next.instant, !next.instant.IsZero()
+	return next.instant, next.valid
 }
 
 func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *string, base time.Time, location *time.Location, start time.Time) reminderOccurrence {
@@ -483,7 +483,7 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 		return reminderOccurrence{}
 	}
 	hour, minute := parsePreferredNotificationTime(preferredTime)
-	return reminderOccurrence{next, atLocalReminderTime(next, hour, minute, location)}
+	return occurrenceAt(next, atLocalReminderTime(next, hour, minute, location))
 }
 
 func calcNextYearlySchedule(reminder *models.ContactReminder, now time.Time, location *time.Location) (time.Time, bool) {

@@ -71,7 +71,7 @@ func repairLunarRecipientSchedules(tx *gorm.DB, r *models.ContactReminder, now t
 		day := scheduledReminderDay(row, loc)
 		// Compare civil occurrences. Retrying a correct delivery must not
 		// reset its original instant, even after the preferred hour passes.
-		if !scheduleFromStart(r, nil, day, start).day.Equal(day) {
+		if !scheduleFromStart(r, nil, day, start).on(day) {
 			if err := pendingDelivery(tx, row).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 				return err
 			}

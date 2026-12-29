@@ -71,7 +71,7 @@ func resetChangedDeliveryTimes(db *gorm.DB, channel *models.UserNotificationChan
 				}
 				if row.DueSince != nil || !retimed.After(local) {
 					id := row.ContactReminderID
-					deliveries[id] = append(deliveries[id], retimedDelivery{reminderOccurrence{day, retimed}, row.DueSince})
+					deliveries[id] = append(deliveries[id], retimedDelivery{occurrenceAt(day, retimed), row.DueSince})
 				}
 			}
 			if len(changed) > 0 {

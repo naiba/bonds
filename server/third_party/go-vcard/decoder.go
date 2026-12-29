@@ -204,7 +204,7 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 			if len(values) != 1 {
 				return nil, errors.New("vcard: ambiguous encoding")
 			}
-			if err := dec.decodeTransfer(field, legacy, values[0]); err != nil {
+			if err := dec.decodeTransfer(key, field, legacy, values[0]); err != nil {
 				return nil, err
 			}
 		}
@@ -241,11 +241,11 @@ func decodeProperty(key string, field *Field, version string) error {
 		var err error
 		text, separators, err = decodeText(text, qp, structured, charset)
 		if err != nil {
-			return err
+			return &ValueError{Property: key, Err: err}
 		}
 	}
 	if !utf8.ValidString(text) || strings.IndexByte(text, 0) >= 0 {
-		return errors.New("vcard: invalid text")
+		return &ValueError{Property: key, Err: errors.New("vcard: invalid text")}
 	}
 	field.Value = text
 	if err := validateRepresentation(key, field, version); err != nil {
@@ -375,7 +375,7 @@ func validateBase64(value string) error {
 
 // Only vCard 2.1 permits transfer encodings to continue without leading
 // whitespace. Never consume another property (including END) as encoded data.
-func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) error {
+func (dec *Decoder) decodeTransfer(key string, field *Field, legacy bool, encoding string) error {
 	qp := strings.EqualFold(encoding, "quoted-printable")
 	binary := strings.EqualFold(encoding, "base64") || strings.EqualFold(encoding, "b")
 	if strings.EqualFold(encoding, "7bit") || strings.EqualFold(encoding, "8bit") {
@@ -384,6 +384,17 @@ func (dec *Decoder) decodeTransfer(field *Field, legacy bool, encoding string) e
 	if !qp && !binary {
 		return errors.New("vcard: unsupported transfer encoding")
 	}
+	// Keep unsupported declarations distinct from corrupt payloads.
+	// A file importer needs the property even when transfer decoding fails
+	// before representation validation.
+	if err := dec.decodePayload(field, legacy, binary); err != nil {
+		return &ValueError{Property: key, Err: err}
+	}
+	return nil
+}
+
+func (dec *Decoder) decodePayload(field *Field, legacy, binary bool) error {
+	qp := !binary
 	var body strings.Builder
 	body.WriteString(field.Value)
 	if legacy {
