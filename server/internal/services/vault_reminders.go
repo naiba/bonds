@@ -19,7 +19,7 @@ func NewVaultReminderService(db *gorm.DB) *VaultReminderService {
 }
 
 func (s *VaultReminderService) List(vaultID, userID string) ([]dto.VaultReminderItem, error) {
-	snapshot, err := readVaultCalendar(s.db, vaultID, userID, nil)
+	snapshot, err := readVaultCalendar(s.db, vaultID, userID, true, nil)
 	if err != nil {
 		return nil, err
 	}

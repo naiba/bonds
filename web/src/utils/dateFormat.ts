@@ -124,6 +124,7 @@ export function viewerTime(instant: Dayjs, zone = DEFAULT_TIMEZONE): Dayjs {
         calendar: "gregory",
         numberingSystem: "latn",
         hourCycle: "h23",
+        era: "short",
         year: "numeric",
         month: "numeric",
         day: "numeric",
@@ -145,10 +146,20 @@ export function viewerTime(instant: Dayjs, zone = DEFAULT_TIMEZONE): Dayjs {
   const fields = Object.fromEntries(
     viewerClock.format
       .formatToParts(wall)
-      .map(({ type, value }) => [type, Number(value)]),
+      .map(({ type, value }) => [type, value]),
   );
-  wall.setUTCFullYear(fields.year, fields.month - 1, fields.day);
-  wall.setUTCHours(fields.hour, fields.minute, fields.second);
+  // Intl numbers years within each era. In Date, 1 BC is year zero.
+  const year = Number(fields.year);
+  wall.setUTCFullYear(
+    fields.era === "BC" ? 1 - year : year,
+    Number(fields.month) - 1,
+    Number(fields.day),
+  );
+  wall.setUTCHours(
+    Number(fields.hour),
+    Number(fields.minute),
+    Number(fields.second),
+  );
   return dayjs.utc(wall).locale(instant.locale());
 }
 

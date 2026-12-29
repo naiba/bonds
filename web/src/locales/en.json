@@ -1704,6 +1704,10 @@
   "calendar": {
     "gregorian": "Gregorian",
     "lunar": "Chinese Lunar",
+    "lunar_month": "Lunar month {{month}}",
+    "lunar_leap_month": "Leap month {{month}}",
+    "lunar_month_day": "{{month}}, day {{day}}",
+    "lunar_date": "{{date}}, {{year}}",
     "year": "Year",
     "month": "Month",
     "day": "Day",

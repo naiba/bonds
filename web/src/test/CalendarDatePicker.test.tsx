@@ -34,7 +34,7 @@ describe("CalendarDatePicker", () => {
       enableDatePrecision: true,
       value: { calendarType: "lunar", year: 2026, month: -6, day: 15 },
     });
-    expect(screen.getByText("闰六月")).toBeVisible();
+    expect(screen.getByText("Leap month 6")).toBeVisible();
     expect(screen.getByText(/2026-07-28/)).toBeVisible();
   });
 
@@ -159,9 +159,9 @@ describe("CalendarDatePicker", () => {
   );
 
   it.for([
-    ["lunar", 12, 15, "腊月"],
-    ["lunar", -6, 30, "闰六月"],
-    ["lunar", 7, 30, "七月"],
+    ["lunar", 12, 15, "Lunar month 12"],
+    ["lunar", -6, 30, "Leap month 6"],
+    ["lunar", 7, 30, "Lunar month 7"],
     ["gregorian", 2, 29, "February"],
   ] as const)(
     "preserves %s month %i day %i while waiting for an explicit year",
@@ -276,8 +276,8 @@ describe("CalendarDatePicker", () => {
     await user.click(screen.getByText("Full date"));
     const month = document.querySelectorAll(".ant-select")[1];
     await user.click(month);
-    await user.click(await screen.findByTitle("六月"));
-    expect(month).toHaveTextContent(/^六月$/);
+    await user.click(await screen.findByTitle("Lunar month 6"));
+    expect(month).toHaveTextContent(/^Lunar month 6$/);
     expect(onChange).toHaveBeenLastCalledWith({
       ...initial,
       month: 6,

@@ -29,7 +29,7 @@ func (s *CalendarICSService) ExportVault(vaultID, userID string) ([]byte, error)
 	var dates []models.ContactImportantDate
 	var tasks []models.ContactTask
 	var activities []models.Activity
-	snapshot, err := readVaultCalendar(s.db, vaultID, userID, func(tx *gorm.DB) error {
+	snapshot, err := readVaultCalendar(s.db, vaultID, userID, true, func(tx *gorm.DB) error {
 		if err := calendarDatesQuery(tx, vaultID, 0).Find(&dates).Error; err != nil {
 			return err
 		}

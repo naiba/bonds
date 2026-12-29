@@ -156,6 +156,36 @@ describe("VaultReports", () => {
     }
   });
 
+  it("hides malformed lunar labels but preserves a valid Gregorian date", async () => {
+    mocks.preferences.mockResolvedValue({
+      data: { date_format: "DD/MM/YYYY" },
+    });
+    const lunar = {
+      calendar_type: "lunar",
+      original_month: 13,
+      original_day: 15,
+    };
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { ...lunar, label: "Malformed" },
+        {
+          ...lunar,
+          label: "Projected",
+          original_year: 2025,
+          year: 2025,
+          month: 2,
+          day: 12,
+        },
+      ],
+    });
+    renderPage(<VaultReports />);
+
+    const missing = await screen.findByRole("row", { name: /Malformed/ });
+    expect(within(missing).getByText("—")).toBeVisible();
+    const projected = await screen.findByRole("row", { name: /Projected/ });
+    expect(within(projected).getByText("12/02/2025")).toBeVisible();
+  });
+
   it("shows the original lunar dates and the preferred Gregorian format in the overview", async () => {
     mocks.preferences.mockResolvedValue({
       data: { date_format: "DD/MM/YYYY", timezone: "America/New_York" },
@@ -181,9 +211,9 @@ describe("VaultReports", () => {
     renderPage(<VaultReports />);
 
     for (const [label, date] of [
-      ["Festival", "八月十五"],
-      ["Leap", "闰六月十五"],
-      ["Birth", "正月十五 (12/02/2025)"],
+      ["Festival", "Lunar month 8, day 15"],
+      ["Leap", "Leap month 6, day 15"],
+      ["Birth", "Lunar month 1, day 15 (12/02/2025)"],
       ["Moved", "03/2025"],
       ["Undated", "—"],
     ]) {

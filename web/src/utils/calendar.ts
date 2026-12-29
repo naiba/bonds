@@ -1,5 +1,6 @@
 import { Solar, Lunar, LunarYear, LunarMonth, LunarUtil } from "lunar-javascript";
-import { calendarDateFromParts } from "@/utils/dateOnlyInput";
+import i18n from "@/i18n";
+import { calendarDateFromParts, validCalendarYear } from "@/utils/dateOnlyInput";
 
 export type CalendarType = "gregorian" | "lunar";
 
@@ -33,13 +34,31 @@ const LUNAR_MONTH_NAMES = [
 // A lunar leap month may not exist in an arbitrary year. Its name and
 // the day label need no year or Gregorian conversion.
 function formatLunarMonth(month: number): string {
-  const monthName =
-    LUNAR_MONTH_NAMES[Math.abs(month) - 1] ?? String(Math.abs(month));
-  return (month < 0 ? "闰" : "") + monthName + "月";
+  const number = Math.abs(month);
+  return i18n.t(
+    month < 0 ? "calendar.lunar_leap_month" : "calendar.lunar_month",
+    {
+      month: number,
+      monthName: LUNAR_MONTH_NAMES[number - 1],
+    },
+  );
 }
 
-export function formatLunarMonthDay(month: number, day: number): string {
-  return formatLunarMonth(month) + (LunarUtil.DAY[day] ?? day);
+export function formatLunarDate(
+  month: number,
+  day: number,
+  year?: number,
+): string {
+  // Historical sources may be out of range. Do not invent labels for them.
+  if (!validLunarMonthDay(month, day)) return "";
+  const date = i18n.t("calendar.lunar_month_day", {
+    month: formatLunarMonth(month),
+    day,
+    dayName: LunarUtil.DAY[day],
+  });
+  return year != null && validCalendarYear(year)
+    ? i18n.t("calendar.lunar_date", { date, year })
+    : date;
 }
 
 const gregorianSystem: CalendarSystem = {
@@ -81,7 +100,7 @@ const lunarSystem: CalendarSystem = {
     return { day: lunar.getDay(), month: lunar.getMonth(), year: lunar.getYear() };
   },
 
-  formatDate: (date) => formatLunarMonthDay(date.month, date.day),
+  formatDate: (date) => formatLunarDate(date.month, date.day),
 
   getMonths: (year) => {
     // A yearless anniversary can include a leap month absent from this year.

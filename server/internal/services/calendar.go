@@ -67,7 +67,7 @@ func ReadCalendarSnapshot(db *gorm.DB, read func(*gorm.DB) error) error {
 	return db.Transaction(read, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 }
 
-func readVaultCalendar(db *gorm.DB, vaultID, userID string, extra func(*gorm.DB) error) (*vaultCalendarSnapshot, error) {
+func readVaultCalendar(db *gorm.DB, vaultID, userID string, expandReminders bool, extra func(*gorm.DB) error) (*vaultCalendarSnapshot, error) {
 	var snapshot vaultCalendarSnapshot
 	err := ReadCalendarSnapshot(db, func(tx *gorm.DB) error {
 		viewer, err := GetCalendarViewer(tx, userID)
@@ -85,6 +85,10 @@ func readVaultCalendar(db *gorm.DB, vaultID, userID string, extra func(*gorm.DB)
 			if err := tx.Where("contact_id IN (?)", calendarContactIDs(tx, vaultID)).Find(&snapshot.reminders).Error; err != nil {
 				return err
 			}
+		}
+		// Definitions use only the saved fields. Personal delivery history
+		// is needed only for occurrences, including the feed and dashboard.
+		if expandReminders && len(snapshot.reminders) > 0 {
 			snapshot.schedules, err = viewer.reminderScheduleDates(tx, snapshot.reminders)
 			if err != nil {
 				return err
@@ -121,7 +125,7 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 		return nil, ErrInvalidCalendarMonth
 	}
 	var dates []models.ContactImportantDate
-	snapshot, err := readVaultCalendar(s.db, vaultID, userID, func(tx *gorm.DB) error {
+	snapshot, err := readVaultCalendar(s.db, vaultID, userID, year != 0, func(tx *gorm.DB) error {
 		return calendarDatesQuery(tx, vaultID, month).Find(&dates).Error
 	})
 	if err != nil {

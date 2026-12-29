@@ -23,7 +23,7 @@ describe("RemindersModule display", () => {
     };
     setReminderQueryResult({ data: [reminder], isLoading: false });
     renderRemindersModule();
-    expect(screen.getByText("2026年八月十五")).toBeVisible();
+    expect(screen.getByText("Lunar month 8, day 15, 2026")).toBeVisible();
   });
 
   it("shows the original yearless lunar leap month without assuming a year", () => {
@@ -36,7 +36,7 @@ describe("RemindersModule display", () => {
     };
     setReminderQueryResult({ data: [date], isLoading: false });
     renderRemindersModule();
-    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+    expect(screen.getByText("Leap month 6, day 15")).toBeInTheDocument();
   });
 
   it("shows the lunar day without a Gregorian projection", () => {
@@ -51,7 +51,7 @@ describe("RemindersModule display", () => {
     };
     setReminderQueryResult({ data: [date], isLoading: false });
     renderRemindersModule();
-    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+    expect(screen.getByText("Leap month 6, day 15")).toBeInTheDocument();
   });
 
   it("renders title and add button", () => {
@@ -93,7 +93,7 @@ describe("RemindersModule display", () => {
     renderRemindersModule();
     expect(screen.getByText("01/01/2025")).toBeInTheDocument();
     expect(screen.getByText("29/02")).toBeInTheDocument();
-    expect(screen.getByText("正月十五 (12/02/2025)")).toBeInTheDocument();
+    expect(screen.getByText("Lunar month 1, day 15 (12/02/2025)")).toBeInTheDocument();
   });
 
   it("reveals a directly targeted reminder with the stable source marker", async () => {

@@ -106,6 +106,36 @@ test.describe('Calendar System', () => {
     });
   });
 
+  test('keeps the leap month number visible in French', async ({ page }) => {
+    await setupContactPage(page);
+    await navigateToContactTab(page, 'Profile and contact');
+    await page.getByRole('button', { name: 'language', exact: true }).click();
+    await page.getByText('Français', { exact: true }).click();
+    const dates = page.locator('.ant-card').filter({ hasText: 'Dates importantes' });
+    await expect(dates).toBeVisible();
+    await page.clock.setFixedTime(new Date('2025-08-08T12:00:00Z'));
+    await dates.getByRole('button', { name: /Ajouter/i }).click();
+
+    const modal = page.getByRole('dialog');
+    await modal.getByText('Lunaire chinois', { exact: true }).click();
+    const month = modal.locator('.ant-space-compact .ant-select').nth(1);
+    const label = 'Mois intercalaire 6';
+    await expect(month).toHaveText(label);
+    const selected = month.locator('.ant-select-content');
+    await expect(selected).toBeVisible();
+    for (const width of [1280, 375]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect.poll(() => selected.evaluate(el =>
+        el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight,
+      )).toBe(true);
+    }
+
+    await month.click();
+    const option = page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({ hasText: label });
+    await expect(option).toBeVisible();
+    expect(await option.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  });
+
   test('should create an important date with lunar calendar', async ({ page }) => {
     await setupContactPage(page);
 
@@ -128,7 +158,7 @@ test.describe('Calendar System', () => {
     const compactSelects = modal.locator('.ant-space-compact .ant-select');
     await expect(compactSelects).toHaveCount(3, { timeout: 5000 });
 
-    await pickCalendarOption(page, compactSelects.nth(1), /^八月$/);
+    await pickCalendarOption(page, compactSelects.nth(1), /^Lunar month 8$/);
     await modal.locator('.ant-modal-header').click();
 
     await modal.getByRole('button', { name: /ok/i }).click();
@@ -157,7 +187,7 @@ test.describe('Calendar System', () => {
     const compactSelects = modal.locator('.ant-space-compact .ant-select');
     await expect(compactSelects).toHaveCount(3, { timeout: 5000 });
 
-    await pickCalendarOption(page, compactSelects.nth(1), /^八月$/);
+    await pickCalendarOption(page, compactSelects.nth(1), /^Lunar month 8$/);
     await modal.locator('.ant-modal-header').click();
 
     const freqFormItem = modal.locator('.ant-form-item').filter({ hasText: /frequency/i });
@@ -273,7 +303,7 @@ test.describe('Yearless lunar birthdays', () => {
       const modal = page.locator('.ant-modal:visible');
       const fields = modal.locator('.ant-space-compact .ant-select');
       await dates.getByRole('button', { name: /edit/i }).click();
-      await expect(fields).toHaveText(['闰六月', '15']);
+      await expect(fields).toHaveText(['Leap month 6', '15']);
       await modal.getByText('Full date', { exact: true }).click();
       if (precision === 'full') {
         await modal.getByRole('button', { name: /ok/i }).click();
@@ -302,9 +332,9 @@ test.describe('Yearless lunar birthdays', () => {
       await page.reload();
       await navigateToContactTab(page, 'Profile and contact');
       expect((await (await reloaded).json()).data).toMatchObject([expectedDate]);
-      await expect(dates.getByText(/闰六月十五/)).toBeVisible();
+      await expect(dates.getByText(/Leap month 6, day 15/)).toBeVisible();
       await dates.getByRole('button', { name: /edit/i }).click();
-      const selection = precision === 'full' ? ['2025', '闰六月', '15'] : ['闰六月', '15'];
+      const selection = precision === 'full' ? ['2025', 'Leap month 6', '15'] : ['Leap month 6', '15'];
       await expect(fields).toHaveText(selection);
       await modal.getByRole('button', { name: /cancel/i }).click();
 
@@ -312,7 +342,7 @@ test.describe('Yearless lunar birthdays', () => {
       await navigateToContactTab(page, 'Notes and records', true);
       expect((await (await linked).json()).data).toMatchObject([{ ...expected, type: 'recurring_year' }]);
       const reminders = page.locator('.ant-card').filter({ hasText: 'Reminders' });
-      await expect(reminders.getByText(/闰六月十五/)).toBeVisible();
+      await expect(reminders.getByText(/Leap month 6, day 15/)).toBeVisible();
       await reminders.getByRole('button', { name: /edit/i }).click();
       await expect(fields).toHaveText(selection);
       if (precision === 'month_day') {
@@ -327,10 +357,10 @@ test.describe('Yearless lunar birthdays', () => {
   }
 
   for (const birthday of [
-    { today: '2025-10-06', month: 8, name: '八月' },
-    { today: '2025-08-08', month: -6, name: '闰六月' },
+    { today: '2025-10-06', month: 8, name: 'Lunar month 8' },
+    { today: '2025-08-08', month: -6, name: 'Leap month 6' },
   ]) {
-    test(`${birthday.name}十五 survives editing its linked reminder next year`, async ({ page }) => {
+    test(`${birthday.name}, day 15 survives editing its linked reminder next year`, async ({ page }) => {
       const pageErrors: Error[] = [];
       page.on('pageerror', error => pageErrors.push(error));
       await setupContactPage(page);
@@ -356,7 +386,7 @@ test.describe('Yearless lunar birthdays', () => {
       const lunar = { calendar_type: 'lunar', original_month: birthday.month, original_day: 15 };
       const date = (await created.json()).data;
       expect(date).toMatchObject({ ...lunar, year: null, original_year: null, date_precision: 'month_day' });
-      const label = birthday.name + '十五';
+      const label = birthday.name + ', day 15';
       await expect(dates.getByText(label, { exact: true })).toBeVisible();
 
       // 2026 has no leap June. Both editors must still offer the saved month.
@@ -464,11 +494,11 @@ test('upcoming lunar reminders show the actual day while the list keeps the orig
   await page.goto(vault);
   const widget = page.getByText('Upcoming Reminders', { exact: true }).locator('xpath=ancestor::div[2]');
   await expect(widget.getByText('Leap month')).toBeVisible();
-  await expect.soft(widget.getByText('Short month').locator('..')).toContainText('May 5 (三月廿九)');
-  await expect.soft(widget.getByText('Leap month').locator('..')).toContainText('Jul 18 (六月十五)');
+  await expect.soft(widget.getByText('Short month').locator('..')).toContainText('May 5 (Lunar month 3, day 29)');
+  await expect.soft(widget.getByText('Leap month').locator('..')).toContainText('Jul 18 (Lunar month 6, day 15)');
   await page.goto(vault + '/reminders');
-  await expect(page.getByRole('row').filter({ hasText: 'Short month' })).toContainText('三月三十');
-  await expect(page.getByRole('row').filter({ hasText: 'Leap month' })).toContainText('闰六月十五');
+  await expect(page.getByRole('row').filter({ hasText: 'Short month' })).toContainText('Lunar month 3, day 30');
+  await expect(page.getByRole('row').filter({ hasText: 'Leap month' })).toContainText('Leap month 6, day 15');
   expect(errors).toEqual([]);
 });
 
@@ -560,7 +590,7 @@ for (const sample of [
     await dates.getByRole('button', { name: /edit/i }).click();
     const fields = modal.locator('.ant-space-compact .ant-select');
     if (sample.original_day === 31) {
-      await expect(fields).toHaveText(['正月', '31']);
+      await expect(fields).toHaveText(['Lunar month 1', '31']);
       await modal.getByRole('button', { name: /ok/i }).click();
       await expect(modal.getByText('Select a valid lunar month and day.')).toBeVisible();
       await pickCalendarOption(page, fields.last(), /^30$/);
@@ -575,7 +605,7 @@ for (const sample of [
       expect((await result.json()).data).toMatchObject({
         id: saved.id, date_precision: 'month_day', original_month: 1, original_day: 30, year: null,
       });
-      await expect(dates.getByText('正月三十', { exact: true })).toBeVisible();
+      await expect(dates.getByText('Lunar month 1, day 30', { exact: true })).toBeVisible();
     } else {
       await expect(fields.last()).toHaveText('14');
       await modal.getByRole('button', { name: /ok/i }).click();

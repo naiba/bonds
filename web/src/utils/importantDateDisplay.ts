@@ -1,7 +1,7 @@
 import type { Dayjs } from "dayjs";
 import type { ImportantDate, Reminder, VaultReminderItem } from "@/api";
 import {
-  formatLunarMonthDay,
+  formatLunarDate,
   tryConvertCalendarDate,
   validLunarMonthDay,
 } from "@/utils/calendar";
@@ -24,7 +24,7 @@ export function formatImportantMonthDay(
   formats: DateFormatVariants,
 ): string {
   if (hasLunarMonthDay(date)) {
-    return formatLunarMonthDay(date.original_month, date.original_day);
+    return formatLunarDate(date.original_month, date.original_day);
   }
   // Old lunar records can carry only original fields without a projection.
   if (date.month == null || date.day == null) return "";
@@ -78,15 +78,14 @@ export function formatImportantDateDisplay(
         ? formatCalendarDay(date.year, date.month, date.day, formats)
         : "";
     if (hasLunarMonthDay(date)) {
-      const originalDate = formatLunarMonthDay(
+      // Keep the original year when no Gregorian projection is available.
+      const originalDate = formatLunarDate(
         date.original_month,
         date.original_day,
+        gregorianDate ? undefined : date.original_year,
       );
-      if (gregorianDate) return `${originalDate} (${gregorianDate})`;
-      // Older records can retain the lunar year even when the conversion is missing.
-      return date.original_year == null
-        ? originalDate
-        : `${date.original_year}年${originalDate}`;
+      if (!gregorianDate) return originalDate;
+      if (originalDate) return `${originalDate} (${gregorianDate})`;
     }
     return gregorianDate;
   }
@@ -136,7 +135,8 @@ export function formatUpcomingReminderDate(
   const short = date.format(formats.short);
   if (
     (reminder.type !== "recurring_year" && reminder.type !== "one_time") ||
-    !hasLunarMonthDay(reminder)
+    !hasLunarMonthDay(reminder) ||
+    !validLunarMonthDay(reminder.original_month, reminder.original_day)
   ) {
     return short;
   }
@@ -146,7 +146,7 @@ export function formatUpcomingReminderDate(
     day,
   });
   return lunar
-    ? `${short} (${formatLunarMonthDay(lunar.month, lunar.day)})`
+    ? `${short} (${formatLunarDate(lunar.month, lunar.day)})`
     : short;
 }
 
@@ -157,8 +157,14 @@ function reminderSortDate(reminder: Reminder) {
     // January for a late lunar month. Sort by the displayed source instead.
     const full = inferImportantDatePrecision(reminder) === "full";
     if (!full || year == null || month == null || day == null) {
+      if (!validLunarMonthDay(reminder.original_month, reminder.original_day))
+        return null;
+      const sourceYear = reminder.original_year;
       return {
-        year: full ? reminder.original_year : undefined,
+        year:
+          full && sourceYear != null && validCalendarYear(sourceYear)
+            ? sourceYear
+            : undefined,
         month: reminder.original_month,
         day: reminder.original_day,
       };

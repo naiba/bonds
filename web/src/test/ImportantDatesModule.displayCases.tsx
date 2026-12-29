@@ -25,7 +25,7 @@ describe("ImportantDatesModule display", () => {
     renderImportantDatesModule({
       datesReturn: { data: [date], isLoading: false },
     });
-    expect(screen.getByText("2026年八月十五")).toBeVisible();
+    expect(screen.getByText("Lunar month 8, day 15, 2026")).toBeVisible();
   });
 
   it("shows the original yearless lunar leap month without assuming a year", () => {
@@ -39,7 +39,7 @@ describe("ImportantDatesModule display", () => {
     renderImportantDatesModule({
       datesReturn: { data: [date], isLoading: false },
     });
-    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+    expect(screen.getByText("Leap month 6, day 15")).toBeInTheDocument();
   });
 
   it("shows the lunar day without a Gregorian projection", () => {
@@ -55,7 +55,7 @@ describe("ImportantDatesModule display", () => {
     renderImportantDatesModule({
       datesReturn: { data: [date], isLoading: false },
     });
-    expect(screen.getByText("闰六月十五")).toBeInTheDocument();
+    expect(screen.getByText("Leap month 6, day 15")).toBeInTheDocument();
   });
 
   it("renders title and add button", () => {
@@ -149,7 +149,7 @@ describe("ImportantDatesModule display", () => {
         isLoading: false,
       },
     });
-    expect(screen.getByText("正月十五 (Feb 19, 2000)")).toBeVisible();
+    expect(screen.getByText("Lunar month 1, day 15 (Feb 19, 2000)")).toBeVisible();
     expect(screen.queryByText(/years? old/)).not.toBeInTheDocument();
   });
 

@@ -1704,6 +1704,10 @@
   "calendar": {
     "gregorian": "公历",
     "lunar": "农历",
+    "lunar_month": "{{monthName}}月",
+    "lunar_leap_month": "闰{{monthName}}月",
+    "lunar_month_day": "{{month}}{{dayName}}",
+    "lunar_date": "{{year}}年{{date}}",
     "year": "年",
     "month": "月",
     "day": "日",

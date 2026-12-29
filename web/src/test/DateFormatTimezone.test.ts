@@ -86,6 +86,8 @@ describe("viewer time across civil clock changes", () => {
     ["America/New_York", "2026-11-01T05:30:00Z", "2026-11-01 01:30:00"],
     ["America/New_York", "2026-11-01T06:30:00Z", "2026-11-01 01:30:00"],
     ["Pacific/Apia", "2011-12-30T10:00:00Z", "2011-12-31 00:00:00"],
+    ["Etc/GMT+5", "0001-01-01T00:01:00Z", "0000-12-31 19:01:00"],
+    ["Etc/GMT+5", "0001-01-01T05:00:00Z", "0001-01-01 00:00:00"],
     ["Etc/GMT-1", "0096-02-28T23:00:00Z", "0096-02-29 00:00:00"],
   ])("renders %s at %s", (tz, instant, expected) => {
     const input = new Date(instant);

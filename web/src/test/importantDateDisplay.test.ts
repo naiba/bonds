@@ -1,7 +1,10 @@
 import dayjs from "dayjs";
+import i18n from "@/i18n";
+import { getCalendarSystem } from "@/utils/calendar";
 import { viewerToday } from "@/utils/dateFormat";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  compareReminderDates,
   computeAgeAtImportantDate,
   computeImportantDateAge,
   formatImportantDateDisplay,
@@ -9,6 +12,15 @@ import {
   formatReminderDate,
   formatUpcomingReminderDate,
 } from "@/utils/importantDateDisplay";
+
+// Keep the traditional month and day names under the Chinese locale.
+beforeAll(async () => {
+  const previous = i18n.language;
+  await i18n.changeLanguage("zh");
+  return async () => {
+    await i18n.changeLanguage(previous);
+  };
+});
 
 const formats = {
   full: "YYYY-MM-DD",
@@ -345,4 +357,107 @@ it("uses the viewer day for current age without moving the birth or death date",
   } finally {
     vi.useRealTimers();
   }
+});
+
+describe("lunar display boundaries", () => {
+  it.each([
+    [13, 1],
+    [-13, 1],
+    [0, 1],
+    [1, 0],
+    [1, 31],
+    [1.5, 3],
+    [4, 2.5],
+  ])(
+    "rejects invalid lunar month %s and day %s",
+    (original_month, original_day) => {
+      const source = { calendar_type: "lunar", original_month, original_day };
+      const reference = { ...source, year: 2000, month: 3, day: 5 };
+      const full = {
+        ...source,
+        original_year: 2025,
+        year: 2025,
+        month: 3,
+        day: 5,
+      };
+      for (const display of [formatImportantDateDisplay, formatReminderDate]) {
+        expect.soft(display(source, formats)).toBe("");
+        expect.soft(display(reference, formats)).toBe("");
+        expect.soft(display(full, formats)).toBe("2025-03-05");
+      }
+      expect.soft(formatImportantMonthDay(reference, formats)).toBe("");
+      expect.soft(compareReminderDates(reference, {})).toBe(0);
+      expect
+        .soft(
+          formatUpcomingReminderDate(
+            {
+              ...source,
+              type: "recurring_year",
+              next_occurrence: "2025-03-05",
+            },
+            formats,
+          ),
+        )
+        .toBe("03-05");
+    },
+  );
+
+  it.each([
+    [
+      "en",
+      "Lunar month 8",
+      "Leap month 6",
+      "Leap month 6, day 15",
+      "Leap month 6, day 15, 2025",
+    ],
+    [
+      "fr",
+      "Mois lunaire 8",
+      "Mois intercalaire 6",
+      "Mois intercalaire 6, jour 15",
+      "Mois intercalaire 6, jour 15, 2025",
+    ],
+    ["zh", "八月", "闰六月", "闰六月十五", "2025年闰六月十五"],
+  ])(
+    "localizes lunar labels in %s",
+    async (language, regular, leap, day, full) => {
+      const previous = i18n.language;
+      try {
+        await i18n.changeLanguage(language);
+        const calendar = getCalendarSystem("lunar");
+        const months = calendar.getMonths(null);
+        expect.soft(months.find((m) => m.value === 8)?.label).toBe(regular);
+        expect.soft(months.find((m) => m.value === -6)?.label).toBe(leap);
+        expect
+          .soft(calendar.formatDate({ year: 2025, month: -6, day: 15 }))
+          .toBe(day);
+        const source = {
+          calendar_type: "lunar",
+          original_month: -6,
+          original_day: 15,
+        };
+        expect.soft(formatImportantDateDisplay(source, formats)).toBe(day);
+        expect
+          .soft(formatReminderDate({ ...source, original_year: 2025 }, formats))
+          .toBe(full);
+        expect
+          .soft(formatReminderDate({ ...source, original_year: 0 }, formats))
+          .toBe(day);
+        expect
+          .soft(
+            formatUpcomingReminderDate(
+              {
+                ...source,
+                type: "recurring_year",
+                next_occurrence: "2025-08-08",
+              },
+              formats,
+            ),
+          )
+          .toBe(`08-08 (${day})`);
+      } finally {
+        await i18n.changeLanguage(previous);
+      }
+    },
+  );
 });

@@ -88,10 +88,10 @@ describe("VaultReminders", () => {
       isLoading: false,
     });
     renderVaultReminders();
-    expect(screen.getByText("八月十五")).toBeVisible();
-    expect(screen.getByText("闰六月十五")).toBeVisible();
+    expect(screen.getByText("Lunar month 8, day 15")).toBeVisible();
+    expect(screen.getByText("Leap month 6, day 15")).toBeVisible();
     expect(screen.getByText("Feb 29")).toBeVisible();
-    expect(screen.getByText("正月十五 (Feb 12, 2025)")).toBeVisible();
+    expect(screen.getByText("Lunar month 1, day 15 (Feb 12, 2025)")).toBeVisible();
     expect(screen.queryByText("Oct 6")).not.toBeInTheDocument();
   });
 

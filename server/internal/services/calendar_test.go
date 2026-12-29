@@ -1,12 +1,14 @@
 package services
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/testutil"
+	"gorm.io/gorm"
 )
 
 func setupCalendarTest(t *testing.T) (*CalendarService, string, string, string) {
@@ -636,5 +638,74 @@ func TestCalendarImportedReminderDefinitions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCalendarDefinitionScheduleReads(t *testing.T) {
+	svc, vaultID, userID, contactID := setupCalendarTest(t)
+	reminder := models.ContactReminder{
+		ContactID: contactID, Label: "Visit", Type: "one_time",
+		Year: new(2030), Month: new(3), Day: new(15),
+	}
+	if err := svc.db.Create(&reminder).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	unavailable := errors.New("schedule unavailable")
+	fail := true
+	reads := 0
+	if err := svc.db.Callback().Query().Before("gorm:query").Register("test:calendar_schedule_reads", func(tx *gorm.DB) {
+		switch tx.Statement.Table {
+		case "contact_reminder_starts", "contact_reminder_scheduled":
+			reads++
+			if fail {
+				tx.AddError(unavailable)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, month := range []int{0, 3, 4} {
+		cal, err := svc.GetCalendar(vaultID, userID, month, 0, "en")
+		if err != nil || reads != 0 {
+			t.Errorf("month %d: definitions should not read schedules, reads=%d err=%v", month, reads, err)
+			continue
+		}
+		if month == 4 {
+			if len(cal.Reminders) != 0 {
+				t.Errorf("unexpected April reminder: %+v", cal.Reminders)
+			}
+		} else if len(cal.Reminders) != 1 || cal.Reminders[0].ID != reminder.ID ||
+			cal.Reminders[0].Year == nil || *cal.Reminders[0].Year != 2030 ||
+			cal.Reminders[0].Month == nil || *cal.Reminders[0].Month != 3 ||
+			cal.Reminders[0].Day == nil || *cal.Reminders[0].Day != 15 {
+			t.Errorf("month %d: changed definition: %+v", month, cal.Reminders)
+		}
+	}
+
+	ics := NewCalendarICSService(svc.db)
+	if _, err := svc.GetCalendar(vaultID, userID, 3, 2030, "en"); !errors.Is(err, unavailable) {
+		t.Errorf("expanded calendar ignored schedule error: %v", err)
+	}
+	if _, err := ics.ExportVault(vaultID, userID); !errors.Is(err, unavailable) {
+		t.Errorf("export ignored schedule error: %v", err)
+	}
+	dashboard := NewVaultReminderService(svc.db)
+	if _, err := dashboard.List(vaultID, userID); !errors.Is(err, unavailable) {
+		t.Errorf("upcoming reminders ignored schedule error: %v", err)
+	}
+	fail = false
+	items, err := dashboard.List(vaultID, userID)
+	if err != nil || len(items) != 1 || items[0].ID != reminder.ID {
+		t.Fatalf("reminder list after recovery: %+v err=%v", items, err)
+	}
+	cal, err := svc.GetCalendar(vaultID, userID, 3, 2030, "en")
+	if err != nil || len(cal.Reminders) != 1 || cal.Reminders[0].ID != reminder.ID {
+		t.Fatalf("expanded calendar after recovery: %+v err=%v", cal, err)
+	}
+	feed, err := ics.ExportVault(vaultID, userID)
+	if err != nil || strings.Count(string(feed), "DTSTART;VALUE=DATE:20300315") != 1 {
+		t.Errorf("export after recovery: %s err=%v", feed, err)
 	}
 }
