@@ -135,6 +135,7 @@ import {
   buildImportantDateChanges,
   committedImportantDateDrafts,
   restoreImportantDateIDs,
+  submittedImportantDateDrafts,
   importantDatesToDrafts,
 } from "./contactImportantDates";
 import type { ContactImportantDateDraft } from "./contactImportantDates";
@@ -1013,7 +1014,10 @@ export default function ContactDetail() {
           save,
           data.created_important_date_ids ?? [],
         );
-        dates = restoreImportantDateIDs(baseline, dates);
+        dates = submittedImportantDateDrafts(
+          baseline,
+          restoreImportantDateIDs(baseline, dates),
+        );
         request.important_date_changes = buildImportantDateChanges(
           baseline,
           dates,
@@ -2170,7 +2174,12 @@ export default function ContactDetail() {
                 contact: editSession.contact,
                 request,
                 profileRevision: profileRevision.current,
-                dates: structuredClone(values.important_dates ?? []),
+                dates: structuredClone(
+                  submittedImportantDateDrafts(
+                    baseline.dates,
+                    values.important_dates ?? [],
+                  ),
+                ),
                 revision: editRevision.current,
                 labelIds: values.label_ids?.slice(),
               } satisfies SaveProfileOperation),

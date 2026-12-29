@@ -141,6 +141,11 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 	return s.submitReminder(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, id, req, func(tx *gorm.DB, result *models.ContactReminder) error {
 		var reminder models.ContactReminder
 		var selectedUserIDs []string
+		// A stale full form can echo both audience fields during a label edit.
+		// Treat them as omitted together, before locking or reconciling members.
+		if !editsCalendarField(req.ChangedFields, "audience") {
+			req.Audience, req.SelectedUserIDs = nil, nil
+		}
 		// As on creation, serialize selection with membership changes. An
 		// uncommitted removal can otherwise pass validation and leave a
 		// deleted user in the audience after the recipient lock is released.

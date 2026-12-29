@@ -2853,3 +2853,92 @@ for (const item of ["dates", "reminders"]) {
     },
   );
 }
+
+for (const scenario of ["default", "custom", "unsent"]) {
+  test(
+    "retry built-in date label after lost reply " + scenario,
+    async ({ page }, info) => {
+      const { api, contacts, vault, birthdate } = await setupEditor(page);
+      const deceased = (await api(vault + "/settings/dateTypes")).find(
+        (type: { internal_type: string }) =>
+          type.internal_type === "deceased_date",
+      );
+      const { id } = await api(contacts, { first_name: "Willow" });
+      const path = contacts + "/" + id;
+      await page.goto(path);
+      await page
+        .getByRole("navigation", { name: "Contact sections" })
+        .getByRole("button", { name: "Profile and contact", exact: true })
+        .click();
+      const card = page
+        .locator(".ant-card")
+        .filter({ hasText: "Important Dates" });
+      await card.getByRole("button", { name: /add/i }).click();
+      const dialog = page.locator(".ant-modal:visible");
+      const label = dialog.locator("input.ant-input").first();
+      const select = dialog
+        .locator(".ant-form-item")
+        .filter({ hasText: "Date Type" })
+        .locator(".ant-select");
+      async function choose(name: string, text = "") {
+        await select.click();
+        const dropdown = page.locator(".ant-select-dropdown:visible");
+        await expect(dropdown).toHaveCSS("transform", "none");
+        await dropdown.getByText(name, { exact: true }).click();
+        await expect(label).toHaveValue(name);
+        await label.fill(text);
+        await expect(dropdown).toBeHidden();
+      }
+      await expect(dialog).toHaveCSS("transform", "none");
+      await choose("Birthdate");
+      const submit = dialog.locator(".ant-modal-footer .ant-btn-primary");
+      const delivered = scenario !== "unsent";
+      const failed = failOnce(page, path + "/dates", "POST", delivered);
+      await submit.click();
+      await failed;
+      await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+      const first = await api(path + "/dates");
+      expect(first).toHaveLength(delivered ? 1 : 0);
+      if (delivered) {
+        expect(first[0]).toMatchObject({
+          label: "Birthdate",
+          contact_important_date_type_id: birthdate.id,
+        });
+      }
+
+      const custom = scenario === "custom" ? "Memorial" : "";
+      await choose("Deceased date", custom);
+      const saved = page.waitForResponse(
+        (r) =>
+          r
+            .url()
+            .endsWith(path + "/dates" + (delivered ? "/" + first[0].id : "")) &&
+          r.request().method() === (delivered ? "PUT" : "POST"),
+      );
+      await submit.click();
+      const response = await saved;
+      expect(response.status()).toBe(delivered ? 200 : 201);
+      await expect(dialog).toBeHidden();
+      await page.reload();
+      const expected = custom || "Deceased date";
+      const final = await api(path + "/dates");
+      expect(final).toHaveLength(1);
+      expect(final[0]).toMatchObject({
+        ...(delivered && { id: first[0].id }),
+        contact_important_date_type_id: deceased.id,
+        label: expected,
+      });
+      expect(await api(path + "/reminders")).toMatchObject([
+        { label: expected },
+      ]);
+      if (delivered)
+        expect(response.request().postDataJSON().changed_fields.sort()).toEqual(
+          ["contact_important_date_type_id", "label"],
+        );
+      await expect(
+        card.getByText(expected, { exact: true }).first(),
+      ).toBeVisible();
+      await card.screenshot({ path: info.outputPath("confirmed-date.png") });
+    },
+  );
+}

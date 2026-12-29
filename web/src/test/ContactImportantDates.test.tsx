@@ -6,6 +6,7 @@ import {
   buildImportantDateCreates,
   committedImportantDateDrafts,
   restoreImportantDateIDs,
+  submittedImportantDateDrafts,
   createEmptyImportantDateDraft,
   importantDatesToDrafts,
 } from "@/pages/contact/contactImportantDates";
@@ -36,6 +37,75 @@ const anniversary: ImportantDate = {
 };
 
 describe("contact important-date aggregate helpers", () => {
+  it("retains untouched legacy spacing and uses the trimmed rename on replay", () => {
+    const [legacy] = importantDatesToDrafts([
+      { ...anniversary, label: " Bloom " },
+    ]);
+    const saved = committedImportantDateDrafts(
+      submittedImportantDateDrafts([legacy], [legacy]),
+      [],
+    );
+    expect(saved[0].label).toBe(" Bloom ");
+    expect(buildImportantDateChanges(saved, [legacy]).update).toEqual([]);
+    const renamed = { ...legacy, label: " Spring " };
+    const { update } = buildImportantDateChanges(saved, [renamed]);
+    expect(update).toMatchObject([
+      { important_date: { changed_fields: ["label"], label: "Spring" } },
+    ]);
+    const after = committedImportantDateDrafts(
+      submittedImportantDateDrafts(saved, [renamed]),
+      [],
+    );
+    expect(after[0].label).toBe("Spring");
+    expect(buildImportantDateChanges(after, [renamed]).update).toEqual([]);
+  });
+
+  it("keeps the confirmed label when a padded edit only changes the switch", () => {
+    const [date] = importantDatesToDrafts([
+      { ...anniversary, label: "Bloom", remind_me: false },
+    ]);
+    const changed = { ...date, label: " Bloom ", remind_me: true };
+    const { update } = buildImportantDateChanges([date], [changed]);
+    expect(update?.[0].important_date?.changed_fields).toEqual(["remind_me"]);
+    const saved = committedImportantDateDrafts(
+      submittedImportantDateDrafts([date], [changed]),
+      [],
+    );
+    expect(
+      buildImportantDateChanges(saved, [{ ...date, remind_me: true }]).update,
+    ).toEqual([]);
+  });
+
+  it("compares the submitted profile label after a lost receipt", () => {
+    const [draft] = importantDatesToDrafts([anniversary]);
+    const padded = { ...draft, id: undefined, label: "  Bloom  " };
+    expect(buildImportantDateCreates([padded])[0].label).toBe("Bloom");
+    const saved = committedImportantDateDrafts(
+      submittedImportantDateDrafts([], [padded]),
+      [19],
+    );
+    const retry = { ...draft, id: 19, label: "Bloom", remind_me: true };
+    const { update } = buildImportantDateChanges(saved, [retry]);
+    expect(update).toMatchObject([
+      { id: 19, important_date: { changed_fields: ["remind_me"] } },
+    ]);
+    expect(
+      buildImportantDateChanges(saved, [{ ...padded, id: 19 }]).update,
+    ).toEqual([]);
+    expect(
+      buildImportantDateChanges(saved, [{ ...retry, label: " Bloom " }]),
+    ).toEqual(buildImportantDateChanges(saved, [retry]));
+    const renamed = { ...retry, label: " Spring " };
+    expect(buildImportantDateChanges(saved, [renamed]).update).toMatchObject([
+      {
+        important_date: {
+          label: "Spring",
+          changed_fields: ["label", "remind_me"],
+        },
+      },
+    ]);
+  });
+
   it("binds identical new rows in request order and retires removed rows only once", () => {
     const [existing] = importantDatesToDrafts([birthdate]);
     const added = () => ({

@@ -433,3 +433,79 @@ func TestReminderDateAndAudienceEdit(t *testing.T) {
 		})
 	}
 }
+
+func TestReminderAudience_StaleLabelEdit(t *testing.T) {
+	for _, old := range []string{"all_vault_users", "selected_users"} {
+		t.Run(old, func(t *testing.T) {
+			ctx := setupReminderAudienceTest(t)
+			member := ctx.createVaultMember(t, "calendar-editor@example.org")
+			ctx.createActiveChannel(t, ctx.ownerID)
+			channel := ctx.createActiveChannel(t, member)
+			users := []string{}
+			if old == "selected_users" {
+				users = append(users, ctx.ownerID)
+			}
+			initial := createReminderAudienceRequest(t, old, users)
+			initial.Year = new(time.Now().UTC().Year() + 2)
+			created, err := ctx.service.Create(ctx.contactID, ctx.vaultID, initial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep an actual full response open while another editor changes the recipients.
+			data, err := json.Marshal(created)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stale dto.UpdateReminderRequest
+			if err := json.Unmarshal(data, &stale); err != nil {
+				t.Fatal(err)
+			}
+			stale.Label = "Spring"
+			stale.ChangedFields = &[]string{"label"}
+			update := func(req dto.UpdateReminderRequest) *dto.ReminderResponse {
+				t.Helper()
+				saved, err := NewReminderService(ctx.db).Update(created.ID, ctx.contactID, ctx.vaultID, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return saved
+			}
+			// The unmasked client still replaces the audience and the date.
+			newer := updateReminderAudienceRequest(t, "selected_users", []string{member})
+			newer.Year = initial.Year
+			update(newer)
+			pending := func() models.ContactReminderScheduled {
+				t.Helper()
+				var rows []models.ContactReminderScheduled
+				if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", created.ID).Find(&rows).Error; err != nil {
+					t.Fatal(err)
+				}
+				if len(rows) != 1 || rows[0].UserNotificationChannelID != channel.ID || rows[0].ScheduledAt.Month() != 2 || rows[0].ScheduledAt.Day() != 2 {
+					t.Fatalf("expected only the new member on February 2, pending channels=%v", scheduleChannelIDs(rows))
+				}
+				return rows[0]
+			}
+			before := pending()
+			key, err := NewContactService(ctx.db).PrepareContactEdit(ctx.contactID, ctx.vaultID, ctx.ownerID, dto.PrepareProfileSubmissionRequest{Kind: "reminder", TargetID: created.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale.SubmissionID = key.SubmissionID
+			stale.SubmissionUserID = ctx.ownerID
+			for attempt := 1; attempt <= 2; attempt++ {
+				saved := update(stale)
+				if saved.Label != "Spring" || saved.Audience != "selected_users" || !slices.Equal(saved.SelectedUserIDs, []string{member}) || *saved.Month != 2 || *saved.Day != 2 {
+					t.Errorf("attempt %d: label=%q audience=%s, retained new member=%v, date=%d/%d", attempt, saved.Label, saved.Audience, slices.Equal(saved.SelectedUserIDs, []string{member}), *saved.Month, *saved.Day)
+				}
+				if after := pending(); after.ID != before.ID || !after.ScheduledAt.Equal(before.ScheduledAt) {
+					t.Fatal("label update replaced pending delivery")
+				}
+			}
+			// Editing only the selection within the current audience is deliberate.
+			saved := update(dto.UpdateReminderRequest{ChangedFields: &[]string{"audience"}, SelectedUserIDs: &[]string{ctx.ownerID}})
+			if !slices.Equal(saved.SelectedUserIDs, []string{ctx.ownerID}) || saved.Label != "Spring" {
+				t.Fatal("masked selection not applied")
+			}
+		})
+	}
+}

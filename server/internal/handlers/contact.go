@@ -329,6 +329,16 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
 	}
 
+	// The request validator does not descend into a nested date DTO.
+	// Check its mask just as for a standalone date PUT, before any writes.
+	if changes := req.ImportantDateChanges; changes != nil {
+		for _, update := range changes.Update {
+			if err := validateRequest(update.ImportantDate); err != nil {
+				return response.ValidationError(c, map[string]string{"validation": err.Error()})
+			}
+		}
+	}
+
 	contact, err := h.contactService.UpdateContact(contactID, vaultID, userID, req)
 	if err != nil {
 		if errors.Is(err, services.ErrContactLayoutNotFound) {

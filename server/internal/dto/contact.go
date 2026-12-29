@@ -42,8 +42,10 @@ type ProfileSubmissionResponse struct {
 }
 
 type UpdateContactRequest struct {
-	// Omitted by older clients that replace the whole profile.
-	ChangedFields            *[]string                    `json:"changed_fields,omitempty"`
+	// Omitted by older clients that replace the whole profile. first_met_at
+	// selects the date and its precision together. Reject unknown keys before
+	// a partial write can commit the submission and publish a profile update.
+	ChangedFields            *[]string                    `json:"changed_fields,omitempty" validate:"omitempty,dive,oneof=first_name last_name middle_name nickname maiden_name prefix suffix gender_id pronoun_id template_id listed last_talked_to first_met_at first_met_through_contact_id stay_in_touch_frequency_days needs_verification"`
 	SubmissionID             string                       `json:"submission_id,omitempty" validate:"omitempty,uuid"`
 	FirstName                string                       `json:"first_name" validate:"max=255" example:"John"`
 	LastName                 string                       `json:"last_name" validate:"max=255" example:"Doe"`

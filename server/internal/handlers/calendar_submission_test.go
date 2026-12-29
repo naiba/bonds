@@ -267,3 +267,111 @@ func TestFirstMeetingOffsetBeforeReceipt(t *testing.T) {
 		}
 	}
 }
+
+func TestContactUpdateFieldMasks(t *testing.T) {
+	for _, tc := range []struct{ name, fields, nested string }{
+		{"unknown", `["first_met_year"]`, `["label"]`},
+		{"mixed", `["first_name","typo"]`, `["date"]`},
+		{"empty_key", `[""]`, `[]`},
+		{"nested", `["first_name"]`, `["label","day"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := setupTestServer(t)
+			token, _ := ts.registerTestUser(t, "profile-mask@example.org")
+			v := ts.createTestVault(t, token, "Dates")
+			c := ts.createTestContact(t, token, v.ID, "Cedar")
+			path := "/api/vaults/" + v.ID + "/contacts/" + c.ID
+			date := ts.doRequest("POST", path+"/dates", `{"label":"Bloom","month":4,"day":9,"remind_me":true}`, token)
+			var row struct{ ID uint }
+			if err := json.Unmarshal(parseResponse(t, date).Data, &row); err != nil || row.ID == 0 {
+				t.Fatal("create date", err)
+			}
+			res := ts.doRequest("POST", path+"/profile-submissions", `{"kind":"profile"}`, token)
+			var key struct {
+				ID string `json:"submission_id"`
+			}
+			if err := json.Unmarshal(parseResponse(t, res).Data, &key); err != nil || key.ID == "" {
+				t.Fatal("reserve", err)
+			}
+			read := func() models.Contact {
+				t.Helper()
+				var stored models.Contact
+				if err := ts.db.First(&stored, "id = ?", c.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				return stored
+			}
+			// The same reservation must still accept the corrected draft after a
+			// rejected mask, even when the payload contains a valid nested change.
+			save := func(fields, nested string) int {
+				body := fmt.Sprintf(`{"submission_id":%q,"changed_fields":%s,"first_name":"Fir","first_met_year":2024,"first_met_date_precision":"year","important_date_changes":{"update":[{"id":%d,"important_date":{"changed_fields":%s,"label":"Blossom","day":10,"month":4}}]}}`, key.ID, fields, row.ID, nested)
+				return ts.doRequest("PUT", path, body, token).Code
+			}
+			before, state := read(), calendarState(t, ts)
+			code := save(tc.fields, tc.nested)
+			sameContact, sameCalendar := reflect.DeepEqual(before, read()), reflect.DeepEqual(state, calendarState(t, ts))
+			if code != 422 || !sameContact || !sameCalendar {
+				t.Errorf("status=%d want 422, unchanged contact including timestamps=%t calendar/feed/receipt=%t", code, sameContact, sameCalendar)
+			}
+
+			if code := save(`["first_met_at"]`, `["label"]`); code != 200 {
+				t.Fatalf("corrected draft status=%d", code)
+			}
+			contact := read()
+			var stored models.ContactImportantDate
+			if err := ts.db.First(&stored, row.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if *contact.FirstName != "Cedar" || contact.FirstMetYear == nil || *contact.FirstMetYear != 2024 || stored.Label != "Blossom" || *stored.Day != 9 {
+				t.Fatal("incorrect fields committed")
+			}
+			state = calendarState(t, ts)
+			if save(`["first_met_at"]`, `["label"]`) != 200 || !reflect.DeepEqual(contact, read()) || !reflect.DeepEqual(state, calendarState(t, ts)) {
+				t.Fatal("replay repeated side effects")
+			}
+			if saveCode := ts.doRequest("PUT", path, `{"changed_fields":[],"first_name":"Fir","important_date_changes":{"create":[{"label":"Fall","day":1,"month":9}]}}`, token).Code; saveCode != 200 || *read().FirstName != "Cedar" {
+				t.Fatal("empty profile mask", saveCode)
+			}
+			var count int64
+			if err := ts.db.Model(&models.ContactImportantDate{}).Where("contact_id = ?", c.ID).Count(&count).Error; err != nil || count != 2 {
+				t.Fatal("date-only save", count, err)
+			}
+			if code := ts.doRequest("PUT", path, `{"first_name":"Fir"}`, token).Code; code != 200 || *read().FirstName != "Fir" {
+				t.Fatal("legacy update", code)
+			}
+		})
+	}
+}
+
+func TestReminderAudienceFieldMask(t *testing.T) {
+	ts := setupTestServer(t)
+	token, owner := ts.registerTestUser(t, "audience-mask@example.org")
+	v := ts.createTestVault(t, token, "Dates")
+	c := ts.createTestContact(t, token, v.ID, "Cedar")
+	path := "/api/vaults/" + v.ID + "/contacts/" + c.ID + "/reminders"
+	res := ts.doRequest("POST", path, `{"label":"Bloom","month":4,"day":9,"type":"recurring_year"}`, token)
+	var row struct {
+		ID       uint
+		Audience string
+		Label    string
+		Users    []string `json:"selected_user_ids"`
+	}
+	if err := json.Unmarshal(parseResponse(t, res).Data, &row); err != nil || row.ID == 0 {
+		t.Fatal(err)
+	}
+	path += fmt.Sprint("/", row.ID)
+	body := func(field string) string {
+		return fmt.Sprintf(`{"changed_fields":[%q],"audience":"selected_users","selected_user_ids":[%q],"label":"Stale","type":"one_time"}`, field, owner.User.ID)
+	}
+	before := calendarState(t, ts)
+	if code := ts.doRequest("PUT", path, body("selected_user_ids"), token).Code; code != 422 || !reflect.DeepEqual(before, calendarState(t, ts)) {
+		t.Fatal("ungrouped selection", code)
+	}
+	updated := ts.doRequest("PUT", path, body("audience"), token)
+	if updated.Code != 200 {
+		t.Fatalf("audience mask status=%d", updated.Code)
+	}
+	if err := json.Unmarshal(parseResponse(t, updated).Data, &row); err != nil || row.Label != "Bloom" || row.Audience != "selected_users" || !reflect.DeepEqual(row.Users, []string{owner.User.ID}) {
+		t.Fatal("incorrect audience or stale label", err)
+	}
+}

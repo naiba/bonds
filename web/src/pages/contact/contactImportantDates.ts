@@ -128,7 +128,7 @@ export function buildImportantDateCreates(
   return (drafts ?? []).map((draft) => draftToRequest(draft));
 }
 
-function changedImportantDateDrafts(
+function profileDateDrafts(
   originals: readonly ContactImportantDateDraft[],
   drafts: readonly ContactImportantDateDraft[],
 ) {
@@ -137,13 +137,37 @@ function changedImportantDateDrafts(
       date.id === undefined ? [] : ([[date.id, date]] as const),
     ),
   );
-  return drafts.flatMap((draft) => {
+  return drafts.map((draft) => {
     const original =
       draft.id === undefined ? undefined : originalByID.get(draft.id);
-    return original?.calendarDate &&
-      calendarChanges(original, draft).length === 0
+    // Compare and acknowledge the submitted label. Trimming untouched
+    // historical labels would turn an unrelated edit into a rename.
+    return {
+      original,
+      draft:
+        draft.label === original?.label
+          ? draft
+          : { ...draft, label: draft.label.trim() },
+    };
+  });
+}
+
+export function submittedImportantDateDrafts(
+  originals: readonly ContactImportantDateDraft[],
+  drafts: readonly ContactImportantDateDraft[],
+): ContactImportantDateDraft[] {
+  return profileDateDrafts(originals, drafts).map(({ draft }) => draft);
+}
+
+function changedImportantDateDrafts(
+  originals: readonly ContactImportantDateDraft[],
+  drafts: readonly ContactImportantDateDraft[],
+) {
+  return profileDateDrafts(originals, drafts).flatMap(({ original, draft }) => {
+    const changes = original ? calendarChanges(original, draft) : undefined;
+    return original?.calendarDate && changes?.length === 0
       ? []
-      : [{ draft, original }];
+      : [{ draft, original, changes }];
   });
 }
 
@@ -161,7 +185,7 @@ export function buildImportantDateChanges(
 
   const create: CreateImportantDateRequest[] = [];
   const update: ImportantDateChanges["update"] = [];
-  for (const { draft, original } of changedImportantDateDrafts(
+  for (const { draft, original, changes } of changedImportantDateDrafts(
     originals,
     currentDrafts,
   )) {
@@ -173,9 +197,7 @@ export function buildImportantDateChanges(
         id: draft.id,
         important_date: {
           ...request,
-          changed_fields: original
-            ? calendarChanges(original, draft)
-            : undefined,
+          changed_fields: changes,
         },
       });
     }

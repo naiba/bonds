@@ -61,7 +61,13 @@ export function useImportantDateMutations({
         source,
         operation.kind === "update" ? operation.id : undefined,
         payload,
-        operation.values,
+        // A cleared label can submit a different type name on each retry.
+        // Compare the values sent, including the default, after a lost reply.
+        {
+          ...operation.values,
+          label: payload.label ?? operation.values.label,
+          remind_me: payload.remind_me,
+        },
         operation.baseline,
       );
       if (!current()) throw new Error(t("common.error"));
