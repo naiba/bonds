@@ -73,7 +73,7 @@ export function useReminderMutations({
   const { t } = useTranslation();
 
   const { current, options } = contactCalendarWriter(scope);
-  const reserve = useCalendarSubmission("reminder");
+  const { reserve, reject } = useCalendarSubmission("reminder", closeSaveForm);
   const saveMutation = useMutation({
     ...options,
     mutationFn: async (operation: ReminderSaveMutationOperation) => {
@@ -125,8 +125,15 @@ export function useReminderMutations({
           : t("modules.reminders.added"),
       );
     },
-    onError: (error: APIError) => {
-      if (current()) message.error(error.message);
+    onError: (error: APIError, operation) => {
+      if (!current()) return;
+      if (error.code === "CONFLICT") {
+        reject(operation.source);
+        void queryClient.invalidateQueries({
+          queryKey: operation.listQueryKey,
+        });
+      }
+      message.error(error.message);
     },
   });
 

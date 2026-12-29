@@ -291,3 +291,59 @@ func TestVCardMultipleJobsRoundTripPreservesEmploymentIdentities(t *testing.T) {
 		}
 	}
 }
+
+func TestVCardMultibyteComponents(t *testing.T) {
+	svc, _, vaultID, userID := setupVCardTest(t)
+	const encoding = ";CHARSET=UTF-16LE;ENCODING=QUOTED-PRINTABLE:"
+	const body = "BEGIN:VCARD\r\nVERSION:2.1\r\n" +
+		"N" + encoding + "=41=00;=00=42=00\r\n" +
+		"ADR" + encoding + ";=00;=00=43=00;=00=44=00;=00;=00;=00\r\n" +
+		"ORG" + encoding + "=45=00=3B=00=46=00;=00=47=00\r\n" +
+		"BDAY:20000229\r\nEND:VCARD\r\n"
+	result, err := svc.ImportVCard(vaultID, userID, strings.NewReader(body))
+	if err != nil || result.ImportedCount != 1 || result.SkippedCount != 0 {
+		t.Fatalf("import: %+v %v", result, err)
+	}
+	var user models.User
+	if err := svc.db.First(&user, "id = ?", userID).Error; err != nil {
+		t.Fatal(err)
+	}
+	var syncedID string
+	for _, action := range []string{"created", "updated"} {
+		card, err := vcard.NewDecoder(strings.NewReader(body)).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		err = svc.db.Transaction(func(tx *gorm.DB) error {
+			var err error
+			syncedID, got, err = svc.UpsertContactFromVCard(tx, card, vaultID, userID, user.AccountID, syncedID, "/components.vcf", action, nil)
+			return err
+		})
+		if err != nil || got != action {
+			t.Fatalf("sync: %s %v", got, err)
+		}
+	}
+	for _, id := range []string{result.Contacts[0].ID, syncedID} {
+		exported, err := svc.ExportContact(id, vaultID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		card, err := vcard.NewDecoder(strings.NewReader(string(exported))).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := card.Name(); n == nil || n.FamilyName != "A" || n.GivenName != "B" {
+			t.Errorf("name: %+v", n)
+		}
+		if a := card.Addresses(); len(a) != 1 || a[0].StreetAddress != "C" || a[0].Locality != "D" {
+			t.Errorf("addresses: %+v", a)
+		}
+		if org := card.Get(vcard.FieldOrganization).Organization(); len(org) != 1 || org[0] != "E;F" {
+			t.Errorf("company: %q", org)
+		}
+		if got := strings.ReplaceAll(card.Value(vcard.FieldBirthday), "-", ""); got != "20000229" {
+			t.Errorf("birthday: %q", got)
+		}
+	}
+}

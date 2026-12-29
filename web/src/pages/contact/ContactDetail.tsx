@@ -1081,6 +1081,12 @@ export default function ContactDetail() {
         // visit. Local validation and explicit API denials leave it alone.
         requireCurrentWriter();
         const failure = error as APIError | undefined;
+        // A denied submission cannot be renewed with the same draft.
+        // Reopening reads a fresh profile, including linked date changes.
+        if (failure?.code === "CONFLICT") {
+          editor.closeSaved(operation.contact);
+          void refreshProfile(operation.contact.vaultId);
+        }
         if (
           failure &&
           !(failure instanceof Error) &&
@@ -1242,8 +1248,9 @@ export default function ContactDetail() {
       // confirmed favorite without replacing newer profile or calendar data.
       const favorite = data?.is_favorite;
       if (favorite !== undefined) {
-        queryClient.setQueryData<Contact>(queryKey, (detail) =>
-          detail && { ...detail, is_favorite: favorite },
+        queryClient.setQueryData<Contact>(
+          queryKey,
+          (detail) => detail && { ...detail, is_favorite: favorite },
         );
       }
       void queryClient.invalidateQueries({ queryKey });
@@ -1448,7 +1455,12 @@ export default function ContactDetail() {
         source,
         editor.isCurrent,
       );
-      const detailKey = ["vaults", source.vaultId, "contacts", source.contactId];
+      const detailKey = [
+        "vaults",
+        source.vaultId,
+        "contacts",
+        source.contactId,
+      ];
       const previous = queryClient.getQueryState<Contact>(detailKey);
       const [labels, detail] = await Promise.all([
         queryClient.fetchQuery(contactLabelAssignmentsQuery(source)),

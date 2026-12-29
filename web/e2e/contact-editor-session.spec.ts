@@ -3011,3 +3011,135 @@ for (const first of ["contact", "preferences"]) {
     expect(Date.parse(latest.first_met_at)).toBe(Date.parse(instant));
   });
 }
+
+for (const entry of ["dates", "reminders", "profile"]) {
+  test(
+    "reopen after rejected calendar edit " + entry,
+    async ({ page }, info) => {
+      const { api, createContact, vault } = await setupEditor(page);
+      const { path } = await createContact("Cedar", 1);
+      const profile = entry === "profile";
+      const reminder = entry === "reminders";
+      const endpoint = profile
+        ? path
+        : path + "/" + entry + "/" + (await api(path + "/" + entry))[0].id;
+
+      async function open(tab: Page, day: number) {
+        const dialog = tab.locator(".ant-modal:visible");
+        if (profile) {
+          await tab
+            .getByRole("button", { name: "edit Edit", exact: true })
+            .first()
+            .click();
+        } else {
+          await tab
+            .getByRole("navigation", { name: "Contact sections" })
+            .getByRole("button", {
+              name: reminder ? "Notes and records" : "Profile and contact",
+              exact: true,
+            })
+            .click();
+          const card = tab.locator(".ant-card").filter({
+            has: tab
+              .locator(".ant-card-head-title")
+              .filter({
+                hasText: reminder ? /^Reminders$/ : /^Important Dates$/,
+              }),
+          });
+          await card.locator('[aria-label="edit"]').click();
+        }
+        await expect(dialog).toHaveCSS("transform", "none");
+        const picker = (
+          profile
+            ? dialog
+                .locator(".ant-form-item")
+                .filter({
+                  has: tab.locator("label").filter({ hasText: /^Birthdate$/ }),
+                })
+                .last()
+            : dialog
+        ).locator(".ant-space-compact .ant-select");
+        await expect(picker).toHaveText(["2025", "January", String(day)]);
+        return { dialog, dayField: picker.nth(2) };
+      }
+
+      async function save(tab: Page, dialog: Locator) {
+        const response = tab.waitForResponse(
+          (r) => r.url().endsWith(endpoint) && r.request().method() === "PUT",
+        );
+        await submitCalendarEdit(dialog, profile);
+        return response;
+      }
+
+      await page.goto(path);
+      const first = await open(page, 1);
+      await pickCalendarOption(page, first.dayField, /^2$/);
+      const other = await page.context().newPage();
+      await other.goto(path);
+      const second = await open(other, 1);
+      await pickCalendarOption(other, second.dayField, /^3$/);
+
+      // Pause the PUT only after its submission number has been allocated.
+      const sent = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      await page.route("**/api" + endpoint, async (route) => {
+        if (route.request().method() === "PUT") {
+          sent.resolve();
+          await release.promise;
+        }
+        await route.continue();
+      });
+      const rejected = save(page, first.dialog);
+      await sent.promise;
+      try {
+        expect((await save(other, second.dialog)).status()).toBe(200);
+        await expect(second.dialog).toBeHidden();
+        expect(await other.pageErrors()).toEqual([]);
+      } finally {
+        release.resolve();
+      }
+      const conflict = await rejected;
+      expect(conflict.status()).toBe(409);
+      expect((await conflict.json()).error.code).toBe("CONFLICT");
+      await expect(
+        page.getByText(/This save is no longer valid/),
+      ).toBeVisible();
+      await expect(first.dialog.locator(".ant-btn-loading")).toHaveCount(0);
+
+      // Exercise the old retry path if a rejected draft is still editable.
+      const stale = await first.dayField.isVisible();
+      const { dialog } = stale ? first : await open(page, 3);
+      const name = profile
+        ? dialog.locator("#first_name")
+        : dialog.locator("input.ant-input").first();
+      await name.fill("Spruce");
+      const accepted = await save(page, dialog);
+      expect(accepted.status()).toBe(200);
+      await expect(dialog).toBeHidden();
+      await page.reload();
+      const dates = await api(path + "/dates");
+      const reminders = await api(path + "/reminders");
+      const pending = await api(vault + "/reminders");
+      console.log(
+        entry,
+        "stale",
+        stale,
+        "saved days",
+        dates[0].day,
+        reminders[0].day,
+        pending[0].day,
+      );
+      expect(dates).toMatchObject([{ day: reminder ? 1 : 3 }]);
+      expect(reminders).toMatchObject([{ day: 3 }]);
+      expect(pending).toMatchObject([{ day: 3 }]);
+      expect(
+        profile
+          ? (await api(path)).first_name
+          : (reminder ? reminders : dates)[0].label,
+      ).toBe("Spruce");
+      expect(stale).toBe(false);
+      await open(page, 3);
+      await page.screenshot({ path: info.outputPath("reopened-calendar.png") });
+    },
+  );
+}

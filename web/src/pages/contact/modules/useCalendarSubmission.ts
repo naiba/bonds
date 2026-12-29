@@ -120,17 +120,29 @@ export function useCalendarEditor<Row extends { id?: number }>(
 
 // Mutation scopes serialize sends, but a gateway can lose the response
 // after commit. Only the server can decide whether to POST or edit that row.
-export function useCalendarSubmission(kind: CalendarKind) {
+export function useCalendarSubmission(
+  kind: CalendarKind,
+  closeSaveForm: (source: ContactQueryScope) => void,
+) {
   const { t } = useTranslation();
-  const pending = useRef(new WeakMap<ContactQueryScope, PendingCalendarEdit>());
-  return async (
+  const pending = useRef(
+    new WeakMap<ContactQueryScope, PendingCalendarEdit | "reload">(),
+  );
+  function reject(source: ContactQueryScope) {
+    // A conflict is final for this opening. Even an already queued save
+    // must not reserve a later sequence using the rejected baseline.
+    pending.current.set(source, "reload");
+    closeSaveForm(source);
+  }
+  async function reserve(
     source: ContactQueryScope,
     id: number | undefined,
     request: object,
     fields: CalendarFields,
     initial?: CalendarFields,
-  ) => {
+  ) {
     const previous = pending.current.get(source);
+    if (previous === "reload") throw new Error(t("common.error"));
     const payload = JSON.stringify(request);
     if (previous && !previous.resolving && previous.payload === payload)
       return previous;
@@ -166,5 +178,6 @@ export function useCalendarSubmission(kind: CalendarKind) {
     };
     pending.current.set(source, edit);
     return edit;
-  };
+  }
+  return { reserve, reject };
 }

@@ -286,68 +286,80 @@ func decodeProperty(key string, field *Field, version string) error {
 	return nil
 }
 
-// Only literal wire semicolons can separate components. Feed those bytes
-// through the same decoder as the surrounding text: a Shift_JIS trail byte
-// can look like a backslash, and =3B is always data.
+// Decode complete characters before testing for separators. In UTF-16LE
+// the decoder still needs another byte after a literal 0x3B, while in
+// Shift_JIS a trailing 0x5C need not represent an escape.
 func decodeText(wire string, qp, structured bool, charset encoding.Encoding) (string, []int, error) {
-	var text strings.Builder
-	var out io.Writer = &text
-	var writer io.WriteCloser
-	source := wire
-	if charset != nil {
-		writer = transform.NewWriter(&text, charset.NewDecoder())
-		out = writer
-	}
-	var separators []int
-	for {
-		part, rest, more := wire, "", false
+	var quoted map[int]bool
+	if qp {
 		if structured {
-			part, rest, more = strings.Cut(wire, ";")
+			quoted = make(map[int]bool)
 		}
-		if qp {
-			var err error
-			part, err = decodeQuotedPrintable(part)
-			if err != nil {
-				return "", nil, err
-			}
-		}
-		if _, err := io.WriteString(out, part); err != nil {
+		var err error
+		wire, err = decodeQuotedPrintable(wire, quoted)
+		if err != nil {
 			return "", nil, err
 		}
-		if !more {
-			break
-		}
-		before := text.Len()
-		if _, err := io.WriteString(out, ";"); err != nil {
-			return "", nil, err
-		}
-		if text.Len() > before && strings.HasSuffix(text.String(), ";") && !escapedSeparator(text.String(), text.Len()-1) {
-			separators = append(separators, text.Len()-1)
-		}
-		wire = rest
 	}
-	if writer != nil {
-		// Some decoders substitute U+FFFD for truncated input on Close.
-		if err := writer.Close(); err != nil || !validReplacements(charset, source, qp, text.String()) {
+	text := wire
+	if charset != nil {
+		var err error
+		text, err = charset.NewDecoder().String(wire)
+		if err != nil || !validReplacements(charset, wire, text) {
 			return "", nil, errors.New("vcard: invalid encoded text")
 		}
 	}
-	return text.String(), separators, nil
+	if !structured {
+		return text, nil, nil
+	}
+	separators := componentSeparators(text)
+	if len(quoted) == 0 || len(separators) == 0 {
+		return text, separators, nil
+	}
+
+	// =3B denotes data. Only when it occurs do we need to map decoded
+	// separators back to source octets. Limit output to each prefix and
+	// then the single semicolon, keeping decoder state across components.
+	var decoder *encoding.Decoder
+	var src, dst []byte
+	if charset != nil {
+		decoder = charset.NewDecoder()
+		src, dst = []byte(wire), make([]byte, len(text))
+	}
+	in, out := 0, 0
+	literal := separators[:0]
+	for _, pos := range separators {
+		start, end := pos, pos+1
+		if decoder != nil {
+			prefix := pos - out
+			n, consumed, err := decoder.Transform(dst[out:pos], src[in:], true)
+			if n != prefix || err != transform.ErrShortDst {
+				return "", nil, errors.New("vcard: invalid encoded prefix")
+			}
+			start = in + consumed
+			n, consumed, err = decoder.Transform(dst[pos:pos+1], src[start:], true)
+			if n != 1 || (err != nil && err != transform.ErrShortDst) {
+				return "", nil, errors.New("vcard: invalid encoded separator")
+			}
+			end = start + consumed
+			in, out = end, pos+1
+		}
+		for i := start; i < end; i++ {
+			if wire[i] == ';' && !quoted[i] {
+				literal = append(literal, pos)
+				break
+			}
+		}
+	}
+	return text, literal, nil
 }
 
 // x/text also emits U+FFFD for damaged input. Check only the source
 // characters at those positions. Re-encoding the entire field would reject
 // valid alternative spellings such as GB18030's single-byte euro sign.
-func validReplacements(charset encoding.Encoding, wire string, qp bool, text string) bool {
+func validReplacements(charset encoding.Encoding, wire, text string) bool {
 	if !strings.ContainsRune(text, utf8.RuneError) {
 		return true
-	}
-	if qp {
-		var err error
-		wire, err = decodeQuotedPrintable(wire)
-		if err != nil {
-			return false
-		}
 	}
 	// A generic UTF-16 encoder always writes a big-endian BOM. Match
 	// the byte order actually selected by the decoder instead.
@@ -448,20 +460,18 @@ func (dec *Decoder) decodePayload(field *Field, legacy, binary bool) error {
 	if strings.HasSuffix(value, "=") {
 		return errors.New("vcard: truncated quoted-printable data")
 	}
-	// Join soft lines before locating structured separators. Keep encoded
-	// octets intact until each component has been isolated.
+	// Preserve transfer escapes until decodeText can record their origin.
 	if legacy {
 		field.Value = strings.ReplaceAll(value, "=\r\n", "")
 		return nil
 	}
 	// Later versions retain their extension parameter and wire text.
-	_, err := decodeQuotedPrintable(value)
+	_, err := decodeQuotedPrintable(value, nil)
 	return err
 }
 
-// A replacement cannot silently tolerate a partial escape. Decoding one
-// component at a time also preserves spaces immediately before separators.
-func decodeQuotedPrintable(value string) (string, error) {
+// Record escaped semicolons at their byte offsets before transcoding.
+func decodeQuotedPrintable(value string, quoted map[int]bool) (string, error) {
 	var decoded strings.Builder
 	for {
 		prefix, tail, found := strings.Cut(value, "=")
@@ -480,6 +490,9 @@ func decodeQuotedPrintable(value string) (string, error) {
 			return "", errors.New("vcard: invalid quoted-printable escape")
 		}
 		decoded.WriteString(prefix)
+		if quoted != nil && octet[0] == ';' {
+			quoted[decoded.Len()] = true
+		}
 		decoded.WriteByte(octet[0])
 		value = tail[2:]
 	}

@@ -9,11 +9,12 @@ The original decoder unescapes backslashes before a caller can distinguish a
 literal semicolon from a component separator. The encoder also lacks component
 escaping. Application-only splitting cannot recover that lost information.
 
-For N, ADR and ORG the decoder tracks literal semicolons as it restores
-quoted-printable octets. It feeds the entire field through one charset
-decoder and checks escaping at character boundaries. A Shift_JIS trail
-byte can look like a backslash on the wire. Both an encoded semicolon
-and an escaped one belong to their component. Empty components still occupy a position.
+For N, ADR and ORG the decoder records the byte offsets of quoted-printable
+=3B octets. It decodes the entire field before checking separators and
+backslashes. A UTF-16LE semicolon needs two bytes, and a Shift_JIS trail
+byte can look like a backslash on the wire. When =3B occurs, the decoder
+maps each candidate separator back to its source bytes to distinguish
+literal separators from data. Empty components still occupy a position.
 Field.Value retains the flat representation. Private metadata preserves
 ambiguous boundaries until the caller replaces the value. The encoder
 escapes each component individually. Name.ComponentCount lets device

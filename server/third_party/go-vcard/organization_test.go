@@ -93,3 +93,33 @@ func TestOrganizationStatefulCharset(t *testing.T) {
 		t.Fatalf("shifted company or department: %q", got)
 	}
 }
+
+func TestStructuredCharacterBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		charset, wire string
+		want          []string
+	}{
+		{"UTF-16LE", "=41=00;=00=42=00", []string{"A", "B"}},
+		{"UTF-16BE", "=00=41=00;=00=42", []string{"A", "B"}},
+		{"UTF-16", "=FF=FE;=00=41=00;=00;=00", []string{"", "A", "", ""}},
+		{"UTF-16", "=FE=FF=00=41=00=3B=00=42=00;=00=43", []string{"A;B", "C"}},
+		{"UTF-16LE", "=41=00=3B=00=42=00;=00=43=00", []string{"A;B", "C"}},
+		{"UTF-16LE", "=41=00=5C=00;=00=42=00;=00=43=00", []string{"A;B", "C"}},
+		{"UTF-16LE", ";=01=00;;=00=FD=FF", []string{"Ļ㬀", "�"}},
+		{"Shift_JIS", "=83=5C;=41=3B=42", []string{"ソ", "A;B"}},
+	} {
+		for _, property := range []string{"N", "ADR", "ORG"} {
+			t.Run(tc.charset+"/"+property, func(t *testing.T) {
+				body := "BEGIN:VCARD\r\nVERSION:2.1\r\n" + property + ";CHARSET=" + tc.charset + ";ENCODING=QUOTED-PRINTABLE:" + tc.wire + "\r\nEND:VCARD\r\n"
+				card, err := NewDecoder(strings.NewReader(body)).Decode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				field := card.Get(property)
+				if field.Value != strings.Join(tc.want, ";") || !reflect.DeepEqual(field.components(), tc.want) {
+					t.Fatalf("decoded %q components %q, want %q", field.Value, field.components(), tc.want)
+				}
+			})
+		}
+	}
+}

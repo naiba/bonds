@@ -46,7 +46,7 @@ export function useImportantDateMutations({
   const { t } = useTranslation();
 
   const { current, options } = contactCalendarWriter(scope);
-  const reserve = useCalendarSubmission("date");
+  const { reserve, reject } = useCalendarSubmission("date", closeSaveForm);
   const saveMutation = useMutation({
     ...options,
     mutationFn: async (operation: ImportantDateSaveMutationOperation) => {
@@ -108,8 +108,15 @@ export function useImportantDateMutations({
           : t("modules.important_dates.added"),
       );
     },
-    onError: (error: APIError) => {
-      if (current()) message.error(error.message);
+    onError: (error: APIError, operation) => {
+      if (!current()) return;
+      if (error.code === "CONFLICT") {
+        reject(operation.source);
+        void queryClient.invalidateQueries({
+          queryKey: operation.listQueryKey,
+        });
+      }
+      message.error(error.message);
     },
   });
 
