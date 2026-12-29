@@ -1,0 +1,179 @@
+package services
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
+	"gorm.io/gorm"
+)
+
+func reminderReplica(db *gorm.DB, offset time.Duration) *gorm.DB {
+	return db.Session(&gorm.Session{NowFunc: func() time.Time { return time.Now().Add(offset) }})
+}
+
+func createReplicaReminder(t *testing.T, ctx importantDateTestCtx, label string) models.ContactReminderScheduled {
+	t.Helper()
+	next, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+		Label: label, Year: new(2026), Month: new(12), Day: new(19), Type: "one_time",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return onlyPendingReminder(t, ctx, next.ID)
+}
+
+func TestReminderReplicaFailureStreak(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+		ch := reminderChannelForTest(t, ctx)
+		id := decemberBirthdayReminder(t, ctx)
+		time.Sleep(time.Hour)
+		fast, slow := reminderReplica(ctx.db, time.Minute), reminderReplica(ctx.db, 0)
+		fail := &mockMailer{sendErr: errors.New("provider rejected")}
+		success := &mockMailer{}
+		check := func(want int, active bool) {
+			t.Helper()
+			got := reminderChannelForTest(t, ctx)
+			if got.Fails != want || got.Active != active || got.DisabledByFailures == active {
+				t.Errorf("want %d failures active=%t, got %d active=%t automatic=%t", want, active, got.Fails, got.Active, got.DisabledByFailures)
+			}
+		}
+		// A fast replica's failure is followed by a slow replica's success.
+		NewReminderSchedulerService(fast, fail, nil).ProcessDueReminders()
+		check(1, true)
+		NewReminderSchedulerService(slow, success, nil).ProcessDueReminders()
+		check(0, true)
+		// The next acceptance moves the other way. Even an identical
+		// timestamp must not suppress the rejections that follow.
+		createReplicaReminder(t, ctx, "Visit")
+		NewReminderSchedulerService(fast, success, nil).ProcessDueReminders()
+		createReplicaReminder(t, ctx, "Call")
+		for i := 1; i <= maxChannelFails; i++ {
+			NewReminderSchedulerService(slow, fail, nil).ProcessDueReminders()
+			if i == 1 || i >= maxChannelFails-1 {
+				check(i, i < maxChannelFails)
+			}
+		}
+		NewReminderSchedulerService(fast, success, nil).ProcessDueReminders()
+		if len(fail.calls) != 11 || len(success.calls) != 2 {
+			t.Fatalf("rejects=%d accepts=%d", len(fail.calls), len(success.calls))
+		}
+		check(10, false)
+		notifications := NewNotificationService(ctx.db)
+		if _, err := notifications.Toggle(ch.ID, ctx.userID); err != nil {
+			t.Fatal(err)
+		}
+		check(0, true)
+		createReplicaReminder(t, ctx, "Follow up")
+		NewReminderSchedulerService(slow, fail, nil).ProcessDueReminders()
+		check(1, true)
+		for range 2 {
+			NewReminderSchedulerService(slow, success, nil).ProcessDueReminders()
+		}
+		check(0, true)
+		if len(fail.calls) != 12 || len(success.calls) != 3 {
+			t.Fatalf("after restart rejects=%d accepts=%d", len(fail.calls), len(success.calls))
+		}
+		assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 15)
+		assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
+		if next := onlyPendingReminder(t, ctx, id); ptrToStr(next.StartDate) != "2027-12-19" {
+			t.Errorf("birthday advanced incorrectly: %v", next.ScheduledAt)
+		}
+	})
+}
+
+func TestReminderReplicaAcceptanceOrder(t *testing.T) {
+	for _, scenario := range []string{"late_confirmation", "equal_clocks", "slow_provider", "manual_reset", "read_outage"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				if err := ctx.db.Model(&ch).Update("fails", 9).Error; err != nil {
+					t.Fatal(err)
+				}
+				first := onlyPendingReminder(t, ctx, decemberBirthdayReminder(t, ctx))
+				second := createReplicaReminder(t, ctx, "Visit")
+				outage := interruptReminderConfirmation(t, ctx)
+				if scenario == "read_outage" {
+					const hook = "test:unavailable_history"
+					if err := ctx.db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+						if outage.Load() {
+							tx.AddError(errors.New("read unavailable"))
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { ctx.db.Callback().Query().Remove(hook) })
+				}
+				offset := time.Minute
+				if scenario == "equal_clocks" {
+					offset = 0
+				}
+				if scenario == "slow_provider" {
+					offset = -offset
+				}
+				failure := &mockMailer{sendErr: errors.New("rejected")}
+				reject := func() {
+					NewReminderSchedulerService(reminderReplica(ctx.db, -offset), failure, nil).processOne(&second)
+				}
+				success := &preferenceChangeMailer{change: func() {
+					if scenario == "slow_provider" {
+						reject()
+					} else {
+						outage.Store(true)
+					}
+				}}
+				time.Sleep(time.Hour + time.Minute)
+				if scenario == "read_outage" {
+					if err := ctx.db.Model(&ch).Update("fails", 8).Error; err != nil {
+						t.Fatal(err)
+					}
+					reject()
+					if reminderChannelForTest(t, ctx).Fails != 9 {
+						t.Fatal("missing prior failure")
+					}
+				}
+				NewReminderSchedulerService(reminderReplica(ctx.db, offset), success, nil).processOne(&first)
+				outage.Store(false)
+				want := 1
+				if scenario == "slow_provider" {
+					want = 0
+				} else {
+					reject()
+					if paused := reminderChannelForTest(t, ctx); paused.Active || paused.Fails != 10 || !paused.DisabledByFailures {
+						t.Fatal("expected automatic pause before recovery")
+					}
+					if scenario == "manual_reset" {
+						if _, err := NewNotificationService(ctx.db).Toggle(ch.ID, ctx.userID); err != nil {
+							t.Fatal(err)
+						}
+						second = createReplicaReminder(t, ctx, "Follow up")
+						reject()
+					}
+				}
+				time.Sleep(time.Minute)
+				for range 2 {
+					if err := recoverReminderReceipts(ctx.db); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got := reminderChannelForTest(t, ctx)
+				if !got.Active || got.DisabledByFailures || got.Fails != want {
+					t.Errorf("after recovery got failures=%d active=%t automatic=%t, want %d active", got.Fails, got.Active, got.DisabledByFailures, want)
+				}
+				rejections := 1
+				if scenario == "manual_reset" || scenario == "read_outage" {
+					rejections++
+				}
+				if len(success.calls) != 1 || len(failure.calls) != rejections {
+					t.Fatalf("unexpected delivery counts %d/%d", len(success.calls), len(failure.calls))
+				}
+				assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, int64(1+rejections))
+				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
+			})
+		})
+	}
+}

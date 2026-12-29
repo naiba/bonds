@@ -71,6 +71,17 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	localDelivery := scheduledReminderDay(current, userLocation(channel.User))
 	subject, htmlBody := reminderDeliveryContent(reminder, localDelivery, locale, enableAltCalendar, contactName)
 
+	// If storage goes offline during the provider call, a later retry
+	// can still clear failures known to precede this attempt.
+	var lastFailure uint
+	if channel.Fails > 0 {
+		lastFailure, err = lastReminderFailureID(s.db, channel.ID)
+		if err != nil {
+			log.Printf("[reminder-scheduler] Read failure history for channel %d: %v", channel.ID, err)
+			return
+		}
+	}
+
 	// Loading recipients and formatting can overlap an in-place correction.
 	// Commit the attempt against this exact instant as the last step before
 	// dispatch. A conditional write serializes with both SQLite and Postgres
@@ -112,8 +123,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		return
 	}
 	sendErr := s.sendReminder(channel, subject, htmlBody)
-	// SQLite orders timestamp text by wall time. Use the same UTC clock
-	// for success, failure, test messages and the failure reset boundary.
+	// SentAt records the local observation, not the order across replicas.
 	sentAt := s.db.NowFunc().UTC()
 	if sendErr != nil {
 		if err := s.handleFailure(claim.id, channel, subject, htmlBody, sendErr, sentAt); err != nil {
@@ -124,7 +134,14 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	// Once the provider accepts, a failed history write is never a reason
 	// to send again. Keep the claim until its receipt has committed.
 	confirmed = true
-	if err := claim.confirm(current, localDelivery, subject, htmlBody, sentAt); err != nil {
+	// A slower provider may have returned after another replica recorded
+	// a rejection. Freeze the observed boundary before any receipt retry.
+	if id, err := lastReminderFailureID(s.db, channel.ID); err == nil {
+		lastFailure = id
+	} else {
+		log.Printf("[reminder-scheduler] Retaining pre-send failure boundary for channel %d: %v", channel.ID, err)
+	}
+	if err := claim.confirm(current, localDelivery, subject, htmlBody, sentAt, lastFailure); err != nil {
 		log.Printf("[reminder-scheduler] Record successful delivery for scheduled reminder %d: %v", current.ID, err)
 	}
 }
@@ -369,9 +386,9 @@ func (s *ReminderSchedulerService) handleFailure(deliveryID uint, channel *model
 		}
 		errMsg := sendErr.Error()
 		attempt := models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body, Error: &errMsg}
-		// An older rejection and a rejection at a replaced destination
-		// still belong in history, but neither extends this failure streak.
-		if sameDeliveryTarget(channel, &current) && (current.FailureResetAt == nil || !now.Before(*current.FailureResetAt)) {
+		// Under the channel lock the history ID orders committed failures.
+		// Comparing replica clocks here could silently drop a real rejection.
+		if sameDeliveryTarget(channel, &current) {
 			attempt.ReminderDeliveryID = &deliveryID
 		}
 		if err := tx.Create(&attempt).Error; err != nil {
@@ -471,7 +488,12 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 		if frequency > remainingYears+1 {
 			return reminderOccurrence{}
 		}
-		if yearly, ok := calcNextYearlySchedule(reminder, base, time.UTC); ok {
+		if hasLunarReminderSource(reminder) {
+			yearly, ok := calcNextYearlySchedule(reminder, base, time.UTC)
+			if !ok {
+				// An exhausted lunar series has no Gregorian fallback.
+				return reminderOccurrence{}
+			}
 			next = yearly
 		} else {
 			next = addMonthsOnAnchorDay(base, 12*frequency, reminder.Day)
@@ -487,29 +509,19 @@ func nextScheduleFromStart(reminder *models.ContactReminder, preferredTime *stri
 }
 
 func calcNextYearlySchedule(reminder *models.ContactReminder, now time.Time, location *time.Location) (time.Time, bool) {
-	calendarType := calendarPkg.CalendarType(reminder.CalendarType)
-	if calendarType == "" || calendarType == calendarPkg.Gregorian || reminder.OriginalMonth == nil || reminder.OriginalDay == nil {
+	if !hasLunarReminderSource(reminder) {
 		return time.Time{}, false
 	}
-	converter, ok := calendarPkg.Get(calendarType)
+	converter, ok := calendarPkg.Get(calendarPkg.Lunar)
 	if !ok {
 		return time.Time{}, false
 	}
-	next, err := converter.NextOccurrence(calendarPkg.DateInfo{Day: *reminder.OriginalDay, Month: *reminder.OriginalMonth}, now)
-	if err != nil {
-		log.Printf("[reminder-scheduler] calendar NextOccurrence failed: %v", err)
+	year := calendarYearForGregorianDate(converter, now)
+	next, ok := lunarReminderOnOrAfter(reminder, converter, year, civilDay(now).AddDate(0, 0, 1))
+	if !ok {
 		return time.Time{}, false
 	}
-	// Count intervals in the source calendar, even when the occurrence
-	// falls in January of a different Gregorian year.
-	if interval := reminderInterval(reminder); interval > 1 {
-		first := time.Date(next.Year, time.Month(next.Month), next.Day, 0, 0, 0, 0, time.UTC)
-		next, err = converter.ToGregorian(calendarPkg.DateInfo{Year: calendarYearForGregorianDate(converter, first) + interval - 1, Month: *reminder.OriginalMonth, Day: *reminder.OriginalDay})
-		if err != nil {
-			return time.Time{}, false
-		}
-	}
-	return atLocalReminderTime(calendarDay(next), now.Hour(), now.Minute(), location), true
+	return atLocalReminderTime(next, now.Hour(), now.Minute(), location), true
 }
 
 // addMonthsOnAnchorDay 把 base 往后推 months 个月，日子取提醒自己的锚点日，

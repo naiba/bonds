@@ -823,6 +823,29 @@ func atLocalReminderTime(day time.Time, hour, minute int, loc *time.Location) ti
 	return local
 }
 
+// NextOccurrence may skip an unrepresentable civil day. Adding years to
+// that result shifts multi-year series. Only project years on the original
+// interval, both when seeking from the start and after a delivery.
+func lunarReminderOnOrAfter(r *models.ContactReminder, converter calendarPkg.Converter, year int, earliest time.Time) (time.Time, bool) {
+	date := calendarPkg.DateInfo{Month: *r.OriginalMonth, Day: *r.OriginalDay}
+	if !calendarPkg.ValidLunarMonthDay(date.Month, date.Day) {
+		return time.Time{}, false
+	}
+	interval := reminderInterval(r)
+	for date.Year = year; date.Year <= lastCalendarYear; date.Year += interval {
+		if projected, err := converter.ToGregorian(date); err == nil {
+			day := calendarDay(projected)
+			if !day.Before(earliest) && ValidCalendarYear(day.Year()) {
+				return day, true
+			}
+		}
+		if interval > lastCalendarYear-date.Year {
+			break
+		}
+	}
+	return time.Time{}, false
+}
+
 func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, start time.Time) reminderOccurrence {
 	if !ValidCalendarYear(start.Year()) || !ValidCalendarYear(now.Year()) {
 		return reminderOccurrence{}
@@ -857,12 +880,16 @@ func scheduleFromStart(r *models.ContactReminder, preferredTime *string, now, st
 			day := reminderMonthDay(r, start)
 			candidate = addMonthsOnAnchorDay(start, months/interval*interval, &day)
 		case "recurring_year":
-			if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(r.CalendarType)); ok && r.CalendarType != string(calendarPkg.Gregorian) && r.OriginalDay != nil && r.OriginalMonth != nil {
+			if hasLunarReminderSource(r) {
+				converter, ok := calendarPkg.Get(calendarPkg.Lunar)
+				if !ok {
+					return reminderOccurrence{}
+				}
 				year := calendarYearForGregorianDate(converter, start)
 				years := calendarYearForGregorianDate(converter, today) - year
-				projected, err := converter.ToGregorian(calendarPkg.DateInfo{Year: year + years/interval*interval, Month: *r.OriginalMonth, Day: *r.OriginalDay})
-				if err == nil {
-					candidate = calendarDay(projected)
+				candidate, ok = lunarReminderOnOrAfter(r, converter, year+years/interval*interval, today)
+				if !ok {
+					return reminderOccurrence{}
 				}
 			} else {
 				years := today.Year() - start.Year()
