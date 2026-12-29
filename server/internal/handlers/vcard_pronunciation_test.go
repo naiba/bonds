@@ -83,3 +83,34 @@ func TestBirthdaySoundImport(t *testing.T) {
 		})
 	}
 }
+
+func TestBirthdayImportWithReplacementCharacter(t *testing.T) {
+	ts := setupTestServerWithStorage(t)
+	token, _ := ts.registerTestUser(t, "reader@example.org")
+	path := "/api/vaults/" + ts.createTestVault(t, token, "Charset").ID + "/contacts"
+	card := func(name, date string) string {
+		return "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=UTF-16LE;ENCODING=QUOTED-PRINTABLE:" + name + "\r\nBDAY:" + date + "\r\nEND:VCARD\r\n"
+	}
+	raw := card("=41=00=FD=FF", "19920411") + card("=FD=FF=00=D8", "20050810") + card("=42=00", "20060215")
+	r := ts.doMultipartUpload(t, path+"/import", token, "file", "dates.vcf", "text/vcard", []byte(raw))
+	var result dto.VCardImportResponse
+	if r.Code != 201 || json.Unmarshal(parseResponse(t, r).Data, &result) != nil {
+		t.Fatal(r.Code)
+	}
+	t.Logf("HTTP %d imported=%d skipped=%d", r.Code, result.ImportedCount, result.SkippedCount)
+	if result.ImportedCount != 2 || len(result.Contacts) != 2 || result.SkippedCount != 1 || len(result.Errors) != 1 {
+		t.Fatal("expected exactly the damaged card to be skipped")
+	}
+	out := ts.doRequest("GET", path+"/export", "", token)
+	if out.Code != 200 || strings.Count(out.Body.String(), "BDAY:") != 2 {
+		t.Fatalf("unexpected exported birthdays: %d %q", out.Code, out.Body.String())
+	}
+	for i, want := range []struct{ name, date string }{{"A\uFFFD", "1992-04-11"}, {"B", "2006-02-15"}} {
+		person := result.Contacts[i]
+		response := ts.doRequest("GET", path+"/"+person.ID+"/vcard", "", token)
+		body := response.Body.String()
+		if response.Code != 200 || person.FirstName != want.name || !strings.Contains(body, "FN:"+want.name+"\r\n") || !strings.Contains(body, "BDAY:"+want.date+"\r\n") {
+			t.Fatalf("unexpected exported contact %q", body)
+		}
+	}
+}

@@ -267,3 +267,80 @@ func TestMediaValueTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestParameterFromStandardCard(t *testing.T) {
+	for _, tc := range []struct {
+		version, wire string
+		want          []string
+	}{
+		{"4.0", `"Beijing, China"`, []string{"Beijing, China"}},
+		{"4.0", `"a,b","c;d","e:f",plain`, []string{"a,b", "c;d", "e:f", "plain"}},
+		{"4.0", `^^n,^',^n,^x,end^`, []string{"^n", "\"", "\n", "^x", "end^"}},
+		{"4.0", "\"north^\r\n 'wing^'^^^n\"", []string{"north\"wing\"^\n"}},
+		{"4.0", `"a\","b\,c",\n,\\,end\`, []string{`a\`, `b\,c`, `\n`, `\\`, `end\`}},
+		{"3.0", `"a\,b",^^,^',^n`, []string{"a,b", "^^", "^'", "^n"}},
+		{"2.1", `"a\,b",^^,^',^n`, []string{"a,b", "^^", "^'", "^n"}},
+	} {
+		t.Run(tc.version+"/"+tc.wire, func(t *testing.T) {
+			raw := "BEGIN:VCARD\r\nVERSION:" + tc.version + "\r\nBDAY;X-SOURCE=" + tc.wire + ":19920411\r\nEND:VCARD\r\n"
+			card, err := NewDecoder(strings.NewReader(raw)).Decode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := card.Get("BDAY"); got.Value != "19920411" || !reflect.DeepEqual(got.Params["X-SOURCE"], tc.want) {
+				t.Fatalf("want %q, got %#v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestDeclaredCharsetReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		charset, octets, want string
+	}{
+		{"UTF-8", "=EF=BF=BD", "\uFFFD"},
+		{"UTF-16LE", "=41=00=FD=FF=42=00", "A\uFFFDB"},
+		{"UTF-16BE", "=FF=FD=D8=3D=DE=00=FF=FD", "\uFFFD😀\uFFFD"},
+		{"UTF-16", "=FF=FE=FD=FF=FD=FF", "\uFFFD\uFFFD"},
+		{"UTF-16", "=FE=FF=FF=FD", "\uFFFD"},
+		{"UTF-16", "=FF=FD", "\uFFFD"},
+		{"GB18030", "=84=31=A4=37", "\uFFFD"},
+		{"GB18030", "=80=84=31=A4=37", "€\uFFFD"},
+		{"GB18030", "=84=31=A4=37=81", ""},
+		{"UTF-16LE", "=FD=FF=00=D8", ""},
+		{"UTF-16LE", "=FD=FF=00=DC=FD=FF", ""},
+		{"UTF-16LE", "=00=FD=FF", ""},
+		{"UTF-16BE", "=FF=FD=FF", ""},
+		{"UTF-8", "=EF=BF=BD=EF", ""},
+		{"US-ASCII", "=FF", ""},
+		{"Shift_JIS", "=82", ""},
+		{"windows-1252", "=81", ""},
+	} {
+		t.Run(tc.charset+"/"+tc.octets, func(t *testing.T) {
+			raw := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;CHARSET=" + tc.charset + ";ENCODING=QUOTED-PRINTABLE:" + tc.octets + "\r\nEND:VCARD\r\n"
+			card, err := NewDecoder(strings.NewReader(raw)).Decode()
+			if tc.want == "" {
+				if err == nil {
+					t.Fatal("accepted invalid bytes", card.Value("FN"))
+				}
+			} else if err != nil || card.Value("FN") != tc.want {
+				t.Fatalf("want %q, got %q, error %v", tc.want, card.Value("FN"), err)
+			}
+		})
+	}
+}
+
+// Older exports could place backslash-quoted text outside quotes. This
+// spelling cannot be a v4 quoted-string, unlike a closing quote after a path.
+func TestHistoricalParameterQuotes(t *testing.T) {
+	const params = `X-ROOM=North\, East;X-ROOM=\"A\"^;LABEL="C:\",West`
+	const raw = "BEGIN:VCARD\r\nVERSION:4.0\r\nADR;" + params + ":;;;;;;\r\nEND:VCARD\r\n"
+	card, err := NewDecoder(strings.NewReader(raw)).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := card.Get("ADR").Params
+	if !reflect.DeepEqual(got["X-ROOM"], []string{"North, East", "\"A\"^"}) || !reflect.DeepEqual(got["LABEL"], []string{"C:\\", "West"}) {
+		t.Fatalf("unexpected parameters %q", got)
+	}
+}

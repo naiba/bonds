@@ -284,3 +284,33 @@ func TestBrokenContactParameter(t *testing.T) {
 		}
 	}
 }
+
+// Compare with independently written content lines. A private escaping scheme
+// shared by the encoder and decoder would also pass a round-trip test.
+func TestParameterWireFormat(t *testing.T) {
+	for _, tc := range []struct {
+		version, key string
+		values       []string
+		wire         string
+	}{
+		{"4.0", "LABEL", []string{"Office, East"}, `LABEL="Office, East"`},
+		{"4.0", "LABEL", []string{"North: \"A\"; 1^2\r\nEast"}, `LABEL="North: ^'A^'; 1^^2^nEast"`},
+		{"4.0", "X-ROOM", []string{"a,b", "c;d", "e:f", `a\b`, "^n", "x\ny"}, `X-ROOM="a,b","c;d","e:f",a\b,^^n,x^ny`},
+		{"4.0", "X-ROOM", []string{`a\`, `b\,c`}, `X-ROOM="a\","b\,c"`},
+		{"4.0", "TYPE", []string{"home", "work"}, `TYPE=home,work`},
+		{"3.0", "LABEL", []string{"Office, East", "^n"}, `LABEL=Office\, East;LABEL=^n`},
+		{"2.1", "X-ROOM", []string{"^\"a\\b\n"}, `X-ROOM=^\"a\\b\n`},
+	} {
+		t.Run(tc.version+"/"+tc.wire, func(t *testing.T) {
+			card := Card{"VERSION": {{Value: tc.version}}, "ADR": {{Value: ";;;;;;", Params: Params{tc.key: tc.values}}}}
+			var b bytes.Buffer
+			if err := NewEncoder(&b).Encode(card); err != nil {
+				t.Fatal(err)
+			}
+			want := "BEGIN:VCARD\r\nVERSION:" + tc.version + "\r\nADR;" + tc.wire + ":;;;;;;\r\nEND:VCARD\r\n"
+			if b.String() != want {
+				t.Fatalf("want %q, got %q", want, b.String())
+			}
+		})
+	}
+}

@@ -19,6 +19,18 @@ func NewEncoder(w io.Writer) *Encoder {
 
 // Encode formats a card. The card must have a FieldVersion field.
 func (enc *Encoder) Encode(c Card) error {
+	return enc.encode(c, formatLine)
+}
+
+// EncodeRevision preserves the byte representation used for pending CardDAV
+// receipts. It is only for comparing revisions, never for sending a card.
+func (enc *Encoder) EncodeRevision(c Card) error {
+	return enc.encode(c, func(key string, field *Field, version string) string {
+		return formatContentLine(key, field, version, false)
+	})
+}
+
+func (enc *Encoder) encode(c Card, line func(string, *Field, string) string) error {
 	begin := "BEGIN:VCARD\r\n"
 	if _, err := io.WriteString(enc.w, begin); err != nil {
 		return err
@@ -28,7 +40,7 @@ func (enc *Encoder) Encode(c Card) error {
 	if version == nil {
 		return errors.New("vcard: VERSION field missing")
 	}
-	if _, err := io.WriteString(enc.w, formatLine(FieldVersion, version, version.Value)+"\r\n"); err != nil {
+	if _, err := io.WriteString(enc.w, line(FieldVersion, version, version.Value)+"\r\n"); err != nil {
 		return err
 	}
 
@@ -43,7 +55,7 @@ func (enc *Encoder) Encode(c Card) error {
 			continue
 		}
 		for _, f := range fields {
-			if _, err := io.WriteString(enc.w, formatLine(k, f, version.Value)+"\r\n"); err != nil {
+			if _, err := io.WriteString(enc.w, line(k, f, version.Value)+"\r\n"); err != nil {
 				return err
 			}
 		}
@@ -55,6 +67,10 @@ func (enc *Encoder) Encode(c Card) error {
 }
 
 func formatLine(key string, field *Field, version string) string {
+	return formatContentLine(key, field, version, version == "4.0")
+}
+
+func formatContentLine(key string, field *Field, version string, v4Params bool) string {
 	var s string
 
 	if field.Group != "" {
@@ -68,13 +84,18 @@ func formatLine(key string, field *Field, version string) string {
 	}
 	sort.Strings(keys)
 	for _, pk := range keys {
-		for _, pv := range field.Params[pk] {
+		for i, pv := range field.Params[pk] {
 			// Params keeps the source declaration for revision checks. The
 			// encoded value after conversion is always UTF-8.
 			if pk == "CHARSET" && field.convertedCharset {
 				pv = "UTF-8"
 			}
-			s += ";" + formatParam(pk, pv, version)
+			if i == 0 || !v4Params {
+				s += ";" + pk + "="
+			} else {
+				s += ","
+			}
+			s += formatParam(pk, pv, version, v4Params)
 		}
 	}
 
@@ -124,19 +145,35 @@ func uriParameter(key, version string) bool {
 	return version == "4.0" && (key == ParamGeolocation || key == "AUTHOR")
 }
 
-func formatParam(k, v, version string) string {
+func formatParam(k, v, version string, v4Params bool) string {
 	if uriParameter(k, version) {
-		return k + `="` + uriValueFormatter.Replace(v) + `"`
+		return `"` + uriValueFormatter.Replace(v) + `"`
+	}
+	if v4Params {
+		// RFC 6350 delimits each parameter element independently. RFC 6868
+		// escapes quotes and newlines, but a backslash is ordinary data.
+		value := caretFormatter.Replace(v)
+		if strings.ContainsAny(value, ",:;") || strings.HasSuffix(value, `\`) {
+			// TYPE also allows an entire list in quotes. Preserve the old
+			// distinction for a custom label containing a literal comma.
+			if strings.EqualFold(k, ParamType) {
+				value = strings.ReplaceAll(value, ",", `\,`)
+			}
+			return `"` + value + `"`
+		}
+		return value
 	}
 	value := paramFormatter.Replace(v)
 	// A colon or semicolon inside a value cannot delimit a property.
 	if strings.ContainsAny(value, ":;") {
 		value = `"` + value + `"`
 	}
-	return k + "=" + value
+	return value
 }
 
 var uriValueFormatter = strings.NewReplacer("\r", "%0D", "\n", "%0A", "\\", "%5C")
+
+var caretFormatter = strings.NewReplacer("^", "^^", `"`, "^'", "\r\n", "^n", "\r", "^n", "\n", "^n")
 
 // A contact label can contain literal quotes even when no outer
 // quotes are needed. Property TEXT has different escaping rules.

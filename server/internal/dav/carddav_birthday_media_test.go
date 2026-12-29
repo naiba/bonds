@@ -23,6 +23,8 @@ func TestDeviceBirthdayMedia(t *testing.T) {
 		hidden         bool
 		status         int
 	}{
+		{"literal_charset_valid", "NOTE;CHARSET=UTF-16LE:\xfd\xff\r\nBDAY:19920412", false, 201},
+		{"literal_charset_invalid", "NOTE;CHARSET=UTF-16LE:\xfd\xff\x00\xd8\r\nBDAY:19920412", false, 400},
 		{"directory_invalid", "item1.ORG-DIRECTORY:https://example.org/ok\r\nitem7.OrG-DiReCtOrY:https://directory.example.org:8\r\n x43/a,b;c", false, 400},
 		{"directory_valid", "item1.ORG-DIRECTORY:https://example.org/ok\r\nitem7.OrG-DiReCtOrY:https://directory.example.org:8\r\n 443/a,b;c", false, 201},
 		{"literal_quoted", "item4.SOUND;VALUE=uri:cid:desk.%22voice+tag%22%40example.org\r\nBDAY:19920412", false, 201},

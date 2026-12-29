@@ -2,6 +2,7 @@ package vcard
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -82,7 +83,7 @@ func (dec *Decoder) readLine(legacy, continuingQP bool, wire *strings.Builder) (
 			if continuingQP {
 				break
 			}
-			if _, field, err := parseProperty(sb.String()); err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable") {
+			if _, field, err := parseProperty(sb.String(), ""); err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable") {
 				break
 			}
 		}
@@ -192,7 +193,7 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 		if strings.EqualFold(line, "END:VCARD") {
 			return card, nil
 		}
-		key, field, err := parseProperty(line)
+		key, field, err := parseProperty(line, version)
 		if err != nil {
 			return nil, err
 		}
@@ -219,7 +220,7 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 func decodeProperty(key string, field *Field, version string) error {
 	transfer := field.Params.Get("ENCODING")
 	qp := version == "2.1" && strings.EqualFold(transfer, "quoted-printable")
-	var decoder *encoding.Decoder
+	var charset encoding.Encoding
 	if names, ok := field.Params["CHARSET"]; ok {
 		if len(names) != 1 {
 			return errors.New("vcard: ambiguous charset")
@@ -229,16 +230,16 @@ func decodeProperty(key string, field *Field, version string) error {
 			return errors.New("vcard: unsupported charset")
 		}
 		if !strings.EqualFold(transfer, "b") && !strings.EqualFold(transfer, "base64") && enc != unicode.UTF8 {
-			decoder = enc.NewDecoder()
+			charset = enc
 			field.convertedCharset = true
 		}
 	}
 	structured := structuredProperty(key)
 	text := field.Value
 	var separators []int
-	if decoder != nil || qp {
+	if charset != nil || qp {
 		var err error
-		text, separators, err = decodeText(text, qp, structured, decoder)
+		text, separators, err = decodeText(text, qp, structured, charset)
 		if err != nil {
 			return err
 		}
@@ -251,7 +252,7 @@ func decodeProperty(key string, field *Field, version string) error {
 		return &ValueError{Property: key, Err: err}
 	}
 	if structured {
-		if decoder == nil && !qp {
+		if charset == nil && !qp {
 			separators = componentSeparators(text)
 		}
 		field.setComponents(parseComponents(text, separators))
@@ -267,12 +268,13 @@ func decodeProperty(key string, field *Field, version string) error {
 // Only literal wire semicolons can separate components. Feed those bytes
 // through the same decoder as the surrounding text: a Shift_JIS trail byte
 // can look like a backslash, and =3B is always data.
-func decodeText(wire string, qp, structured bool, decoder *encoding.Decoder) (string, []int, error) {
+func decodeText(wire string, qp, structured bool, charset encoding.Encoding) (string, []int, error) {
 	var text strings.Builder
 	var out io.Writer = &text
 	var writer io.WriteCloser
-	if decoder != nil {
-		writer = transform.NewWriter(&text, decoder)
+	source := wire
+	if charset != nil {
+		writer = transform.NewWriter(&text, charset.NewDecoder())
 		out = writer
 	}
 	var separators []int
@@ -305,11 +307,59 @@ func decodeText(wire string, qp, structured bool, decoder *encoding.Decoder) (st
 	}
 	if writer != nil {
 		// Some decoders substitute U+FFFD for truncated input on Close.
-		if err := writer.Close(); err != nil || strings.ContainsRune(text.String(), utf8.RuneError) {
+		if err := writer.Close(); err != nil || !validReplacements(charset, source, qp, text.String()) {
 			return "", nil, errors.New("vcard: invalid encoded text")
 		}
 	}
 	return text.String(), separators, nil
+}
+
+// x/text also emits U+FFFD for damaged input. Check only the source
+// characters at those positions. Re-encoding the entire field would reject
+// valid alternative spellings such as GB18030's single-byte euro sign.
+func validReplacements(charset encoding.Encoding, wire string, qp bool, text string) bool {
+	if !strings.ContainsRune(text, utf8.RuneError) {
+		return true
+	}
+	if qp {
+		var err error
+		wire, err = decodeQuotedPrintable(wire)
+		if err != nil {
+			return false
+		}
+	}
+	// A generic UTF-16 encoder always writes a big-endian BOM. Match
+	// the byte order actually selected by the decoder instead.
+	if charset == unicode.UTF16(unicode.BigEndian, unicode.UseBOM) {
+		if strings.HasPrefix(wire, "\xff\xfe") {
+			charset = unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM)
+			wire = wire[2:]
+		} else {
+			charset = unicode.UTF16(unicode.BigEndian, unicode.IgnoreBOM)
+			wire = strings.TrimPrefix(wire, "\xfe\xff")
+		}
+	}
+	const replacement = "\uFFFD"
+	marker, err := charset.NewEncoder().String(replacement)
+	if err != nil {
+		return false
+	}
+	decoder := charset.NewDecoder()
+	src, dst := []byte(wire), make([]byte, len(text))
+	for {
+		i := strings.Index(text, replacement)
+		if i < 0 {
+			return true
+		}
+		// Bound the output to the prefix to locate the next source
+		// character, even when the same bytes occur across a boundary.
+		n, consumed, err := decoder.Transform(dst[:i], src, true)
+		if n != i || err != transform.ErrShortDst || !bytes.HasPrefix(src[consumed:], []byte(marker)) {
+			return false
+		}
+		text = text[i+len(replacement):]
+		src = src[consumed+len(marker):]
+	}
 }
 
 func validateBase64(value string) error {
@@ -423,7 +473,7 @@ func startsProperty(line string) bool {
 		return true
 	}
 	if strings.ContainsAny(header, ".;") {
-		_, _, err := parseProperty(line)
+		_, _, err := parseProperty(line, "2.1")
 		return err == nil
 	}
 	return false
@@ -441,14 +491,14 @@ func validToken(s string) bool {
 }
 
 func parseLine(l string) (string, *Field, error) {
-	key, field, err := parseProperty(l)
+	key, field, err := parseProperty(l, "")
 	if err == nil {
 		err = decodeProperty(key, field, "")
 	}
 	return key, field, err
 }
 
-func parseProperty(l string) (key string, field *Field, err error) {
+func parseProperty(l, version string) (key string, field *Field, err error) {
 	field = new(Field)
 	if i := strings.IndexAny(l, ".;:"); i >= 0 && l[i] == '.' {
 		if !validToken(l[:i]) {
@@ -462,7 +512,7 @@ func parseProperty(l string) (key string, field *Field, err error) {
 	}
 
 	if hasParams {
-		field.Params, l, err = parseParams(l)
+		field.Params, l, err = parseParams(l, version)
 		if err != nil {
 			return
 		}
@@ -481,7 +531,7 @@ func parseKey(s string) (key string, params bool, tail string, err error) {
 	return strings.ToUpper(s[:i]), s[i] == ';', s[i+1:], nil
 }
 
-func parseParams(s string) (Params, string, error) {
+func parseParams(s, version string) (Params, string, error) {
 	params := make(Params)
 	for {
 		i := strings.IndexAny(s, "=;:")
@@ -501,7 +551,7 @@ func parseParams(s string) (Params, string, error) {
 		} else {
 			s = s[i+1:]
 			var err error
-			params[key], s, err = parseParamValues(s, key == ParamType, params[key])
+			params[key], s, err = parseParamValues(s, key == ParamType, version == "4.0", params[key])
 			if err != nil {
 				return nil, "", err
 			}
@@ -516,7 +566,7 @@ func parseParams(s string) (Params, string, error) {
 // Some devices quote a whole TYPE list. Split it while escapes are
 // still visible: "cell,home" is a list, "desk\,pref" is a single label.
 // Other quoted parameters (including URIs) keep their commas.
-func parseParamValues(s string, typeList bool, values []string) ([]string, string, error) {
+func parseParamValues(s string, typeList, v4 bool, values []string) ([]string, string, error) {
 	var value strings.Builder
 	quoted := false
 	start := true
@@ -539,7 +589,13 @@ func parseParamValues(s string, typeList bool, values []string) ([]string, strin
 			if !utf8.ValidString(value.String()) {
 				return nil, "", errors.New("vcard: invalid parameter text")
 			}
-			values = append(values, value.String())
+			element := value.String()
+			// Unescape only after finding the boundaries. A decoded quote or
+			// newline cannot start a new parameter or content line.
+			if v4 {
+				element = caretParser.Replace(element)
+			}
+			values = append(values, element)
 			if c != ',' {
 				return values, s[i:], nil
 			}
@@ -547,7 +603,19 @@ func parseParamValues(s string, typeList bool, values []string) ([]string, strin
 			start = !quoted
 			continue
 		}
-		if c == '\\' {
+		if c == '\\' && v4 {
+			// Older exporters escaped unquoted commas and quotes. Never
+			// consume a closing quote, a quoted next element, or a second
+			// literal backslash. TYPE also has legacy single-label commas.
+			if i+1 < len(s) {
+				next := s[i+1]
+				oldComma := next == ',' && (typeList || !quoted && i > 0 && s[i-1] != '\\' && i+2 < len(s) && s[i+2] != '"')
+				if oldComma || !quoted && next == '"' {
+					i++
+					c = next
+				}
+			}
+		} else if c == '\\' {
 			i++
 			if i == len(s) {
 				break
@@ -570,6 +638,9 @@ func parseParamValues(s string, typeList bool, values []string) ([]string, strin
 	}
 	return nil, "", errors.New("vcard: unterminated parameter")
 }
+
+// RFC 6868 requires a single pass. In particular, ^^n means literal ^n.
+var caretParser = strings.NewReplacer("^^", "^", "^'", `"`, "^n", "\n")
 
 var valueParser = strings.NewReplacer("\\\\", "\\", "\\n", "\n", "\\,", ",")
 

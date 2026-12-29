@@ -80,15 +80,27 @@ separates the domain. Preserve quoted pairs in v2.1 bracketed
 addresses without applying TEXT escaping or URI decoding. Only
 the IPv6 address label is case insensitive.
 
-Each Params entry contains decoded elements. Keep the existing backslash
-convention for commas, newlines and backslashes and use `\"` for a literal
-parameter quote. This is a compatibility extension for Bonds clients.
-It leaves historical caret sequences untouched. Inside a quoted TYPE
-list only unescaped commas separate elements. Keep other quoted values
-intact and compare revisions before mapping types to contact labels.
+Each Params entry contains decoded elements. In v4, quote each element
+containing a comma, colon or semicolon and separate elements with commas
+(RFC 6350). Apply RFC 6868 caret encoding once, after identifying element
+boundaries on input. Backslashes are literal in ordinary quoted values.
+Quote a trailing backslash on output to distinguish it from an old
+unquoted escaped comma. Continue accepting legacy unquoted escaped
+quotes and commas. A quoted TYPE list splits at commas, except for the
+escaped commas of nonstandard single contact labels. Versions 2.1 and
+3.0 retain backslash escaping and literal caret sequences.
+
+EncodeRevision retains the historical spelling of parameters exclusively
+for matching pending CardDAV receipts. The public wire representation
+may change without changing the identity of an outstanding edit.
+
+Some character decoders replace malformed input with U+FFFD. When the
+decoded field contains this character, verify its source at each character
+boundary after transfer decoding. An actual U+FFFD is valid even if other
+characters have multiple valid encodings.
 
 Remove this local replacement when upstream provides equivalent component-aware
-N, ADR and ORG handling, URI encoding and complete property and resource
-decoding. Keep the codec, import, subscription and HTTP regression tests
+N, ADR and ORG handling, URI encoding and complete property, parameter, charset and
+resource decoding. Keep the codec, import, subscription and HTTP regression tests
 when upgrading. Run this module's upstream and added tests
 with `go test ./...`, as well as the application's dual-database vCard/DAV suites.

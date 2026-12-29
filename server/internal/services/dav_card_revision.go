@@ -51,7 +51,7 @@ func davCardDigest(card vcard.Card) string {
 		}
 	}
 	digest := sha256.New()
-	if err := vcard.NewEncoder(digest).Encode(normalized); err != nil {
+	if err := vcard.NewEncoder(digest).EncodeRevision(normalized); err != nil {
 		return ""
 	}
 	return hex.EncodeToString(digest.Sum(nil))

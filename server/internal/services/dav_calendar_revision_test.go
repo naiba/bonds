@@ -725,3 +725,22 @@ func TestDavStructuredRevision(t *testing.T) {
 		}
 	}
 }
+
+// A PUT may already have succeeded when an upgrade changes the wire format.
+// Build the pending revision from historical bytes, independently of Encoder.
+func TestDavParameterRevision(t *testing.T) {
+	const previous = "BEGIN:VCARD\r\nVERSION:4.0\r\nBDAY:19920411\r\nFN:Ana\r\nKIND:individual\r\nN:Grove;Ana;;;\r\nTEL;TYPE=home;TYPE=voice;X-ROOM=North\\, East;X-ROOM=\\\"A\\\"^:123\r\nUID:ana\r\nEND:VCARD\r\n"
+	staged := fmt.Sprintf("%x", sha256.Sum256([]byte(previous)))
+	const equivalent = `TYPE=home,voice;X-ROOM="North, East",^'A^'^^`
+	for _, params := range []string{equivalent, `TYPE=home,voice;X-ROOM=North, East,^'A^'^^`, `TYPE=home,voice;X-ROOM="North, East",^'B^'^^`} {
+		raw := strings.Replace(previous, `TYPE=home;TYPE=voice;X-ROOM=North\, East;X-ROOM=\"A\"^`, params, 1)
+		card, err := vcard.NewDecoder(strings.NewReader(raw)).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := params == equivalent
+		if matchesDavCard(staged, card) != want || sameDavExport(staged, davExportDigest(card)) != want {
+			t.Errorf("historical revision match for %q should be %t", params, want)
+		}
+	}
+}

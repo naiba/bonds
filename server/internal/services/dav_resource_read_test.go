@@ -296,3 +296,38 @@ func TestBirthdayWithQuotedSources(t *testing.T) {
 		})
 	}
 }
+
+func TestDavCharsetReadback(t *testing.T) {
+	const path = "/people/cedar.vcf"
+	bodies := make(chan string, 2)
+	for _, suffix := range []string{"\x00\xd8", ""} {
+		bodies <- strings.Replace(cedarResource, "FN:Cedar &\r\n  Willow", "FN;CHARSET=UTF-16LE:C\x00\xfd\xff"+suffix, 1)
+	}
+	close(bodies)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, ok := <-bodies
+		if !ok || r.Method != "GET" || r.URL.Path != path {
+			t.Error("unexpected readback")
+			w.WriteHeader(500)
+			return
+		}
+		w.Header().Set("Content-Type", "text/vcard")
+		w.Header().Set("ETag", `"current"`)
+		fmt.Fprint(w, data)
+	}))
+	defer srv.Close()
+	client, err := (&DefaultCardDAVClientFactory{}).NewClient(srv.URL, "", "", DavTLSConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.GetAddressObject(t.Context(), path); err == nil {
+		t.Fatal("accepted a truncated name")
+	}
+	obj, err := client.GetAddressObject(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj.ETag != "current" || obj.Card.Value("FN") != "C\uFFFD" || obj.Card.Value("BDAY") != "19920411" {
+		t.Fatal("wrong version, name or birthday")
+	}
+}
