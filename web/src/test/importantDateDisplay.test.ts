@@ -262,6 +262,9 @@ describe("upcoming reminder dates", () => {
 
 describe("legacy lunar birthday projections", () => {
   it.each([
+    { original_month: 1, original_day: 30, original_year: 0 },
+    { original_month: 1, original_day: 30, original_year: 10000 },
+    { original_year: -1 },
     { original_month: 1, original_day: 31 },
     { original_month: 0, original_day: 1 },
     { original_month: -13, original_day: 1 },
