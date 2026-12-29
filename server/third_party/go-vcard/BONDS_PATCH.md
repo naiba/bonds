@@ -57,6 +57,11 @@ actual transfer. IrMC 2.1 SOUND with the sole type X-IRMC-N supports
 phonetic text, including quoted-printable and charset conversion. In 2.1 an explicit INLINE uses the same transfer checks as an implicit
 inline value. CID and CONTENT-ID can refer to a separate MIME body part.
 
+Input failures other than EOF are terminal. Decode returns a ReadError
+that wraps the underlying error and keeps it on subsequent calls. This
+also applies to single-resource lookahead. File import rolls back the
+batch on a read failure and can still skip individual malformed cards.
+
 Check the entire VALUE declaration before selecting a representation.
 ValueError identifies the rejected property throughout transfer decoding,
 text conversion and representation validation so file import rolls back

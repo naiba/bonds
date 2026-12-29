@@ -3,8 +3,10 @@ package services
 import (
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/models"
@@ -251,6 +253,56 @@ func TestVCardImportInvalidValueRollsBackBatch(t *testing.T) {
 			}
 			if !errors.Is(err, ErrVCardInvalidData) || before != after {
 				t.Fatalf("expected invalid data and full rollback, got %v, contacts %d -> %d", err, before, after)
+			}
+		})
+	}
+}
+
+func TestVCardImportReadFailure(t *testing.T) {
+	const first = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Birch\r\nBDAY:--0229\r\nEND:VCARD\r\n"
+	const next = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nBDAY:1992-04-09\r\nEND:VCARD"
+	for _, tc := range []struct {
+		name, cut string
+		fault     error
+	}{
+		{"between_cards", "\r\n", errors.New("file read failed")},
+		{"partial_line", "BEGIN:VCARD\r\nFN:Will", io.ErrUnexpectedEOF},
+		{"folded_line", "BEGIN:VCARD\r\nFN:Wil\r\n lo", io.ErrNoProgress},
+		{"trailing_read", next + "\r\n\r\n", io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, vault, user := setupVCardTest(t)
+			db := svc.db
+			counts := func() [3]int64 {
+				t.Helper()
+				var rows [3]int64
+				for i, m := range []any{&models.Contact{}, &models.ContactVaultUser{}, &models.ContactImportantDate{}} {
+					if err := db.Model(m).Count(&rows[i]).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				return rows
+			}
+			before := counts()
+			inserted := 0
+			if err := db.Callback().Create().After("gorm:create").Register("test:staged_birthday", func(tx *gorm.DB) {
+				if tx.Statement.Table == "contact_important_dates" && tx.Error == nil {
+					inserted++
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r := io.MultiReader(strings.NewReader(first+tc.cut), iotest.ErrReader(tc.fault))
+			response, err := svc.ImportVCard(vault, user, r)
+			after := counts()
+			t.Logf("staged birthdays=%d before=%v after=%v error=%v", inserted, before, after, err)
+			if inserted < 1 || !errors.Is(err, tc.fault) || response != nil || after != before {
+				t.Fatal("lost read failure or committed partial import")
+			}
+			response, err = NewVCardService(db).ImportVCard(vault, user, strings.NewReader(first+next))
+			got := counts()
+			if err != nil || response.ImportedCount != 2 || response.SkippedCount != 0 || len(response.Errors) != 0 || got != [3]int64{before[0] + 2, before[1] + 2, before[2] + 2} {
+				t.Fatalf("retry: rows=%v error=%v", got, err)
 			}
 		})
 	}

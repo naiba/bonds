@@ -26,11 +26,19 @@ type ValueError struct {
 func (e *ValueError) Error() string { return e.Err.Error() }
 func (e *ValueError) Unwrap() error { return e.Err }
 
+// ReadError is a terminal input failure. Skipping a malformed card is
+// safe only when the underlying stream can still be read.
+type ReadError struct{ Err error }
+
+func (e *ReadError) Error() string { return "vcard: input read failed: " + e.Err.Error() }
+func (e *ReadError) Unwrap() error { return e.Err }
+
 // A Decoder parses cards.
 type Decoder struct {
 	r       *bufio.Reader
 	single  bool
 	pending string
+	readErr *ReadError
 }
 
 // SingleCardBody marks a resource replacement. A file import, in
@@ -110,7 +118,21 @@ func (dec *Decoder) readLine(legacy, continuingQP bool, wire *strings.Builder) (
 	return sb.String(), nil
 }
 
-// Decode parses a single card.
+// A read failure in framing or single-resource lookahead must not turn
+// into a clean EOF on retry, even if the reader has no more data.
+func (dec *Decoder) readInputLine(wire *strings.Builder) (string, error) {
+	if dec.readErr != nil {
+		return "", dec.readErr
+	}
+	line, err := dec.readLine(false, false, wire)
+	if err != nil && err != io.EOF {
+		dec.readErr = &ReadError{Err: err}
+		return "", dec.readErr
+	}
+	return line, err
+}
+
+// Decode parses a single card. A ReadError terminates the stream.
 func (dec *Decoder) Decode() (Card, error) {
 	// VERSION can follow the properties whose continuation rules it
 	// selects. Frame one card using ordinary folds, retaining physical
@@ -120,12 +142,11 @@ func (dec *Decoder) Decode() (Card, error) {
 	var version string
 	var versions int
 	for {
-		line, err := dec.readLine(false, false, body)
+		line, err := dec.readInputLine(body)
 		if err == io.EOF && body != nil {
 			return nil, errors.New("vcard: no END field found")
 		}
 		if err != nil {
-			dec.r.Reset(strings.NewReader(""))
 			return nil, err
 		}
 		if line == "" {
@@ -159,7 +180,7 @@ func (dec *Decoder) Decode() (Card, error) {
 	}
 	if dec.single {
 		for {
-			tail, err := dec.readLine(false, false, nil)
+			tail, err := dec.readInputLine(nil)
 			if err == io.EOF {
 				break
 			}

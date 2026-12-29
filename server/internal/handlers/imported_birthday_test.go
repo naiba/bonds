@@ -3,11 +3,13 @@ package handlers_test
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 	"unicode/utf8"
 
@@ -27,6 +29,10 @@ func TestImportedBirthdayDelivery(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestBirthdayImportStreamRecovery(t *testing.T) {
+	testImportedBirthday(t, "vcard", "read_failure", "")
 }
 
 func TestBirthdayCharsetImportCommit(t *testing.T) {
@@ -100,6 +106,19 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 		prefix := "/api/vaults/" + vault
 		if source == "vcard" {
 			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Pine Reader\r\nBDAY:1992-04-09\r\nADR:;;Grove;Town;;;\r\nEND:VCARD\r\n"
+			if mode == "read_failure" {
+				// Multipart parsing normally supplies a file. Fail that file
+				// after the first birthday has queued both destinations.
+				svc := services.NewVCardService(db)
+				svc.SetDavPushService(services.NewDavPushService(db, books, svc))
+				input := io.MultiReader(strings.NewReader(card+"BEGIN:VCARD\r\nFN:Ash"), iotest.ErrReader(io.ErrUnexpectedEOF))
+				result, err := svc.ImportVCard(vault, account.User.ID, input)
+				var mappings int64
+				check(db.Model(&models.ContactSubscriptionState{}).Count(&mappings).Error)
+				if !errors.Is(err, io.ErrUnexpectedEOF) || result != nil || mappings != 0 {
+					t.Fatalf("interrupted import: mappings=%d error=%v", mappings, err)
+				}
+			}
 			if continuation == "charset" {
 				bad := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Bad\r\nADR;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:;;Broken=C3;Town;;;\r\nBDAY:19920411\r\nEND:VCARD\r\n"
 				card += bad + strings.Replace(card, "Pine Reader", "Ash Reader", 1)

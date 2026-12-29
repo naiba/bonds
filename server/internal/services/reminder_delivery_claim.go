@@ -2,6 +2,8 @@ package services
 
 import (
 	"log"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/naiba/bonds/internal/models"
@@ -58,14 +60,50 @@ func releaseAbandonedDeliveries(db *gorm.DB) error {
 }
 
 type reminderDeliveryClaim struct {
-	db   *gorm.DB
-	id   uint
-	stop chan struct{}
-	done chan struct{}
+	db          *gorm.DB
+	id          uint
+	channelID   uint
+	lastFailure atomic.Uint64
+	stop        chan struct{}
+	done        chan struct{}
 
 	// Set only if even the confirmation could not be stored. Closing
 	// stop transfers this payload to the worker before its next heartbeat.
 	unsavedReceipt func() error
+}
+
+// Provider calls can overlap within one pool: each sender can observe
+// committed rejections at return, without waiting for a database query.
+// A different process cannot share that observation. Leave its channel
+// pending while it owns an unconfirmed claim. Never lock across network I/O.
+var liveReminderClaims = struct {
+	sync.Mutex
+	claims map[*reminderDeliveryClaim]struct{}
+}{claims: make(map[*reminderDeliveryClaim]struct{})}
+
+func (c *reminderDeliveryClaim) localChannelClaims() []uint {
+	liveReminderClaims.Lock()
+	defer liveReminderClaims.Unlock()
+	var ids []uint
+	for other := range liveReminderClaims.claims {
+		if c.db.Config.ConnPool == other.db.Config.ConnPool && c.channelID == other.channelID {
+			ids = append(ids, other.id)
+		}
+	}
+	return ids
+}
+
+func (c *reminderDeliveryClaim) publishFailure(id uint) {
+	liveReminderClaims.Lock()
+	defer liveReminderClaims.Unlock()
+	for other := range liveReminderClaims.claims {
+		if c.db.Config.ConnPool == other.db.Config.ConnPool && c.channelID == other.channelID {
+			// Transaction callbacks can resume out of commit order.
+			if uint64(id) > other.lastFailure.Load() {
+				other.lastFailure.Store(uint64(id))
+			}
+		}
+	}
 }
 
 // A short, unique insert leaves the connection and business rows free
@@ -79,13 +117,21 @@ func claimReminderDelivery(db *gorm.DB, row *models.ContactReminderScheduled) (*
 	if created.Error != nil || created.RowsAffected == 0 {
 		return nil, created.Error
 	}
-	claim := &reminderDeliveryClaim{db: db, id: owner.ID, stop: make(chan struct{}), done: make(chan struct{})}
+	claim := &reminderDeliveryClaim{db: db, id: owner.ID, channelID: owner.UserNotificationChannelID, stop: make(chan struct{}), done: make(chan struct{})}
+	liveReminderClaims.Lock()
+	liveReminderClaims.claims[claim] = struct{}{}
+	liveReminderClaims.Unlock()
 	go claim.renew()
 	return claim, nil
 }
 
 func (c *reminderDeliveryClaim) renew() {
 	defer close(c.done)
+	defer func() {
+		liveReminderClaims.Lock()
+		delete(liveReminderClaims.claims, c)
+		liveReminderClaims.Unlock()
+	}()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	stop := c.stop

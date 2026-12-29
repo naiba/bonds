@@ -128,6 +128,12 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 				break
 			}
 			if err != nil {
+				// A failed input may have more cards. Roll back the staged
+				// contacts and publications instead of reporting a partial import.
+				var readErr *vcard.ReadError
+				if errors.As(err, &readErr) {
+					return err
+				}
 				// Invalid TEL and BDAY values abort the import transaction even
 				// when detected before vcardInformationValue or parseVCardBirthday.
 				var invalid *vcard.ValueError

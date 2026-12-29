@@ -177,3 +177,99 @@ func TestReminderReplicaAcceptanceOrder(t *testing.T) {
 		})
 	}
 }
+
+// The accepting replica has returned from Send, but has not recorded the
+// receipt or even observed its wall clock. Run the other sender at that gap.
+func TestReminderFailuresAfterProviderReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rejects int
+		offset  time.Duration
+	}{
+		{"later_rejection", 1, time.Minute},
+		{"last_active", 9, 0},
+		{"automatic_pause", 10, -time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			withBirthdaySchedulers(t, ctx, func(t *testing.T, db *gorm.DB) {
+				ch := reminderChannelForTest(t, ctx)
+				first := onlyPendingReminder(t, ctx, decemberBirthdayReminder(t, ctx))
+				second := createReplicaReminder(t, ctx, "Visit")
+				time.Sleep(time.Hour + time.Minute)
+				accepted := &mockMailer{}
+				rejected := &mockMailer{sendErr: errors.New("provider rejected")}
+				ran := false
+				sender := db.Session(&gorm.Session{NowFunc: func() time.Time {
+					if !ran && len(accepted.calls) == 1 {
+						ran = true
+						for range tc.rejects {
+							NewReminderSchedulerService(reminderReplica(ctx.db, -tc.offset), rejected, nil).processOne(&second)
+						}
+						if got := reminderChannelForTest(t, ctx); got.Fails != tc.rejects || got.Active != (tc.rejects < 10) {
+							t.Fatalf("before confirmation got %d failures active=%t", got.Fails, got.Active)
+						}
+					}
+					return time.Now().Add(tc.offset)
+				}})
+				NewReminderSchedulerService(sender, accepted, nil).processOne(&first)
+				for range 2 {
+					if err := recoverReminderReceipts(ctx.db); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got := reminderChannelForTest(t, ctx)
+				t.Logf("after recovery accepts=%d rejects=%d fails=%d active=%t automatic=%t", len(accepted.calls), len(rejected.calls), got.Fails, got.Active, got.DisabledByFailures)
+				if !ran || len(accepted.calls) != 1 || len(rejected.calls) != tc.rejects || got.Fails != tc.rejects || got.Active != (tc.rejects < 10) || got.DisabledByFailures != (tc.rejects == 10) {
+					t.Errorf("expected %d later rejections to survive confirmation", tc.rejects)
+				}
+				assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, int64(tc.rejects+1))
+				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
+				if tc.rejects == 10 {
+					NewReminderSchedulerService(ctx.db, accepted, nil).ProcessDueReminders()
+					if len(accepted.calls) != 1 {
+						t.Error("paused channel sent again")
+					}
+				}
+			})
+		})
+	}
+}
+
+// A live claim held outside this scheduler's pool cannot share observations
+// of provider returns. Its channel must wait, without starting an attempt.
+func TestReminderForeignChannelDelivery(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+		ch := reminderChannelForTest(t, ctx)
+		first := decemberBirthdayReminder(t, ctx)
+		second := createReplicaReminder(t, ctx, "Visit")
+		foreign := models.ContactReminderDeliveryClaim{ContactReminderID: first, UserNotificationChannelID: ch.ID}
+		if err := ctx.db.Create(&foreign).Error; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		mail := &mockMailer{sendErr: errors.New("rejected")}
+		NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+		if len(mail.calls) != 0 || onlyPendingReminder(t, ctx, second.ContactReminderID).DueSince != nil || reminderChannelForTest(t, ctx).Fails != 0 {
+			t.Fatal("delivery passed a live foreign sender")
+		}
+		assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 1)
+		if err := ctx.db.Delete(&foreign).Error; err != nil {
+			t.Fatal(err)
+		}
+		NewReminderSchedulerService(ctx.db, mail, nil).processOne(&second)
+		if len(mail.calls) != 1 || reminderChannelForTest(t, ctx).Fails != 1 {
+			t.Fatal("lost deferred rejection")
+		}
+		mail.sendErr = nil
+		for range 2 {
+			NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+		}
+		if len(mail.calls) != 3 || reminderChannelForTest(t, ctx).Fails != 0 {
+			t.Fatal("unexpected sends or failures after restart")
+		}
+		assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 3)
+		assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
+	})
+}

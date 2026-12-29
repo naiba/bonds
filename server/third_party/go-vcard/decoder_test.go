@@ -3,9 +3,11 @@ package vcard
 import (
 	"encoding/base64"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -370,5 +372,41 @@ func TestInvalidPropertyPayload(t *testing.T) {
 				t.Fatalf("lost following card: %v %v", card, err)
 			}
 		})
+	}
+}
+
+func TestDecoderTerminalReadFailure(t *testing.T) {
+	const card = "BEGIN:VCARD\r\nFN:Oak\r\nEND:VCARD\r\n"
+	for _, tc := range []struct {
+		name, content string
+		single        bool
+	}{
+		{"empty", "", false},
+		{"lookahead", card, false},
+		{"fold", "BEGIN:VCARD\nFN:O\n a", false},
+		{"resource_tail", card + "\r\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var input io.Reader = io.MultiReader(strings.NewReader(tc.content), iotest.ErrReader(io.ErrUnexpectedEOF))
+			if tc.single {
+				input = SingleCardBody{io.NopCloser(input)}
+			}
+			d := NewDecoder(input)
+			for range 2 {
+				if c, err := d.Decode(); c != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("expected terminal read failure, got %v %v", c, err)
+				}
+			}
+		})
+	}
+	d := NewDecoder(strings.NewReader(card + "BEGIN:VCARD\r\nFN:Incomplete"))
+	if c, err := d.Decode(); err != nil || c.Value(FieldFormattedName) != "Oak" {
+		t.Fatal("lost complete card", err)
+	}
+	if _, err := d.Decode(); err == nil || err == io.EOF {
+		t.Fatal("incomplete card must be a format error")
+	}
+	if _, err := d.Decode(); err != io.EOF {
+		t.Fatalf("normal end: %v", err)
 	}
 }

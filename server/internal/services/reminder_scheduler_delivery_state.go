@@ -42,7 +42,7 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		}
 	}()
 
-	current, eligible, err := s.loadEligibleSchedule(scheduled)
+	current, eligible, err := s.loadEligibleSchedule(scheduled, claim)
 	if err != nil {
 		log.Printf("[reminder-scheduler] Load delivery eligibility for scheduled reminder %d: %v", scheduled.ID, err)
 		return
@@ -123,10 +123,13 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		return
 	}
 	sendErr := s.sendReminder(channel, subject, htmlBody)
+	// Freeze the committed prefix at provider return. Even the next
+	// clock read can yield to another replica and its later rejections.
+	lastFailure = max(lastFailure, uint(claim.lastFailure.Load()))
 	// SentAt records the local observation, not the order across replicas.
 	sentAt := s.db.NowFunc().UTC()
 	if sendErr != nil {
-		if err := s.handleFailure(claim.id, channel, subject, htmlBody, sendErr, sentAt); err != nil {
+		if err := s.handleFailure(claim, channel, subject, htmlBody, sendErr, sentAt); err != nil {
 			log.Printf("[reminder-scheduler] Record failed delivery for scheduled reminder %d: %v", current.ID, err)
 		}
 		return
@@ -134,24 +137,22 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	// Once the provider accepts, a failed history write is never a reason
 	// to send again. Keep the claim until its receipt has committed.
 	confirmed = true
-	// A slower provider may have returned after another replica recorded
-	// a rejection. Freeze the observed boundary before any receipt retry.
-	if id, err := lastReminderFailureID(s.db, channel.ID); err == nil {
-		lastFailure = id
-	} else {
-		log.Printf("[reminder-scheduler] Retaining pre-send failure boundary for channel %d: %v", channel.ID, err)
-	}
 	if err := claim.confirm(current, localDelivery, subject, htmlBody, sentAt, lastFailure); err != nil {
 		log.Printf("[reminder-scheduler] Record successful delivery for scheduled reminder %d: %v", current.ID, err)
 	}
 }
 
-func (s *ReminderSchedulerService) loadEligibleSchedule(scanned *models.ContactReminderScheduled) (*models.ContactReminderScheduled, bool, error) {
+func (s *ReminderSchedulerService) loadEligibleSchedule(scanned *models.ContactReminderScheduled, claim *reminderDeliveryClaim) (*models.ContactReminderScheduled, bool, error) {
 	var scheduled models.ContactReminderScheduled
 	// Reconciliation can move this ID into the future after the due scan.
 	// Match the scanned instant at database precision (microseconds on
 	// PostgreSQL) and leave changed rows pending for the next scan.
+	// Our own claim is already committed. A sender outside this pool
+	// must also pass this check before it can call the provider.
+	foreign := s.db.Model(&models.ContactReminderDeliveryClaim{}).Select("1").
+		Where("user_notification_channel_id = ? AND receipt IS NULL AND id NOT IN ?", claim.channelID, claim.localChannelClaims())
 	err := s.db.Preload("ContactReminder.Contact").Preload("UserNotificationChannel.User").
+		Where("NOT EXISTS (?)", foreign).
 		Where("id = ? AND scheduled_at = ? AND start_date IS NOT NULL", scanned.ID, scanned.ScheduledAt).
 		Where("contact_reminder_id = ? AND user_notification_channel_id = ?", scanned.ContactReminderID, scanned.UserNotificationChannelID).
 		First(&scheduled).Error
@@ -376,8 +377,9 @@ func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, c
 	return rescheduleRecurringReminder(tx, pending, channel, reminder)
 }
 
-func (s *ReminderSchedulerService) handleFailure(deliveryID uint, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
+	var failureID uint
+	err := s.db.Transaction(func(tx *gorm.DB) error {
 		// Deletion may have completed while the provider was responding.
 		var current models.UserNotificationChannel
 		result := reminderWrite(tx).Where("id = ?", channel.ID).Limit(1).Find(&current)
@@ -389,7 +391,7 @@ func (s *ReminderSchedulerService) handleFailure(deliveryID uint, channel *model
 		// Under the channel lock the history ID orders committed failures.
 		// Comparing replica clocks here could silently drop a real rejection.
 		if sameDeliveryTarget(channel, &current) {
-			attempt.ReminderDeliveryID = &deliveryID
+			attempt.ReminderDeliveryID = &claim.id
 		}
 		if err := tx.Create(&attempt).Error; err != nil {
 			return fmt.Errorf("create failure log: %w", err)
@@ -397,6 +399,7 @@ func (s *ReminderSchedulerService) handleFailure(deliveryID uint, channel *model
 		if attempt.ReminderDeliveryID == nil {
 			return nil
 		}
+		failureID = attempt.ID
 		newFails := current.Fails + 1
 		updates := map[string]interface{}{"fails": newFails}
 		disable := newFails >= maxChannelFails && current.Active
@@ -412,6 +415,10 @@ func (s *ReminderSchedulerService) handleFailure(deliveryID uint, channel *model
 		}
 		return nil
 	})
+	if err == nil && failureID != 0 {
+		claim.publishFailure(failureID)
+	}
+	return err
 }
 
 func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder) error {
