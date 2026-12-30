@@ -63,7 +63,7 @@ function editor() {
       listQueryKey: [kind],
     });
   }
-  return { submit, rerender, closeSaveForm };
+  return { client, submit, rerender, closeSaveForm };
 }
 
 function gate() {
@@ -75,6 +75,39 @@ function gate() {
 }
 
 for (const kind of ["date", "reminder"] as const) {
+  it.each([true, false])(
+    `keeps a pre-save vault read stale after ${kind} creation, acknowledged=%s`,
+    async (acknowledged) => {
+      const { client, submit, closeSaveForm } = editor();
+      const queryKey = ["vaults", "garden", "calendar", "2027"];
+      const prior = gate();
+      client.setQueryData(queryKey, [{ day: 1 }]);
+      const old = client
+        .fetchQuery({
+          queryKey,
+          queryFn: async () => {
+            await prior.blocked;
+            return [{ day: 1 }];
+          },
+        })
+        .catch((error) => error);
+      reserve.mockResolvedValue({ data: { submission_id: "reserved" } });
+      if (!acknowledged)
+        send.mockRejectedValueOnce({ code: "NETWORK_ERROR", message: "lost" });
+      await act(async () => {
+        const saved = submit(kind, 12);
+        if (acknowledged) await saved;
+        else
+          await expect(saved).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+      });
+      prior.release();
+      await old;
+      expect(client.getQueryState(queryKey)?.isInvalidated).toBe(true);
+      expect(closeSaveForm).toHaveBeenCalledTimes(acknowledged ? 1 : 0);
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
   for (const changed of [false, true]) {
     it(`keeps queued ${kind} with the submitting editor (changed=${changed})`, async () => {
       const { submit, rerender, closeSaveForm } = editor();

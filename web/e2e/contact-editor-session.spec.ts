@@ -1670,6 +1670,7 @@ for (const item of ["dates", "reminders"]) {
           expect(before).toEqual([rem ? 1 : day, day, "2027-01-0" + day, 1, 1]);
           await dialog.getByRole("button", { name: /cancel/i }).click();
           await expect(dialog).toBeHidden();
+          await expect(card).toContainText("Jan " + day + ", 2025");
           const shown = await reopen();
           console.log(item, "reopened day", shown);
           await page.screenshot({
@@ -1989,6 +1990,7 @@ for (const item of ["dates", "reminders"]) {
       .click();
     const response = await lost;
     expect(response.status()).toBe(502);
+    await expect(card.locator('[aria-label="delete"]')).toHaveCount(0);
     expect((await page.request.fetch(response.request())).status()).toBe(204);
     await page.reload();
     expect(await state()).toEqual([
@@ -3040,11 +3042,9 @@ for (const entry of ["dates", "reminders", "profile"]) {
             })
             .click();
           const card = tab.locator(".ant-card").filter({
-            has: tab
-              .locator(".ant-card-head-title")
-              .filter({
-                hasText: reminder ? /^Reminders$/ : /^Important Dates$/,
-              }),
+            has: tab.locator(".ant-card-head-title").filter({
+              hasText: reminder ? /^Reminders$/ : /^Important Dates$/,
+            }),
           });
           await card.locator('[aria-label="edit"]').click();
         }
@@ -3140,6 +3140,86 @@ for (const entry of ["dates", "reminders", "profile"]) {
       expect(stale).toBe(false);
       await open(page, 3);
       await page.screenshot({ path: info.outputPath("reopened-calendar.png") });
+    },
+  );
+}
+
+for (const delivered of [true, false]) {
+  test(
+    "cancel after a lost profile response, delivered=" + delivered,
+    async ({ page }) => {
+      const { createContact, api, open, modal, firstName, save, vault } =
+        await setupEditor(page);
+      const contact = await createContact("Juniper", 1);
+      const { path } = contact;
+      await page.goto(path);
+      const dates = page.locator(".ant-card").filter({
+        has: page
+          .locator(".ant-card-head-title")
+          .filter({ hasText: /^Important Dates$/ }),
+      });
+      const reminders = page.locator(".ant-card").filter({
+        has: page
+          .locator(".ant-card-head-title")
+          .filter({ hasText: /^Reminders$/ }),
+      });
+      await expect(dates).toContainText("Jan 1, 2025");
+      await page
+        .getByRole("navigation", { name: "Contact sections" })
+        .getByRole("button", { name: "Notes and records", exact: true })
+        .click();
+      await expect(reminders).toContainText("Jan 1, 2025");
+      await open(contact);
+      await expect(modal).toHaveCSS("transform", "none");
+      await firstName.fill("Spruce");
+      const day = modal
+        .locator(".ant-form-item")
+        .filter({
+          has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+        })
+        .last()
+        .locator(".ant-space-compact .ant-select")
+        .nth(2);
+      await selectJanuaryDay(page, day, 2);
+      let writes = 0;
+      let visits = 0;
+      await page.route("**/api" + path, async (route) => {
+        if (route.request().method() !== "PUT") {
+          visits++;
+          return route.continue();
+        }
+        writes++;
+        if (delivered) expect((await route.fetch()).status()).toBe(200);
+        await route.fulfill({
+          status: 502,
+          json: {
+            success: false,
+            error: { message: "Profile reply unavailable" },
+          },
+        });
+      });
+      await save.click();
+      await expect(page.getByText("Profile reply unavailable")).toBeVisible();
+      await expect(firstName).toHaveValue("Spruce");
+      await modal.getByRole("button", { name: /cancel/i }).click();
+      await expect(modal).toBeHidden();
+      const expected = delivered ? 2 : 1;
+      const name = delivered ? "Spruce" : "Juniper";
+      await expect(
+        page.getByRole("heading", { name: name + " Garden", exact: true }),
+      ).toBeVisible();
+      for (const card of [
+        dates,
+        reminders,
+        page.getByTestId("contact-summary-card"),
+      ])
+        await expect(card).toContainText("Jan " + expected + ", 2025");
+      expect(await api(path + "/dates")).toMatchObject([{ day: expected }]);
+      expect(await api(path + "/reminders")).toMatchObject([{ day: expected }]);
+      expect(await api(vault + "/reminders")).toMatchObject([
+        { day: expected },
+      ]);
+      expect({ writes, visits }).toEqual({ writes: 1, visits: 0 });
     },
   );
 }

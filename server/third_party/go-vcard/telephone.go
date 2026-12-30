@@ -24,10 +24,6 @@ func TelephoneSubscriber(value string) (string, error) {
 	if !ok || !strings.EqualFold(scheme, "tel") {
 		return "", invalidTelephone
 	}
-	decoded, err := url.PathUnescape(subscriber)
-	if err != nil || strings.ContainsFunc(decoded, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) {
-		return "", invalidTelephone
-	}
 	parts := strings.Split(subscriber, ";")
 	global := globalNumber.MatchString(parts[0])
 	if !global && !localNumber.MatchString(parts[0]) {
@@ -38,6 +34,15 @@ func TelephoneSubscriber(value string) (string, error) {
 		name, param, hasValue := strings.Cut(part, "=")
 		if !validToken(name) {
 			return "", invalidTelephone
+		}
+		// Split before checking escapes. In a parameter %20 is data, and
+		// %3B must not start another parameter. The grammar below rejects
+		// raw whitespace and limits escapes to isub and extension values.
+		if strings.Contains(param, "%") {
+			decoded, err := url.PathUnescape(param)
+			if err != nil || strings.ContainsFunc(decoded, unicode.IsControl) {
+				return "", invalidTelephone
+			}
 		}
 		name = strings.ToLower(name)
 		if seen[name] {

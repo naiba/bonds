@@ -159,8 +159,10 @@ it.each(["CONFLICT", "NOT_FOUND", "expired"])(
   async (reason) => {
     const { send, failed, success, keys, current, client, rows, listQueryKey } =
       setup();
-    const load = vi
-      .fn()
+    const load = vi.fn();
+    // A missing receipt also reconciles the list, before the retry expires.
+    if (reason === "expired") load.mockResolvedValueOnce(rows);
+    load
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValue([{ id: 1, day: 3 }, rows[1]]);
     const observer = new QueryObserver(client, {
@@ -177,12 +179,14 @@ it.each(["CONFLICT", "NOT_FOUND", "expired"])(
     await failed();
     let failures = 1;
     if (reason === "expired") {
+      expect(load).toHaveBeenCalledOnce();
+      expect(current()).toEqual(rows);
       const now = Date.now();
       vi.spyOn(Date, "now").mockReturnValue(now + 7 * 86400000);
       send();
       await failed(++failures);
     }
-    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(failures));
     expect(current()).toEqual(rows);
     send();
     await failed(failures + 1);
@@ -199,3 +203,33 @@ it.each(["CONFLICT", "NOT_FOUND", "expired"])(
     unsubscribe();
   },
 );
+
+it("keeps an unmounted list stale when its pre-delete read arrives after a lost reply", async () => {
+  const { send, failed, keys, current, client, rows, listQueryKey } = setup();
+  let release!: () => void;
+  const old = client
+    .fetchQuery({
+      queryKey: listQueryKey,
+      queryFn: () =>
+        new Promise((resolve) => {
+          release = () => resolve(rows);
+        }),
+    })
+    .catch((error) => error);
+  remove.mockRejectedValueOnce({ code: "NETWORK_ERROR", message: "lost" });
+  send();
+  await failed();
+  release();
+  await old;
+  expect(client.getQueryState(listQueryKey)?.isInvalidated).toBe(true);
+  expect(current()).toEqual(rows);
+  const refreshed = vi.fn().mockResolvedValue([rows[1]]);
+  await client.fetchQuery({
+    queryKey: listQueryKey,
+    queryFn: refreshed,
+    staleTime: Infinity,
+  });
+  expect(refreshed).toHaveBeenCalledOnce();
+  expect(current()).toEqual([rows[1]]);
+  expect(keys()).toEqual(["first"]);
+});

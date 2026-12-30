@@ -64,7 +64,12 @@ import {
   SettingOutlined,
   LinkOutlined,
 } from "@ant-design/icons";
-import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
+import {
+  replaceEqualDeep,
+  useMutation,
+  useQueryClient,
+  useQuery,
+} from "@tanstack/react-query";
 import { api, httpClient } from "@/api";
 import type {
   APIError,
@@ -101,6 +106,8 @@ import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManag
 
 import {
   contactCalendarWriter,
+  mayHaveCommitted,
+  cancelCalendarReads,
   useContactEditSession,
 } from "./useContactEditSession";
 import { contactImportantDatesQuery } from "./contactImportantDatesQuery";
@@ -934,7 +941,9 @@ export default function ContactDetail() {
     enabled: editSession !== undefined,
   });
 
-  async function refreshProfile(vaultId: string) {
+  async function refreshProfile(source: ContactQueryScope) {
+    const { vaultId } = source;
+    cancelCalendarReads(queryClient, source);
     await Promise.all([
       // The vault contacts prefix already refreshes the profile and its
       // modules. A second invalidation restarts their in-flight requests.
@@ -1069,6 +1078,40 @@ export default function ContactDetail() {
     if (failure) throw failure.reason;
   }
 
+  async function recoverProfile(source: ContactQueryScope) {
+    const { vaultId, contactId } = source;
+    const queryKey = ["vaults", vaultId, "contacts", contactId];
+    // The normal detail request records a visit. Stop any older read and
+    // leave the detail stale if the non-viewing snapshot is unavailable.
+    void queryClient.cancelQueries({ queryKey, exact: true });
+    void queryClient.invalidateQueries({
+      queryKey,
+      exact: true,
+      refetchType: "none",
+    });
+    const pending = queryClient.getQueryState<Contact>(queryKey);
+    if (!pending?.data) return;
+    try {
+      const { data } = await api.contacts.contactsEditSnapshotList(
+        vaultId,
+        contactId,
+      );
+      if (
+        data &&
+        writer.current() &&
+        pending === queryClient.getQueryState(queryKey)
+      ) {
+        queryClient.setQueryData<Contact>(queryKey, {
+          ...data,
+          is_favorite: pending.data.is_favorite,
+        });
+      }
+    } catch {
+      // Keep the original save error and reservation for an explicit retry.
+      return;
+    }
+  }
+
   const updateContactMutation = useMutation({
     ...writer.options,
     mutationFn: async (operation: SaveProfileOperation) => {
@@ -1076,30 +1119,24 @@ export default function ContactDetail() {
       try {
         await saveProfile(operation);
       } catch (error) {
-        // Network failures and unstructured gateway responses can hide a
-        // commit. Mark just the source detail stale, without recording a
-        // visit. Local validation and explicit API denials leave it alone.
         requireCurrentWriter();
         const failure = error as APIError | undefined;
         // A denied submission cannot be renewed with the same draft.
         // Reopening reads a fresh profile, including linked date changes.
         if (failure?.code === "CONFLICT") {
           editor.closeSaved(operation.contact);
-          void refreshProfile(operation.contact.vaultId);
-        }
-        if (
-          failure &&
-          !(failure instanceof Error) &&
-          (!failure.code ||
-            failure.code === "NETWORK_ERROR" ||
-            failure.code === "INTERNAL_ERROR")
-        ) {
-          const { vaultId, contactId } = operation.contact;
-          await queryClient.invalidateQueries({
-            queryKey: ["vaults", vaultId, "contacts", contactId],
-            exact: true,
-            refetchType: "none",
-          });
+          void refreshProfile(operation.contact);
+        } else if (mayHaveCommitted(error)) {
+          // The user may cancel instead of retrying. Refresh the submitted
+          // contact without closing the draft or consuming its reservation.
+          const source = operation.contact;
+          const scopes = { vaultIds: [source.vaultId], contacts: [source] };
+          cancelCalendarReads(queryClient, source);
+          await Promise.all([
+            recoverProfile(source),
+            invalidateCalendarQueries(queryClient, scopes),
+            invalidateReminderQueries(queryClient, scopes),
+          ]);
         }
         throw error;
       }
@@ -1107,7 +1144,7 @@ export default function ContactDetail() {
       try {
         await saveLabels(operation);
       } finally {
-        if (writer.current()) await refreshProfile(operation.contact.vaultId);
+        if (writer.current()) await refreshProfile(operation.contact);
       }
     },
     onSuccess: (_, operation) => {
@@ -1469,20 +1506,26 @@ export default function ContactDetail() {
       if (!detail.data) throw new Error(t("common.error"));
       assignedLabels = labels;
       snapshot = detail.data;
-      if (previous !== queryClient.getQueryState(detailKey)) throw new Error();
+      const latest = queryClient.getQueryState<Contact>(detailKey);
+      // EditSnapshot omits viewer state. A background refresh may finish
+      // while opening without changing any of the editable data.
+      const detailForViewer =
+        latest?.data?.is_favorite === snapshot.is_favorite
+          ? snapshot
+          : { ...snapshot, is_favorite: latest?.data?.is_favorite };
+      if (
+        previous !== latest &&
+        (latest?.status !== "success" ||
+          latest.isInvalidated ||
+          replaceEqualDeep(latest.data, detailForViewer) !== latest.data)
+      )
+        throw new Error();
       publish(snapshot.important_dates ?? []);
-      // The first meeting and birthday can change in the same lost reply.
-      // EditSnapshot reads the same profile as the detail endpoint except
-      // for the viewer's favorite, which belongs to the detail query.
-      if (previous?.data) {
-        // setQueryData alone lets a pre-snapshot refresh overwrite this read.
-        // Cancel only the unchanged request, once both snapshots are usable.
+      if (previous === latest && previous?.data) {
+        // Cancel only the observed request, once both snapshots are usable.
         if (previous.fetchStatus !== "idle")
           void queryClient.cancelQueries({ queryKey: detailKey, exact: true });
-        queryClient.setQueryData<Contact>(detailKey, {
-          ...snapshot,
-          is_favorite: previous.data.is_favorite,
-        });
+        queryClient.setQueryData<Contact>(detailKey, detailForViewer);
       }
     } catch (error) {
       if (!editor.isCurrent(source)) return;

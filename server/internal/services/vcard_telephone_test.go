@@ -13,6 +13,7 @@ func TestVCardTelephoneURIImport(t *testing.T) {
 	svc, _, vault, user := setupVCardTest(t)
 	for _, tc := range []struct{ label, field, want string }{
 		{"uri", "TEL;VALUE=uri;TYPE=cell;PREF=1:tel:+15550101010", "+15550101010"},
+		{"escaped label", "TEL;VALUE=uri;TYPE=cell;PREF=1:tel:+12025550123;label=Home%20Office", "+12025550123;label=Home%20Office"},
 		{"parameters", "TEL;VALUE=uri;TYPE=cell;PREF=1:tel:+15550101010;ext=42", "+15550101010;ext=42"},
 		{"local-context", "TEL;VALUE=URI;TYPE=cell;PREF=1:TEL:7042;phone-context=example.test", "7042;phone-context=example.test"},
 		{"text", "TEL;VALUE=text;TYPE=cell;PREF=1:+1 (555) 010 1010", "+1 (555) 010 1010"},
@@ -94,7 +95,9 @@ func TestLocalDialStringBatch(t *testing.T) {
 	const first = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Oak\r\nBDAY:--0229\r\nEND:VCARD\r\n"
 	const prefix = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Cedar\r\nTEL;VALUE=uri:tel:"
 	const end = "\r\nEND:VCARD\r\n"
-	for _, bad := range []string{"*#06#", "12;phone-context=example..com", "12;phone-context=+", "12;phone-context=example.com#", "12;phone-context=example.com;PHONE-context=+1", "+123;phone-context=example.com", "+1#2", "*#;phone-context=example.com;ext=A", "12;phone-context=example.com;flag=%ZZ"} {
+	for _, bad := range []string{"*#06#", "12;phone-context=example..com", "12;phone-context=+", "12;phone-context=example.com#", "12;phone-context=example.com;PHONE-context=+1", "+123;phone-context=example.com", "+1#2", "*#;phone-context=example.com;ext=A", "12;phone-context=example.com;flag=%ZZ",
+		"+1;label=Home Office", "+1;label=desk%2", "+1;label=desk%0Aremote", "+1;label=%00", "+1;isub=home office", "+1;isub=%ZZ", "+1;isub=%0D", "+1;ext=1%202", "+1%202", "12;phone-context=example%20.com", "+1;la%20bel=test",
+	} {
 		t.Run("rollback/"+bad, func(t *testing.T) {
 			var before, after int64
 			if err := svc.db.Model(&models.Contact{}).Count(&before).Error; err != nil {
@@ -106,7 +109,9 @@ func TestLocalDialStringBatch(t *testing.T) {
 			}
 		})
 	}
-	for _, good := range []string{"*#06#;phone-context=example.com", "##21#;PHONE-CONTEXT=+1-202", "a*#;phone-context=local.example.;isub=x%2Fy", "12#;phone-context=+1;flag=%23"} {
+	for _, good := range []string{"*#06#;phone-context=example.com", "##21#;PHONE-CONTEXT=+1-202", "a*#;phone-context=local.example.;isub=x%2Fy", "12#;phone-context=+1;flag=%23",
+		"+12025550123;label=Home%20Office", "*#06#;phone-context=example.com;label=A%20B%3Bext%3D9", "+123;isub=desk%20west", "+1;label=work%C2%A0space%25",
+	} {
 		t.Run("accept/"+good, func(t *testing.T) {
 			res, err := svc.ImportVCard(vault, user, strings.NewReader(first+prefix+good+end))
 			if err != nil || res.ImportedCount != 2 || res.SkippedCount != 0 {

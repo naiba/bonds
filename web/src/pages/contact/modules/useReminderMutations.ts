@@ -18,7 +18,11 @@ import {
   type ContactQueryScope,
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
-import { contactCalendarWriter } from "../useContactEditSession";
+import {
+  contactCalendarWriter,
+  mayHaveCommitted,
+  cancelCalendarReads,
+} from "../useContactEditSession";
 import type { ContactSaveMutationOperation } from "./contactSaveMutationOperation";
 
 export type ReminderSaveFormValues = {
@@ -74,6 +78,23 @@ export function useReminderMutations({
 
   const { current, options } = contactCalendarWriter(scope);
   const { reserve, reject } = useCalendarSubmission("reminder", closeSaveForm);
+  async function refresh(operation: ReminderSaveMutationOperation) {
+    cancelCalendarReads(queryClient, operation.source);
+    const invalidations = [
+      queryClient.invalidateQueries({
+        queryKey: queryKeyPrefixes.reminder.vault(operation.source.vaultId),
+      }),
+      queryClient.invalidateQueries({ queryKey: operation.listQueryKey }),
+      invalidateCalendarQueries(queryClient, operation.affectedScopes),
+    ];
+    if (operation.kind === "create") {
+      invalidations.push(
+        invalidateFeedQueries(queryClient, operation.affectedScopes),
+      );
+    }
+    await Promise.all(invalidations);
+  }
+
   const saveMutation = useMutation({
     ...options,
     mutationFn: async (operation: ReminderSaveMutationOperation) => {
@@ -104,19 +125,7 @@ export function useReminderMutations({
     },
     onSuccess: async (_data, operation) => {
       if (!current()) return;
-      const invalidations = [
-        queryClient.invalidateQueries({
-          queryKey: queryKeyPrefixes.reminder.vault(operation.source.vaultId),
-        }),
-        queryClient.invalidateQueries({ queryKey: operation.listQueryKey }),
-        invalidateCalendarQueries(queryClient, operation.affectedScopes),
-      ];
-      if (operation.kind === "create") {
-        invalidations.push(
-          invalidateFeedQueries(queryClient, operation.affectedScopes),
-        );
-      }
-      await Promise.all(invalidations);
+      await refresh(operation);
       if (!current()) return;
       closeSaveForm(operation.source);
       message.success(
@@ -125,15 +134,17 @@ export function useReminderMutations({
           : t("modules.reminders.added"),
       );
     },
-    onError: (error: APIError, operation) => {
+    onError: async (error: APIError, operation) => {
       if (!current()) return;
       if (error.code === "CONFLICT") {
         reject(operation.source);
         void queryClient.invalidateQueries({
           queryKey: operation.listQueryKey,
         });
+      } else if (mayHaveCommitted(error)) {
+        await refresh(operation);
       }
-      message.error(error.message);
+      if (current()) message.error(error.message);
     },
   });
 

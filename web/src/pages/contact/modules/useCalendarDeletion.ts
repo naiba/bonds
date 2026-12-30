@@ -14,7 +14,11 @@ import {
   type ContactQueryScope,
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
-import { contactCalendarWriter } from "../useContactEditSession";
+import {
+  contactCalendarWriter,
+  mayHaveCommitted,
+  cancelCalendarReads,
+} from "../useContactEditSession";
 
 type CalendarDeletion = {
   readonly kind: "delete";
@@ -49,7 +53,8 @@ export function useCalendarDeletion(
       id,
     ]);
   }
-  async function refresh({ affectedScopes }: CalendarDeletion) {
+  async function refresh({ affectedScopes, source }: CalendarDeletion) {
+    cancelCalendarReads(client, source);
     const invalidate =
       kind === "date"
         ? [invalidateCalendarQueries, invalidateReminderQueries]
@@ -126,10 +131,6 @@ export function useCalendarDeletion(
         // deletion until the user can see the authoritative list.
         const target = identity(operation);
         pending.current.set(target, "reload");
-        void client.cancelQueries({
-          queryKey: operation.listQueryKey,
-          exact: true,
-        });
         await refresh(operation);
         const state = client.getQueryState(operation.listQueryKey);
         if (state?.status === "success" && !state.isInvalidated)
@@ -140,6 +141,8 @@ export function useCalendarDeletion(
         error.code === "BAD_REQUEST"
       ) {
         pending.current.delete(identity(operation));
+      } else if (mayHaveCommitted(error)) {
+        await refresh(operation);
       }
       if (current()) message.error(error.message);
     },

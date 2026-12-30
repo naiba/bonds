@@ -1974,7 +1974,7 @@ describe("ContactDetail", () => {
     expect(lifecycle.revokeObjectURL).not.toHaveBeenCalled();
   });
 
-  it("marks only the source detail stale on a lost save acknowledgement without adding a visit", async () => {
+  it("reconciles only the source detail and its calendar projections after a lost save without adding a visit", async () => {
     mockRouteParams = { id: SOURCE_VAULT_ID, contactId: SOURCE_CONTACT_ID };
     vi.mocked(api.contacts.contactsUpdate).mockRejectedValue({
       code: "NETWORK_ERROR",
@@ -1986,9 +1986,18 @@ describe("ContactDetail", () => {
     );
     await submitContactUpdate();
     await waitFor(() => expect(appMessageMock.error).toHaveBeenCalled());
-    expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateQueries).toHaveBeenCalledTimes(5);
+    const vault = ["vaults", SOURCE_VAULT_ID];
+    const source = [...vault, "contacts", SOURCE_CONTACT_ID];
+    for (const queryKey of [
+      [...vault, "calendar"],
+      [...vault, "reminders"],
+      [...source, "important-dates"],
+      [...source, "reminders"],
+    ])
+      expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey });
     expect(mockInvalidateQueries).toHaveBeenCalledWith({
-      queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID],
+      queryKey: source,
       exact: true,
       refetchType: "none",
     });

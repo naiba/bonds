@@ -1,3 +1,5 @@
+import type { QueryClient } from "@tanstack/react-query";
+import type { APIError } from "@/api";
 import {
   captureAuthenticationSubjectRevision,
   isAuthenticationSubjectRevisionCurrent,
@@ -7,6 +9,30 @@ import {
   queryKeyPrefixes,
   type ContactQueryScope,
 } from "@/utils/queryInvalidation";
+
+// The HTTP interceptor returns plain failures for network errors and
+// unstructured gateway replies. Local validation and explicit denials
+// cannot hide a committed write.
+export function mayHaveCommitted(error: unknown) {
+  if (!error || typeof error !== "object" || error instanceof Error)
+    return false;
+  const { code } = error as APIError;
+  return !code || code === "NETWORK_ERROR" || code === "INTERNAL_ERROR";
+}
+
+// Invalidation alone can reuse an initial read that started before a
+// write. An unmounted list can also finish its old fetch and clear the
+// stale flag. Cancel both before refreshing the submitted contact.
+export function cancelCalendarReads(
+  client: QueryClient,
+  source: ContactQueryScope,
+) {
+  const { calendar, reminder } = queryKeyPrefixes;
+  for (const keys of [calendar, reminder]) {
+    void client.cancelQueries({ queryKey: keys.contact(source) });
+    void client.cancelQueries({ queryKey: keys.vault(source.vaultId) });
+  }
+}
 
 // Profile, date and reminder writes can all change the same schedule.
 // The QueryClient outlives the editor. A distinct key also detaches its

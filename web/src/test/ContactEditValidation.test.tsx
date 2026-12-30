@@ -1,6 +1,10 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
 import { App, ConfigProvider } from "antd";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
@@ -120,15 +124,23 @@ vi.mock("@/api", () => ({
   },
 }));
 
+function pendingRead() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 function createTestQueryClient() {
   return new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
 }
 
-function renderWithProviders() {
+function renderWithProviders(client = createTestQueryClient()) {
   return render(
-    <QueryClientProvider client={createTestQueryClient()}>
+    <QueryClientProvider client={client}>
       <ConfigProvider>
         <App>
           <MemoryRouter initialEntries={["/vaults/v1/contacts/c1"]}>
@@ -148,6 +160,7 @@ function renderWithProviders() {
 describe("ContactEdit Validation", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockReset();
     vi.mocked(api.contacts.contactsDetail).mockResolvedValue({
       data: { id: "c1", first_name: "John", nickname: "Johnny" },
     });
@@ -187,6 +200,178 @@ describe("ContactEdit Validation", () => {
       data: { id: 102, label_id: 8, name: "Friends" },
     });
     vi.mocked(api.contactLabels.contactsLabelsDelete).mockResolvedValue({});
+  });
+
+  const detailKey = ["vaults", "v1", "contacts", "c1"];
+  const linkedKeys = [
+    [...detailKey, "important-dates"],
+    [...detailKey, "reminders"],
+    ["vaults", "v1", "reminders", "upcoming"],
+    ["vaults", "v1", "calendar", "2025"],
+  ];
+  const original = {
+    id: "c1",
+    first_name: "John",
+    nickname: "Johnny",
+    is_favorite: true,
+  };
+
+  it.each([false, true])(
+    "finishes a background detail read before opening, changed=%s",
+    async (changed) => {
+      const client = createTestQueryClient();
+      vi.mocked(api.contacts.contactsDetail).mockResolvedValueOnce({
+        data: original,
+      });
+      renderWithProviders(client);
+      await screen.findByRole("heading", { name: "John" });
+      const refresh = pendingRead();
+      const refreshed = client.fetchQuery({
+        queryKey: detailKey,
+        queryFn: async () => {
+          await refresh.promise;
+          return { ...original, first_name: changed ? "Cedar" : "John" };
+        },
+      });
+      const snapshot = pendingRead();
+      vi.mocked(api.contacts.contactsEditSnapshotList).mockImplementationOnce(
+        async () => {
+          await snapshot.promise;
+          return { data: { ...original, is_favorite: false } };
+        },
+      );
+      fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+      await waitFor(() =>
+        expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledTimes(1),
+      );
+      refresh.resolve();
+      await refreshed;
+      snapshot.resolve();
+      if (changed) {
+        await screen.findByText("Error");
+        expect(screen.queryByLabelText("First name")).toBeNull();
+        expect(client.getQueryData(linkedKeys[0])).toBeUndefined();
+      } else {
+        expect(await screen.findByLabelText("First name")).toHaveValue("John");
+      }
+      expect(client.getQueryData(detailKey)).toEqual({
+        ...original,
+        first_name: changed ? "Cedar" : "John",
+      });
+      expect(api.contacts.contactsUpdate).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["committed", "not delivered", "later write", "read failed"])(
+    "recovers a lost profile response without resubmission: %s",
+    async (result) => {
+      const client = createTestQueryClient();
+      vi.mocked(api.contacts.contactsDetail).mockResolvedValueOnce({
+        data: original,
+      });
+      vi.mocked(api.contacts.contactsUpdate).mockRejectedValueOnce({
+        code: "NETWORK_ERROR",
+        message: "Lost response",
+      });
+      const read = pendingRead();
+      vi.mocked(api.contacts.contactsEditSnapshotList)
+        .mockResolvedValueOnce({ data: { ...original, is_favorite: false } })
+        .mockImplementationOnce(async () => {
+          await read.promise;
+          if (result === "read failed") throw new Error("No snapshot");
+          return {
+            data: {
+              ...original,
+              first_name: result === "not delivered" ? "John" : "Maple",
+              is_favorite: false,
+            },
+          };
+        });
+      renderWithProviders(client);
+      await screen.findByRole("heading", { name: "John" });
+      fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+      fireEvent.change(await screen.findByLabelText("First name"), {
+        target: { value: "Maple" },
+      });
+      const otherKey = ["vaults", "v2", "calendar"];
+      for (const key of [...linkedKeys, otherKey]) client.setQueryData(key, []);
+      fireEvent.click(screen.getByRole("button", { name: /save/i }));
+      await waitFor(() =>
+        expect(api.contacts.contactsUpdate).toHaveBeenCalledTimes(1),
+      );
+      if (result === "later write") {
+        await waitFor(() =>
+          expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledTimes(
+            2,
+          ),
+        );
+        client.setQueryData(detailKey, { ...original, first_name: "Pine" });
+      }
+      read.resolve();
+      await screen.findByText("Lost response");
+      expect(screen.getByLabelText("First name")).toHaveValue("Maple");
+      fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+      const expected =
+        result === "later write"
+          ? "Pine"
+          : result === "committed"
+            ? "Maple"
+            : "John";
+      await screen.findByRole("heading", { name: expected });
+      expect(client.getQueryData(detailKey)).toEqual({
+        ...original,
+        first_name: expected,
+      });
+      expect(client.getQueryState(detailKey)?.isInvalidated).toBe(
+        result === "read failed",
+      );
+      for (const key of linkedKeys)
+        expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+      expect(client.getQueryState(otherKey)?.isInvalidated).toBe(false);
+      expect(api.contacts.contactsDetail).toHaveBeenCalledTimes(1);
+      expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledTimes(2);
+      expect(api.contacts.contactsUpdate).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("replaces a pending initial reminder read after losing the profile reply", async () => {
+    const client = createTestQueryClient();
+    renderWithProviders(client);
+    await screen.findByRole("heading", { name: "John" });
+    fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+    fireEvent.change(await screen.findByLabelText("First name"), {
+      target: { value: "Maple" },
+    });
+    const old = pendingRead();
+    const load = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        await old.promise;
+        return [{ day: 1 }];
+      })
+      .mockResolvedValue([{ day: 2 }]);
+    const observer = new QueryObserver(client, {
+      queryKey: linkedKeys[1],
+      queryFn: load,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      expect(load).toHaveBeenCalledOnce();
+      vi.mocked(api.contacts.contactsUpdate).mockRejectedValueOnce({
+        code: "INTERNAL_ERROR",
+        message: "Unknown result",
+      });
+      fireEvent.click(screen.getByRole("button", { name: /save/i }));
+      await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+      await screen.findByText("Unknown result");
+      old.resolve();
+      await load.mock.results[0].value;
+      expect(client.getQueryData(linkedKeys[1])).toEqual([{ day: 2 }]);
+      expect(api.contacts.contactsUpdate).toHaveBeenCalledOnce();
+    } finally {
+      old.resolve();
+      unsubscribe();
+    }
   });
 
   it("never submits a reopened profile from the previous form validation", async () => {

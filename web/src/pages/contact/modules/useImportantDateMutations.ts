@@ -16,7 +16,11 @@ import {
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
-import { contactCalendarWriter } from "../useContactEditSession";
+import {
+  contactCalendarWriter,
+  mayHaveCommitted,
+  cancelCalendarReads,
+} from "../useContactEditSession";
 import type { ContactSaveMutationOperation } from "./contactSaveMutationOperation";
 
 type ImportantDateMutationContext = {
@@ -47,6 +51,17 @@ export function useImportantDateMutations({
 
   const { current, options } = contactCalendarWriter(scope);
   const { reserve, reject } = useCalendarSubmission("date", closeSaveForm);
+  async function refresh(operation: ImportantDateSaveMutationOperation) {
+    cancelCalendarReads(queryClient, operation.source);
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: queryKeyPrefixes.calendar.vault(operation.source.vaultId),
+      }),
+      queryClient.invalidateQueries({ queryKey: operation.listQueryKey }),
+      invalidateReminderQueries(queryClient, operation.affectedScopes),
+    ]);
+  }
+
   const saveMutation = useMutation({
     ...options,
     mutationFn: async (operation: ImportantDateSaveMutationOperation) => {
@@ -93,13 +108,7 @@ export function useImportantDateMutations({
     },
     onSuccess: async (_data, operation) => {
       if (!current()) return;
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: queryKeyPrefixes.calendar.vault(operation.source.vaultId),
-        }),
-        queryClient.invalidateQueries({ queryKey: operation.listQueryKey }),
-        invalidateReminderQueries(queryClient, operation.affectedScopes),
-      ]);
+      await refresh(operation);
       if (!current()) return;
       closeSaveForm(operation.source);
       message.success(
@@ -108,15 +117,17 @@ export function useImportantDateMutations({
           : t("modules.important_dates.added"),
       );
     },
-    onError: (error: APIError, operation) => {
+    onError: async (error: APIError, operation) => {
       if (!current()) return;
       if (error.code === "CONFLICT") {
         reject(operation.source);
         void queryClient.invalidateQueries({
           queryKey: operation.listQueryKey,
         });
+      } else if (mayHaveCommitted(error)) {
+        await refresh(operation);
       }
-      message.error(error.message);
+      if (current()) message.error(error.message);
     },
   });
 

@@ -13,7 +13,9 @@ import (
 )
 
 func TestCardDAVTelephoneURILifecycle(t *testing.T) {
-	for _, number := range []string{"*#06#;phone-context=example.test", "+15550101010", "+1-555-0101;ext=42", "7042;phone-context=example.test", "+15550101010;isub=desk%2Fwest"} {
+	for _, number := range []string{"*#06#;phone-context=example.test", "+15550101010", "+1-555-0101;ext=42", "7042;phone-context=example.test", "+15550101010;isub=desk%2Fwest",
+		"+12025550123;label=Home%20Office", "*#06#;phone-context=example.com;label=A%20B%3Bext%3D9",
+	} {
 		t.Run(number, func(t *testing.T) {
 			db := testutil.SetupTestDB(t)
 			e := echo.New()
@@ -125,7 +127,7 @@ func TestCardDAVTelephoneURILifecycle(t *testing.T) {
 				t.Fatalf("legacy identity lost: %+v %v", saved, err)
 			}
 			before := request("GET", href, "")
-			for _, invalid := range []string{"sip:person@example.test", "tel:", "tel:+1555;ext=", "tel:+1555;ext=%0A", "tel:+1555;ext=%ZZ"} {
+			for _, invalid := range []string{"sip:person@example.test", "tel:", "tel:+1555;ext=", "tel:+1555;ext=%0A", "tel:+1555;ext=%ZZ", "tel:+1555;label=home office", "tel:+1555;label=%0d", "tel:+1555;label=%X0"} {
 				bad := strings.Replace(card, "tel:"+number, invalid, 1)
 				bad = strings.Replace(bad, "N:Contact;URI;;;", "N:Contact;Rejected;;;\r\nORG:Rollback telephone company", 1)
 				for _, target := range []string{href, book + "rejected-telephone.vcf"} {
