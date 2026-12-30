@@ -123,3 +123,70 @@ func TestStructuredCharacterBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestComponentValueLists(t *testing.T) {
+	for _, tc := range []struct {
+		line, want string
+		count      int
+	}{
+		{"N:Doe;Jane;Ann,Marie;;", "N:Doe;Jane;Ann,Marie;;", 5},
+		{`N:Doe\, Jr;Jane;Ann\,M,Marie,,;Dr,Prof;`, `N:Doe\, Jr;Jane;Ann\,M,Marie,,;Dr,Prof;`, 5},
+		{`ADR:;;A\\,B\,C;West,East;R;Z;UK`, `ADR:;;A\\,B\,C;West,East;R;Z;UK`, 7},
+		{"N;ENCODING=QUOTED-PRINTABLE:Doe;Jane;Ann=2CM,Marie;;", `N:Doe;Jane;Ann\,M,Marie;;`, 5},
+		{"ADR;CHARSET=UTF-16LE;ENCODING=QUOTED-PRINTABLE:;=00;=00A=00=2C=00B=00,=00C=00;=00;=00;=00;=00", `ADR;CHARSET=UTF-8:;;A\,B,C;;;;`, 7},
+		{"ORG:Acme, Inc.;West", `ORG:Acme\, Inc.;West`, 2},
+	} {
+		for _, version := range []string{"2.1", "3.0", "4.0"} {
+			if strings.Contains(tc.line, "ENCODING") && version != "2.1" {
+				continue
+			}
+			t.Run(version+"/"+tc.line[:2], func(t *testing.T) {
+				body := "BEGIN:VCARD\r\nVERSION:" + version + "\r\n" + tc.line + "\r\nEND:VCARD\r\n"
+				for i := 0; i < 2; i++ {
+					card, err := NewDecoder(strings.NewReader(body)).Decode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					field := card.Get(tc.want[:strings.IndexAny(tc.want, ":;")])
+					if len(field.components()) != tc.count {
+						t.Fatal(field.components())
+					}
+					if i == 1 {
+						if n := card.Name(); n != nil {
+							card.SetName(n)
+						}
+						if a := card.Address(); a != nil {
+							card.SetAddress(a)
+						}
+					}
+					var out bytes.Buffer
+					if err := NewEncoder(&out).Encode(card); err != nil {
+						t.Fatal(err)
+					}
+					body = out.String()
+					if !strings.Contains(body, "\r\n"+tc.want+"\r\n") {
+						t.Fatalf("pass %d expected %q, got %q", i, tc.want, body)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestListReplacement(t *testing.T) {
+	card, err := NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:4.0\r\nN:Oak;Cedar;Ann,Marie;Dr,Prof;\r\nEND:VCARD\r\n")).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := card.Name()
+	name.AdditionalName = "Flat,Text"
+	card.SetName(name)
+	if got := formatLine(FieldName, card.Get(FieldName), "4.0"); got != `N:Oak;Cedar;Flat\,Text;Dr,Prof;` {
+		t.Fatal(got)
+	}
+	field := card.Get(FieldName)
+	field.Value = "Elm;A,B;;Mr,Mrs;"
+	if got := formatLine(FieldName, field, "4.0"); got != `N:Elm;A\,B;;Mr\,Mrs;` {
+		t.Fatal(got)
+	}
+}

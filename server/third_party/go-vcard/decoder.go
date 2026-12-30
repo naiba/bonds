@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding"
@@ -91,7 +92,7 @@ func (dec *Decoder) readLine(legacy, continuingQP bool, wire *strings.Builder) (
 			if continuingQP {
 				break
 			}
-			if _, field, err := parseProperty(sb.String(), ""); err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable") {
+			if quotedPrintableProperty(sb.String()) {
 				break
 			}
 		}
@@ -118,6 +119,11 @@ func (dec *Decoder) readLine(legacy, continuingQP bool, wire *strings.Builder) (
 	return sb.String(), nil
 }
 
+func quotedPrintableProperty(line string) bool {
+	_, field, err := parseProperty(line, "2.1")
+	return err == nil && strings.EqualFold(field.Params.Get("ENCODING"), "quoted-printable")
+}
+
 // A read failure in framing or single-resource lookahead must not turn
 // into a clean EOF on retry, even if the reader has no more data.
 func (dec *Decoder) readInputLine(wire *strings.Builder) (string, error) {
@@ -141,6 +147,7 @@ func (dec *Decoder) Decode() (Card, error) {
 	var body *strings.Builder
 	var version string
 	var versions int
+	var softBreak bool
 	for {
 		line, err := dec.readInputLine(body)
 		if err == io.EOF && body != nil {
@@ -150,6 +157,7 @@ func (dec *Decoder) Decode() (Card, error) {
 			return nil, err
 		}
 		if line == "" {
+			softBreak = false
 			continue
 		}
 		if strings.EqualFold(line, "BEGIN:VCARD") {
@@ -166,6 +174,14 @@ func (dec *Decoder) Decode() (Card, error) {
 		if strings.EqualFold(line, "END:VCARD") {
 			break
 		}
+		// VERSION-looking text after a soft break is payload. Decide
+		// this before decoding: retrying with another version after a
+		// bad TEL or BDAY would hide the error from the batch importer.
+		if softBreak {
+			softBreak = strings.HasSuffix(line, "=")
+			continue
+		}
+		softBreak = strings.HasSuffix(line, "=") && quotedPrintableProperty(line)
 		key, value, _ := strings.Cut(line, ":")
 		property, _, _ := strings.Cut(key, ";")
 		if _, grouped, ok := strings.Cut(property, "."); ok {
@@ -192,8 +208,6 @@ func (dec *Decoder) Decode() (Card, error) {
 			}
 		}
 	}
-	// Keep all conflicting declarations for the resource identity check.
-	// Never select legacy transfer rules from one of several versions.
 	if versions != 1 {
 		version = ""
 	}
@@ -276,7 +290,8 @@ func decodeProperty(key string, field *Field, version string) error {
 		if charset == nil && !qp {
 			separators = componentSeparators(text)
 		}
-		field.setComponents(parseComponents(text, separators))
+		parts, lists := parseComponents(text, separators, key != FieldOrganization)
+		field.storeComponents(parts, lists)
 	} else if !legacyContentID(key, field, version) {
 		field.Value = parseValue(text)
 	}
@@ -317,9 +332,9 @@ func decodeText(wire string, qp, structured bool, charset encoding.Encoding) (st
 		return text, separators, nil
 	}
 
-	// =3B denotes data. Only when it occurs do we need to map decoded
+	// =3B and =2C denote data. Only when it occurs do we need to map decoded
 	// separators back to source octets. Limit output to each prefix and
-	// then the single semicolon, keeping decoder state across components.
+	// then the single delimiter, keeping decoder state across components.
 	var decoder *encoding.Decoder
 	var src, dst []byte
 	if charset != nil {
@@ -345,7 +360,7 @@ func decodeText(wire string, qp, structured bool, charset encoding.Encoding) (st
 			in, out = end, pos+1
 		}
 		for i := start; i < end; i++ {
-			if wire[i] == ';' && !quoted[i] {
+			if wire[i] == text[pos] && !quoted[i] {
 				literal = append(literal, pos)
 				break
 			}
@@ -407,7 +422,7 @@ func validateBase64(value string) error {
 }
 
 // Only vCard 2.1 permits transfer encodings to continue without leading
-// whitespace. Never consume another property (including END) as encoded data.
+// whitespace. A colon delimits base64, but is valid quoted-printable text.
 func (dec *Decoder) decodeTransfer(key string, field *Field, legacy bool, encoding string) error {
 	qp := strings.EqualFold(encoding, "quoted-printable")
 	binary := strings.EqualFold(encoding, "base64") || strings.EqualFold(encoding, "b")
@@ -436,7 +451,7 @@ func (dec *Decoder) decodePayload(field *Field, legacy, binary bool) error {
 			if err != nil {
 				return errors.New("vcard: truncated encoded property")
 			}
-			if binary && strings.Contains(next, ":") || qp && startsProperty(next) {
+			if binary && strings.Contains(next, ":") || qp && endsSoftBreak(next) {
 				dec.pending = next
 				break
 			}
@@ -470,7 +485,7 @@ func (dec *Decoder) decodePayload(field *Field, legacy, binary bool) error {
 	return err
 }
 
-// Record escaped semicolons at their byte offsets before transcoding.
+// Record escaped delimiters at their byte offsets before transcoding.
 func decodeQuotedPrintable(value string, quoted map[int]bool) (string, error) {
 	var decoded strings.Builder
 	for {
@@ -490,7 +505,7 @@ func decodeQuotedPrintable(value string, quoted map[int]bool) (string, error) {
 			return "", errors.New("vcard: invalid quoted-printable escape")
 		}
 		decoded.WriteString(prefix)
-		if quoted != nil && octet[0] == ';' {
+		if quoted != nil && (octet[0] == ';' || octet[0] == ',') {
 			quoted[decoded.Len()] = true
 		}
 		decoded.WriteByte(octet[0])
@@ -498,30 +513,28 @@ func decodeQuotedPrintable(value string, quoted map[int]bool) (string, error) {
 	}
 }
 
-// A soft break continues free text including times and URI schemes.
-// Do not consume a card delimiter, grouped/parameterized property or
-// standard vCard field as the tail of an unfinished legacy value.
-func startsProperty(line string) bool {
-	header, _, found := strings.Cut(line, ":")
-	if !found {
+// A soft break owns the following text, even "TEL:123". Preserve the
+// existing protection against silently swallowing a complete birthday
+// (including grouped BDAY) when a legacy exporter truncates a note.
+func endsSoftBreak(line string) bool {
+	if strings.EqualFold(line, "END:VCARD") {
+		return true
+	}
+	header, value, ok := strings.Cut(line, ":")
+	if !ok {
 		return false
 	}
-	// Preserve recognizable properties even if their parameters are
-	// malformed. Punctuation in prose alone cannot establish a group.
 	name, _, _ := strings.Cut(header, ";")
-	name = strings.ToUpper(name[strings.LastIndexByte(name, '.')+1:])
-	if strings.HasPrefix(name, "X-") {
-		return true
+	if !strings.EqualFold(name[strings.LastIndexByte(name, '.')+1:], FieldBirthday) {
+		return false
 	}
-	switch name {
-	case "BEGIN", "END", "VERSION", "UID", "N", "FN", "BDAY", "PHOTO", "LOGO", "SOUND", "KEY", "TEL", "EMAIL", "NOTE", "ORG", "TITLE", "ROLE", "URL", "ADR", "LABEL", "TZ", "GEO", "MAILER", "AGENT", "REV", "PRODID", "CATEGORIES", "NICKNAME", "CLASS", "SORT-STRING", "ANNIVERSARY", "KIND", "RELATED", "IMPP", "GENDER", "LANG", "MEMBER", "SOURCE", "XML", "CLIENTPIDMAP", "FBURL", "CALADRURI", "CALURI":
-		return true
+	date, _, _ := strings.Cut(strings.ToUpper(value), "T")
+	if strings.HasPrefix(date, "--") {
+		date = "2000" + strings.ReplaceAll(date[2:], "-", "")
 	}
-	if strings.ContainsAny(header, ".;") {
-		_, _, err := parseProperty(line, "2.1")
-		return err == nil
-	}
-	return false
+	_, extended := time.Parse("2006-01-02", date)
+	_, basic := time.Parse("20060102", date)
+	return extended == nil || basic == nil
 }
 
 // Groups, property names and parameter names are non-empty tokens. A

@@ -100,7 +100,7 @@ func formatContentLine(key string, field *Field, version string, v4Params bool) 
 	}
 
 	if structuredProperty(key) {
-		s += ":" + formatComponents(field.components())
+		s += ":" + field.formatComponents()
 	} else if legacyContentID(key, field, version) && !strings.ContainsAny(field.Value, "\r\n") {
 		// A quoted-pair belongs to the MIME address. Neither TEXT nor URI
 		// escaping preserves the bytes of a bracketed Content-ID.

@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"encoding/xml"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -85,4 +86,79 @@ func TestDeviceBirthdayNameComponents(t *testing.T) {
 	read("Grove;June;;;", "14")
 	write(";;Mary;Rev;IV", "June", "15")
 	read(";June;Mary;Rev;IV", "15")
+}
+
+func TestDeviceComponentLists(t *testing.T) {
+	app, db := setupDAVHTTPTestWithDB(t)
+	user, email, password := createDAVHTTPTestUser(t, db)
+	vault, _ := createDAVHTTPTestContact(t, db, user, "Oak", "Branch")
+	book := "/dav/addressbooks/" + user + "/" + vault + "/"
+	path := book + "new.vcf"
+	request := func(method, body, tag string) *httptest.ResponseRecorder {
+		target := path
+		if method == "REPORT" {
+			target = book
+		}
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.SetBasicAuth(email, password)
+		req.Header.Set("Content-Type", "text/vcard")
+		if method == "REPORT" {
+			req.Header.Set("Content-Type", "application/xml")
+		}
+		if tag != "" {
+			req.Header.Set("If-Match", tag)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		return rec
+	}
+	const name = `N:Tree;Jane;Ann,Marie\,Jo;;`
+	const address = `ADR:;;East\,West,North;City;;Z;UK`
+	const birthday = "BDAY:1992-04-11"
+	body := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane Tree\r\n" + name + "\r\n" + address + "\r\n" + birthday + "\r\nEND:VCARD\r\n"
+	created := request("PUT", body, "")
+	if created.Code != 201 {
+		t.Fatal(created.Code)
+	}
+	path = created.Header().Get("Location")
+	read := func(n, a, day string) (string, string) {
+		t.Helper()
+		rec := request("GET", "", "")
+		raw := rec.Body.String()
+		query := `<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data version="4.0"/></D:prop><D:href>` + path + `</D:href></C:addressbook-multiget>`
+		report := request("REPORT", query, "")
+		var data cardDAVMultigetReport
+		if report.Code != 207 || xml.Unmarshal(report.Body.Bytes(), &data) != nil || len(data.Responses) != 1 {
+			t.Fatalf("multiget status %d", report.Code)
+		}
+		prop := data.Responses[0].Propstat.Prop
+		reported := strings.ReplaceAll(prop.AddressData, "\r", "")
+		reported = strings.ReplaceAll(reported, "1992-04-", "199204")
+		for _, expected := range []string{"VERSION:4.0", n, a, "BDAY:199204" + day} {
+			if prop.ETag != rec.Header().Get("ETag") || !strings.Contains(reported, "\n"+expected+"\n") {
+				t.Errorf("multiget expected %q in %q", expected, prop.AddressData)
+			}
+		}
+		if rec.Code != 200 || rec.Header().Get("ETag") == "" || !strings.Contains(raw, "\r\n"+n+"\r\n") || !strings.Contains(raw, "\r\n"+a+"\r\n") || !strings.Contains(strings.ReplaceAll(raw, "-", ""), "BDAY:199204"+day) {
+			t.Fatalf("expected %q %q day %s, got %q", n, a, day, raw)
+		}
+		t.Log(n, a, day)
+		return raw, rec.Header().Get("ETag")
+	}
+	raw, tag := read(name, address, "11")
+	edited := strings.Replace(strings.Replace(raw, "19920411", "19920412", 1), "1992-04-11", "1992-04-12", 1)
+	if rec := request("PUT", edited, tag); rec.Code != 201 {
+		t.Fatal(rec.Code)
+	}
+	raw, next := read(name, address, "12")
+	if rec := request("PUT", body, tag); rec.Code != 412 {
+		t.Fatal("stale", rec.Code)
+	}
+	read(name, address, "12")
+	const single = `ADR:;;East\,West\,North;City;;Z;UK`
+	const shorter = "N:Tree;Jane"
+	if rec := request("PUT", strings.NewReplacer(name, shorter, address, single).Replace(raw), next); rec.Code != 201 {
+		t.Fatal(rec.Code)
+	}
+	read(name, single, "12")
 }

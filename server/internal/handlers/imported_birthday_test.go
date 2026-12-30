@@ -277,6 +277,7 @@ func TestEncodedVCardBirthdayImport(t *testing.T) {
 		broken         bool
 	}{
 		{"plain", "NOTE:Back garden", false},
+		{"property_text", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nTEL:123", false},
 		{"punctuated_time", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nDr. Rivera at 11:30", false},
 		{"time", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nat 11:30", false},
 		{"uri", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\nftp://files.example.org/map", false},

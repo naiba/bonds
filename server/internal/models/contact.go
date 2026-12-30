@@ -19,10 +19,12 @@ type Contact struct {
 	TemplateID *uint  `json:"template_id" gorm:"index"`
 	// PreferredJobID is internal selection metadata, not a second employment record.
 	// Resolve it only among this contact's jobs; legacy rows may leave it NULL.
-	PreferredJobID           *uint          `json:"-"`
-	CompanyID                *uint          `json:"company_id" gorm:"index"`
-	FileID                   *uint          `json:"file_id" gorm:"index"`
-	ReligionID               *uint          `json:"religion_id" gorm:"index"`
+	PreferredJobID *uint `json:"-"`
+	CompanyID      *uint `json:"company_id" gorm:"index"`
+	FileID         *uint `json:"file_id" gorm:"index"`
+	ReligionID     *uint `json:"religion_id" gorm:"index"`
+	// Comma roles for multi-valued N components. NULL means plain text.
+	NameLists                map[int]string `json:"-" gorm:"serializer:json;type:text"`
 	FirstName                *string        `json:"first_name"`
 	MiddleName               *string        `json:"middle_name"`
 	LastName                 *string        `json:"last_name"`

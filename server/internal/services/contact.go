@@ -469,6 +469,27 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		}
 
 		now := time.Now()
+		// A plain-text edit supplies one value. Keep the list boundaries
+		// on every unchanged or omitted component, including partial edits.
+		previousLists := len(contact.NameLists)
+		for i, part := range []struct {
+			field string
+			old   *string
+			value string
+		}{
+			{"last_name", contact.LastName, req.LastName}, {"first_name", contact.FirstName, req.FirstName},
+			{"middle_name", contact.MiddleName, req.MiddleName}, {"prefix", contact.Prefix, req.Prefix}, {"suffix", contact.Suffix, req.Suffix},
+		} {
+			if contact.NameLists[i] != "" && editsProfileField(req, part.field) && ptrToStr(part.old) != part.value {
+				delete(contact.NameLists, i)
+			}
+		}
+		if len(contact.NameLists) != previousLists {
+			if len(contact.NameLists) == 0 {
+				contact.NameLists = nil
+			}
+			columns = append(columns, "name_lists")
+		}
 		contact.FirstName = &req.FirstName
 		contact.LastName = strPtrOrNil(req.LastName)
 		contact.MiddleName = strPtrOrNil(req.MiddleName)

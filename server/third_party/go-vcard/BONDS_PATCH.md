@@ -3,21 +3,24 @@
 Base: github.com/emersion/go-vcard v0.1.0 (MIT; original LICENSE retained).
 All original production and test files are included. Only card.go, decoder.go, decoder_test.go,
 encoder.go, encoder_test.go, go.mod, go.sum and the added organization.go,
-media_uri.go and their tests differ from that base.
+media_uri.go, telephone.go and their tests differ from that base.
 
 The original decoder unescapes backslashes before a caller can distinguish a
 literal semicolon from a component separator. The encoder also lacks component
 escaping. Application-only splitting cannot recover that lost information.
 
 For N, ADR and ORG the decoder records the byte offsets of quoted-printable
-=3B octets. It decodes the entire field before checking separators and
+=3B and =2C octets. It decodes the entire field before checking separators and
 backslashes. A UTF-16LE semicolon needs two bytes, and a Shift_JIS trail
-byte can look like a backslash on the wire. When =3B occurs, the decoder
+byte can look like a backslash on the wire. When either escape occurs, the decoder
 maps each candidate separator back to its source bytes to distinguish
 literal separators from data. Empty components still occupy a position.
 Field.Value retains the flat representation. Private metadata preserves
 ambiguous boundaries until the caller replaces the value. The encoder
-escapes each component individually. Name.ComponentCount lets device
+escapes each component individually. For N and ADR, ListSeparators
+and SetListSeparators preserve the distinction between a list of values
+and text containing commas. Only components with lists need comma roles.
+A changed component becomes literal text. ORG remains single-valued. Name.ComponentCount lets device
 updates distinguish omitted trailing components from explicit blanks.
 
 The encoder also preserves commas in URI values, using explicit VALUE first and
@@ -41,8 +44,10 @@ resource for CardDAV replacements while file imports can read multiple cards.
 Groups, property names and parameter names must be complete tokens. For vCard
 2.1 the decoder consumes quoted-printable soft breaks and BASE64 continuation
 lines within the declared property. Soft breaks can precede free text such
-as a URL or a time. Recognizable properties and card boundaries end the
-continuation, leaving the next card available after a truncated property.
+as a URL or a time. A property-like prefix alone is valid text after a soft
+break. A card boundary, a lost VERSION declaration or a recognizable
+birthday date remains a truncation error. A date-looking BDAY line
+in literal prose is ambiguous. Escaping its colon as =3A resolves it.
 Transfer declarations must be unambiguous. Validate the whole encoded
 value, including escapes and final padding, and preserve binary data as
 base64. Later versions retain their own parameter semantics.
@@ -106,6 +111,11 @@ Some character decoders replace malformed input with U+FFFD. When the
 decoded field contains this character, verify its source at each character
 boundary after transfer decoding. An actual U+FFFD is valid even if other
 characters have multiple valid encodings.
+
+TelephoneSubscriber validates the RFC 3966 number and parameters before
+generic URI fragment checks. Local dial strings may contain multiple
+number signs and require a phone context. The application stores the
+subscriber and its parameters without the scheme.
 
 Remove this local replacement when upstream provides equivalent component-aware
 N, ADR and ORG handling, URI encoding and complete property, parameter, charset and

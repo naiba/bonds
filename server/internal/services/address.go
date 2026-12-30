@@ -238,6 +238,15 @@ func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID st
 	previousQuery := geocodeQuery(&address, runtime.precision)
 	previousLatitude, previousLongitude := address.Latitude, address.Longitude
 
+	// Local text replaces only the list boundaries of changed ADR components.
+	for i, pair := range [][2]string{{ptrToStr(address.Line1), req.Line1}, {ptrToStr(address.City), req.City}, {ptrToStr(address.Province), req.Province}, {ptrToStr(address.PostalCode), req.PostalCode}, {ptrToStr(address.Country), req.Country}} {
+		if pair[0] != pair[1] {
+			delete(address.ComponentLists, i+2)
+		}
+	}
+	if len(address.ComponentLists) == 0 {
+		address.ComponentLists = nil
+	}
 	address.Line1 = strPtrOrNil(req.Line1)
 	address.Line2 = strPtrOrNil(req.Line2)
 	address.City = strPtrOrNil(req.City)
@@ -287,7 +296,7 @@ func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID st
 		if err := updateContactRecord(tx, pivot, contactID, vaultID, ErrAddressNotFound, "is_past_address", "date_from", "date_to"); err != nil {
 			return err
 		}
-		if err := tx.Model(&address).Select("line1", "line2", "city", "province", "postal_code", "country", "address_type_id", "latitude", "longitude", "updated_at").Updates(&address).Error; err != nil {
+		if err := tx.Model(&address).Select("component_lists", "line1", "line2", "city", "province", "postal_code", "country", "address_type_id", "latitude", "longitude", "updated_at").Updates(&address).Error; err != nil {
 			return err
 		}
 		// The address row can be shared, so every linked contact exports the edit.

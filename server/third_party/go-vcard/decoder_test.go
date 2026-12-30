@@ -410,3 +410,15 @@ func TestDecoderTerminalReadFailure(t *testing.T) {
 		t.Fatalf("normal end: %v", err)
 	}
 }
+
+func TestSoftBreakPropertyText(t *testing.T) {
+	for _, text := range []string{"TEL:123", "FN:Example", "item1.TEL;HOME:456", "X-DETAIL:west", "URL:https://example.test", "BEGIN:today", "END:soon", "BDAY:party", "VERSION:notes"} {
+		t.Run(text, func(t *testing.T) {
+			wire := "BEGIN:VCARD\r\nVERSION:2.1\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\n" + text + "=\r\n=21\r\nTEL:789\r\nBDAY:19920411\r\nEND:VCARD\r\n"
+			c, err := NewDecoder(strings.NewReader(wire)).Decode()
+			if err != nil || c.Value("NOTE") != "Contact"+text+"!" || len(c["TEL"]) != 1 || c.Value("TEL") != "789" || c.Value("BDAY") != "19920411" || len(c["VERSION"]) != 1 {
+				t.Fatalf("body=%q phone=%q birthday=%q err=%v", c.Value("NOTE"), c.Value("TEL"), c.Value("BDAY"), err)
+			}
+		})
+	}
+}

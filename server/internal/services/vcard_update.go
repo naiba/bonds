@@ -3,12 +3,14 @@ package services
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrVCardUnsafeReplacement = errors.New("vCard update would discard local data")
@@ -242,7 +244,7 @@ func reconcileVCardAddresses(db *gorm.DB, card vcard.Card, current *models.Conta
 	// Match each projected occurrence to its association, not the address ID;
 	// otherwise an unchanged second ADR creates another address on every sync.
 	retained := map[uint]bool{}
-	pending := make(vcard.Card)
+	var unmatched []*vcard.Address
 	for _, incoming := range card.Addresses() {
 		found := false
 		for _, pivot := range pivots {
@@ -250,10 +252,46 @@ func reconcileVCardAddresses(db *gorm.DB, card vcard.Card, current *models.Conta
 				continue
 			}
 			address, exists := addressesByID[pivot.AddressID]
-			if exists && sameVCardAddress(&address, incoming) {
+			if exists && sameVCardAddress(&address, incoming) && maps.Equal(address.ComponentLists, addressLists(incoming)) {
 				retained[pivot.ID], found = true, true
 				break
 			}
+		}
+		if !found {
+			unmatched = append(unmatched, incoming)
+		}
+	}
+	// Match exact lists first. A device can also change just the comma
+	// roles: keep the address history and geocoding without changing
+	// another contact's view of a shared row.
+	pending := make(vcard.Card)
+	for _, incoming := range unmatched {
+		found := false
+		for _, pivot := range pivots {
+			address, exists := addressesByID[pivot.AddressID]
+			if retained[pivot.ID] || !exists || !sameVCardAddress(&address, incoming) {
+				continue
+			}
+			var links int64
+			if err := db.Model(&models.ContactAddress{}).Where("address_id = ?", address.ID).Count(&links).Error; err != nil {
+				return err
+			}
+			address.ComponentLists = addressLists(incoming)
+			if links == 1 {
+				if err := db.Model(&address).Select("component_lists", "updated_at").Updates(&address).Error; err != nil {
+					return err
+				}
+			} else {
+				address.ID = 0
+				if err := db.Omit(clause.Associations).Create(&address).Error; err != nil {
+					return err
+				}
+				if err := db.Model(&pivot).Update("address_id", address.ID).Error; err != nil {
+					return err
+				}
+			}
+			retained[pivot.ID], found = true, true
+			break
 		}
 		if !found {
 			pending.AddAddress(incoming)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -294,7 +295,7 @@ func OrderContactProfileChanges(tx *gorm.DB, before, after *models.Contact) erro
 		}
 	}
 	var resources []string
-	if names(before) != names(after) {
+	if names(before) != names(after) || !maps.Equal(before.NameLists, after.NameLists) {
 		resources = append(resources, profileNames)
 	}
 	if !sameProfileValue(before.FirstMetIsInstant, after.FirstMetIsInstant) || !sameProfileTime(before.FirstMetAt, after.FirstMetAt) || !sameProfileValue(before.FirstMetYear, after.FirstMetYear) ||

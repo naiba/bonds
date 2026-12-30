@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -371,13 +372,28 @@ func contactMergeProfileFields(tx *gorm.DB, c models.Contact) ([]contactMergePro
 	add := func(key, value string, apply func(*models.Contact)) {
 		fields = append(fields, contactMergeProfileField{key, strings.TrimSpace(value), apply})
 	}
-	add("first_name", ptrToStr(c.FirstName), func(t *models.Contact) { t.FirstName = c.FirstName })
-	add("middle_name", ptrToStr(c.MiddleName), func(t *models.Contact) { t.MiddleName = c.MiddleName })
-	add("last_name", ptrToStr(c.LastName), func(t *models.Contact) { t.LastName = c.LastName })
+	// The selected name component and its comma roles form one value.
+	copyNameList := func(t *models.Contact, i int) {
+		if t.NameLists[i] == c.NameLists[i] {
+			return
+		}
+		t.NameLists = maps.Clone(t.NameLists)
+		if roles := c.NameLists[i]; roles != "" {
+			if t.NameLists == nil {
+				t.NameLists = make(map[int]string)
+			}
+			t.NameLists[i] = roles
+		} else {
+			delete(t.NameLists, i)
+		}
+	}
+	add("first_name", ptrToStr(c.FirstName), func(t *models.Contact) { t.FirstName = c.FirstName; copyNameList(t, 1) })
+	add("middle_name", ptrToStr(c.MiddleName), func(t *models.Contact) { t.MiddleName = c.MiddleName; copyNameList(t, 2) })
+	add("last_name", ptrToStr(c.LastName), func(t *models.Contact) { t.LastName = c.LastName; copyNameList(t, 0) })
 	add("nickname", ptrToStr(c.Nickname), func(t *models.Contact) { t.Nickname = c.Nickname })
 	add("maiden_name", ptrToStr(c.MaidenName), func(t *models.Contact) { t.MaidenName = c.MaidenName })
-	add("prefix", ptrToStr(c.Prefix), func(t *models.Contact) { t.Prefix = c.Prefix })
-	add("suffix", ptrToStr(c.Suffix), func(t *models.Contact) { t.Suffix = c.Suffix })
+	add("prefix", ptrToStr(c.Prefix), func(t *models.Contact) { t.Prefix = c.Prefix; copyNameList(t, 3) })
+	add("suffix", ptrToStr(c.Suffix), func(t *models.Contact) { t.Suffix = c.Suffix; copyNameList(t, 4) })
 	add("description", ptrToStr(c.Description), func(t *models.Contact) { t.Description = c.Description })
 	add("food_preferences", ptrToStr(c.FoodPreferences), func(t *models.Contact) { t.FoodPreferences = c.FoodPreferences })
 	if c.GenderID != nil {

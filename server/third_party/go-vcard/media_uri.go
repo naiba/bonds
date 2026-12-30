@@ -137,6 +137,12 @@ func validateMedia(key string, field *Field, version, kind string, binary bool) 
 
 // ValidateURI checks a vCard reference without dereferencing or rewriting it.
 func ValidateURI(value string) error {
+	// RFC 3966 local numbers can contain several dialable '#' digits.
+	// Applying the generic fragment grammar first would reject them.
+	if len(value) >= 4 && strings.EqualFold(value[:4], "tel:") {
+		_, err := TelephoneSubscriber(value)
+		return err
+	}
 	if !validAbsoluteURI(value) {
 		return errors.New("vcard: invalid URI")
 	}

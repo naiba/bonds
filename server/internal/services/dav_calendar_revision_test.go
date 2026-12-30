@@ -705,6 +705,8 @@ func TestDavStructuredRevision(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ left, right string }{
+		{`N:Grove;Ana;Ann,Marie;;`, `N:Grove;Ana;Ann\,Marie;;`},
+		{`ADR:;;Oak\,West,North;Town;;;`, `ADR:;;Oak,West\,North;Town;;;`},
 		{`N:Grove\;West;Ana;;;`, `N:Grove;West\;Ana;;;`},
 		{`ADR:;;Oak\;West;Town;;;`, `ADR:;;Oak;West\;Town;;;`},
 		{`ORG:Garden\;West;Sales`, `ORG:Garden;West\;Sales`},

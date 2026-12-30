@@ -162,6 +162,7 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			now := time.Now()
 			contact := models.Contact{
 				VaultID:       vaultID,
+				NameLists:     nameComponents.Field.ListSeparators(),
 				FirstName:     strPtrOrNil(nameComponents.GivenName),
 				LastName:      strPtrOrNil(nameComponents.FamilyName),
 				MiddleName:    strPtrOrNil(nameComponents.AdditionalName),
@@ -288,12 +289,13 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 				continue
 			}
 			a := models.Address{
-				VaultID:    vaultID,
-				Line1:      strPtrOrNil(addr.StreetAddress),
-				City:       strPtrOrNil(addr.Locality),
-				Province:   strPtrOrNil(addr.Region),
-				PostalCode: strPtrOrNil(addr.PostalCode),
-				Country:    strPtrOrNil(addr.Country),
+				VaultID:        vaultID,
+				ComponentLists: addressLists(addr),
+				Line1:          strPtrOrNil(addr.StreetAddress),
+				City:           strPtrOrNil(addr.Locality),
+				Province:       strPtrOrNil(addr.Region),
+				PostalCode:     strPtrOrNil(addr.PostalCode),
+				Country:        strPtrOrNil(addr.Country),
 			}
 			if err := tx.Create(&a).Error; err != nil {
 				return err
@@ -376,6 +378,9 @@ func BuildContactVCard(contact *models.Contact) vcard.Card {
 		HonorificPrefix: prefix,
 		HonorificSuffix: suffix,
 	})
+	if len(contact.NameLists) > 0 {
+		card.Get(vcard.FieldName).SetListSeparators(contact.NameLists)
+	}
 	formattedName := buildVCardFormattedName(prefix, firstName, middleName, lastName, suffix)
 	if formattedName == "" {
 		formattedName = "Unknown"
@@ -446,16 +451,35 @@ func BuildContactVCard(contact *models.Contact) vcard.Card {
 	}
 
 	for _, addr := range contact.Addresses {
-		card.AddAddress(&vcard.Address{
+		address := &vcard.Address{
 			StreetAddress: ptrToStr(addr.Line1),
 			Locality:      ptrToStr(addr.City),
 			Region:        ptrToStr(addr.Province),
 			PostalCode:    ptrToStr(addr.PostalCode),
 			Country:       ptrToStr(addr.Country),
-		})
+		}
+		card.AddAddress(address)
+		if len(addr.ComponentLists) > 0 {
+			address.SetListSeparators(addr.ComponentLists)
+		}
 	}
 
 	return card
+}
+
+// Bonds projects street through country. Never attach list boundaries
+// from the unrepresented PO box or extended address to another component.
+func addressLists(address *vcard.Address) map[int]string {
+	lists := address.Field.ListSeparators()
+	for i := range lists {
+		if i < 2 || i > 6 {
+			delete(lists, i)
+		}
+	}
+	if len(lists) == 0 {
+		return nil
+	}
+	return lists
 }
 
 const vcardFieldSocialProfile = "X-SOCIALPROFILE"
@@ -704,6 +728,7 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		before := existing
 		nameComponents := ContactNameFromVCard(card)
 		nickname := card.Value(vcard.FieldNickname)
+		existing.NameLists = nameComponents.Field.ListSeparators()
 		existing.FirstName = strPtrOrNil(nameComponents.GivenName)
 		existing.LastName = strPtrOrNil(nameComponents.FamilyName)
 		existing.MiddleName = strPtrOrNil(nameComponents.AdditionalName)
@@ -720,7 +745,7 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		}
 		// Remote updates must neither overwrite local conflict metadata nor restore
 		// the old company selection changed by employment reconciliation.
-		if err := updateContactProfile(tx, &existing, vaultID, "first_name", "last_name", "middle_name", "prefix", "suffix", "nickname", "distant_etag"); err != nil {
+		if err := updateContactProfile(tx, &existing, vaultID, "name_lists", "first_name", "last_name", "middle_name", "prefix", "suffix", "nickname", "distant_etag"); err != nil {
 			return "", "", err
 		}
 
@@ -734,6 +759,7 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 
 	contact := models.Contact{
 		VaultID:     vaultID,
+		NameLists:   nameComponents.Field.ListSeparators(),
 		FirstName:   strPtrOrNil(nameComponents.GivenName),
 		LastName:    strPtrOrNil(nameComponents.FamilyName),
 		MiddleName:  strPtrOrNil(nameComponents.AdditionalName),

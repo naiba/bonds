@@ -402,7 +402,7 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 				return err
 			}
 			// Reconciliation owns company_id; never restore its old selection.
-			return tx.Model(&contact).Select("first_name", "last_name", "middle_name", "prefix", "suffix", "nickname", "last_updated_at", "updated_at").Updates(&contact).Error
+			return tx.Model(&contact).Select("name_lists", "first_name", "last_name", "middle_name", "prefix", "suffix", "nickname", "last_updated_at", "updated_at").Updates(&contact).Error
 		}); err != nil {
 			return nil, err
 		}
@@ -651,6 +651,17 @@ func applyDeviceName(contact *models.Contact, card vcard.Card) {
 	contact.FirstName = strPtrOrNil(name.GivenName)
 	contact.LastName = strPtrOrNil(name.FamilyName)
 	count := name.ComponentCount()
+	// A shortened N does not replace omitted middle names or honorifics.
+	lists := name.Field.ListSeparators()
+	for i, roles := range contact.NameLists {
+		if i >= max(count, 2) {
+			if lists == nil {
+				lists = make(map[int]string)
+			}
+			lists[i] = roles
+		}
+	}
+	contact.NameLists = lists
 	if count >= 3 {
 		contact.MiddleName = strPtrOrNil(name.AdditionalName)
 	}

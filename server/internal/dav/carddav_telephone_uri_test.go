@@ -13,7 +13,7 @@ import (
 )
 
 func TestCardDAVTelephoneURILifecycle(t *testing.T) {
-	for _, number := range []string{"+15550101010", "+1-555-0101;ext=42", "7042;phone-context=example.test", "+15550101010;isub=desk%2Fwest"} {
+	for _, number := range []string{"*#06#;phone-context=example.test", "+15550101010", "+1-555-0101;ext=42", "7042;phone-context=example.test", "+15550101010;isub=desk%2Fwest"} {
 		t.Run(number, func(t *testing.T) {
 			db := testutil.SetupTestDB(t)
 			e := echo.New()

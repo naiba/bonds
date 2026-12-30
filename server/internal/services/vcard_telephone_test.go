@@ -88,3 +88,56 @@ func TestVCardTelephoneURIImport(t *testing.T) {
 		t.Fatalf("retry: %+v %v", result, err)
 	}
 }
+
+func TestLocalDialStringBatch(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	const first = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Oak\r\nBDAY:--0229\r\nEND:VCARD\r\n"
+	const prefix = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Cedar\r\nTEL;VALUE=uri:tel:"
+	const end = "\r\nEND:VCARD\r\n"
+	for _, bad := range []string{"*#06#", "12;phone-context=example..com", "12;phone-context=+", "12;phone-context=example.com#", "12;phone-context=example.com;PHONE-context=+1", "+123;phone-context=example.com", "+1#2", "*#;phone-context=example.com;ext=A", "12;phone-context=example.com;flag=%ZZ"} {
+		t.Run("rollback/"+bad, func(t *testing.T) {
+			var before, after int64
+			if err := svc.db.Model(&models.Contact{}).Count(&before).Error; err != nil {
+				t.Fatal(err)
+			}
+			_, err := svc.ImportVCard(vault, user, strings.NewReader(first+prefix+bad+end))
+			if dbErr := svc.db.Model(&models.Contact{}).Count(&after).Error; dbErr != nil || !errors.Is(err, ErrVCardInvalidData) || before != after {
+				t.Errorf("bad=%q before=%d after=%d err=%v db=%v", bad, before, after, err, dbErr)
+			}
+		})
+	}
+	for _, good := range []string{"*#06#;phone-context=example.com", "##21#;PHONE-CONTEXT=+1-202", "a*#;phone-context=local.example.;isub=x%2Fy", "12#;phone-context=+1;flag=%23"} {
+		t.Run("accept/"+good, func(t *testing.T) {
+			res, err := svc.ImportVCard(vault, user, strings.NewReader(first+prefix+good+end))
+			if err != nil || res.ImportedCount != 2 || res.SkippedCount != 0 {
+				t.Fatalf("valid %q: %+v %v", good, res, err)
+			}
+			var phones []models.ContactInformation
+			if err := svc.db.Where("contact_id = ?", res.Contacts[1].ID).Find(&phones).Error; err != nil || len(phones) != 1 || phones[0].Data != good {
+				t.Fatalf("subscriber %q: %v %v", good, phones, err)
+			}
+			t.Logf("imported=2 phone=%s", phones[0].Data)
+		})
+	}
+}
+
+func TestSoftBreakImportRollback(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	const first = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Oak\r\nBDAY:--0229\r\nEND:VCARD\r\n"
+	const note = "FN:Cedar\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nVERSION:notes\r\n"
+	const version = "VERSION:2.1\r\n"
+	for _, bad := range []string{"TEL;VALUE=uri:tel:*#06#", "BDAY;ENCODING=QUOTED-PRINTABLE:19=ZZ"} {
+		for _, body := range []string{version + note + bad + "\r\n", note + bad + "\r\n" + version} {
+			t.Run(strings.Split(bad, ";")[0], func(t *testing.T) {
+				var before, after int64
+				if err := svc.db.Model(&models.Contact{}).Count(&before).Error; err != nil {
+					t.Fatal(err)
+				}
+				_, err := svc.ImportVCard(vault, user, strings.NewReader(first+"BEGIN:VCARD\r\n"+body+"END:VCARD\r\n"))
+				if dbErr := svc.db.Model(&models.Contact{}).Count(&after).Error; dbErr != nil || !errors.Is(err, ErrVCardInvalidData) || before != after {
+					t.Errorf("before=%d after=%d err=%v db=%v", before, after, err, dbErr)
+				}
+			})
+		}
+	}
+}
