@@ -3037,7 +3037,7 @@ for (const entry of ["dates", "reminders", "profile"]) {
         ? path
         : path + "/" + entry + "/" + (await api(path + "/" + entry))[0].id;
 
-      async function open(tab: Page, day: number) {
+      async function open(tab: Page, day: number, reopening = false) {
         const dialog = tab.locator(".ant-modal:visible");
         if (profile) {
           await tab
@@ -3045,19 +3045,23 @@ for (const entry of ["dates", "reminders", "profile"]) {
             .first()
             .click();
         } else {
-          await tab
-            .getByRole("navigation", { name: "Contact sections" })
-            .getByRole("button", {
-              name: reminder ? "Notes and records" : "Profile and contact",
-              exact: true,
-            })
-            .click();
+          // The rejected row is already mounted. Jumping to its section
+          // again can move the edit button during the pointer gesture.
+          if (!reopening) {
+            await tab
+              .getByRole("navigation", { name: "Contact sections" })
+              .getByRole("button", {
+                name: reminder ? "Notes and records" : "Profile and contact",
+                exact: true,
+              })
+              .click();
+          }
           const card = tab.locator(".ant-card").filter({
             has: tab.locator(".ant-card-head-title").filter({
               hasText: reminder ? /^Reminders$/ : /^Important Dates$/,
             }),
           });
-          await card.locator('[aria-label="edit"]').click();
+          await card.getByRole("button", { name: "edit", exact: true }).click();
         }
         await expect(dialog).toHaveCSS("transform", "none");
         const picker = (
@@ -3119,7 +3123,19 @@ for (const entry of ["dates", "reminders", "profile"]) {
 
       // Exercise the old retry path if a rejected draft is still editable.
       const stale = await first.dayField.isVisible();
-      const { dialog } = stale ? first : await open(page, 3);
+      async function reopen() {
+        await expect(first.dialog).toBeHidden();
+        const snapshot = path + "/" + (profile ? "edit-snapshot" : entry);
+        const [response, editor] = await Promise.all([
+          page.waitForResponse(
+            (r) => r.request().method() === "GET" && r.url().endsWith(snapshot),
+          ),
+          open(page, 3, true),
+        ]);
+        expect(response.status()).toBe(200);
+        return editor;
+      }
+      const { dialog } = stale ? first : await reopen();
       const name = profile
         ? dialog.locator("#first_name")
         : dialog.locator("input.ant-input").first();

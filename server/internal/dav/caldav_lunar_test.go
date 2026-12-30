@@ -980,3 +980,98 @@ func TestLegacyLunarStartOutsideCalendarRange(t *testing.T) {
 		})
 	}
 }
+
+// Old records may have a full Gregorian start but only a lunar month and
+// day. The start and that year's anniversary need not be the same date.
+func TestLunarRecurrenceRespectsStoredStart(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		year, month, day, lunarMonth int
+		start                        string
+		annual, biennial             []string
+	}{
+		{"earlier", 2025, 6, 1, 1, "20250601", []string{"20260217", "20270206", "20280126"}, []string{"20270206", "20290213"}},
+		{"equal", 2025, 1, 29, 1, "20250129", []string{"20250129", "20260217"}, []string{"20250129", "20270206"}},
+		{"later", 2025, 6, 1, 8, "20250601", []string{"20250922", "20260911"}, []string{"20250922", "20270901"}},
+		{"no_remaining_day", 9999, 6, 1, 1, "99990601", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Calendar", "Reader")
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Sub(time.Now()))
+				// Older records can retain the original civil start without the lunar year.
+				d := models.ContactImportantDate{
+					ContactID: c.ID, Label: "Anniversary", Year: &tc.year, Month: &tc.month, Day: &tc.day,
+					CalendarType: "lunar", OriginalMonth: &tc.lunarMonth, OriginalDay: new(1),
+				}
+				if err := db.Create(&d).Error; err != nil {
+					t.Fatal(err)
+				}
+				r := models.ContactReminder{
+					ContactID: c.ID, Label: "Biennial", Type: "recurring_year", FrequencyNumber: new(2),
+					Year: d.Year, Month: d.Month, Day: d.Day, CalendarType: d.CalendarType,
+					OriginalMonth: d.OriginalMonth, OriginalDay: d.OriginalDay,
+				}
+				if err := db.Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				check := func(source string, props ical.Props, want []string) {
+					t.Helper()
+					start := props.Get(ical.PropDateTimeStart)
+					if start == nil || start.ValueType() != ical.ValueDate || start.Value != tc.start || props.Get(ical.PropRecurrenceRule) != nil {
+						t.Fatalf("%s start %v, want %s without RRULE", source, start, tc.start)
+					}
+					var dates []string
+					for _, p := range props.Values(ical.PropRecurrenceDates) {
+						if p.ValueType() != ical.ValueDate {
+							t.Errorf("%s not a civil date", source)
+						}
+						dates = append(dates, strings.Split(p.Value, ",")...)
+					}
+					prefix := dates[:min(len(want), len(dates))]
+					t.Logf("%s start=%s first=%v", source, start.Value, prefix)
+					if !reflect.DeepEqual(prefix, want) || len(want) == 0 && len(dates) != 0 {
+						t.Errorf("%s expected %v, got %v", source, want, prefix)
+					}
+					for i, v := range dates {
+						if v < tc.start || i > 0 && v <= dates[i-1] {
+							t.Errorf("%s out of order: %s after start %s", source, v, tc.start)
+						}
+					}
+				}
+				path := "/dav/calendars/" + user + "/" + vault + "/"
+				list, err := b.ListCalendarObjects(ctx, path, nil)
+				if err != nil || len(list) != 1 {
+					t.Fatalf("CalDAV list: %v (%d)", err, len(list))
+				}
+				check("CalDAV list", list[0].Data.Children[0].Props, tc.annual)
+				obj, err := b.GetCalendarObject(ctx, list[0].Path, nil)
+				if err != nil || obj.ETag == "" || obj.ETag != list[0].ETag {
+					t.Fatalf("CalDAV GET inconsistent: %v", err)
+				}
+				check("CalDAV GET", obj.Data.Children[0].Props, tc.annual)
+				feed, err := services.NewCalendarICSService(db).ExportVault(vault, user)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cal, err := ical.NewDecoder(bytes.NewReader(feed)).Decode()
+				if err != nil || len(cal.Children) != 2 {
+					t.Fatalf("expected two ICS events: %v, %s", err, feed)
+				}
+				var reminders int
+				for _, ev := range cal.Children {
+					if ev.Props.Get(ical.PropSummary).Value == r.Label {
+						reminders++
+						check("ICS reminder", ev.Props, tc.biennial)
+					} else {
+						check("ICS date", ev.Props, tc.annual)
+					}
+				}
+				if reminders != 1 {
+					t.Fatalf("got %d reminders, want one date and one reminder", reminders)
+				}
+			})
+		})
+	}
+}

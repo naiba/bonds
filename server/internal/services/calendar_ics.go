@@ -365,6 +365,11 @@ func emitLunarRecurrence(c *ical.Component, converter calendarPkg.Converter, ori
 		if !ValidCalendarYear(gd.Year) {
 			break
 		}
+		// A legacy civil DTSTART can be later than the lunar anniversary
+		// in its own year. Keep the interval anchored to that year.
+		if calendarDay(gd).Before(dtStart) {
+			continue
+		}
 		values = append(values, fmt.Sprintf("%04d%02d%02d", gd.Year, gd.Month, gd.Day))
 	}
 	if len(values) == 0 {

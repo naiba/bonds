@@ -92,7 +92,7 @@ func TestReminderRejectionBeforeAcceptance(t *testing.T) {
 }
 
 func TestReminderRejectionCommitRecovery(t *testing.T) {
-	for _, outcome := range []string{"rollback", "lost_reply", "redirected_lost_reply", "expired_lost_reply"} {
+	for _, outcome := range []string{"rollback", "lost_reply", "redirected_lost_reply", "redirected_rollback", "expired_lost_reply", "expired_rollback"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
 			atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
@@ -107,12 +107,12 @@ func TestReminderRejectionCommitRecovery(t *testing.T) {
 				want := 1
 				rejection := &preferenceChangeMailer{mockMailer: mockMailer{sendErr: errors.New("rejected")}, change: func() {
 					switch outcome {
-					case "redirected_lost_reply":
+					case "redirected_lost_reply", "redirected_rollback":
 						want = 2
 						if err := ctx.db.Model(&ch).Updates(map[string]any{"content": "changed@example.com", "fails": want}).Error; err != nil {
 							t.Fatal(err)
 						}
-					case "expired_lost_reply":
+					case "expired_lost_reply", "expired_rollback":
 						// Expiry while the provider is working does not cancel its result.
 						if err := ctx.db.Where("contact_reminder_id = ?", second.ContactReminderID).Delete(&models.ContactReminderDeliveryClaim{}).Error; err != nil {
 							t.Fatal(err)
@@ -120,7 +120,7 @@ func TestReminderRejectionCommitRecovery(t *testing.T) {
 					}
 					failing.Statement.ConnPool = &reminderCommitPool{failing.Statement.ConnPool, func(tx *sql.Tx) error {
 						interrupted = true
-						if outcome == "rollback" {
+						if outcome == "rollback" || outcome == "redirected_rollback" || outcome == "expired_rollback" {
 							if err := tx.Rollback(); err != nil {
 								t.Fatal(err)
 							}

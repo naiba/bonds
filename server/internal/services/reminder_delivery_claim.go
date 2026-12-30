@@ -115,12 +115,6 @@ func (c *reminderDeliveryClaim) publishFailure(historyID uint, current *models.U
 	return true
 }
 
-func (c *reminderDeliveryClaim) rejectionPending() bool {
-	liveReminderClaims.Lock()
-	defer liveReminderClaims.Unlock()
-	return c.rejection != nil
-}
-
 func (c *reminderDeliveryClaim) localChannelClaims() []uint {
 	liveReminderClaims.Lock()
 	defer liveReminderClaims.Unlock()

@@ -311,6 +311,8 @@ func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
 		{"automatic_pause", 10},
 		{"lost_commit_reply", 9},
 		{"rollback", 1},
+		{"expired_rollback", 0},
+		{"reused_history_id", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
@@ -318,6 +320,18 @@ func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
 				ch := reminderChannelForTest(t, ctx)
 				first := onlyPendingReminder(t, ctx, decemberBirthdayReminder(t, ctx))
 				second := createReplicaReminder(t, ctx, "Visit")
+				rollback := tc.name == "rollback" || tc.name == "expired_rollback" || tc.name == "reused_history_id"
+				var third models.ContactReminderScheduled
+				if tc.name == "reused_history_id" {
+					third = createReplicaReminder(t, ctx, "Call")
+				}
+				// A non-zero streak exposes a delayed success incorrectly
+				// including history-only failures in its remaining suffix.
+				if rollback {
+					if err := ctx.db.Model(&ch).Update("fails", 2).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
 				time.Sleep(time.Hour + time.Minute)
 				entered, accept := make(chan struct{}), make(chan struct{})
 				accepted := &preferenceChangeMailer{change: func() { close(entered); <-accept }}
@@ -325,7 +339,7 @@ func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
 				// different rejection between acceptance and confirmation.
 				confirm := make(chan struct{})
 				sender := db.Session(&gorm.Session{NowFunc: func() time.Time {
-					if tc.name == "rollback" && len(accepted.calls) == 1 {
+					if rollback && len(accepted.calls) == 1 {
 						<-confirm
 					}
 					return time.Now()
@@ -339,14 +353,19 @@ func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
 				visible, reply := make(chan error), make(chan struct{})
 				failing := ctx.db.WithContext(t.Context())
 				rejected := &preferenceChangeMailer{mockMailer: mockMailer{sendErr: errors.New("rejected")}, change: func() {
+					if tc.name == "expired_rollback" {
+						if err := ctx.db.Where("contact_reminder_id = ?", second.ContactReminderID).Delete(&models.ContactReminderDeliveryClaim{}).Error; err != nil {
+							t.Error(err)
+						}
+					}
 					failing.Statement.ConnPool = &reminderCommitPool{failing.Statement.ConnPool, func(tx *sql.Tx) error {
-						if tc.name == "rollback" {
+						if rollback {
 							visible <- tx.Rollback()
 						} else {
 							visible <- tx.Commit()
 						}
 						<-reply
-						if tc.name == "lost_commit_reply" || tc.name == "rollback" {
+						if tc.name == "lost_commit_reply" || rollback {
 							return errors.New("commit interrupted")
 						}
 						return nil
@@ -359,8 +378,8 @@ func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
 				}()
 				err := <-visible
 				prior := 1
-				if tc.name == "rollback" {
-					prior = 0
+				if rollback {
+					prior = 2
 				}
 				before := reminderChannelForTest(t, ctx)
 				if err != nil || before.Fails != prior {
@@ -369,9 +388,12 @@ func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
 				close(accept)
 				// Drain the successful sender up to its next blocking point.
 				synctest.Wait()
+				later := &mockMailer{sendErr: errors.New("provider rejected")}
+				if tc.name == "reused_history_id" {
+					NewReminderSchedulerService(ctx.db, later, nil).processOne(&third)
+				}
 				close(reply)
 				<-finished
-				later := &mockMailer{sendErr: errors.New("provider rejected")}
 				if tc.name == "rollback" {
 					NewReminderSchedulerService(ctx.db, later, nil).processOne(&second)
 				}
@@ -393,7 +415,30 @@ func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
 				if len(accepted.calls) != 1 || len(rejected.calls) != 1 || len(later.calls) != tc.later || got.Fails != tc.later || got.Active != (tc.later < 10) || got.DisabledByFailures != (tc.later == 10) {
 					t.Errorf("expected only %d subsequent failures", tc.later)
 				}
-				assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, int64(1+prior+tc.later))
+				// The provider returned a rejection even when its first history
+				// transaction rolled back. Count sends, not successful commits.
+				var history []models.UserNotificationSent
+				if err := ctx.db.Where("user_notification_channel_id = ?", ch.ID).Find(&history).Error; err != nil {
+					t.Fatal(err)
+				}
+				var successes, early, subsequent int
+				for _, attempt := range history {
+					switch {
+					case attempt.Error == nil:
+						successes++
+					case *attempt.Error == "rejected":
+						early++
+					case *attempt.Error == "provider rejected":
+						subsequent++
+					default:
+						t.Errorf("unexpected rejection: %s", *attempt.Error)
+					}
+				}
+				t.Logf("history: early=%d successes=%d later=%d", early, successes, subsequent)
+				if early != 1 || successes != 1 || subsequent != tc.later {
+					t.Errorf("want one early rejection, one acceptance and %d later rejections", tc.later)
+				}
+				onlyPendingReminder(t, ctx, second.ContactReminderID)
 				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
 			})
 		})

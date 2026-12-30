@@ -597,3 +597,49 @@ func TestReminderDeliveryContactChanges(t *testing.T) {
 		})
 	}
 }
+
+// Before streak eligibility was recorded separately, a delivery ID on an
+// error meant that the failure contributed to the channel's streak.
+func TestAutoMigrateReminderFailureHistory(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	m := db.Migrator()
+	ch := models.UserNotificationChannel{Content: "history@example.test", Type: "email", Fails: 1, Active: true}
+	var history models.UserNotificationSent
+	if err := db.Create(&ch).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []*uint{new(uint(42)), nil} {
+		row := models.UserNotificationSent{
+			UserNotificationChannelID: ch.ID, ReminderDeliveryID: id, SentAt: time.Now(),
+			SubjectLine: "Visit", Error: new("rejected"),
+		}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DropColumn(&history, "ExcludedFromStreak"); err != nil {
+		t.Fatal(err)
+	}
+	if m.HasColumn(&history, "ExcludedFromStreak") {
+		t.Fatal("expected pre-upgrade notification schema")
+	}
+	for range 2 {
+		if err := database.AutoMigrate(db); err != nil {
+			t.Fatal(err)
+		}
+		var rows []models.UserNotificationSent
+		if err := db.Order("id").Find(&rows, "user_notification_channel_id = ?", ch.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 2 || rows[0].ReminderDeliveryID == nil || *rows[0].ReminderDeliveryID != 42 || rows[1].ReminderDeliveryID != nil {
+			t.Fatalf("unexpected delivery identities after upgrade: %+v", rows)
+		}
+		var counted int64
+		if err := reminderFailures(db, ch.ID).Count(&counted).Error; err != nil || counted != 1 {
+			t.Fatalf("counted failures after upgrade: %d, error: %v", counted, err)
+		}
+		if !m.HasIndex(&history, "ReminderDeliveryID") {
+			t.Fatal("missing delivery identity index")
+		}
+	}
+}

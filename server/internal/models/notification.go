@@ -28,7 +28,10 @@ type UserNotificationSent struct {
 	UserNotificationChannelID uint `json:"user_notification_channel_id" gorm:"not null;index"`
 	// Internal attempt identity survives consumption of the transient claim.
 	// Test messages and legacy history have no delivery ID.
-	ReminderDeliveryID *uint     `json:"-" gorm:"uniqueIndex"`
+	ReminderDeliveryID *uint `json:"-" gorm:"uniqueIndex"`
+	// A rejection can be logged after its target changed or a newer send
+	// succeeded. Delayed confirmations must exclude it when replaying failures.
+	ExcludedFromStreak bool      `json:"-" gorm:"not null;default:false"`
 	SentAt             time.Time `json:"sent_at" gorm:"not null"`
 	SubjectLine        string    `json:"subject_line" gorm:"not null"`
 	Payload            *string   `json:"payload" gorm:"type:text"`

@@ -141,7 +141,8 @@ func persistReminderReceipt(db *gorm.DB, owner *models.ContactReminderDeliveryCl
 
 func reminderFailures(db *gorm.DB, channelID uint) *gorm.DB {
 	return db.Model(&models.UserNotificationSent{}).
-		Where("user_notification_channel_id = ? AND reminder_delivery_id IS NOT NULL AND error IS NOT NULL", channelID)
+		Where("user_notification_channel_id = ? AND reminder_delivery_id IS NOT NULL AND error IS NOT NULL", channelID).
+		Where("excluded_from_streak = ?", false)
 }
 
 type reminderFailure struct {

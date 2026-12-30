@@ -132,11 +132,8 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		message := sendErr.Error()
 		save := func() error { return s.handleFailure(claim, channel, subject, htmlBody, message, sentAt) }
 		if err := save(); err != nil {
-			// A success may have superseded a rolled-back attempt while we
-			// waited for Commit. Never recreate that obsolete failure.
-			if !claim.rejectionPending() {
-				return
-			}
+			// A later acceptance retires this rejection from the streak,
+			// but a rolled-back attempt still needs its history entry.
 			if err := save(); err != nil {
 				log.Printf("[reminder-scheduler] Record failed delivery for scheduled reminder %d: %v", current.ID, err)
 				claim.retryResult = save
@@ -400,7 +397,7 @@ func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, c
 			// Expiry can also remove a live claim. Distinguish that case
 			// from a committed failure without touching a replacement owner.
 			var logged int64
-			if err := tx.Model(&models.UserNotificationSent{}).Where("reminder_delivery_id = ?", claim.id).Count(&logged).Error; err != nil || logged != 0 || !claim.rejectionPending() {
+			if err := tx.Model(&models.UserNotificationSent{}).Where("reminder_delivery_id = ?", claim.id).Count(&logged).Error; err != nil || logged != 0 {
 				return err
 			}
 		}
@@ -418,9 +415,9 @@ func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, c
 			return fmt.Errorf("create failure log: %w", err)
 		}
 		if !claim.publishFailure(attempt.ID, &current) {
-			// A redirected or superseded rejection is history only. It must
-			// also stay out of the suffix counted by a delayed confirmation.
-			return tx.Model(&attempt).UpdateColumn("reminder_delivery_id", nil).Error
+			// Keep the delivery ID for retries after a lost commit reply,
+			// even when a redirect or later acceptance precludes counting it.
+			return tx.Model(&attempt).UpdateColumn("excluded_from_streak", true).Error
 		}
 		newFails := current.Fails + 1
 		updates := map[string]interface{}{"fails": newFails}
