@@ -23,6 +23,8 @@ var corsAllowHeaders = []string{
 	"Accept",
 	"Authorization",
 	"Content-Type",
+	// Browsers preflight the receipt key before deleting a date or reminder.
+	"Idempotency-Key",
 	"X-Requested-With",
 }
 
