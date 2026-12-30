@@ -547,6 +547,11 @@ func matchesAnnualInterval(r *models.ContactReminder, start, occurrence time.Tim
 	if interval == 1 && reminderSeriesYear(r) == nil && ReminderSourceYear(r) == nil {
 		return true
 	}
+	// An anniversary can precede a stored civil start in the same
+	// lunar year. Comparing year numbers alone would admit it.
+	if occurrence.Before(start) {
+		return false
+	}
 	first, current := start.Year(), occurrence.Year()
 	if converter, ok := calendarPkg.Get(calendarPkg.CalendarType(r.CalendarType)); ok && r.OriginalMonth != nil && r.OriginalDay != nil {
 		first = calendarYearForGregorianDate(converter, start)

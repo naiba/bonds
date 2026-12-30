@@ -991,6 +991,7 @@ func TestLunarRecurrenceRespectsStoredStart(t *testing.T) {
 		annual, biennial             []string
 	}{
 		{"earlier", 2025, 6, 1, 1, "20250601", []string{"20260217", "20270206", "20280126"}, []string{"20270206", "20290213"}},
+		{"previous_day", 2024, 2, 11, 1, "20240211", []string{"20250129", "20260217"}, []string{"20260217", "20280126"}},
 		{"equal", 2025, 1, 29, 1, "20250129", []string{"20250129", "20260217"}, []string{"20250129", "20270206"}},
 		{"later", 2025, 6, 1, 8, "20250601", []string{"20250922", "20260911"}, []string{"20250922", "20270901"}},
 		{"no_remaining_day", 9999, 6, 1, 1, "99990601", nil, nil},

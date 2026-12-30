@@ -3,6 +3,7 @@ package services
 import (
 	"database/sql"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -223,7 +224,14 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 		case "recurring_year":
 			// Keep the source year even when the anniversary falls in another month.
 			if r.Day != nil && r.Month != nil || r.OriginalDay != nil && r.OriginalMonth != nil {
-				for _, date := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, year) {
+				dates := anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, year)
+				// A legacy lunar reminder can start on a different day from
+				// its anniversary. Both the first delivery and ICS include
+				// that civil start, even if no anniversary falls in this year.
+				if start.Year() == year && lacksLunarSourceYear(r) && ReminderSourceYear(r) != nil && !slices.Contains(dates, start) {
+					dates = append([]time.Time{start}, dates...)
+				}
+				for _, date := range dates {
 					if (month == 0 || int(date.Month()) == month) && matchesAnnualInterval(r, start, date) {
 						item.Day, item.Month = new(date.Day()), new(int(date.Month()))
 						reminderItems = append(reminderItems, item)

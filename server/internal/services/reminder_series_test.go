@@ -1,6 +1,7 @@
 package services
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -323,4 +324,86 @@ func TestExportVaultICSLunarReminderHistoryInterval(t *testing.T) {
 			t.Errorf("got DTSTART %s, RDATE %s, want %v", start.Value, dates.Value, want)
 		}
 	})
+}
+
+// A legacy reminder's first delivery can be a different day from its
+// lunar anniversary. The calendar must show both DTSTART and valid repeats.
+func TestCalendarLunarReminderStoredStart(t *testing.T) {
+	for _, tc := range []struct {
+		name, start     string
+		month, interval int
+		anniversaries   []string
+	}{
+		{"earlier", "20250601", 1, 1, []string{"20260217", "20270206"}},
+		{"previous_day", "20240211", 1, 1, []string{"20250129", "20260217"}},
+		{"same_day", "20250129", 1, 1, []string{"20250129", "20260217"}},
+		{"later", "20250601", 8, 2, []string{"20250922", "20270901"}},
+		{"biennial", "20250601", 1, 2, []string{"20270206", "20290213"}},
+		// January 2025 is still in lunar year 2024 before the 29th.
+		{"before_new_year", "20250115", 1, 2, []string{"20260217", "20280126"}},
+		{"last_year", "99990601", 1, 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2024-01-01 00:00", func(t *testing.T) {
+				start, err := time.Parse("20060102", tc.start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := models.ContactReminder{
+					ContactID: ctx.contactID, Label: "Anniversary", Type: "recurring_year", FrequencyNumber: &tc.interval,
+					Year: new(start.Year()), Month: new(int(start.Month())), Day: new(start.Day()),
+					CalendarType: "lunar", OriginalMonth: &tc.month, OriginalDay: new(1),
+				}
+				if err := ctx.db.Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+				upcoming, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+				if err != nil || len(upcoming) != 1 || upcoming[0].NextOccurrence == nil || *upcoming[0].NextOccurrence != start.Format(time.DateOnly) {
+					t.Fatalf("first delivery should be %s: %+v %v", tc.start, upcoming, err)
+				}
+				props := exportedReminder(t, ctx, r.ID)
+				if first := props.Get(ical.PropDateTimeStart); first == nil || first.Value != tc.start {
+					t.Fatalf("DTSTART = %v, want %s", first, tc.start)
+				}
+				var dates []string
+				for _, p := range props.Values(ical.PropRecurrenceDates) {
+					dates = append(dates, strings.Split(p.Value, ",")...)
+				}
+				if !slices.Equal(dates[:min(len(dates), len(tc.anniversaries))], tc.anniversaries) || len(tc.anniversaries) == 0 && len(dates) != 0 {
+					t.Errorf("RDATE = %v, want prefix %v", dates, tc.anniversaries)
+				}
+
+				calendar := NewCalendarService(ctx.db)
+				want := slices.Compact(append([]string{tc.start}, tc.anniversaries...))
+				last, err := time.Parse("20060102", want[len(want)-1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for year := start.Year(); year <= last.Year(); year++ {
+					view, err := calendar.GetCalendar(ctx.vaultID, ctx.userID, 0, year, "en")
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, item := range view.Reminders {
+						if item.ID != r.ID || item.Year == nil || *item.Year != start.Year() || item.OriginalYear != nil || item.Month == nil || item.Day == nil {
+							t.Fatalf("lost reminder source: %+v", item)
+						}
+						got = append(got, fmt.Sprintf("%04d%02d%02d", year, *item.Month, *item.Day))
+					}
+				}
+				t.Logf("first delivery and DTSTART %s, RDATE prefix %v, calendar %v", tc.start, tc.anniversaries, got)
+				if !slices.Equal(got, want) {
+					t.Errorf("calendar %v, want %v", got, want)
+				}
+				for _, day := range []time.Time{start.AddDate(0, 0, -1), start} {
+					view, err := calendar.GetCalendarDay(ctx.vaultID, ctx.userID, day.Year(), int(day.Month()), day.Day(), "en")
+					if err != nil || (day.Before(start) && len(view.Reminders) != 0) || (day.Equal(start) && (len(view.Reminders) != 1 || view.Reminders[0].ID != r.ID)) {
+						t.Errorf("day %s: %+v %v", day.Format(time.DateOnly), view, err)
+					}
+				}
+			})
+		})
+	}
 }
