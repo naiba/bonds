@@ -39,7 +39,7 @@ func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantD
 		if err := validateContactBelongsToVault(tx, contactID, vaultID); err != nil {
 			return err
 		}
-		return tx.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&dates).Error
+		return tx.Where("contact_id = ?", contactID).Order(contactCalendarOrder).Find(&dates).Error
 	})
 	if err != nil {
 		return nil, err

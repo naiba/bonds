@@ -225,3 +225,44 @@ test.each(["failed", "abandoned", "superseded", "unrelated"])(
     expect(client.getQueryState(linked)?.isInvalidated).toBe(false);
   },
 );
+
+for (const kind of ["calendar", "reminder"] as const) {
+  test(`${kind} accepts reordered equivalent rows without rewriting the refreshed list`, async () => {
+    const client = new QueryClient();
+    const listKey = queryKeyPrefixes[kind].contact(source);
+    const first = { id: 1, day: 1, label: "First" };
+    const second = { id: 2, day: 2, label: "Second" };
+    const publish = prepareCalendarSnapshot(
+      client,
+      listKey,
+      source,
+      () => true,
+    );
+    const refreshed = await client.fetchQuery({
+      queryKey: listKey,
+      queryFn: async () => [first, second],
+    });
+    publish([{ ...second }, { ...first }]);
+    expect(client.getQueryData(listKey)).toBe(refreshed);
+    expect(refreshed).toEqual([first, second]);
+  });
+}
+
+test("reordering must not mask concurrent edits, replacements or ambiguous IDs", () => {
+  const first = { id: 1, day: 1, label: "First" };
+  const second = { id: 2, day: 2, label: "Second" };
+  for (const changed of [
+    [first, { ...second, day: 3 }],
+    [{ ...first, label: "Changed" }, second],
+    [first, { ...second, id: 3 }],
+    [first, first],
+    [first],
+    [first, second, { ...second, id: 3 }],
+  ]) {
+    const client = new QueryClient();
+    const publish = prepareCalendarSnapshot(client, key, source, () => true);
+    client.setQueryData(key, changed);
+    expect(() => publish([second, first])).toThrow();
+    expect(client.getQueryData(key)).toEqual(changed);
+  }
+});

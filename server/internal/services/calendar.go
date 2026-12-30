@@ -61,6 +61,9 @@ type vaultCalendarSnapshot struct {
 	schedules map[uint]reminderSchedule
 }
 
+// Lists and editor snapshots must agree even for rows created in one batch.
+const contactCalendarOrder = "created_at DESC, id DESC"
+
 // ReadCalendarSnapshot keeps ownership and child rows on the same side of a
 // contact move. PostgreSQL's default READ COMMITTED takes a new snapshot
 // per statement. SQLite already pins its snapshot at the first read.

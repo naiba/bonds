@@ -723,3 +723,21 @@ func TestDeleteReminderAfterContactMove(t *testing.T) {
 		}
 	})
 }
+
+func TestReminderListOnTiedCreation(t *testing.T) {
+	svc, contactID, vaultID := setupReminderTest(t)
+	stamp := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, label := range []string{"First", "Second"} {
+		row := models.ContactReminder{ContactID: contactID, Label: label, Day: new(29), Month: new(2), Type: "recurring_year", CreatedAt: stamp}
+		if err := svc.db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := svc.List(contactID, vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Label != "Second" || list[1].Label != "First" {
+		t.Fatalf("want reminders newest ID first on a tie, got %+v", list)
+	}
+}

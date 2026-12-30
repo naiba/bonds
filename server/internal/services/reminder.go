@@ -38,7 +38,7 @@ func (s *ReminderService) List(contactID, vaultID string) ([]dto.ReminderRespons
 		if err := validateContactBelongsToVault(tx, contactID, vaultID); err != nil {
 			return err
 		}
-		if err := tx.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&reminders).Error; err != nil {
+		if err := tx.Where("contact_id = ?", contactID).Order(contactCalendarOrder).Find(&reminders).Error; err != nil {
 			return err
 		}
 		// Preload would bind every reminder ID to a single IN expression.

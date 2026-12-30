@@ -973,7 +973,7 @@ func enrichContactWithImportantDates(db *gorm.DB, contact *dto.ContactResponse, 
 	var dates []models.ContactImportantDate
 	if err := db.Preload("ContactImportantDateType").
 		Where("contact_id = ?", contact.ID).
-		Order("created_at DESC, id DESC").
+		Order(contactCalendarOrder).
 		Find(&dates).Error; err != nil {
 		return err
 	}

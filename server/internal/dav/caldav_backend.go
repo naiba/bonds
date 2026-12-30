@@ -613,7 +613,7 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 			if err != nil {
 				return err
 			}
-			label := strings.TrimPrefix(summary, importantDateSummaryPrefix(&current.Contact, viewer.User.NameOrder))
+			label := importantDateLabel(summary, &current.Contact, viewer.User.NameOrder)
 			return publication.WriteCalendarDate(tx, current.ContactID, func() error {
 				if _, err := services.NewImportantDateService(tx).UpdateCalendarFields(current, vaultID, label, dt); err != nil {
 					return err
@@ -642,7 +642,6 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 		ContactID:    contact.ID,
 		UUID:         &uid,
 		CalendarName: customCalendarName(uid, name),
-		Label:        summary,
 		Day:          day,
 		Month:        month,
 		Year:         year,
@@ -658,12 +657,13 @@ func (b *CalDAVBackend) putEvent(name string, comp *ical.Component, vaultID, use
 		if contactErr != nil {
 			return webdav.NewHTTPError(http.StatusBadRequest, fmt.Errorf("no contacts in vault"))
 		}
-		importantDate.Contact = contact
-		if err := publication.WriteCalendarDate(tx, contact.ID, func() error { return tx.Omit(clause.Associations).Create(&importantDate).Error }); err != nil {
-			return err
-		}
 		viewer, err := services.GetCalendarViewer(tx, userID)
 		if err != nil {
+			return err
+		}
+		importantDate.Contact = contact
+		importantDate.Label = importantDateLabel(summary, &contact, viewer.User.NameOrder)
+		if err := publication.WriteCalendarDate(tx, contact.ID, func() error { return tx.Omit(clause.Associations).Create(&importantDate).Error }); err != nil {
 			return err
 		}
 		object, err = importantDateToCalendarObject(&importantDate, viewer)
@@ -842,11 +842,13 @@ func (b *CalDAVBackend) verifyVaultWriteAccess(userID, vaultID string) error {
 	return nil
 }
 
-func importantDateSummaryPrefix(contact *models.Contact, nameOrder string) string {
+// A retry of a creation takes the update path. Strip the viewer's display
+// prefix exactly once on both paths, preserving any literal prefix in the label.
+func importantDateLabel(summary string, contact *models.Contact, nameOrder string) string {
 	if name := utils.FormatContactName(nameOrder, contact, ""); name != "" {
-		return name + " - "
+		return strings.TrimPrefix(summary, name+" - ")
 	}
-	return ""
+	return summary
 }
 
 func importantDateToCalendarObject(d *models.ContactImportantDate, viewer *services.CalendarViewer) (*caldav.CalendarObject, error) {

@@ -31,6 +31,22 @@ type PendingCalendarEdit = {
   correctable?: boolean;
 };
 
+// Creation times can tie. A refresh may return the same rows in a
+// different order. Match by unique ID without reordering the live cache.
+function sameCalendarRows<Row extends { id?: number }>(
+  current: readonly Row[] | undefined,
+  snapshot: readonly Row[],
+) {
+  if (!current || current.length !== snapshot.length) return false;
+  if (replaceEqualDeep(current, snapshot) === current) return true;
+  const byId = new Map(snapshot.map((row) => [row.id, row]));
+  if (byId.size !== snapshot.length || byId.has(undefined)) return false;
+  return current.every((row) => {
+    const match = byId.get(row.id);
+    return byId.delete(row.id) && replaceEqualDeep(row, match) === row;
+  });
+}
+
 // The list and form must agree even if the save response was lost. Start
 // before reading the snapshot, and publish synchronously with seeding the
 // editor. A later write, refetch or navigation takes precedence.
@@ -44,16 +60,16 @@ export function prepareCalendarSnapshot(
   // if this opening fails or is abandoned. Leave it running until publish.
   const previous = client.getQueryState(queryKey);
   if (!isCurrent(source)) throw new Error();
-  return (rows: readonly unknown[]) => {
+  return <Row extends { id?: number }>(rows: readonly Row[]) => {
     if (!isCurrent(source)) throw new Error();
-    const latest = client.getQueryState(queryKey);
+    const latest = client.getQueryState<Row[]>(queryKey);
     if (previous !== latest) {
       // A second observer can mount during the opening. A refresh in
       // progress does not invalidate an identical, current baseline.
       if (
         latest?.status !== "success" ||
         latest.isInvalidated ||
-        replaceEqualDeep(latest.data, rows) !== latest.data
+        !sameCalendarRows(latest.data, rows)
       )
         throw new Error();
     } else {

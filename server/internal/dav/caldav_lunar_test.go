@@ -3,6 +3,7 @@ package dav
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -1073,6 +1074,93 @@ func TestLunarRecurrenceRespectsStoredStart(t *testing.T) {
 					t.Fatalf("got %d reminders, want one date and one reminder", reminders)
 				}
 			})
+		})
+	}
+}
+
+func TestCalDAVImportantDateSummaryReplay(t *testing.T) {
+	for _, tc := range []struct{ name, first, last, prefix, input, label string }{
+		{"prefixed", "Alice", "", "Alice - ", "Alice - Birthday", "Birthday"},
+		{"plain", "Alice", "", "Alice - ", "Birthday", "Birthday"},
+		{"different_contact", "Alice", "", "Alice - ", "Office - Meeting", "Office - Meeting"},
+		{"literal_prefix", "Alice", "", "Alice - ", "Alice - Alice - Reunion", "Alice - Reunion"},
+		{"unnamed", "", "", "", " - Birthday", " - Birthday"},
+		{"name_order", "Alice", "Calendar", "Calendar Alice - ", "Calendar Alice - Birthday", "Birthday"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCalDAVTest(t)
+			owner := createTestContact(t, db, vault, user, tc.first, tc.last)
+			if tc.last != "" {
+				if err := db.Model(&models.User{}).Where("id = ?", user).Update("name_order", "%last_name% %first_name%").Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			uid := uuid.NewString()
+			collection := "/dav/calendars/" + user + "/" + vault + "/"
+			path := collection + uid + ".ics"
+			cal := calendarOwnershipPayload(uid, ical.CompEvent)
+			cal.Children[0].Props.SetText(ical.PropSummary, tc.input)
+			cal.Children[0].Props.SetDateTime(ical.PropDateTimeStamp, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			var body bytes.Buffer
+			if err := ical.NewEncoder(&body).Encode(cal); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "prefixed" {
+				fail := true
+				if err := db.Callback().Create().After("gorm:create").Register("calendar:fail_date_insert", func(tx *gorm.DB) {
+					if fail && tx.Statement.Table == "contact_important_dates" {
+						fail = false
+						tx.AddError(fmt.Errorf("interrupted event creation"))
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				calendarRequest(t, b, ctx, http.MethodPut, path, body.String(), http.StatusInternalServerError)
+				if fail || len(calendarSnapshot(t, db).Dates) != 0 {
+					t.Fatal("interrupted insert did not roll back")
+				}
+			}
+			var initial models.ContactImportantDate
+			var etag, exported string
+			for _, stage := range []string{"create", "retry", "round_trip"} {
+				// Lose the PUT response, then replay the original request on a new backend.
+				request := body.String()
+				if stage == "round_trip" {
+					request = exported
+				}
+				b = NewCalDAVBackend(db)
+				calendarRequest(t, b, ctx, http.MethodPut, path, request, http.StatusCreated)
+				get := calendarRequest(t, b, ctx, http.MethodGet, path, "", http.StatusOK)
+				exported = get.Body.String()
+				read, err := ical.NewDecoder(strings.NewReader(exported)).Decode()
+				if err != nil || len(read.Children) != 1 {
+					t.Fatalf("%s GET: %v", stage, err)
+				}
+				events, err := b.ListCalendarObjects(ctx, collection, nil)
+				if err != nil || len(events) != 1 || events[0].Path != path {
+					t.Fatalf("%s listing: %d events, %v", stage, len(events), err)
+				}
+				for source, props := range map[string]ical.Props{"GET": read.Children[0].Props, "list": events[0].Data.Children[0].Props, "ICS": subscribedDate(t, services.NewCalendarICSService(db), vault, user)} {
+					if got, err := props.Text(ical.PropSummary); err != nil || got != tc.prefix+tc.label {
+						t.Errorf("%s %s summary %q, want %q: %v", stage, source, got, tc.prefix+tc.label, err)
+					}
+				}
+				dates := calendarSnapshot(t, db).Dates
+				if len(dates) != 1 {
+					t.Fatalf("%s dates=%d", stage, len(dates))
+				}
+				date := dates[0]
+				if date.ContactID != owner.ID || date.UUID == nil || *date.UUID != uid || date.Label != tc.label || date.Year == nil || *date.Year != 2027 || date.Month == nil || *date.Month != 6 || date.Day == nil || *date.Day != 16 {
+					t.Errorf("%s persisted wrong owner, UID, date or label %q, want %q", stage, date.Label, tc.label)
+				}
+				if stage == "create" {
+					initial, etag = date, get.Header().Get("ETag")
+					calendarRequest(t, b, ctx, http.MethodPut, path, request, http.StatusPreconditionFailed, http.Header{"If-Match": {`"stale"`}})
+				}
+				if etag == "" || etag != get.Header().Get("ETag") || !reflect.DeepEqual(date, initial) {
+					t.Errorf("%s changed stored event or ETag after create", stage)
+				}
+			}
 		})
 	}
 }
