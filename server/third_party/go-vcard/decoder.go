@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -520,22 +521,45 @@ func endsSoftBreak(line string) bool {
 	if strings.EqualFold(line, "END:VCARD") {
 		return true
 	}
-	header, value, ok := strings.Cut(line, ":")
-	if !ok {
+	if strings.HasSuffix(line, "=") || !strings.Contains(line, ":") {
 		return false
 	}
-	name, _, _ := strings.Cut(header, ";")
-	if !strings.EqualFold(name[strings.LastIndexByte(name, '.')+1:], FieldBirthday) {
+	key, field, err := parseProperty(line, "2.1")
+	if err != nil || key != FieldBirthday {
 		return false
 	}
-	date, _, _ := strings.Cut(strings.ToUpper(value), "T")
+	// A date prefix followed by "Tomorrow" is still note text. Only
+	// reserve a date-time when the entire suffix is a valid clock and zone.
+	date := field.Value
+	if i := strings.IndexAny(date, "Tt"); i >= 0 {
+		if !birthdayTime.MatchString(date[i+1:]) {
+			return false
+		}
+		date = date[:i]
+	}
+	layout := "20060102"
 	if strings.HasPrefix(date, "--") {
-		date = "2000" + strings.ReplaceAll(date[2:], "-", "")
+		date = "2000" + date[2:] // Use a leap year for month-day values.
+		if len(date) == len("200601-02") {
+			layout = "200601-02"
+		}
+	} else if len(date) == len(time.DateOnly) {
+		layout = time.DateOnly
 	}
-	_, extended := time.Parse("2006-01-02", date)
-	_, basic := time.Parse("20060102", date)
-	return extended == nil || basic == nil
+	_, err = time.Parse(layout, date)
+	return err == nil
 }
+
+// Keep basic and extended times distinct, with optional seconds and zone.
+const (
+	birthdayHour   = `(?:[01][0-9]|2[0-3])`
+	birthdayMinute = `[0-5][0-9]`
+	birthdaySecond = `(?:[0-5][0-9]|60)(?:[.,][0-9]+)?`
+)
+
+var birthdayTime = regexp.MustCompile(`^` + birthdayHour +
+	`(?:` + birthdayMinute + `(?:` + birthdaySecond + `)?|:` + birthdayMinute + `(?::` + birthdaySecond + `)?)?` +
+	`(?:[Zz]|[+-]` + birthdayHour + `(?::?` + birthdayMinute + `)?)?$`)
 
 // Groups, property names and parameter names are non-empty tokens. A
 // misspelled key must not be accepted as an unrelated extension on PUT.

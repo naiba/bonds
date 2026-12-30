@@ -45,9 +45,11 @@ Groups, property names and parameter names must be complete tokens. For vCard
 2.1 the decoder consumes quoted-printable soft breaks and BASE64 continuation
 lines within the declared property. Soft breaks can precede free text such
 as a URL or a time. A property-like prefix alone is valid text after a soft
-break. A card boundary, a lost VERSION declaration or a recognizable
-birthday date remains a truncation error. A date-looking BDAY line
-in literal prose is ambiguous. Escaping its colon as =3A resolves it.
+break. A card boundary, a lost VERSION declaration or a complete BDAY
+date or date-time remains a truncation error. A date prefix followed
+by prose, such as `BDAY:19920411Tomorrow`, belongs to the continued
+text. For a literal line indistinguishable from a complete birthday,
+escaping the colon as =3A resolves the ambiguity.
 Transfer declarations must be unambiguous. Validate the whole encoded
 value, including escapes and final padding, and preserve binary data as
 base64. Later versions retain their own parameter semantics.

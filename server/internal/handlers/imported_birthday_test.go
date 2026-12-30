@@ -278,6 +278,9 @@ func TestEncodedVCardBirthdayImport(t *testing.T) {
 	}{
 		{"plain", "NOTE:Back garden", false},
 		{"property_text", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nTEL:123", false},
+		{"birthday_prefix", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21", false},
+		{"birthday_suffix", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nitem1.BDAY:--0229T123456Zlater", false},
+		{"broken_before_timestamp", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nBDAY:19920411T123456Z", true},
 		{"punctuated_time", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nDr. Rivera at 11:30", false},
 		{"time", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nat 11:30", false},
 		{"uri", "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\nftp://files.example.org/map", false},
@@ -337,6 +340,8 @@ func TestInvalidContactTransferAbortsUpload(t *testing.T) {
 	for _, tc := range []struct{ name, field string }{
 		{"escape", "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411"},
 		{"grouped", "item1.tel;ENCODING=b:%%%"},
+		{"note_before_birthday", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\nBDAY;ENCODING=QUOTED-PRINTABLE:19=ZZ"},
+		{"note_before_phone", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\nTEL;ENCODING=b:%%%"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := setupTestServerWithStorage(t)

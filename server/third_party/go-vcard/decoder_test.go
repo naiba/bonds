@@ -422,3 +422,48 @@ func TestSoftBreakPropertyText(t *testing.T) {
 		})
 	}
 }
+
+func TestSoftBreakBirthdayText(t *testing.T) {
+	const start = "BEGIN:VCARD\r\nVERSION:2.1\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\n"
+	const end = "\r\nBDAY:--0229\r\nEND:VCARD\r\n"
+	for _, text := range []string{
+		"BDAY:19920411Tomorrow", "item1.bday:1992-04-11today", "BDAY:--02-29T",
+		"BDAY:19920411T123456Zlater", "BDAY:--0229T25:00:00", "BDAY:19920411T12:30+99:00",
+		"BDAY:--02-2-9", "BDAY:19920230T120000", "BDAY:19920411T12:30:00Z=21",
+		"See you.BDAY:19920411", "BDAY:19920411T1234:56", "BDAY:--0229T12:30+01:60",
+	} {
+		t.Run(text, func(t *testing.T) {
+			for _, suffix := range []string{"=\r\n=21", ""} {
+				card, err := NewDecoder(strings.NewReader(start + text + suffix + end)).Decode()
+				want := "Contact" + strings.ReplaceAll(text, "=21", "!")
+				if suffix != "" {
+					want += "!"
+				}
+				if err != nil || card.Value("NOTE") != want || len(card["BDAY"]) != 1 || card.Value("BDAY") != "--0229" {
+					t.Errorf("want note %q and one birthday, got %q, %v, %v", want, card.Value("NOTE"), card["BDAY"], err)
+				}
+			}
+		})
+	}
+}
+
+func TestSoftBreakBeforeCompleteBirthday(t *testing.T) {
+	for _, birthday := range []string{
+		"BDAY:19920411", "item1.BDAY:1992-04-11", "BDAY:--0229", "BDAY:--02-29",
+		"BDAY:19920411T123456Z", "BDAY:1992-04-11T12:34:56.5-07:00", "item1.bday:--0229t1230+0200",
+		"BDAY;VALUE=date:19920411", "BDAY:19920411T12", "BDAY:--02-29T12:34:56",
+	} {
+		t.Run(birthday, func(t *testing.T) {
+			wire := "BEGIN:VCARD\r\nVERSION:2.1\r\nNOTE;ENCODING=QUOTED-PRINTABLE:End=\r\n" + birthday + "\r\nEND:VCARD\r\n" +
+				"BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Next\r\nEND:VCARD\r\n"
+			decoder := NewDecoder(strings.NewReader(wire))
+			var invalid *ValueError
+			if _, err := decoder.Decode(); !errors.As(err, &invalid) || invalid.Property != "NOTE" {
+				t.Fatalf("expected truncated NOTE before %q, got %v", birthday, err)
+			}
+			if next, err := decoder.Decode(); err != nil || next.Value("FN") != "Next" {
+				t.Fatalf("lost following card: %v", err)
+			}
+		})
+	}
+}

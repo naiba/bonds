@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 
 const cedarResource = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:cedar\r\nFN:Cedar &\r\n  Willow\r\nBDAY:19920411\r\nEND:VCARD\r\n"
 const willowResource = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:willow\r\nFN:Willow\r\nEND:VCARD\r\n"
+const birthdayNote = "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\n"
 
 func davAddressResult(path, tag, data string) string {
 	return fmt.Sprintf(`<d:response><d:href>%s</d:href><d:propstat><d:prop><d:getetag>%s</d:getetag><c:address-data>%s</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`, path, tag, strings.ReplaceAll(data, "&", "&amp;"))
@@ -31,12 +33,15 @@ func writeDavAddressResults(w http.ResponseWriter, results string) {
 
 func TestDavAddressResourceReadback(t *testing.T) {
 	const path = "/people/cedar.vcf"
-	for _, scenario := range []string{"single", "bad-quote", "invalid-name", "bad-encoding", "unfinished-photo", "truncated-property", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "separate"} {
+	for _, scenario := range []string{"single", "birthday-in-note", "bad-quote", "invalid-name", "bad-encoding", "unfinished-photo", "truncated-property", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "separate"} {
 		t.Run(scenario, func(t *testing.T) {
 			data, tag := cedarResource, `"current"`
+			single := scenario == "single" || scenario == "birthday-in-note"
 			switch scenario {
 			case "single":
 				data = "\r\n" + data + "\r\n"
+			case "birthday-in-note":
+				data = strings.Replace(data, "VERSION:4.0\r\n", "VERSION:2.1\r\n"+birthdayNote, 1)
 			case "invalid-name":
 				data = strings.Replace(data, "BDAY:", "item.one.BDAY:", 1)
 			case "bad-encoding":
@@ -95,11 +100,22 @@ func TestDavAddressResourceReadback(t *testing.T) {
 			}
 			ctx := context.Background()
 			if scenario != "separate" && scenario != "duplicate-data" && scenario != "duplicate-href" && scenario != "alien-response" {
+				if scenario == "birthday-in-note" {
+					obj, err := client.GetAddressObject(ctx, path)
+					if err != nil || obj == nil || obj.ETag != "current" || obj.Card.Value("NOTE") != "ContactBDAY:19920411Tomorrow!" || obj.Card.Value("BDAY") != "19920411" {
+						t.Errorf("GET lost note or birthday: %+v, %v", obj, err)
+					}
+				}
 				state := models.ContactSubscriptionState{DistantURI: path, DistantEtag: "old", RejectedEtag: "current"}
 				_, condition, err := conditionalDavWrite(ctx, client, &models.AddressBookSubscription{URI: server.URL, AddressBookPath: "/people/"}, state, "cedar", nil, false)
 				if scenario == "single" {
 					if err != nil || condition.etag != "current" {
 						t.Fatalf("single GET: %+v %v", condition, err)
+					}
+				} else if scenario == "birthday-in-note" {
+					// Reading a 2.1 card does not authorize replacing it.
+					if !errors.Is(err, errDavIndependentRevision) || condition.etag != "" {
+						t.Errorf("unexpected 2.1 write condition: %+v, %v", condition, err)
 					}
 				} else if err == nil || condition.etag != "" {
 					t.Errorf("GET used %q for ambiguous resource", condition.etag)
@@ -116,7 +132,7 @@ func TestDavAddressResourceReadback(t *testing.T) {
 					}
 					rows, err = client.MultiGetAddressBook(ctx, "/people/", &carddav.AddressBookMultiGet{Paths: paths, DataRequest: carddav.AddressDataRequest{AllProp: true}})
 				}
-				if scenario != "single" && scenario != "separate" {
+				if !single && scenario != "separate" {
 					if err == nil {
 						t.Errorf("%s accepted ambiguous resource", method)
 					}
@@ -128,6 +144,10 @@ func TestDavAddressResourceReadback(t *testing.T) {
 				}
 				if err != nil || len(rows) != want || rows[0].ETag != "current" || rows[0].Card.Value("FN") != "Cedar & Willow" || want == 2 && (rows[1].ETag != "other" || rows[1].Card.Value("UID") != "willow") {
 					t.Errorf("%s single-card resources: %+v, %v", method, rows, err)
+					continue
+				}
+				if scenario == "birthday-in-note" && (rows[0].Card.Value("NOTE") != "ContactBDAY:19920411Tomorrow!" || rows[0].Card.Value("BDAY") != "19920411") {
+					t.Errorf("%s lost note or birthday: %v", method, rows[0].Card)
 				}
 			}
 		})
@@ -213,6 +233,7 @@ func TestBirthdayWithQuotedSources(t *testing.T) {
 		changes []string
 	}{
 		{"valid", []string{valid}},
+		{"legacy-note", []string{birthdayNote + "BDAY;ENCODING=QUOTED-PRINTABLE:19=ZZ", birthdayNote + valid, valid}},
 		{"property", []string{"BDAY :19920412", "item.one.BDAY:19920412", ".BDAY:19920412", "BDAY;X BAD=a:19920412", valid}},
 		{"scale", []string{"BDAY;CALSCALE=chinese:20240815", "BDAY;CALSCALE=x-lunar:19920412", "BDAY;CALSCALE=gregorian;CALSCALE=gregorian:19920412", valid}},
 		{"type", []string{"BDAY;VALUE=text:20240815", "BDAY;VALUE=date,date:19920412", "BDAY;VALUE=date;VALUE=text:19920412", "BDAY:--02-2-9", valid}},
@@ -251,6 +272,9 @@ func TestBirthdayWithQuotedSources(t *testing.T) {
 				select {
 				case property := <-properties:
 					data := strings.Replace(cedarResource, "BDAY:19920411", property, 1)
+					if strings.HasPrefix(property, birthdayNote) {
+						data = strings.Replace(data, "VERSION:4.0", "VERSION:2.1", 1)
+					}
 					writeDavAddressResults(w, davAddressResult(path, `"new"`, data))
 				default:
 					t.Error("unexpected extra read")
