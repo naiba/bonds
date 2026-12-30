@@ -1,8 +1,11 @@
 package services
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -272,4 +275,127 @@ func TestReminderForeignChannelDelivery(t *testing.T) {
 		assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 3)
 		assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
 	})
+}
+
+// Delay only the failure transaction's reply. Other senders see the real
+// database outcome before the failing scheduler has returned from Commit.
+type reminderCommitPool struct {
+	gorm.ConnPool
+	commit func(*sql.Tx) error
+}
+
+func (p *reminderCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.ConnPool.(gorm.TxBeginner).BeginTx(ctx, opts)
+	if err != nil || p.commit == nil {
+		return tx, err
+	}
+	commit := p.commit
+	p.commit = nil
+	return &reminderCommitTx{tx, commit}, nil
+}
+
+type reminderCommitTx struct {
+	*sql.Tx
+	commit func(*sql.Tx) error
+}
+
+func (tx *reminderCommitTx) Commit() error { return tx.commit(tx.Tx) }
+
+func TestReminderFailureCommitBeforeAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		later int
+	}{
+		{"reset", 0},
+		{"last_active", 9},
+		{"automatic_pause", 10},
+		{"lost_commit_reply", 9},
+		{"rollback", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			withBirthdaySchedulers(t, ctx, func(t *testing.T, db *gorm.DB) {
+				ch := reminderChannelForTest(t, ctx)
+				first := onlyPendingReminder(t, ctx, decemberBirthdayReminder(t, ctx))
+				second := createReplicaReminder(t, ctx, "Visit")
+				time.Sleep(time.Hour + time.Minute)
+				entered, accept := make(chan struct{}), make(chan struct{})
+				accepted := &preferenceChangeMailer{change: func() { close(entered); <-accept }}
+				// After a rollback, SQLite may reuse that history ID for a
+				// different rejection between acceptance and confirmation.
+				confirm := make(chan struct{})
+				sender := db.Session(&gorm.Session{NowFunc: func() time.Time {
+					if tc.name == "rollback" && len(accepted.calls) == 1 {
+						<-confirm
+					}
+					return time.Now()
+				}})
+				confirmed := make(chan struct{})
+				go func() {
+					defer close(confirmed)
+					NewReminderSchedulerService(sender, accepted, nil).processOne(&first)
+				}()
+				<-entered
+				visible, reply := make(chan error), make(chan struct{})
+				failing := ctx.db.WithContext(t.Context())
+				rejected := &preferenceChangeMailer{mockMailer: mockMailer{sendErr: errors.New("rejected")}, change: func() {
+					failing.Statement.ConnPool = &reminderCommitPool{failing.Statement.ConnPool, func(tx *sql.Tx) error {
+						if tc.name == "rollback" {
+							visible <- tx.Rollback()
+						} else {
+							visible <- tx.Commit()
+						}
+						<-reply
+						if tc.name == "lost_commit_reply" || tc.name == "rollback" {
+							return errors.New("commit interrupted")
+						}
+						return nil
+					}}
+				}}
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					NewReminderSchedulerService(failing, rejected, nil).processOne(&second)
+				}()
+				err := <-visible
+				prior := 1
+				if tc.name == "rollback" {
+					prior = 0
+				}
+				before := reminderChannelForTest(t, ctx)
+				if err != nil || before.Fails != prior {
+					t.Errorf("before acceptance: commit=%v failures=%d want %d", err, before.Fails, prior)
+				}
+				close(accept)
+				// Drain the successful sender up to its next blocking point.
+				synctest.Wait()
+				close(reply)
+				<-finished
+				later := &mockMailer{sendErr: errors.New("provider rejected")}
+				if tc.name == "rollback" {
+					NewReminderSchedulerService(ctx.db, later, nil).processOne(&second)
+				}
+				close(confirm)
+				<-confirmed
+				if got := reminderChannelForTest(t, ctx); got.Fails != len(later.calls) || !got.Active || got.DisabledByFailures {
+					t.Errorf("acceptance left %d failures, active=%t, want %d", got.Fails, got.Active, len(later.calls))
+				}
+				for range tc.later - len(later.calls) {
+					NewReminderSchedulerService(ctx.db, later, nil).processOne(&second)
+				}
+				for range 2 {
+					if err := recoverReminderReceipts(ctx.db); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got := reminderChannelForTest(t, ctx)
+				t.Logf("before=%d later=%d failures=%d active=%t automatic=%t", before.Fails, tc.later, got.Fails, got.Active, got.DisabledByFailures)
+				if len(accepted.calls) != 1 || len(rejected.calls) != 1 || len(later.calls) != tc.later || got.Fails != tc.later || got.Active != (tc.later < 10) || got.DisabledByFailures != (tc.later == 10) {
+					t.Errorf("expected only %d subsequent failures", tc.later)
+				}
+				assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, int64(1+prior+tc.later))
+				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
+			})
+		})
+	}
 }

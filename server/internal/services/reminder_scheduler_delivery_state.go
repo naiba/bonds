@@ -73,9 +73,9 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 
 	// If storage goes offline during the provider call, a later retry
 	// can still clear failures known to precede this attempt.
-	var lastFailure uint
+	var lastFailure reminderFailure
 	if channel.Fails > 0 {
-		lastFailure, err = lastReminderFailureID(s.db, channel.ID)
+		lastFailure, err = lastReminderFailure(s.db, channel.ID)
 		if err != nil {
 			log.Printf("[reminder-scheduler] Read failure history for channel %d: %v", channel.ID, err)
 			return
@@ -123,9 +123,11 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		return
 	}
 	sendErr := s.sendReminder(channel, subject, htmlBody)
-	// Freeze the committed prefix at provider return. Even the next
+	// Freeze the failure boundary at provider return. Even the next
 	// clock read can yield to another replica and its later rejections.
-	lastFailure = max(lastFailure, uint(claim.lastFailure.Load()))
+	if latest := claim.lastFailure.Load(); latest != nil && latest.ID > lastFailure.ID {
+		lastFailure = *latest
+	}
 	// SentAt records the local observation, not the order across replicas.
 	sentAt := s.db.NowFunc().UTC()
 	if sendErr != nil {
@@ -378,8 +380,7 @@ func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, c
 }
 
 func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
-	var failureID uint
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
 		// Deletion may have completed while the provider was responding.
 		var current models.UserNotificationChannel
 		result := reminderWrite(tx).Where("id = ?", channel.ID).Limit(1).Find(&current)
@@ -399,7 +400,6 @@ func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, c
 		if attempt.ReminderDeliveryID == nil {
 			return nil
 		}
-		failureID = attempt.ID
 		newFails := current.Fails + 1
 		updates := map[string]interface{}{"fails": newFails}
 		disable := newFails >= maxChannelFails && current.Active
@@ -413,12 +413,12 @@ func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, c
 		if disable {
 			log.Printf("[reminder-scheduler] Channel %d auto-disabled after %d failures", channel.ID, newFails)
 		}
+		// Publish while the channel is still locked. A successful sender
+		// could otherwise miss this failure between Commit and its reply.
+		// Confirmation takes the same lock and resolves the actual outcome.
+		claim.lastFailure.Store(&reminderFailure{ID: attempt.ID, ReminderDeliveryID: claim.id})
 		return nil
 	})
-	if err == nil && failureID != 0 {
-		claim.publishFailure(failureID)
-	}
-	return err
 }
 
 func rescheduleRecurringReminder(db *gorm.DB, scheduled *models.ContactReminderScheduled, channel *models.UserNotificationChannel, reminder *models.ContactReminder) error {

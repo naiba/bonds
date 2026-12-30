@@ -1449,7 +1449,7 @@ export default function ContactDetail() {
     try {
       // A query already in flight can predate a committed save whose
       // response was lost. Each opening gets its own non-viewing read.
-      const publish = await prepareCalendarSnapshot(
+      const publish = prepareCalendarSnapshot(
         queryClient,
         contactImportantDatesQuery(source).queryKey,
         source,

@@ -33,20 +33,15 @@ type PendingCalendarEdit = {
 // The list and form must agree even if the save response was lost. Start
 // before reading the snapshot, and publish synchronously with seeding the
 // editor. A later write, refetch or navigation takes precedence.
-export async function prepareCalendarSnapshot(
+export function prepareCalendarSnapshot(
   client: QueryClient,
   queryKey: QueryKey,
   source: ContactQueryScope,
   isCurrent: (opening: ContactQueryScope) => boolean,
 ) {
-  // Older background reads may predate a lost save response. A first
-  // load, however, is the list's only fallback if this opening fails.
-  const filter = { queryKey, exact: true };
-  let previous = client.getQueryState(queryKey);
-  if (previous?.data !== undefined && previous.fetchStatus !== "idle") {
-    await client.cancelQueries(filter);
-    previous = client.getQueryState(queryKey);
-  }
+  // A refresh may be the only way the list learns of a committed save
+  // if this opening fails or is abandoned. Leave it running until publish.
+  const previous = client.getQueryState(queryKey);
   if (!isCurrent(source)) throw new Error();
   return (rows: readonly unknown[]) => {
     if (!isCurrent(source)) throw new Error();
@@ -63,13 +58,9 @@ export async function prepareCalendarSnapshot(
         throw new Error();
       current = latest.data;
     } else {
-      // Cancel the unchanged first load only once we have a replacement.
       // TanStack reverts the query synchronously before setQueryData.
-      if (
-        previous?.fetchStatus === "fetching" ||
-        previous?.fetchStatus === "paused"
-      )
-        void client.cancelQueries(filter);
+      if (previous && previous.fetchStatus !== "idle")
+        void client.cancelQueries({ queryKey, exact: true });
       current = client.setQueryData(queryKey, rows);
     }
     if (current === previous?.data) return;
@@ -97,7 +88,7 @@ export function useCalendarEditor<Row extends { id?: number }>(
   async function openEdit({ id }: Row) {
     const source = editor.begin();
     try {
-      const publish = await prepareCalendarSnapshot(
+      const publish = prepareCalendarSnapshot(
         client,
         queryKey,
         source,

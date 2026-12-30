@@ -54,7 +54,7 @@ type reminderReceipt struct {
 
 	// Only the live sender confirms the streak. The durable receipt has
 	// already committed that reset, so replay needs no failure boundary.
-	lastFailureID uint
+	lastFailure reminderFailure
 
 	// Needed only when a channel disappears before its history is recorded.
 	Type, CalendarType                       string
@@ -73,11 +73,11 @@ func reminderTarget(ch *models.UserNotificationChannel) [32]byte {
 	return sha256.Sum256([]byte(ch.Type + "\x00" + ch.Content))
 }
 
-func (c *reminderDeliveryClaim) confirm(row *models.ContactReminderScheduled, day time.Time, subject, body string, now time.Time, lastFailureID uint) error {
+func (c *reminderDeliveryClaim) confirm(row *models.ContactReminderScheduled, day time.Time, subject, body string, now time.Time, lastFailure reminderFailure) error {
 	ch, r := &row.UserNotificationChannel, &row.ContactReminder
 	receipt := reminderReceipt{
-		lastFailureID: lastFailureID,
-		ScheduleID:    row.ID, ScheduledAt: receiptInstant(row.ScheduledAt), CreatedAt: receiptInstant(row.CreatedAt), DueSince: (*receiptInstant)(row.DueSince),
+		lastFailure: lastFailure,
+		ScheduleID:  row.ID, ScheduledAt: receiptInstant(row.ScheduledAt), CreatedAt: receiptInstant(row.CreatedAt), DueSince: (*receiptInstant)(row.DueSince),
 		Day: day, SentAt: receiptInstant(now), UserID: *ch.UserID, Target: reminderTarget(ch), Subject: subject, Body: body,
 		Type: r.Type, CalendarType: r.CalendarType, Year: r.Year, Month: r.Month, Date: r.Day,
 		OriginalYear: r.OriginalYear, OriginalMonth: r.OriginalMonth, OriginalDay: r.OriginalDay,
@@ -144,10 +144,14 @@ func reminderFailures(db *gorm.DB, channelID uint) *gorm.DB {
 		Where("user_notification_channel_id = ? AND reminder_delivery_id IS NOT NULL AND error IS NOT NULL", channelID)
 }
 
-func lastReminderFailureID(db *gorm.DB, channelID uint) (uint, error) {
-	var id uint
-	err := reminderFailures(db, channelID).Select("COALESCE(MAX(id), 0)").Find(&id).Error
-	return id, err
+type reminderFailure struct {
+	ID, ReminderDeliveryID uint
+}
+
+func lastReminderFailure(db *gorm.DB, channelID uint) (reminderFailure, error) {
+	var last reminderFailure
+	err := reminderFailures(db, channelID).Select("id, reminder_delivery_id").Order("id DESC").Limit(1).Find(&last).Error
+	return last, err
 }
 
 // Update the streak in the confirmation transaction. History may remain
@@ -164,7 +168,13 @@ func confirmChannelSuccess(tx *gorm.DB, channel *models.UserNotificationChannel,
 		// Recording an ordinary success is not a channel preference edit.
 		return tx.Model(channel).UpdateColumn("failure_reset_at", at).Error
 	}
-	if err := reminderFailures(tx, channel.ID).Where("id > ?", receipt.lastFailureID).Count(&later).Error; err != nil {
+	// A failed commit can roll back or merely lose its reply. SQLite
+	// can reuse a rolled-back history ID, so exclude only the observed
+	// delivery itself at that boundary. Its claim ID is already durable.
+	last := receipt.lastFailure
+	if err := reminderFailures(tx, channel.ID).
+		Where("id >= ? AND reminder_delivery_id <> ?", last.ID, last.ReminderDeliveryID).
+		Count(&later).Error; err != nil {
 		return err
 	}
 	// A newer success or manual reset may already have cleared part of

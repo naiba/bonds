@@ -8,12 +8,7 @@ const key = queryKeyPrefixes.calendar.contact(source);
 
 test("a matching list loaded during the opening can seed the same editor", async () => {
   const client = new QueryClient();
-  const publish = await prepareCalendarSnapshot(
-    client,
-    key,
-    source,
-    () => true,
-  );
+  const publish = prepareCalendarSnapshot(client, key, source, () => true);
   // A lazy module can finish mounting while the profile is being read.
   const current = await client.fetchQuery({
     queryKey: key,
@@ -28,14 +23,14 @@ test("a later removal, invalidation or navigation invalidates the older opening"
   client.setQueryData(key, [{ id: 1, day: 1 }]);
   const opening = () =>
     prepareCalendarSnapshot(client, key, source, () => true);
-  const old = await opening();
+  const old = opening();
   client.setQueryData(key, []);
   expect(() => old([{ id: 1, day: 1 }])).toThrow();
-  const stale = await opening();
+  const stale = opening();
   await client.invalidateQueries({ queryKey: key });
   expect(() => stale([])).toThrow();
   let active = true;
-  const left = await prepareCalendarSnapshot(client, key, source, () => active);
+  const left = prepareCalendarSnapshot(client, key, source, () => active);
   active = false;
   expect(() => left([])).toThrow();
   expect(client.getQueryData(key)).toEqual([]);
@@ -54,12 +49,7 @@ test("a pending observer does not block an identical snapshot", async () => {
   const client = new QueryClient();
   const original = [{ id: 1, day: 1 }];
   client.setQueryData(key, original);
-  const publish = await prepareCalendarSnapshot(
-    client,
-    key,
-    source,
-    () => true,
-  );
+  const publish = prepareCalendarSnapshot(client, key, source, () => true);
   const read = pendingList();
   const mounted = client.fetchQuery({
     queryKey: key,
@@ -81,16 +71,39 @@ test("failed opening leaves the first list read alive, success supersedes it", a
     const first = client
       .fetchQuery({ queryKey: key, queryFn: () => read.promise })
       .catch((error: unknown) => error);
-    const publish = await prepareCalendarSnapshot(
-      client,
-      key,
-      source,
-      () => true,
-    );
+    const publish = prepareCalendarSnapshot(client, key, source, () => true);
     if (success) publish([{ id: 1, day: 2 }]);
     read.resolve([{ id: 1, day: 1 }]);
     await first;
     expect(client.getQueryData(key)).toEqual([{ id: 1, day: success ? 2 : 1 }]);
     expect(client.getQueryState(key)?.fetchStatus).toBe("idle");
   }
+});
+
+test("a replacement snapshot supersedes only the refresh it observed", async () => {
+  const client = new QueryClient();
+  client.setQueryData(key, [{ id: 1, day: 1 }]);
+  const read = pendingList();
+  const background = client.fetchQuery({
+    queryKey: key,
+    queryFn: () => read.promise,
+  });
+  const publish = prepareCalendarSnapshot(client, key, source, () => true);
+  publish([{ id: 1, day: 2 }]);
+  read.resolve([{ id: 1, day: 1 }]);
+  await background;
+  expect(client.getQueryData(key)).toEqual([{ id: 1, day: 2 }]);
+  expect(client.getQueryState(key)?.fetchStatus).toBe("idle");
+
+  const next = pendingList();
+  const refresh = client.fetchQuery({
+    queryKey: key,
+    queryFn: () => next.promise,
+  });
+  const stale = prepareCalendarSnapshot(client, key, source, () => true);
+  client.setQueryData(key, [{ id: 1, day: 3 }]);
+  expect(() => stale([{ id: 1, day: 2 }])).toThrow();
+  next.resolve([{ id: 1, day: 3 }]);
+  await refresh;
+  expect(client.getQueryData(key)).toEqual([{ id: 1, day: 3 }]);
 });

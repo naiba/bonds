@@ -63,7 +63,7 @@ type reminderDeliveryClaim struct {
 	db          *gorm.DB
 	id          uint
 	channelID   uint
-	lastFailure atomic.Uint64
+	lastFailure *atomic.Pointer[reminderFailure]
 	stop        chan struct{}
 	done        chan struct{}
 
@@ -72,8 +72,8 @@ type reminderDeliveryClaim struct {
 	unsavedReceipt func() error
 }
 
-// Provider calls can overlap within one pool: each sender can observe
-// committed rejections at return, without waiting for a database query.
+// Overlapping senders in a pool share one failure boundary per channel.
+// At provider return each can snapshot it without a database round trip.
 // A different process cannot share that observation. Leave its channel
 // pending while it owns an unconfirmed claim. Never lock across network I/O.
 var liveReminderClaims = struct {
@@ -86,24 +86,11 @@ func (c *reminderDeliveryClaim) localChannelClaims() []uint {
 	defer liveReminderClaims.Unlock()
 	var ids []uint
 	for other := range liveReminderClaims.claims {
-		if c.db.Config.ConnPool == other.db.Config.ConnPool && c.channelID == other.channelID {
+		if c.lastFailure == other.lastFailure {
 			ids = append(ids, other.id)
 		}
 	}
 	return ids
-}
-
-func (c *reminderDeliveryClaim) publishFailure(id uint) {
-	liveReminderClaims.Lock()
-	defer liveReminderClaims.Unlock()
-	for other := range liveReminderClaims.claims {
-		if c.db.Config.ConnPool == other.db.Config.ConnPool && c.channelID == other.channelID {
-			// Transaction callbacks can resume out of commit order.
-			if uint64(id) > other.lastFailure.Load() {
-				other.lastFailure.Store(uint64(id))
-			}
-		}
-	}
 }
 
 // A short, unique insert leaves the connection and business rows free
@@ -119,6 +106,15 @@ func claimReminderDelivery(db *gorm.DB, row *models.ContactReminderScheduled) (*
 	}
 	claim := &reminderDeliveryClaim{db: db, id: owner.ID, channelID: owner.UserNotificationChannelID, stop: make(chan struct{}), done: make(chan struct{})}
 	liveReminderClaims.Lock()
+	for other := range liveReminderClaims.claims {
+		if db.Config.ConnPool == other.db.Config.ConnPool && claim.channelID == other.channelID {
+			claim.lastFailure = other.lastFailure
+			break
+		}
+	}
+	if claim.lastFailure == nil {
+		claim.lastFailure = new(atomic.Pointer[reminderFailure])
+	}
 	liveReminderClaims.claims[claim] = struct{}{}
 	liveReminderClaims.Unlock()
 	go claim.renew()

@@ -174,3 +174,73 @@ for (const Module of [ImportantDatesModule, RemindersModule]) {
     },
   );
 }
+
+for (const Module of [ImportantDatesModule, RemindersModule]) {
+  it.each(["failed", "abandoned"])(
+    Module.name + " keeps the post-save refresh when reopening is %s",
+    async (outcome) => {
+      const original = {
+        id: 21,
+        label: "Trip",
+        year: 2025,
+        month: 2,
+        day: 3,
+        type: "one_time",
+      };
+      const refresh = validationGate();
+      const opening = validationGate();
+      const client = new QueryClient();
+      list.mockResolvedValue({ data: [original] });
+      const moduleView = (active: boolean) => (
+        <QueryClientProvider client={client}>
+          <ConfigProvider theme={{ token: { motion: false } }}>
+            <App>
+              <MemoryRouter>
+                {active && <Module vaultId="garden" contactId="cedar" />}
+              </MemoryRouter>
+            </App>
+          </ConfigProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(moduleView(true));
+      const edit = await screen.findByRole("button", { name: "edit" });
+      fireEvent.click(edit);
+      const input = await screen.findByDisplayValue("Trip");
+      const dialog = within(screen.getByRole("dialog"));
+      fireEvent.change(input, { target: { value: "Rescheduled" } });
+      list.mockImplementationOnce(async () => {
+        await refresh.promise;
+        return { data: [{ ...original, label: "Rescheduled" }] };
+      });
+      fireEvent.click(dialog.getByRole("button", { name: "OK" }));
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+      expect(update).toHaveBeenCalledTimes(1);
+      // Switch sections while the mutation awaits invalidation.
+      rerender(moduleView(false));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+      // Reopen while the save's list read is still in flight. The independent
+      // read may fail or lose ownership to an Add dialog before it completes.
+      list.mockImplementationOnce(async () => {
+        await opening.promise;
+        if (outcome === "failed") throw new Error("read interrupted");
+        return { data: [original] };
+      });
+      rerender(moduleView(true));
+      fireEvent.click(await screen.findByRole("button", { name: "edit" }));
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(4));
+      if (outcome === "abandoned") {
+        fireEvent.click(screen.getByText("Add"));
+        const create = within(await screen.findByRole("dialog"));
+        fireEvent.click(create.getByRole("button", { name: "Cancel" }));
+      }
+      await act(async () => opening.resolve());
+      await act(async () => refresh.resolve());
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(await screen.findByText("Rescheduled")).toBeVisible();
+      expect(screen.queryByText("Trip")).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(update).toHaveBeenCalledTimes(1);
+    },
+  );
+}
