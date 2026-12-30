@@ -3,7 +3,6 @@ package services
 import (
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/naiba/bonds/internal/models"
@@ -60,16 +59,19 @@ func releaseAbandonedDeliveries(db *gorm.DB) error {
 }
 
 type reminderDeliveryClaim struct {
-	db          *gorm.DB
-	id          uint
-	channelID   uint
-	lastFailure *atomic.Pointer[reminderFailure]
+	db        *gorm.DB
+	id        uint
+	channelID uint
+	// Both fields are protected by liveReminderClaims. Only overlapping
+	// senders in this pool and channel share the history boundary.
+	lastFailure *reminderFailure
+	rejection   *models.UserNotificationChannel
 	stop        chan struct{}
 	done        chan struct{}
 
-	// Set only if even the confirmation could not be stored. Closing
+	// Set only when the provider result could not be stored. Closing
 	// stop transfers this payload to the worker before its next heartbeat.
-	unsavedReceipt func() error
+	retryResult func() error
 }
 
 // Overlapping senders in a pool share one failure boundary per channel.
@@ -80,6 +82,44 @@ var liveReminderClaims = struct {
 	sync.Mutex
 	claims map[*reminderDeliveryClaim]struct{}
 }{claims: make(map[*reminderDeliveryClaim]struct{})}
+
+// Order outcomes at provider return, before even reading the clock. An
+// earlier rejection can still be waiting to start its first transaction.
+// Retire those pending rejections and snapshot the published ones together.
+func (c *reminderDeliveryClaim) observeResult(channel *models.UserNotificationChannel, sendErr error) reminderFailure {
+	liveReminderClaims.Lock()
+	defer liveReminderClaims.Unlock()
+	if sendErr != nil {
+		c.rejection = channel
+	} else {
+		for other := range liveReminderClaims.claims {
+			if other.lastFailure == c.lastFailure && other.rejection != nil && sameDeliveryTarget(other.rejection, channel) {
+				other.rejection = nil
+			}
+		}
+	}
+	return *c.lastFailure
+}
+
+// Called under the database channel lock. Either a later success already
+// retired this rejection, or it will see the identity of this transaction
+// and check its actual commit outcome. Never hold the registry across I/O.
+func (c *reminderDeliveryClaim) publishFailure(historyID uint, current *models.UserNotificationChannel) bool {
+	liveReminderClaims.Lock()
+	defer liveReminderClaims.Unlock()
+	if c.rejection == nil || !sameDeliveryTarget(c.rejection, current) {
+		c.rejection = nil
+		return false
+	}
+	*c.lastFailure = reminderFailure{ID: historyID, ReminderDeliveryID: c.id}
+	return true
+}
+
+func (c *reminderDeliveryClaim) rejectionPending() bool {
+	liveReminderClaims.Lock()
+	defer liveReminderClaims.Unlock()
+	return c.rejection != nil
+}
 
 func (c *reminderDeliveryClaim) localChannelClaims() []uint {
 	liveReminderClaims.Lock()
@@ -113,7 +153,7 @@ func claimReminderDelivery(db *gorm.DB, row *models.ContactReminderScheduled) (*
 		}
 	}
 	if claim.lastFailure == nil {
-		claim.lastFailure = new(atomic.Pointer[reminderFailure])
+		claim.lastFailure = new(reminderFailure)
 	}
 	liveReminderClaims.claims[claim] = struct{}{}
 	liveReminderClaims.Unlock()
@@ -131,24 +171,24 @@ func (c *reminderDeliveryClaim) renew() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	stop := c.stop
-	var saveReceipt func() error
+	var saveResult func() error
 	for {
 		select {
 		case <-stop:
-			saveReceipt = c.unsavedReceipt
-			if saveReceipt == nil {
+			saveResult = c.retryResult
+			if saveResult == nil {
 				return
 			}
 			stop = nil
 			ticker.Reset(deliveryWriteRetry)
 		case <-ticker.C:
 			// A short storage outage can outlast all synchronous writes.
-			// Keep the live claim until any replica can recover the receipt.
-			if saveReceipt != nil {
-				if err := saveReceipt(); err == nil {
+			// Retain the claim and retry storage without calling the provider.
+			if saveResult != nil {
+				if err := saveResult(); err == nil {
 					return
 				} else {
-					log.Printf("[reminder-scheduler] Persist confirmation %d: %v", c.id, err)
+					log.Printf("[reminder-scheduler] Persist delivery result %d: %v", c.id, err)
 				}
 			}
 			result := c.db.Model(&models.ContactReminderDeliveryClaim{}).Where("id = ?", c.id).
@@ -159,20 +199,20 @@ func (c *reminderDeliveryClaim) renew() {
 			if result.Error != nil {
 				ticker.Reset(deliveryWriteRetry)
 				log.Printf("[reminder-scheduler] Renew delivery claim %d: %v", c.id, result.Error)
-			} else if saveReceipt == nil {
+			} else if saveResult == nil {
 				// A heartbeat can succeed while the channel transaction
 				// still fails. Only slow sends may return to minute ticks.
 				ticker.Reset(time.Minute)
 			}
 			// Even if the lease is gone, wait for the provider's result.
-			// The sender can still hand off an unsaved confirmation.
+			// The sender can still hand off an unsaved result.
 		}
 	}
 }
 
 func (c *reminderDeliveryClaim) finishAttempt() {
 	close(c.stop)
-	if c.unsavedReceipt == nil {
+	if c.retryResult == nil {
 		<-c.done
 	}
 }

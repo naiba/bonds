@@ -99,7 +99,7 @@ func (c *reminderDeliveryClaim) confirm(row *models.ContactReminderScheduled, da
 		}
 		err = save()
 		if err != nil {
-			c.unsavedReceipt = save
+			c.retryResult = save
 		}
 		return err
 	}

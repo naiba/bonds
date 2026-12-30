@@ -2681,6 +2681,15 @@ for (const target of ["dates", "reminders", "linked"]) {
       const endpoint = "/api" + list + "/" + (await api(list))[0].id;
       const keys: string[] = [];
       const statuses: number[] = [];
+      // A successful reconciliation removes the row. Retrying from this
+      // list is possible only if the outage also affects its refresh.
+      let failedReads = 0;
+      await page.route("**/api" + list, async (route) => {
+        if (statuses.length !== 1 || route.request().method() !== "GET")
+          return route.continue();
+        failedReads++;
+        await route.abort("failed");
+      });
       await page.route("**" + endpoint, async (route) => {
         if (route.request().method() !== "DELETE") return route.continue();
         keys.push(route.request().headers()["idempotency-key"]);
@@ -2723,6 +2732,8 @@ for (const target of ["dates", "reminders", "linked"]) {
       await lost;
       await expect(page.locator(".ant-message-error")).toBeVisible();
       expect(statuses).toEqual([204]);
+      expect(failedReads).toBeGreaterThan(0);
+      await expect(remove).toBeVisible();
       expect(keys[0]).toBeTruthy();
       expect(await api(list)).toHaveLength(0);
       expect(await api(path + "/reminders")).toHaveLength(0);

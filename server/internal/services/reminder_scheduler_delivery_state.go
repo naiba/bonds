@@ -33,9 +33,9 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	if claim == nil {
 		return
 	}
-	confirmed := false
+	resultOwnsClaim := false
 	defer func() {
-		if confirmed {
+		if resultOwnsClaim {
 			claim.finishAttempt()
 		} else {
 			claim.release()
@@ -123,22 +123,31 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		return
 	}
 	sendErr := s.sendReminder(channel, subject, htmlBody)
-	// Freeze the failure boundary at provider return. Even the next
-	// clock read can yield to another replica and its later rejections.
-	if latest := claim.lastFailure.Load(); latest != nil && latest.ID > lastFailure.ID {
-		lastFailure = *latest
+	if latest := claim.observeResult(channel, sendErr); latest.ID > lastFailure.ID {
+		lastFailure = latest
 	}
 	// SentAt records the local observation, not the order across replicas.
 	sentAt := s.db.NowFunc().UTC()
 	if sendErr != nil {
-		if err := s.handleFailure(claim, channel, subject, htmlBody, sendErr, sentAt); err != nil {
-			log.Printf("[reminder-scheduler] Record failed delivery for scheduled reminder %d: %v", current.ID, err)
+		message := sendErr.Error()
+		save := func() error { return s.handleFailure(claim, channel, subject, htmlBody, message, sentAt) }
+		if err := save(); err != nil {
+			// A success may have superseded a rolled-back attempt while we
+			// waited for Commit. Never recreate that obsolete failure.
+			if !claim.rejectionPending() {
+				return
+			}
+			if err := save(); err != nil {
+				log.Printf("[reminder-scheduler] Record failed delivery for scheduled reminder %d: %v", current.ID, err)
+				claim.retryResult = save
+			}
 		}
+		resultOwnsClaim = true
 		return
 	}
 	// Once the provider accepts, a failed history write is never a reason
 	// to send again. Keep the claim until its receipt has committed.
-	confirmed = true
+	resultOwnsClaim = true
 	if err := claim.confirm(current, localDelivery, subject, htmlBody, sentAt, lastFailure); err != nil {
 		log.Printf("[reminder-scheduler] Record successful delivery for scheduled reminder %d: %v", current.ID, err)
 	}
@@ -379,26 +388,39 @@ func recordRebuiltDelivery(tx *gorm.DB, sent *models.ContactReminderScheduled, c
 	return rescheduleRecurringReminder(tx, pending, channel, reminder)
 }
 
-func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, channel *models.UserNotificationChannel, subject, body string, sendErr error, now time.Time) error {
+func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, channel *models.UserNotificationChannel, subject, body, errMsg string, now time.Time) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
+		// Consume the claim in the same transaction as the failure. After
+		// a lost commit reply only a rollback leaves this attempt to retry.
+		released := tx.Where("receipt IS NULL").Delete(&models.ContactReminderDeliveryClaim{}, claim.id)
+		if released.Error != nil {
+			return released.Error
+		}
+		if released.RowsAffected == 0 {
+			// Expiry can also remove a live claim. Distinguish that case
+			// from a committed failure without touching a replacement owner.
+			var logged int64
+			if err := tx.Model(&models.UserNotificationSent{}).Where("reminder_delivery_id = ?", claim.id).Count(&logged).Error; err != nil || logged != 0 || !claim.rejectionPending() {
+				return err
+			}
+		}
 		// Deletion may have completed while the provider was responding.
 		var current models.UserNotificationChannel
 		result := reminderWrite(tx).Where("id = ?", channel.ID).Limit(1).Find(&current)
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
-		errMsg := sendErr.Error()
-		attempt := models.UserNotificationSent{UserNotificationChannelID: channel.ID, SentAt: now, SubjectLine: subject, Payload: &body, Error: &errMsg}
-		// Under the channel lock the history ID orders committed failures.
-		// Comparing replica clocks here could silently drop a real rejection.
-		if sameDeliveryTarget(channel, &current) {
-			attempt.ReminderDeliveryID = &claim.id
+		attempt := models.UserNotificationSent{
+			UserNotificationChannelID: channel.ID, ReminderDeliveryID: &claim.id,
+			SentAt: now, SubjectLine: subject, Payload: &body, Error: &errMsg,
 		}
 		if err := tx.Create(&attempt).Error; err != nil {
 			return fmt.Errorf("create failure log: %w", err)
 		}
-		if attempt.ReminderDeliveryID == nil {
-			return nil
+		if !claim.publishFailure(attempt.ID, &current) {
+			// A redirected or superseded rejection is history only. It must
+			// also stay out of the suffix counted by a delayed confirmation.
+			return tx.Model(&attempt).UpdateColumn("reminder_delivery_id", nil).Error
 		}
 		newFails := current.Fails + 1
 		updates := map[string]interface{}{"fails": newFails}
@@ -413,10 +435,6 @@ func (s *ReminderSchedulerService) handleFailure(claim *reminderDeliveryClaim, c
 		if disable {
 			log.Printf("[reminder-scheduler] Channel %d auto-disabled after %d failures", channel.ID, newFails)
 		}
-		// Publish while the channel is still locked. A successful sender
-		// could otherwise miss this failure between Commit and its reply.
-		// Confirmation takes the same lock and resolves the actual outcome.
-		claim.lastFailure.Store(&reminderFailure{ID: attempt.ID, ReminderDeliveryID: claim.id})
 		return nil
 	})
 }
