@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { expectSnapshotRefresh } from "./calendarSnapshotTestSupport";
 import { mockReminders } from "./remindersModuleTestFixtures";
 import {
   apiMock,
@@ -256,6 +257,7 @@ describe("RemindersModule save mutations", () => {
     renderRemindersModule({ vaultId: 101, contactId: 202 });
 
     await user.click(screen.getByRole("button", { name: "edit" }));
+    expectSnapshotRefresh(mutationMock.invalidateQueries, "important-dates");
     await user.click(screen.getByRole("button", { name: /ok|save/i }));
     await waitFor(() =>
       expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalled(),
@@ -298,6 +300,7 @@ describe("RemindersModule save mutations", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "edit" }));
+    expectSnapshotRefresh(mutationMock.invalidateQueries, "important-dates");
     await user.click(screen.getByRole("button", { name: /ok|save/i }));
     await waitFor(() =>
       expect(apiMock.reminders.contactsRemindersUpdate).toHaveBeenCalled(),

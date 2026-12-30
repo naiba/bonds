@@ -3375,6 +3375,78 @@ for (const entry of ["profile", "profile superseded", "date"]) {
   });
 }
 
+for (const entry of ["profile", "dates", "reminders"]) {
+  test(
+    "fresh " + entry + " snapshot replaces a delayed linked list",
+    async ({ page }) => {
+      const { api, token, createContact, open } = await setupEditor(page);
+      const contact = await createContact("Cedar", 1);
+      const { path } = contact;
+      const [date] = await api(path + "/dates");
+      const fromReminder = entry === "reminders";
+      const linked = path + (fromReminder ? "/dates" : "/reminders");
+      const held = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const delivered = Promise.withResolvers<void>();
+      await page.route(
+        "**/api" + linked,
+        async (route) => {
+          const response = await route.fetch();
+          expect((await response.json()).data).toMatchObject([{ day: 1 }]);
+          held.resolve();
+          await release.promise;
+          await route.fulfill({ response });
+          delivered.resolve();
+        },
+        { times: 1 },
+      );
+      const card = (title: RegExp) =>
+        page.locator(".ant-card").filter({
+          has: page.locator(".ant-card-head-title").filter({ hasText: title }),
+        });
+      const dates = card(/^Important Dates$/);
+      const reminders = card(/^Reminders$/);
+      try {
+        await page.goto(path);
+        const nav = page.getByRole("navigation", { name: "Contact sections" });
+        await nav.getByRole("button", { name: "Notes and records" }).click();
+        const editing = fromReminder ? reminders : dates;
+        await expect(editing).toContainText("Jan 1, 2025");
+        await held.promise;
+
+        // Another client changes both rows after the initial GET was served.
+        const response = await page.request.put(
+          "/api" + path + "/dates/" + date.id,
+          {
+            headers: { Authorization: "Bearer " + token },
+            data: { ...date, day: 2, changed_fields: ["date"] },
+          },
+        );
+        expect(response.status()).toBe(200);
+        expect(await api(linked)).toMatchObject([{ day: 2 }]);
+        if (entry === "profile") {
+          await open({ ...contact, day: 2 });
+        } else {
+          await editing.locator('[aria-label="edit"]').click();
+          await expect(
+            page.locator(".ant-modal:visible .ant-space-compact .ant-select"),
+          ).toHaveText(["2025", "January", "2"]);
+        }
+        release.resolve();
+        await delivered.promise;
+        await page
+          .locator(".ant-modal:visible")
+          .getByRole("button", { name: /cancel/i })
+          .click();
+        await expect(dates).toContainText("Jan 2, 2025");
+        await expect(reminders).toContainText("Jan 2, 2025");
+      } finally {
+        release.resolve();
+      }
+    },
+  );
+}
+
 for (const entry of ["dates", "reminders"]) {
   test("refresh linked lists after rejected " + entry, async ({ page }) => {
     const { api, token, createContact } = await setupEditor(page);

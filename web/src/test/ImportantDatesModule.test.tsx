@@ -5,6 +5,7 @@ import "./ImportantDatesModule.mutationContractCases";
 import { describe, expect, it } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { expectSnapshotRefresh } from "./calendarSnapshotTestSupport";
 import {
   apiMock,
   appMessageMock,
@@ -129,9 +130,9 @@ describe("ImportantDatesModule targeted invalidation", () => {
     rerenderModule({ vaultId: 101, contactId: 303 });
     expect(screen.queryByRole("dialog")).toBeNull();
     await user.click(screen.getByText("Add"));
-    expect(
-      await screen.findByRole("textbox", { name: /label/i }),
-    ).toHaveValue("");
+    expect(await screen.findByRole("textbox", { name: /label/i })).toHaveValue(
+      "",
+    );
     expect(apiMock.contactsDatesCreate).not.toHaveBeenCalled();
   });
 
@@ -145,6 +146,7 @@ describe("ImportantDatesModule targeted invalidation", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "edit" }));
+    expectSnapshotRefresh(invalidateQueriesMock, "reminders");
     apiMock.contactsDatesUpdate.mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -187,6 +189,7 @@ describe("ImportantDatesModule targeted invalidation", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "edit" }));
+    expectSnapshotRefresh(invalidateQueriesMock, "reminders");
     apiMock.contactsDatesUpdate.mockImplementation(
       () =>
         new Promise((resolve) => {

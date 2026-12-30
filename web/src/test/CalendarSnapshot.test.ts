@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { prepareCalendarSnapshot } from "@/pages/contact/modules/useCalendarSubmission";
 import { queryKeyPrefixes } from "@/utils/queryInvalidation";
 
@@ -107,3 +107,121 @@ test("a replacement snapshot supersedes only the refresh it observed", async () 
   await refresh;
   expect(client.getQueryData(key)).toEqual([{ id: 1, day: 3 }]);
 });
+
+const reminderKey = queryKeyPrefixes.reminder.contact(source);
+const vaultCalendar = queryKeyPrefixes.calendar.vault(source.vaultId);
+const oldRows = [{ id: 1, day: 1 }];
+const savedRows = [{ id: 1, day: 2 }];
+
+test.each([
+  ["linked reminders", key, reminderKey],
+  ["linked dates", reminderKey, key],
+  ["upcoming reminders", key, queryKeyPrefixes.reminder.vault(source.vaultId)],
+  ["calendar year", key, [...vaultCalendar, "year", 2025]],
+  ["calendar month", reminderKey, [...vaultCalendar, "month", 2025, 1]],
+  ["calendar day", key, [...vaultCalendar, "day", "2025-01-01"]],
+] as const)(
+  "a fresh snapshot replaces the initial read of %s",
+  async (_, primary, linked) => {
+    const client = new QueryClient();
+    client.setQueryData(primary, oldRows);
+    const late = pendingList();
+    let reads = 0;
+    const observer = new QueryObserver(client, {
+      queryKey: linked,
+      queryFn: async () => (++reads === 1 ? late.promise : savedRows),
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      expect(reads).toBe(1);
+      const publish = prepareCalendarSnapshot(
+        client,
+        primary,
+        source,
+        () => true,
+      );
+      publish(savedRows);
+      late.resolve(oldRows);
+      await client.getQueryCache().find({ queryKey: linked })?.promise;
+      expect(client.getQueryData(primary)).toEqual(savedRows);
+      expect(observer.getCurrentResult().data).toEqual(savedRows);
+      expect(reads).toBe(2);
+    } finally {
+      unsubscribe();
+    }
+  },
+);
+
+test("a late unmounted calendar read cannot make the old month fresh again", async () => {
+  const client = new QueryClient();
+  const month = [...vaultCalendar, "month", 2025, 1];
+  client.setQueryData(month, oldRows);
+  const late = pendingList();
+  const pending = client.fetchQuery({
+    queryKey: month,
+    queryFn: () => late.promise,
+  });
+  const publish = prepareCalendarSnapshot(client, key, source, () => true);
+  publish(savedRows);
+  late.resolve(oldRows);
+  await pending;
+  expect(client.getQueryState(month)?.isInvalidated).toBe(true);
+  expect(
+    await client.fetchQuery({
+      queryKey: month,
+      queryFn: async () => savedRows,
+      staleTime: Infinity,
+    }),
+  ).toEqual(savedRows);
+});
+
+test("a reminder can change while the birthday stays the same", async () => {
+  const client = new QueryClient();
+  client.setQueryData(key, oldRows);
+  const late = pendingList();
+  let reads = 0;
+  const observer = new QueryObserver(client, {
+    queryKey: reminderKey,
+    queryFn: async () => (++reads === 1 ? late.promise : savedRows),
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    const publish = prepareCalendarSnapshot(client, key, source, () => true);
+    publish([...oldRows]);
+    late.resolve(oldRows);
+    await client.getQueryCache().find({ queryKey: reminderKey })?.promise;
+    expect(client.getQueryData(key)).toEqual(oldRows);
+    expect(observer.getCurrentResult().data).toEqual(savedRows);
+    expect(reads).toBe(2);
+  } finally {
+    unsubscribe();
+  }
+});
+
+test.each(["failed", "abandoned", "superseded", "unrelated"])(
+  "a %s opening leaves the linked refresh alive",
+  async (scenario) => {
+    const client = new QueryClient();
+    const late = pendingList();
+    const linked =
+      scenario === "unrelated"
+        ? queryKeyPrefixes.reminder.contact({ ...source, contactId: "pine" })
+        : reminderKey;
+    client.setQueryData(linked, oldRows);
+    const read = client.fetchQuery({
+      queryKey: linked,
+      queryFn: () => late.promise,
+    });
+    let active = true;
+    const publish = prepareCalendarSnapshot(client, key, source, () => active);
+    if (scenario === "abandoned") active = false;
+    if (scenario === "superseded")
+      client.setQueryData(key, [{ id: 1, day: 3 }]);
+    if (scenario === "unrelated") publish(savedRows);
+    else if (scenario !== "failed") expect(() => publish(savedRows)).toThrow();
+    late.resolve(savedRows);
+    await read;
+    expect(client.getQueryData(linked)).toEqual(savedRows);
+    expect(client.getQueryState(linked)?.isInvalidated).toBe(false);
+  },
+);

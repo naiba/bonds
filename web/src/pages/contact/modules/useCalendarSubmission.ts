@@ -47,7 +47,6 @@ export function prepareCalendarSnapshot(
   return (rows: readonly unknown[]) => {
     if (!isCurrent(source)) throw new Error();
     const latest = client.getQueryState(queryKey);
-    let current;
     if (previous !== latest) {
       // A second observer can mount during the opening. A refresh in
       // progress does not invalidate an identical, current baseline.
@@ -57,20 +56,25 @@ export function prepareCalendarSnapshot(
         replaceEqualDeep(latest.data, rows) !== latest.data
       )
         throw new Error();
-      current = latest.data;
     } else {
       // TanStack reverts the query synchronously before setQueryData.
       if (previous && previous.fetchStatus !== "idle")
         void client.cancelQueries({ queryKey, exact: true });
-      current = client.setQueryData(queryKey, rows);
+      client.setQueryData(queryKey, rows);
     }
-    if (current === previous?.data) return;
+    // A linked reminder can change even when the birthday is identical.
+    // Only after accepting the snapshot, cancel each linked read before
+    // invalidating it. Otherwise an initial fetch can be reused and mark
+    // its pre-save result fresh, even if the list has since unmounted.
+    function refreshLinked(queryKey: QueryKey) {
+      void client.cancelQueries({ queryKey });
+      void client.invalidateQueries({ queryKey });
+    }
     const { reminder, calendar } = queryKeyPrefixes;
     for (const keys of [reminder, calendar]) {
-      void client.invalidateQueries({ queryKey: keys.vault(source.vaultId) });
+      refreshLinked(keys.vault(source.vaultId));
       const sibling = keys.contact(source);
-      if (sibling.at(-1) !== queryKey.at(-1))
-        void client.invalidateQueries({ queryKey: sibling });
+      if (sibling.at(-1) !== queryKey.at(-1)) refreshLinked(sibling);
     }
   };
 }

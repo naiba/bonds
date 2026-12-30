@@ -16,6 +16,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { expectSnapshotRefresh } from "./calendarSnapshotTestSupport";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { App as AntApp, ConfigProvider, Modal } from "antd";
 import ContactDetail from "@/pages/contact/ContactDetail";
@@ -893,6 +894,12 @@ async function submitContactUpdate(): Promise<void> {
     ],
   ]);
   mockSetQueryData.mockClear();
+  expectSnapshotRefresh(
+    mockInvalidateQueries,
+    "reminders",
+    String(mockRouteParams.id),
+    String(mockRouteParams.contactId),
+  );
   fireEvent.submit(editForm);
 }
 
@@ -1599,6 +1606,7 @@ describe("ContactDetail", () => {
     const currentDialog = await screen.findByRole("dialog", {
       name: "Edit Contact",
     });
+    expectSnapshotRefresh(mockInvalidateQueries, "reminders", "909", "808");
     fireEvent.change(within(currentDialog).getByDisplayValue("John"), {
       target: { value: "Unsubmitted" },
     });
