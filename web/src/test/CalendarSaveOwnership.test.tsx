@@ -39,11 +39,15 @@ function editor() {
       ),
     },
   );
-  function submit(kind: "date" | "reminder", day: number) {
+  function submit(
+    kind: "date" | "reminder",
+    day: number,
+    source = { ...scope },
+  ) {
     const date = { year: 2027, month: 4, day };
     return result.current[kind].saveMutation.mutateAsync({
       kind: "create",
-      source: { ...scope },
+      source,
       values: {
         label: "Annual",
         frequency: "recurring_year",
@@ -60,7 +64,13 @@ function editor() {
         calendar_type: "gregorian",
       },
       affectedScopes: { vaultIds: [scope.vaultId], contacts: [scope] },
-      listQueryKey: [kind],
+      listQueryKey: [
+        "vaults",
+        scope.vaultId,
+        "contacts",
+        scope.contactId,
+        kind === "date" ? "important-dates" : "reminders",
+      ],
     });
   }
   return { client, submit, rerender, closeSaveForm };
@@ -161,3 +171,108 @@ for (const kind of ["date", "reminder"] as const) {
     expect(message.error).not.toHaveBeenCalled();
   });
 }
+
+for (const kind of ["date", "reminder"] as const) {
+  it.each(["CONFLICT", "NOT_FOUND"])(
+    `protects linked reads and closes the stale ${kind} on %s`,
+    async (code) => {
+      const { client, submit, closeSaveForm } = editor();
+      const contact = ["vaults", "garden", "contacts", "river"];
+      const keys = [
+        [...contact, "important-dates"],
+        [...contact, "reminders"],
+        ["vaults", "garden", "calendar", "2027"],
+        ["vaults", "garden", "reminders"],
+      ];
+      const other = [
+        "vaults",
+        "garden",
+        "contacts",
+        "other",
+        "important-dates",
+      ];
+      client.setQueryData(other, []);
+      const prior = gate();
+      const reads = keys.map((queryKey) => {
+        client.setQueryData(queryKey, [{ day: 1 }]);
+        return client
+          .fetchQuery({
+            queryKey,
+            queryFn: async () => {
+              await prior.blocked;
+              return [{ day: 2 }];
+            },
+          })
+          .catch((error) => error);
+      });
+      reserve.mockResolvedValue({ data: { submission_id: "reserved" } });
+      send.mockRejectedValue({ code });
+      const source = { vaultId: "garden", contactId: "river" };
+      await act(async () => {
+        const first = submit(kind, 3, source);
+        const queued = submit(kind, 4, source);
+        await expect(first).rejects.toMatchObject({ code });
+        await expect(queued).rejects.toBeDefined();
+      });
+      prior.release();
+      await Promise.all(reads);
+      expect(
+        keys.map((key) => client.getQueryState(key)?.isInvalidated),
+      ).toEqual([true, true, true, true]);
+      for (const key of keys)
+        expect(client.getQueryData(key)).toEqual([{ day: 1 }]);
+      expect(client.getQueryState(other)?.isInvalidated).toBe(false);
+      expect(closeSaveForm).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledOnce();
+      expect(reserve).toHaveBeenCalledOnce();
+    },
+  );
+}
+
+it.each([false, true])(
+  "resolves a lost birthday correction before another edit, changed=%s",
+  async (changed) => {
+    const { submit, closeSaveForm } = editor();
+    const source = { vaultId: "garden", contactId: "river" };
+    const duplicate = {
+      code: "CONFLICT",
+      details: { reason: "IMPORTANT_DATE_SINGLETON" },
+    };
+    reserve
+      .mockResolvedValueOnce({ data: { submission_id: "original" } })
+      .mockResolvedValueOnce({
+        data: { submission_id: "resolved", previous_committed: false },
+      });
+    send
+      .mockRejectedValueOnce(duplicate)
+      .mockRejectedValueOnce({ code: "NETWORK_ERROR" })
+      .mockResolvedValueOnce({});
+    await act(async () => {
+      await expect(submit("date", 1, source)).rejects.toEqual(duplicate);
+      await expect(submit("date", 2, source)).rejects.toMatchObject({
+        code: "NETWORK_ERROR",
+      });
+      expect(closeSaveForm).not.toHaveBeenCalled();
+      expect(reserve).toHaveBeenCalledOnce();
+      await submit("date", changed ? 3 : 2, source);
+    });
+    expect(reserve).toHaveBeenCalledTimes(changed ? 2 : 1);
+    if (changed)
+      expect(reserve).toHaveBeenLastCalledWith(
+        "garden",
+        "river",
+        expect.objectContaining({ previous_submission_id: "original" }),
+      );
+    expect(
+      send.mock.calls.map(([, , request]) => [
+        request.day,
+        request.submission_id,
+      ]),
+    ).toEqual([
+      [1, "original"],
+      [2, "original"],
+      changed ? [3, "resolved"] : [2, "original"],
+    ]);
+    expect(closeSaveForm).toHaveBeenCalledExactlyOnceWith(source);
+  },
+);

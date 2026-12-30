@@ -28,6 +28,7 @@ type PendingCalendarEdit = {
   readonly fields: CalendarFields;
   readonly changes?: string[];
   resolving: boolean;
+  correctable?: boolean;
 };
 
 // The list and form must agree even if the save response was lost. Start
@@ -119,8 +120,12 @@ export function useCalendarSubmission(
   const pending = useRef(
     new WeakMap<ContactQueryScope, PendingCalendarEdit | "reload">(),
   );
+  function allowCorrection(source: ContactQueryScope) {
+    const edit = pending.current.get(source);
+    if (edit && edit !== "reload" && !edit.resolving) edit.correctable = true;
+  }
   function reject(source: ContactQueryScope) {
-    // A conflict is final for this opening. Even an already queued save
+    // A stale submission is final for this opening. Even an already queued save
     // must not reserve a later sequence using the rejected baseline.
     pending.current.set(source, "reload");
     closeSaveForm(source);
@@ -135,6 +140,23 @@ export function useCalendarSubmission(
     const previous = pending.current.get(source);
     if (previous === "reload") throw new Error(t("common.error"));
     const payload = JSON.stringify(request);
+    function remember(key: string, target?: number, baseline?: CalendarFields) {
+      const edit = {
+        key,
+        target,
+        baseline,
+        fields,
+        payload,
+        changes: baseline ? calendarChanges(baseline, fields) : undefined,
+        resolving: false,
+      };
+      pending.current.set(source, edit);
+      return edit;
+    }
+    // Keep the order and baseline checked before the rejection. Consume
+    // this permission even on a same-payload retry: its reply may be lost.
+    if (previous?.correctable)
+      return remember(previous.key, previous.target, previous.baseline);
     if (previous && !previous.resolving && previous.payload === payload)
       return previous;
     // A lost resolution reply may already have closed the original key.
@@ -158,17 +180,7 @@ export function useCalendarSubmission(
     const baseline = data.previous_committed
       ? previous?.fields
       : (previous?.baseline ?? initial);
-    const edit = {
-      key: data.submission_id,
-      payload,
-      fields,
-      baseline,
-      changes: baseline ? calendarChanges(baseline, fields) : undefined,
-      target: data.target_id ?? target,
-      resolving: false,
-    };
-    pending.current.set(source, edit);
-    return edit;
+    return remember(data.submission_id, data.target_id ?? target, baseline);
   }
-  return { reserve, reject };
+  return { reserve, reject, allowCorrection };
 }

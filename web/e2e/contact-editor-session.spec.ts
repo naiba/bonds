@@ -3234,3 +3234,338 @@ for (const delivered of [true, false]) {
     },
   );
 }
+
+for (const entry of ["profile", "profile superseded", "date"]) {
+  test("correct a duplicate birthday in " + entry, async ({ page }) => {
+    const { api, token, contacts, birthdate, firstName, save } =
+      await setupEditor(page);
+    const { id } = await api(contacts, { first_name: "Willow" });
+    const path = contacts + "/" + id;
+    await page.clock.setFixedTime(new Date("2025-04-10T12:00:00Z"));
+    await page.goto(path);
+    const profile = entry !== "date";
+    const card = page
+      .locator(".ant-card")
+      .filter({ hasText: "Important Dates" });
+    const dialog = page.locator(".ant-modal:visible");
+    const type = dialog
+      .locator(".ant-form-item")
+      .filter({ hasText: "Date Type" })
+      .locator(".ant-select");
+    async function choose(name: string) {
+      await type.click();
+      const dropdown = page.locator(".ant-select-dropdown:visible");
+      await expect(dropdown).toHaveCSS("transform", "none");
+      await dropdown.getByText(name, { exact: true }).click();
+      await expect(dropdown).toBeHidden();
+    }
+    const label = dialog.locator("input.ant-input").first();
+    if (profile) {
+      await page
+        .getByRole("button", { name: "edit Edit", exact: true })
+        .first()
+        .click();
+      await expect(dialog).toHaveCSS("transform", "none");
+      await firstName.fill("Hazel");
+      const picker = dialog
+        .locator(".ant-form-item")
+        .filter({
+          has: page.locator("label").filter({ hasText: /^Birthdate$/ }),
+        })
+        .last()
+        .locator(".ant-space-compact .ant-select");
+      await pickCalendarOption(page, picker.nth(1), /^March$/);
+      await pickCalendarOption(page, picker.nth(2), /^9$/);
+    } else {
+      await card.getByRole("button", { name: /add/i }).click();
+      await expect(dialog).toHaveCSS("transform", "none");
+      await choose("Birthdate");
+      await label.fill("Family date");
+    }
+    const winning = await api(path + "/dates", {
+      year: 2025,
+      month: 1,
+      day: 3,
+      label: "Birthdate",
+      date_precision: "full",
+      calendar_type: "gregorian",
+      remind_me: true,
+      contact_important_date_type_id: birthdate.id,
+    });
+    async function submit() {
+      const saved = page.waitForResponse(
+        (r) =>
+          r.url().endsWith(profile ? path : path + "/dates") &&
+          r.request().method() === (profile ? "PUT" : "POST"),
+      );
+      await (
+        profile ? save : dialog.locator(".ant-modal-footer .ant-btn-primary")
+      ).click();
+      return saved;
+    }
+    const refused = await submit();
+    expect(refused.status()).toBe(409);
+    await expect(
+      page.getByText("This contact already has that profile date"),
+    ).toBeVisible();
+    await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+    await expect(profile ? firstName : label).toHaveValue(
+      profile ? "Hazel" : "Family date",
+    );
+    await expect(card).toContainText("Jan 3, 2025");
+    expect((await refused.json()).error.details.reason).toBe(
+      "IMPORTANT_DATE_SINGLETON",
+    );
+    expect((await api(path)).first_name).toBe("Willow");
+    if (profile) {
+      await dialog
+        .getByRole("button", { name: "Delete", exact: true })
+        .first()
+        .click();
+    } else {
+      await choose("Deceased date");
+      await label.fill("Family date");
+    }
+    const superseded = entry === "profile superseded";
+    if (superseded) {
+      const other = await page.request.put("/api" + path, {
+        headers: { Authorization: "Bearer " + token },
+        data: { first_name: "Maple", changed_fields: ["first_name"] },
+      });
+      expect(other.status()).toBe(200);
+    }
+    const corrected = await submit();
+    expect(corrected.status()).toBe(superseded ? 409 : profile ? 200 : 201);
+    await expect(dialog).toBeHidden();
+    expect((await page.request.fetch(refused.request())).status()).toBe(409);
+    expect((await api(path)).first_name).toBe(
+      superseded ? "Maple" : profile ? "Hazel" : "Willow",
+    );
+    const dates = await api(path + "/dates");
+    expect(dates).toHaveLength(profile ? 1 : 2);
+    expect(dates).toContainEqual(
+      expect.objectContaining({ id: winning.id, day: 3 }),
+    );
+    if (!profile)
+      expect(dates).toContainEqual(
+        expect.objectContaining({ label: "Family date" }),
+      );
+    console.log(
+      entry,
+      "duplicate 409, corrected",
+      corrected.status(),
+      "winner retained, stale replay 409",
+    );
+  });
+}
+
+for (const entry of ["dates", "reminders"]) {
+  test("refresh linked lists after rejected " + entry, async ({ page }) => {
+    const { api, token, createContact } = await setupEditor(page);
+    const { path } = await createContact("Dahlia", 1);
+    const dates = page.locator(".ant-card").filter({
+      has: page
+        .locator(".ant-card-head-title")
+        .filter({ hasText: /^Important Dates$/ }),
+    });
+    const reminders = page.locator(".ant-card").filter({
+      has: page
+        .locator(".ant-card-head-title")
+        .filter({ hasText: /^Reminders$/ }),
+    });
+    const [date] = await api(path + "/dates");
+    const [reminder] = await api(path + "/reminders");
+    const editingDate = entry === "dates";
+    const endpoint =
+      path + "/" + entry + "/" + (editingDate ? date : reminder).id;
+    await page.goto(path);
+    await expect(dates).toContainText("Jan 1, 2025");
+    const nav = page.getByRole("navigation", { name: "Contact sections" });
+    await nav
+      .getByRole("button", { name: "Notes and records", exact: true })
+      .click();
+    await expect(reminders).toContainText("Jan 1, 2025");
+    if (editingDate)
+      await nav
+        .getByRole("button", { name: "Profile and contact", exact: true })
+        .click();
+    await (editingDate ? dates : reminders)
+      .locator('[aria-label="edit"]')
+      .click();
+    const modal = page.locator(".ant-modal:visible");
+    await expect(modal).toHaveCSS("transform", "none");
+    await selectJanuaryDay(
+      page,
+      modal.locator(".ant-space-compact .ant-select").nth(2),
+      2,
+    );
+    await page.route("**/api" + endpoint, async (route) => {
+      if (route.request().method() === "PUT") {
+        // The first editor has a reservation. A later edit of the other
+        // resource commits under the same parent before this PUT reaches it.
+        const response = await page.request.put(
+          "/api" +
+            path +
+            (editingDate ? "/reminders/" + reminder.id : "/dates/" + date.id),
+          {
+            headers: { Authorization: "Bearer " + token },
+            data: {
+              ...(editingDate ? reminder : date),
+              day: 3,
+              changed_fields: ["date"],
+            },
+          },
+        );
+        expect(response.status()).toBe(200);
+      }
+      await route.continue();
+    });
+    const refused = page.waitForResponse(
+      (r) => r.url().endsWith(endpoint) && r.request().method() === "PUT",
+    );
+    await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+    expect((await refused).status()).toBe(409);
+    await expect(modal).toBeHidden();
+    expect(await api(path + "/dates")).toMatchObject([
+      { day: editingDate ? 1 : 3 },
+    ]);
+    expect(await api(path + "/reminders")).toMatchObject([{ day: 3 }]);
+    await expect(dates).toContainText(
+      editingDate ? "Jan 1, 2025" : "Jan 3, 2025",
+    );
+    await expect(reminders).toContainText("Jan 3, 2025");
+    console.log(entry, "rejected 409, mounted days", editingDate ? 1 : 3, 3);
+  });
+}
+
+test("keep the profile draft after a birthday was removed", async ({
+  page,
+}) => {
+  const { api, token, createContact, open, firstName, yearly, save, modal } =
+    await setupEditor(page);
+  const contact = await createContact("Cedar", 1);
+  const { path } = contact;
+  const [date] = await api(path + "/dates");
+  const card = page.locator(".ant-card").filter({
+    has: page
+      .locator(".ant-card-head-title")
+      .filter({ hasText: /^Important Dates$/ }),
+  });
+  await page.goto(path);
+  await expect(card).toContainText("Jan 1, 2025");
+  await open(contact);
+  await firstName.fill("Hazel");
+  await yearly.click();
+  const removed = await page.request.delete(
+    "/api" + path + "/dates/" + date.id,
+    {
+      headers: { Authorization: "Bearer " + token },
+    },
+  );
+  expect(removed.status()).toBe(204);
+  async function submit() {
+    const response = page.waitForResponse(
+      (r) => r.url().endsWith(path) && r.request().method() === "PUT",
+    );
+    await save.click();
+    return response;
+  }
+  expect((await submit()).status()).toBe(404);
+  await expect(save).toBeEnabled();
+  await expect(firstName).toHaveValue("Hazel");
+  await expect(card).not.toContainText("Jan 1, 2025");
+  expect((await api(path)).first_name).toBe("Cedar");
+  // Undo the stale change and submit the retained name only.
+  await yearly.click();
+  expect((await submit()).status()).toBe(200);
+  await expect(modal).toBeHidden();
+  expect((await api(path)).first_name).toBe("Hazel");
+  expect(await api(path + "/dates")).toEqual([]);
+  expect(await api(path + "/reminders")).toEqual([]);
+  console.log(
+    "missing birthday 404, draft corrected 200, dates and reminders empty",
+  );
+});
+
+for (const kind of ["date", "reminder"]) {
+  test(
+    "keep the first available " + kind + " draft across layout loading",
+    async ({ page }) => {
+      // Ensure the saved template and the temporary sections have different IDs.
+      await setupEditor(page, false);
+      const { createContact, api } = await setupEditor(page);
+      const { path } = await createContact("Birch", 1);
+      const layout = Promise.withResolvers<void>();
+      await page.route("**/api" + path + "/tabs", async (route) => {
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        await layout.promise;
+        await route.fulfill({ response });
+      });
+      const date = kind === "date";
+      const card = page.locator(".ant-card").filter({
+        has: page.locator(".ant-card-head-title").filter({
+          hasText: date ? /^Important Dates$/ : /^Reminders$/,
+        }),
+      });
+      const add = card.getByRole("button", { name: /add/i });
+      const edit = card.getByRole("button", { name: "edit", exact: true });
+      const label = page.locator(".ant-modal:visible input.ant-input").first();
+      async function beginDraft() {
+        await add.click();
+        await expect(page.locator(".ant-modal:visible")).toHaveCSS(
+          "transform",
+          "none",
+        );
+        await label.fill("Visit");
+        await expect(label).toHaveValue("Visit");
+      }
+      await page.goto(path);
+      const fallback = page.locator(
+        date
+          ? '[data-contact-section-key="2:contact"]'
+          : '[data-contact-section-key="8:information"]',
+      );
+      try {
+        await fallback.scrollIntoViewIfNeeded();
+        await expect(card).toContainText("Jan 1, 2025");
+        // Start as soon as the UI permits. A late layout must not discard
+        // anything typed while the default section is still visible.
+        const early = await add.isEnabled();
+        if (early) await beginDraft();
+        else await expect(edit).toBeDisabled();
+        layout.resolve();
+        await expect(fallback).toHaveCount(0);
+        if (!early) {
+          await page
+            .getByRole("navigation", { name: "Contact sections" })
+            .getByRole("button", {
+              name: date ? "Profile and contact" : "Notes and records",
+              exact: true,
+            })
+            .click();
+          await expect(card).toContainText("Jan 1, 2025");
+          await expect(edit).toBeEnabled();
+          await beginDraft();
+        }
+        console.log(
+          kind,
+          "draft entered before layout",
+          early,
+          "visible after layout",
+          await label.isVisible(),
+        );
+        await expect(label).toHaveValue("Visit");
+        await page
+          .locator(".ant-modal:visible")
+          .getByRole("button", { name: "Cancel" })
+          .click();
+        await expect(label).toBeHidden();
+        expect(await api(path + "/dates")).toMatchObject([{ day: 1 }]);
+        expect(await api(path + "/reminders")).toMatchObject([{ day: 1 }]);
+      } finally {
+        layout.resolve();
+      }
+    },
+  );
+}

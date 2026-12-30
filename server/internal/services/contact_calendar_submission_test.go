@@ -268,7 +268,8 @@ func TestContactCalendarSubmissionFaults(t *testing.T) {
 		key := reserveCalendarEdit(t, db, f.contactID, f.vaultID, f.userID, kind, 0, "").SubmissionID
 		write := func() (uint, error) {
 			if kind == "date" {
-				d, err := dates.Create(f.contactID, f.vaultID, dto.CreateImportantDateRequest{SubmissionID: key, SubmissionUserID: f.userID, Label: "Garden", Month: new(4), Day: new(9), RemindMe: new(true)})
+				// The publication failure below requires a date exported by vCard.
+				d, err := dates.Create(f.contactID, f.vaultID, dto.CreateImportantDateRequest{SubmissionID: key, SubmissionUserID: f.userID, Label: "Anniversary", Month: new(4), Day: new(9), RemindMe: new(true)})
 				if err != nil {
 					return 0, err
 				}
@@ -304,7 +305,9 @@ func TestContactCalendarSubmissionFaults(t *testing.T) {
 		id, err := write()
 		checkDavPublication(t, err)
 		if kind == "date" {
-			f.expectPush(t, "date commit")
+			if got := f.expectPush(t, "date commit").Value(vcard.FieldAnniversary); got != "--0409" {
+				t.Fatalf("published anniversary %q", got)
+			}
 		}
 		replay, err := write()
 		checkDavPublication(t, err)

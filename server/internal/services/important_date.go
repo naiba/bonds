@@ -55,11 +55,12 @@ func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantD
 // until an asynchronous worker acquires the process lock can lose the edit.
 // Lock the contact before any date or reminder rows, matching merge order.
 func (s *ImportantDateService) writeDate(contactID, vaultID string, write func(*gorm.DB) error) error {
-	return s.davPushService.writeContact(s.db, vaultID, &contactID, func(tx *gorm.DB) error {
+	return s.davPushService.writeContact(s.db, vaultID, func(tx *gorm.DB, publication *DavPublication) error {
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
-		return write(tx)
+		// An unrelated date must not restart an exhausted address book push.
+		return publication.WriteCalendarDate(tx, contactID, func() error { return write(tx) })
 	})
 }
 

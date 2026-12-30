@@ -19,6 +19,14 @@ func NewImportantDateHandler(importantDateService *services.ImportantDateService
 	return &ImportantDateHandler{importantDateService: importantDateService}
 }
 
+// The failed transaction leaves the reservation usable for a correction.
+// Keep the legacy conflict code while distinguishing this from stale edits.
+func importantDateSingletonConflict(c *echo.Context) error {
+	return response.ConflictWithDetails(c, "err.important_date_singleton_conflict", map[string]string{
+		"reason": "IMPORTANT_DATE_SINGLETON",
+	})
+}
+
 // List godoc
 //
 //	@Summary		List important dates
@@ -96,7 +104,7 @@ func (h *ImportantDateHandler) Create(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
 		return response.InternalError(c, "err.failed_to_create_important_date")
 	}
@@ -161,7 +169,7 @@ func (h *ImportantDateHandler) Update(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
 		return response.InternalError(c, "err.failed_to_update_important_date")
 	}

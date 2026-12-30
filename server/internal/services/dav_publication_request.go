@@ -202,17 +202,15 @@ func (p *DavPublication) PublishAsync() {
 	}
 }
 
-// New contacts receive their ID inside write.
-func (s *DavPushService) writeContact(db *gorm.DB, vault string, id *string, write func(*gorm.DB) error) error {
+// Lock destinations before the contact. The writer decides whether the
+// exported card changed while it still holds the contact lock.
+func (s *DavPushService) writeContact(db *gorm.DB, vault string, write func(*gorm.DB, *DavPublication) error) error {
 	var publication DavPublication
 	err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
 		if err := publication.LockBooks(tx, s, vault); err != nil {
 			return err
 		}
-		if err := write(tx); err != nil {
-			return err
-		}
-		return publication.Queue(tx, *id)
+		return write(tx, &publication)
 	})
 	if err == nil {
 		publication.PublishAsync()

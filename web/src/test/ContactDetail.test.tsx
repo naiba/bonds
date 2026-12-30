@@ -1974,36 +1974,42 @@ describe("ContactDetail", () => {
     expect(lifecycle.revokeObjectURL).not.toHaveBeenCalled();
   });
 
-  it("reconciles only the source detail and its calendar projections after a lost save without adding a visit", async () => {
-    mockRouteParams = { id: SOURCE_VAULT_ID, contactId: SOURCE_CONTACT_ID };
-    vi.mocked(api.contacts.contactsUpdate).mockRejectedValue({
-      code: "NETWORK_ERROR",
-      message: "Lost",
-    });
-    mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
-    renderContactDetail(
-      `/vaults/${SOURCE_VAULT_ID}/contacts/${SOURCE_CONTACT_ID}`,
-    );
-    await submitContactUpdate();
-    await waitFor(() => expect(appMessageMock.error).toHaveBeenCalled());
-    expect(mockInvalidateQueries).toHaveBeenCalledTimes(5);
-    const vault = ["vaults", SOURCE_VAULT_ID];
-    const source = [...vault, "contacts", SOURCE_CONTACT_ID];
-    for (const queryKey of [
-      [...vault, "calendar"],
-      [...vault, "reminders"],
-      [...source, "important-dates"],
-      [...source, "reminders"],
-    ])
-      expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey });
-    expect(mockInvalidateQueries).toHaveBeenCalledWith({
-      queryKey: source,
-      exact: true,
-      refetchType: "none",
-    });
-    expect(mockSetQueryData).not.toHaveBeenCalled();
-    expect(mockSetQueriesData).not.toHaveBeenCalled();
-  });
+  it.each([
+    ["a lost save", "NETWORK_ERROR"],
+    ["a rejected edit of a deleted date", "NOT_FOUND"],
+  ])(
+    "reconciles only the source detail and its calendar projections after %s without adding a visit",
+    async (_, code) => {
+      mockRouteParams = { id: SOURCE_VAULT_ID, contactId: SOURCE_CONTACT_ID };
+      vi.mocked(api.contacts.contactsUpdate).mockRejectedValue({
+        code,
+        message: "Save failed",
+      });
+      mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
+      renderContactDetail(
+        `/vaults/${SOURCE_VAULT_ID}/contacts/${SOURCE_CONTACT_ID}`,
+      );
+      await submitContactUpdate();
+      await waitFor(() => expect(appMessageMock.error).toHaveBeenCalled());
+      expect(mockInvalidateQueries).toHaveBeenCalledTimes(5);
+      const vault = ["vaults", SOURCE_VAULT_ID];
+      const source = [...vault, "contacts", SOURCE_CONTACT_ID];
+      for (const queryKey of [
+        [...vault, "calendar"],
+        [...vault, "reminders"],
+        [...source, "important-dates"],
+        [...source, "reminders"],
+      ])
+        expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey });
+      expect(mockInvalidateQueries).toHaveBeenCalledWith({
+        queryKey: source,
+        exact: true,
+        refetchType: "none",
+      });
+      expect(mockSetQueryData).not.toHaveBeenCalled();
+      expect(mockSetQueriesData).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     [

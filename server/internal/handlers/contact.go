@@ -197,7 +197,7 @@ func (h *ContactHandler) Create(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
 		return response.InternalError(c, "err.failed_to_create_contact")
 	}
@@ -357,7 +357,7 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
 		return profileSubmissionError(c, err)
 	}

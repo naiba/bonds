@@ -27,6 +27,7 @@ import {
 import { Link, useParams, useNavigate, useLocation } from "react-router-dom";
 import {
   Card,
+  ConfigProvider,
   Typography,
   Spin,
   Button,
@@ -106,6 +107,7 @@ import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManag
 
 import {
   contactCalendarWriter,
+  isDuplicateProfileDate,
   mayHaveCommitted,
   cancelCalendarReads,
   useContactEditSession,
@@ -226,6 +228,7 @@ type SaveProfileOperation = ContactMutationOperation & {
 
 type PendingProfileSave = SaveProfileOperation & {
   resolving?: boolean;
+  correctable?: boolean;
   readonly request: UpdateContactRequest & { submission_id: string };
 };
 
@@ -914,17 +917,18 @@ export default function ContactDetail() {
     enabled: isTemplateModalOpen,
   });
 
-  const { data: tabsData } = useQuery<ContactTabsResponse>({
-    queryKey: ["vaults", vaultId, "contacts", cId, "tabs"],
-    queryFn: async () => {
-      const res = await api.contacts.contactsTabsList(
-        String(vaultId),
-        String(cId),
-      );
-      return res.data!;
-    },
-    enabled: !!vaultId && !!cId && !!contact,
-  });
+  const { data: tabsData, isPending: layoutPending } =
+    useQuery<ContactTabsResponse>({
+      queryKey: ["vaults", vaultId, "contacts", cId, "tabs"],
+      queryFn: async () => {
+        const res = await api.contacts.contactsTabsList(
+          String(vaultId),
+          String(cId),
+        );
+        return res.data!;
+      },
+      enabled: !!vaultId && !!cId && !!contact,
+    });
 
   const {
     data: metThroughContacts = [],
@@ -1001,7 +1005,22 @@ export default function ContactDetail() {
     const { contact, profileRevision } = operation;
     const { vaultId, contactId } = contact;
     let save = pendingSaves.current.get(contact);
-    if (!save || save.resolving || save.profileRevision !== profileRevision) {
+    if (save?.correctable) {
+      // A new sequence would let this old draft overwrite a concurrent
+      // profile change made while the user was correcting the date.
+      save = {
+        ...operation,
+        request: {
+          ...operation.request,
+          submission_id: save.request.submission_id,
+        },
+      };
+      pendingSaves.current.set(contact, save);
+    } else if (
+      !save ||
+      save.resolving ||
+      save.profileRevision !== profileRevision
+    ) {
       if (save) save.resolving = true;
       // A changed draft cannot blindly replay the old request. Resolve it
       // under the contact lock before deciding which rows still need inserts.
@@ -1121,12 +1140,18 @@ export default function ContactDetail() {
       } catch (error) {
         requireCurrentWriter();
         const failure = error as APIError | undefined;
-        // A denied submission cannot be renewed with the same draft.
-        // Reopening reads a fresh profile, including linked date changes.
-        if (failure?.code === "CONFLICT") {
+        // A missing date or layout also rolls back the whole profile.
+        // Keep unrelated edits and let the user undo the stale field.
+        const correctable =
+          isDuplicateProfileDate(failure) || failure?.code === "NOT_FOUND";
+        if (correctable) {
+          const pending = pendingSaves.current.get(operation.contact);
+          if (pending && !pending.resolving) pending.correctable = true;
+        } else if (failure?.code === "CONFLICT") {
           editor.closeSaved(operation.contact);
           void refreshProfile(operation.contact);
-        } else if (mayHaveCommitted(error)) {
+        }
+        if (correctable || mayHaveCommitted(error)) {
           // The user may cancel instead of retrying. Refresh the submitted
           // contact without closing the draft or consuming its reservation.
           const source = operation.contact;
@@ -1857,14 +1882,27 @@ export default function ContactDetail() {
 
       const Component = MODULE_COMPONENT_MAP[moduleType];
       if (Component) {
-        children.push(
+        const content = (
           <Component
             key={`mod-${mod.id}`}
             {...moduleProps}
             target={
               sourceTarget?.module === moduleType ? sourceTarget : undefined
             }
-          />,
+          />
+        );
+        // The initial layout can replace both section and module IDs.
+        // Keep the lists readable, but don't start a draft on a card
+        // about to unmount. A failed load leaves the fallback usable.
+        children.push(
+          layoutPending &&
+            (moduleType === "important_dates" || moduleType === "reminders") ? (
+            <ConfigProvider key={content.key} componentDisabled>
+              {content}
+            </ConfigProvider>
+          ) : (
+            content
+          ),
         );
       }
     }

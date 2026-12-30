@@ -165,6 +165,22 @@ func TestDavBirthdayClientPreparation(t *testing.T) {
 			if !slices.Equal(scans, []int64{1, 2, 3, 4, 4, 4, 4, 4, 4}) || factory.attempts.Load() != 4 || states[0].ScheduledAttempts != 3 {
 				t.Error("automatic preparation did not stop")
 			}
+			if !withdraw {
+				// A new scheduler must still see the exhausted budget after
+				// local calendar changes that do not alter the card.
+				local := dto.CreateImportantDateRequest{Label: "Concert", Year: new(2025), Month: new(3), Day: new(2), DatePrecision: "full"}
+				row, err := dates.Create(c.ID, vault, local)
+				checkDavPublication(t, err)
+				local.Day = new(3)
+				_, err = dates.Update(row.ID, c.ID, vault, dto.UpdateImportantDateRequest(local))
+				checkDavPublication(t, err)
+				checkDavPublication(t, dates.Delete(row.ID, c.ID, vault))
+				checkDavPublication(t, scan())
+				t.Logf("after ordinary edits and restart: attempts %d, failures %d, network %q", factory.attempts.Load(), failures(), network())
+				if failures() != 4 || factory.attempts.Load() != 4 || network() != "" {
+					t.Fatal("ordinary dates restarted failed publication")
+				}
+			}
 			manual := func() {
 				_, err := syncer().SyncSubscription(context.Background(), book.ID, vault)
 				checkDavPublication(t, err)

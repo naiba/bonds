@@ -216,7 +216,7 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 		contact.NeedsVerification = *req.NeedsVerification
 	}
 
-	return s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB) error {
+	return s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB, publication *DavPublication) error {
 		if contact.FirstMetThroughContactID != nil {
 			if err := lockContactsBelongToVault(tx, []string{*contact.FirstMetThroughContactID}, vaultID); err != nil {
 				return err
@@ -252,18 +252,18 @@ func (s *ContactService) CreateContact(vaultID, userID string, req dto.CreateCon
 				return err
 			}
 		}
-		return nil
+		return publication.Queue(tx, contact.ID)
 	})
 }
 
 // The editor retries POST and PUT on a failed detail read. Build the receipt
 // before committing the dates, schedules, feed and publication requests.
 // Only a successful commit may update the external search index.
-func (s *ContactService) writeProfile(contactID *string, userID, vaultID string, write func(*gorm.DB) error) (*dto.ContactResponse, error) {
+func (s *ContactService) writeProfile(contactID *string, userID, vaultID string, write func(*gorm.DB, *DavPublication) error) (*dto.ContactResponse, error) {
 	var contact models.Contact
 	var resp *dto.ContactResponse
-	err := s.davPushService.writeContact(s.db, vaultID, contactID, func(tx *gorm.DB) error {
-		writeErr := write(tx)
+	err := s.davPushService.writeContact(s.db, vaultID, func(tx *gorm.DB, publication *DavPublication) error {
+		writeErr := write(tx, publication)
 		if writeErr != nil && !errors.Is(writeErr, errProfileAlreadySaved) {
 			return writeErr
 		}
@@ -395,7 +395,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		return nil, err
 	}
 	var createdIDs []uint
-	detail, err := s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB) error {
+	detail, err := s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB, publication *DavPublication) error {
 		owners := []string{contactID}
 		if editsProfileField(req, "first_met_through_contact_id") && req.FirstMetThroughContactID != nil {
 			owners = append(owners, *req.FirstMetThroughContactID)
@@ -471,6 +471,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		now := time.Now()
 		// A plain-text edit supplies one value. Keep the list boundaries
 		// on every unchanged or omitted component, including partial edits.
+		nameChanged := ptrToStr(contact.Nickname) != req.Nickname
 		previousLists := len(contact.NameLists)
 		for i, part := range []struct {
 			field string
@@ -480,7 +481,8 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			{"last_name", contact.LastName, req.LastName}, {"first_name", contact.FirstName, req.FirstName},
 			{"middle_name", contact.MiddleName, req.MiddleName}, {"prefix", contact.Prefix, req.Prefix}, {"suffix", contact.Suffix, req.Suffix},
 		} {
-			if contact.NameLists[i] != "" && editsProfileField(req, part.field) && ptrToStr(part.old) != part.value {
+			if editsProfileField(req, part.field) && ptrToStr(part.old) != part.value {
+				nameChanged = true
 				delete(contact.NameLists, i)
 			}
 		}
@@ -534,9 +536,24 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		if err := updateContactProfile(tx, &contact, vaultID, columns...); err != nil {
 			return err
 		}
-		createdIDs, err = applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges)
-		if err != nil {
-			return err
+		// A mixed edit needs one publication even when only the name
+		// changes on the card. A date-only batch can be entirely local.
+		writeDates := func() error {
+			var dateErr error
+			createdIDs, dateErr = applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges)
+			return dateErr
+		}
+		if nameChanged {
+			if err := writeDates(); err != nil {
+				return err
+			}
+			if err := publication.Queue(tx, contactID); err != nil {
+				return err
+			}
+		} else if req.ImportantDateChanges != nil {
+			if err := publication.WriteCalendarDate(tx, contactID, writeDates); err != nil {
+				return err
+			}
 		}
 
 		if s.feedRecorder != nil {

@@ -10,6 +10,16 @@ import {
   type ContactQueryScope,
 } from "@/utils/queryInvalidation";
 
+// Older servers return an undifferentiated conflict. Only an explicit
+// singleton rejection guarantees the transaction rolled back and the
+// reservation is still available for a corrected draft.
+export function isDuplicateProfileDate(error: APIError | undefined) {
+  return (
+    error?.code === "CONFLICT" &&
+    error.details?.reason === "IMPORTANT_DATE_SINGLETON"
+  );
+}
+
 // The HTTP interceptor returns plain failures for network errors and
 // unstructured gateway replies. Local validation and explicit denials
 // cannot hide a committed write.

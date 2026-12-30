@@ -136,11 +136,10 @@ export function useReminderMutations({
     },
     onError: async (error: APIError, operation) => {
       if (!current()) return;
-      if (error.code === "CONFLICT") {
+      if (error.code === "CONFLICT" || error.code === "NOT_FOUND") {
+        // Both editors can be rejected by a change to the same linked date.
         reject(operation.source);
-        void queryClient.invalidateQueries({
-          queryKey: operation.listQueryKey,
-        });
+        await refresh(operation);
       } else if (mayHaveCommitted(error)) {
         await refresh(operation);
       }

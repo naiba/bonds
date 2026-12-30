@@ -104,7 +104,10 @@ func TestProfileSubmissionRollbackAndReplay(t *testing.T) {
 	req = profileDateSubmission(next.SubmissionID)
 	another, err := write()
 	checkDavPublication(t, err)
-	f.expectPush(t, "independent equal edit")
+	// Both equal dates are new local rows. Only the first profile save
+	// changed the exported name, so its remote receipt must stay current.
+	f.expectNoPush(t, "independent equal edit")
+	calendarRowCount(t, db.Where("contact_id = ? AND distant_etag = ? AND push_requested = ?", f.contactID, "detail-revision-1", false), &models.ContactSubscriptionState{}, 1)
 	counts(2)
 	if len(another.CreatedImportantDateIDs) != 2 || another.CreatedImportantDateIDs[0] <= ids[1] {
 		t.Fatal("merged independent creations")

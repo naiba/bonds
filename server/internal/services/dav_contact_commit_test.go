@@ -247,3 +247,96 @@ func TestDavBirthdayRestartAfterReport(t *testing.T) {
 		})
 	}
 }
+
+func TestDavUnchangedCalendarProjection(t *testing.T) {
+	for _, mode := range []string{"create", "update", "delete", "profile", "birthday reminder", "second anniversary"} {
+		t.Run(mode, func(t *testing.T) {
+			f := setupContactDetailPush(t)
+			db := f.push.db
+			dates := NewImportantDateService(db)
+			req := dto.CreateImportantDateRequest{Label: "Concert", Day: new(7), Month: new(4), Year: new(1995), DatePrecision: "full"}
+			if mode == "birthday reminder" {
+				var birth models.ContactImportantDateType
+				checkDavPublication(t, db.First(&birth, "vault_id = ? AND internal_type = ?", f.vaultID, "birthdate").Error)
+				req.ContactImportantDateTypeID = &birth.ID
+			}
+			if mode == "second anniversary" {
+				req.Label = "Anniversary"
+			}
+			first, err := dates.Create(f.contactID, f.vaultID, req)
+			checkDavPublication(t, err)
+			checkDavPublication(t, upsertContactSubscriptionState(db, f.contactID, f.subscriptionID, "/people/calendar.vcf", "original"))
+			checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("contact_id = ?", f.contactID).Updates(map[string]any{"scheduled_attempts": 3, "push_requested": true}).Error)
+			dates.SetDavPushService(f.push)
+			// Inspect the durable decision before any asynchronous worker can claim
+			// the mapping. A stopped request must stay stopped even after restart.
+			release := f.push.operationLocks.lock(f.contactID)
+			defer release()
+			req.RemindMe = new(true)
+			if mode != "birthday reminder" {
+				req.Day = new(8)
+			}
+			switch mode {
+			case "create", "second anniversary":
+				_, err = dates.Create(f.contactID, f.vaultID, req)
+			case "update", "birthday reminder":
+				_, err = dates.Update(first.ID, f.contactID, f.vaultID, dto.UpdateImportantDateRequest(req))
+			case "delete":
+				err = dates.Delete(first.ID, f.contactID, f.vaultID)
+			case "profile":
+				contacts := NewContactService(db)
+				contacts.SetDavPushService(f.push)
+				_, err = contacts.UpdateContact(f.contactID, f.vaultID, f.userID, dto.UpdateContactRequest{FirstName: "Remote", ImportantDateChanges: &dto.ImportantDateChangesRequest{Create: []dto.CreateImportantDateRequest{req}}})
+			}
+			checkDavPublication(t, err)
+			var state models.ContactSubscriptionState
+			checkDavPublication(t, db.Take(&state, "contact_id = ?", f.contactID).Error)
+			t.Logf("after %s: scheduled attempts %d, queued %t", mode, state.ScheduledAttempts, state.PushRequested)
+			if state.ScheduledAttempts != 3 || !state.PushRequested || state.DistantEtag != "original" {
+				t.Error("unchanged card restarted exhausted publication")
+			}
+			rows, err := dates.List(f.contactID, f.vaultID)
+			checkDavPublication(t, err)
+			if mode == "delete" {
+				if len(rows) != 0 {
+					t.Fatal("ordinary date not deleted")
+				}
+			} else if len(rows) == 0 || !rows[0].RemindMe || *rows[0].Day != *req.Day {
+				t.Fatal("local date or linked reminder not saved")
+			}
+		})
+	}
+}
+
+func TestDavCalendarReclassification(t *testing.T) {
+	f := setupContactDetailPush(t)
+	dates := NewImportantDateService(f.push.db)
+	dates.SetDavPushService(f.push)
+	req := dto.CreateImportantDateRequest{Label: "Anniversary", Day: new(7), Month: new(4), Year: new(1995), DatePrecision: "full"}
+	first, err := dates.Create(f.contactID, f.vaultID, req)
+	checkDavPublication(t, err)
+	verify := func(day string) {
+		t.Helper()
+		if got := f.expectPush(t, "anniversary changed").Value(vcard.FieldAnniversary); got != day {
+			t.Fatalf("anniversary %q want %q", got, day)
+		}
+	}
+	verify("1995-04-07")
+	req.Day = new(8)
+	second, err := dates.Create(f.contactID, f.vaultID, req)
+	checkDavPublication(t, err)
+	req.Label = "Concert"
+	req.Day = new(7)
+	_, err = dates.Update(first.ID, f.contactID, f.vaultID, dto.UpdateImportantDateRequest(req))
+	checkDavPublication(t, err)
+	verify("1995-04-08")
+	checkDavPublication(t, dates.Delete(second.ID, f.contactID, f.vaultID))
+	verify("")
+	contacts := NewContactService(f.push.db)
+	contacts.SetDavPushService(f.push)
+	_, err = contacts.UpdateContact(f.contactID, f.vaultID, f.userID, dto.UpdateContactRequest{FirstName: "Meadow", ImportantDateChanges: &dto.ImportantDateChangesRequest{Delete: []uint{first.ID}}})
+	checkDavPublication(t, err)
+	if f.expectPush(t, "mixed name and ordinary date").Value(vcard.FieldFormattedName) != "Meadow" {
+		t.Fatal("missing profile change")
+	}
+}

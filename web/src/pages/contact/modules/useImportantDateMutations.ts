@@ -18,6 +18,7 @@ import {
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
 import {
   contactCalendarWriter,
+  isDuplicateProfileDate,
   mayHaveCommitted,
   cancelCalendarReads,
 } from "../useContactEditSession";
@@ -50,7 +51,10 @@ export function useImportantDateMutations({
   const { t } = useTranslation();
 
   const { current, options } = contactCalendarWriter(scope);
-  const { reserve, reject } = useCalendarSubmission("date", closeSaveForm);
+  const { reserve, reject, allowCorrection } = useCalendarSubmission(
+    "date",
+    closeSaveForm,
+  );
   async function refresh(operation: ImportantDateSaveMutationOperation) {
     cancelCalendarReads(queryClient, operation.source);
     await Promise.all([
@@ -119,11 +123,13 @@ export function useImportantDateMutations({
     },
     onError: async (error: APIError, operation) => {
       if (!current()) return;
-      if (error.code === "CONFLICT") {
+      if (isDuplicateProfileDate(error)) {
+        allowCorrection(operation.source);
+        await refresh(operation);
+      } else if (error.code === "CONFLICT" || error.code === "NOT_FOUND") {
+        // Both editors can be rejected by a change to the same linked date.
         reject(operation.source);
-        void queryClient.invalidateQueries({
-          queryKey: operation.listQueryKey,
-        });
+        await refresh(operation);
       } else if (mayHaveCommitted(error)) {
         await refresh(operation);
       }

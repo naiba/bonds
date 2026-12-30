@@ -100,10 +100,15 @@ func NotFound(c *echo.Context, message string) error {
 }
 
 func Conflict(c *echo.Context, message string) error {
+	return ConflictWithDetails(c, message, nil)
+}
+
+func ConflictWithDetails(c *echo.Context, message string, details map[string]string) error {
 	return c.JSON(http.StatusConflict, APIResponse{
 		Success: false,
 		Error: &APIError{
 			Code:    "CONFLICT",
+			Details: details,
 			Message: localize(c, message),
 		},
 	})
