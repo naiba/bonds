@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 import type { Dayjs } from "dayjs";
@@ -172,6 +173,34 @@ export function viewerTime(instant: Dayjs, zone = DEFAULT_TIMEZONE): Dayjs {
 // birthday itself stays a calendar date, including in zones west of UTC.
 export function viewerToday(variants: Pick<DateFormatVariants, "tz">): Dayjs {
   return viewerTime(dayjs(), variants.tz);
+}
+
+// A form may stay open past midnight. Recheck at minute boundaries (including
+// offset changes) and on focus, but only re-render when the calendar day changes.
+function subscribeToClock(check: () => void) {
+  let timer: number;
+  function schedule() {
+    timer = window.setTimeout(
+      () => {
+        check();
+        schedule();
+      },
+      60_000 - (Date.now() % 60_000),
+    );
+  }
+  schedule();
+  window.addEventListener("focus", check);
+  return () => {
+    window.clearTimeout(timer);
+    window.removeEventListener("focus", check);
+  };
+}
+
+export function useViewerToday(tz?: string): Dayjs {
+  const day = useSyncExternalStore(subscribeToClock, () =>
+    viewerToday({ tz }).startOf("day").valueOf(),
+  );
+  return dayjs.utc(day);
 }
 
 /**

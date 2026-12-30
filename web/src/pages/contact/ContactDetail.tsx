@@ -16,7 +16,7 @@ import {
   formatDateOnly,
   timestampToDateInput,
 } from "@/utils/dateOnlyInput";
-import CalendarDatePicker from "@/components/CalendarDatePicker";
+import ContactFirstMetPicker from "./ContactFirstMetPicker";
 import { sectionNavCards } from "@/pages/contact/sectionNavCards";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import {
@@ -212,6 +212,9 @@ type UpdateContactMutationOperation = ContactMutationOperation & {
 };
 
 type ProfileBaseline = {
+  // Keep the zone that projected legacy instants for this draft, even if
+  // preferences refresh while a save or a label retry is in flight.
+  readonly timeZone?: string;
   readonly initialValues?: ContactEditFormValues;
   readonly profile: UpdateContactRequest;
   readonly dates: readonly ContactImportantDateDraft[];
@@ -978,7 +981,12 @@ export default function ContactDetail() {
     const dates = committedImportantDateDrafts(save.dates, ids);
     if (editor.isCurrent(save.contact)) {
       editor.open(
-        { dates, profile: save.request, savedRevision: save.profileRevision },
+        {
+          dates,
+          profile: save.request,
+          savedRevision: save.profileRevision,
+          timeZone: editSession?.value.timeZone,
+        },
         save.contact,
       );
       if (ids.length && editForm.current) {
@@ -1586,6 +1594,7 @@ export default function ContactDetail() {
     };
     editor.open(
       {
+        timeZone: dateFormats.tz,
         initialValues: values,
         dates: drafts,
         profile: buildUpdateContactRequest(values, drafts),
@@ -2412,7 +2421,10 @@ export default function ContactDetail() {
               },
             ]}
           >
-            <ContactImportantDatesEditor vaultId={vaultId} />
+            <ContactImportantDatesEditor
+              vaultId={vaultId}
+              timeZone={editSession?.value.timeZone}
+            />
           </Form.Item>
           <div
             style={{
@@ -2439,12 +2451,7 @@ export default function ContactDetail() {
                 extra={t("contact.meeting.first_met_at_help")}
                 style={{ flex: 1 }}
               >
-                <CalendarDatePicker
-                  enableDatePrecision
-                  allowedDatePrecisions={["full", "month", "year"]}
-                  showToday
-                  maxDate={dayjs()}
-                />
+                <ContactFirstMetPicker timeZone={editSession?.value.timeZone} />
               </Form.Item>
               <Form.Item
                 name="first_met_through_contact_id"

@@ -1,6 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { describe, it, expect, vi } from "vitest";
 import {
   formatCalendarDate,
+  useViewerToday,
   formatDateTime,
   formatDateTimeFull,
   formatShortDate,
@@ -99,4 +101,28 @@ describe("viewer time across civil clock changes", () => {
     expect(formatMonthYear(input, variants)).toBe(expected.slice(0, 7));
     expect(input.valueOf()).toBe(original);
   });
+});
+
+it("updates an open form on the viewer's new year and after a suspended tab regains focus", () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-12-31T18:14:59Z"));
+    const { result, unmount } = renderHook(() =>
+      useViewerToday("Asia/Kathmandu"),
+    );
+    expect(result.current.toISOString()).toBe("2026-12-31T00:00:00.000Z");
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(result.current.toISOString()).toBe("2027-01-01T00:00:00.000Z");
+    vi.setSystemTime(new Date("2027-01-01T18:15:00Z"));
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(result.current.toISOString()).toBe("2027-01-02T00:00:00.000Z");
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -34,6 +34,8 @@ interface CalendarDatePickerProps {
   allowedDatePrecisions?: readonly ImportantDatePrecision[];
   allowClear?: boolean;
   showToday?: boolean;
+  /** Reference calendar day for precision controls, including the Today action. */
+  today?: Dayjs;
   maxDate?: Dayjs;
 }
 
@@ -146,10 +148,10 @@ export default function CalendarDatePicker({
   allowedDatePrecisions = ["full", "month", "year", "month_day"],
   allowClear,
   showToday = false,
+  today: now = dayjs(),
   maxDate,
 }: CalendarDatePickerProps) {
   const { t } = useTranslation();
-  const now = dayjs();
   const effectiveDefaultDate = maxDate?.isBefore(now, "day") ? maxDate : now;
 
   const calendarType = value?.calendarType ?? "gregorian";

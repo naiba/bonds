@@ -24,10 +24,9 @@ import type {
 import { useTranslation } from "react-i18next";
 import { dateInputToTimestamp } from "@/utils/dateOnlyInput";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
-import CalendarDatePicker from "@/components/CalendarDatePicker";
+import ContactFirstMetPicker from "./ContactFirstMetPicker";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import { buildContactFirstMetRequest } from "@/utils/contactFirstMet";
-import dayjs from "dayjs";
 import {
   invalidateContactQueries,
   invalidateFeedQueries,
@@ -371,12 +370,7 @@ export default function ContactCreate() {
                 extra={t("contact.meeting.first_met_at_help")}
                 style={{ flex: 1 }}
               >
-                <CalendarDatePicker
-                  enableDatePrecision
-                  allowedDatePrecisions={["full", "month", "year"]}
-                  showToday
-                  maxDate={dayjs()}
-                />
+                <ContactFirstMetPicker />
               </Form.Item>
               <Form.Item
                 name="first_met_through_contact_id"
@@ -471,7 +465,10 @@ function GenderPronounSelect({
   const { data: items = [], isLoading } = useQuery<PersonalizeItem[]>({
     queryKey: ["vaults", vaultId, "personalize", entity],
     queryFn: async () => {
-      const res = await api.personalize.personalizeDetail2(String(vaultId), entity);
+      const res = await api.personalize.personalizeDetail2(
+        String(vaultId),
+        entity,
+      );
       return res.data ?? [];
     },
   });

@@ -2956,6 +2956,125 @@ for (const scenario of ["default", "custom", "unsent"]) {
   );
 }
 
+for (const [browser, timezone, today] of [
+  ["America/Los_Angeles", "Asia/Tokyo", 15],
+  ["Asia/Tokyo", "America/Los_Angeles", 14],
+  ["Asia/Tokyo", "Asia/Tokyo", 15],
+] as const) {
+  test.describe(`first meeting in ${timezone} from ${browser}`, () => {
+    test.use({ timezoneId: browser });
+    for (const action of ["create", "edit"]) {
+      test(`${action} uses the viewer's last selectable day and saves Today`, async ({
+        page,
+      }, info) => {
+        const { api, contacts, createContact, modal, open, save, token } =
+          await setupEditor(page);
+        const preferences = "/api/settings/preferences";
+        const response = await page.request.put(preferences, {
+          headers: { Authorization: "Bearer " + token },
+          data: { timezone, date_format: "YYYY-MM-DD" },
+        });
+        expect(response.ok()).toBeTruthy();
+        // The viewer and the browser can be on different sides of midnight.
+        await page.clock.setFixedTime(new Date("2026-06-14T16:00:00Z"));
+        const editing = action === "edit";
+        const form = editing ? modal : page;
+        const field = form
+          .locator(".ant-form-item")
+          .filter({
+            has: page
+              .locator("label")
+              .filter({ hasText: /^First met(?:\s*\(optional\))?$/ }),
+          })
+          .last();
+        const selects = field.locator(".ant-space-compact .ant-select");
+        const button = field.getByRole("button", { name: "Today" });
+        let path = contacts;
+        if (editing) {
+          const contact = await createContact(
+            "Iris",
+            1,
+            undefined,
+            "2026-06-12T15:30:00Z",
+          );
+          path = contact.path;
+          await page.goto(path);
+          await open(contact);
+          await expect(selects).toHaveText(["2026", "June", String(today - 2)]);
+        } else {
+          const gate = Promise.withResolvers<void>();
+          await page.route(preferences, async (route) => {
+            await gate.promise;
+            await route.continue();
+          });
+          try {
+            await page.goto(contacts + "/create");
+            await expect(
+              page.getByText("How you met", { exact: true }),
+            ).toBeVisible();
+            await page.getByPlaceholder("First name").fill("Iris");
+            expect
+              .soft((await button.isVisible()) && (await button.isEnabled()))
+              .toBe(false);
+          } finally {
+            gate.resolve();
+          }
+        }
+        await button.click();
+        await expect(selects.first()).toHaveText("2026");
+        const selected = (await selects.allTextContents()).map((part) =>
+          part.trim(),
+        );
+        await selects.last().click();
+        const dropdown = page.locator(".ant-select-dropdown:visible");
+        await expect(dropdown).toHaveCSS("transform", "none");
+        const last = dropdown.getByRole("option").last();
+        const limit = await last.innerText();
+        await last.click();
+        await expect(dropdown).toBeHidden();
+        await button.click();
+        await field.screenshot({
+          path: info.outputPath("first-met.png"),
+          animations: "disabled",
+        });
+        const write = page.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/api" + path &&
+            res.request().method() === (editing ? "PUT" : "POST"),
+        );
+        if (editing) await save.click();
+        else
+          await page.getByRole("button", { name: /create contact/i }).click();
+        const saved = await write;
+        expect(saved.ok()).toBeTruthy();
+        const body = saved.request().postDataJSON();
+        const persisted = await api(
+          contacts + "/" + (await saved.json()).data.id,
+        );
+        const day = `2026-06-${today}`;
+        expect({
+          selected,
+          limit,
+          submitted: body.first_met_at,
+          stored: new Date(persisted.first_met_at).toISOString(),
+          instant: persisted.first_met_is_instant,
+        }).toEqual({
+          selected: ["2026", "June", String(today)],
+          limit: String(today),
+          submitted: day + "T00:00:00Z",
+          stored: day + "T00:00:00.000Z",
+          instant: false,
+        });
+        if (editing) expect(body.changed_fields).toContain("first_met_at");
+        await expect(modal).toBeHidden();
+        await expect(page.getByTestId("contact-summary-card")).toContainText(
+          day,
+        );
+      });
+    }
+  });
+}
+
 for (const first of ["contact", "preferences"]) {
   test(`first meeting uses the viewer day when ${first} arrives first`, async ({
     page,
