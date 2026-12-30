@@ -339,6 +339,7 @@ func TestInvalidContactTransferAbortsUpload(t *testing.T) {
 	const good = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nBDAY:--0229" + end
 	for _, tc := range []struct{ name, field string }{
 		{"escape", "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411"},
+		{"encoded_phone", "item1.TEL;ENCODING=BASE64:KzEyMw=="},
 		{"grouped", "item1.tel;ENCODING=b:%%%"},
 		{"note_before_birthday", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\nBDAY;ENCODING=QUOTED-PRINTABLE:19=ZZ"},
 		{"note_before_phone", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\nTEL;ENCODING=b:%%%"},
@@ -379,6 +380,9 @@ func TestTransferBirthdayFileIsolation(t *testing.T) {
 	for _, tc := range []struct{ name, card, expected, bday string }{
 		{"binary", prefix + "BDAY;ENCODING=b:20240815" + end, "Cedar", ""},
 		{"base64", prefix + "BDAY;ENCODING=BASE64:20240815" + end, "Cedar", ""},
+		{"unsupported_phone_charset", prefix + "TEL;CHARSET=UNKNOWN:123" + end, "", ""},
+		{"duplicate_phone_charset", prefix + "TEL;CHARSET=UTF-8;CHARSET=UTF-8:123" + end, "", ""},
+		{"unsupported_birthday_encoding", prefix + "BDAY;ENCODING=UNKNOWN:19920411" + end, "", ""},
 		{"empty", prefix + "BDAY;ENCODING=:20240815" + end, "", ""},
 		{"duplicate", prefix + "BDAY;ENCODING=b;ENCODING=b:20240815" + end, "", ""},
 		{"unclosed", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\n", "", ""},

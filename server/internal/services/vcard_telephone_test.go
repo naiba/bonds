@@ -17,6 +17,8 @@ func TestVCardTelephoneURIImport(t *testing.T) {
 		{"parameters", "TEL;VALUE=uri;TYPE=cell;PREF=1:tel:+15550101010;ext=42", "+15550101010;ext=42"},
 		{"local-context", "TEL;VALUE=URI;TYPE=cell;PREF=1:TEL:7042;phone-context=example.test", "7042;phone-context=example.test"},
 		{"text", "TEL;VALUE=text;TYPE=cell;PREF=1:+1 (555) 010 1010", "+1 (555) 010 1010"},
+		{"ascii", "TEL;ENCODING=7bit;TYPE=cell;PREF=1:+123", "+123"},
+		{"plain", "TEL;ENCODING=8BIT;TYPE=cell;PREF=1:+123", "+123"},
 		{"default-text", "TEL;TYPE=cell;PREF=1:+1 (555) 010 1010", "+1 (555) 010 1010"},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
@@ -143,6 +145,31 @@ func TestSoftBreakImportRollback(t *testing.T) {
 					t.Errorf("before=%d after=%d err=%v db=%v", before, after, err, dbErr)
 				}
 			})
+		}
+	}
+}
+
+func TestVCardPhoneTransferDeclarations(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	const prefix = "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Maple\r\n"
+	const end = "\r\nEND:VCARD\r\n"
+	const valid = prefix + "TEL;ENCODING=QUOTED-PRINTABLE:=2B1=\r\n23" + end
+	for _, field := range []string{
+		"TEL;CHARSET=UNKNOWN:123",
+		"TEL;CHARSET=UTF-8;CHARSET=UTF-8:123",
+		"BDAY;ENCODING=UNKNOWN:19920411",
+		"BDAY;ENCODING=b;ENCODING=b:19920411",
+	} {
+		bad := prefix + field + end
+		for _, body := range []string{valid + bad, bad + valid} {
+			result, err := svc.ImportVCard(vault, user, strings.NewReader(body))
+			if err != nil || result.ImportedCount != 1 || result.SkippedCount != 1 || len(result.Errors) != 1 || len(result.Contacts) != 1 {
+				t.Fatalf("%s: expected one import and one reported skip, got %+v, %v", field, result, err)
+			}
+			var phones []models.ContactInformation
+			if err := svc.db.Find(&phones, "contact_id=?", result.Contacts[0].ID).Error; err != nil || len(phones) != 1 || phones[0].Data != "+123" {
+				t.Fatalf("%s: wrong decoded phone %+v, %v", field, phones, err)
+			}
 		}
 	}
 }

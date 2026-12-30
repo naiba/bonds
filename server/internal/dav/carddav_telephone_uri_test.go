@@ -35,7 +35,9 @@ func TestCardDAVTelephoneURILifecycle(t *testing.T) {
 				e.ServeHTTP(rec, req)
 				return rec
 			}
-			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:URI Contact\r\nN:Contact;URI;;;\r\nTEL;VALUE=uri;TYPE=cell;PREF=1:tel:" + number + "\r\nEMAIL;TYPE=home:preserve@example.test\r\nEND:VCARD\r\n"
+			const uri = "TEL;VALUE=uri;TYPE=cell;PREF=1:"
+			phoneField := uri + "tel:" + number
+			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:URI Contact\r\nN:Contact;URI;;;\r\n" + phoneField + "\r\nEMAIL;TYPE=home:preserve@example.test\r\nEND:VCARD\r\n"
 			rec := request("PUT", book+"telephone-contact.vcf", card)
 			if rec.Code != 201 {
 				t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
@@ -127,8 +129,15 @@ func TestCardDAVTelephoneURILifecycle(t *testing.T) {
 				t.Fatalf("legacy identity lost: %+v %v", saved, err)
 			}
 			before := request("GET", href, "")
+			invalidFields := []string{"TEL;ENCODING=BASE64:KzEyMw==", "item2.TEL;ENCODING=QUOTED-PRINTABLE:=2B123"}
 			for _, invalid := range []string{"sip:person@example.test", "tel:", "tel:+1555;ext=", "tel:+1555;ext=%0A", "tel:+1555;ext=%ZZ", "tel:+1555;label=home office", "tel:+1555;label=%0d", "tel:+1555;label=%X0"} {
-				bad := strings.Replace(card, "tel:"+number, invalid, 1)
+				invalidFields = append(invalidFields, uri+invalid)
+			}
+			for _, invalid := range invalidFields {
+				bad := strings.Replace(card, phoneField, invalid, 1)
+				if bad == card {
+					t.Fatalf("failed to insert invalid field %q", invalid)
+				}
 				bad = strings.Replace(bad, "N:Contact;URI;;;", "N:Contact;Rejected;;;\r\nORG:Rollback telephone company", 1)
 				for _, target := range []string{href, book + "rejected-telephone.vcf"} {
 					if rec := request("PUT", target, bad); rec.Code != 400 {

@@ -102,11 +102,15 @@ export function createCalendarDatePickerHandlers({
           emit("gregorian", null, null, null, valueToApply);
           return;
         }
-        const gregorianDate = tryConvertCalendarDate(calendarType, "gregorian", {
-          day: selectedDay,
-          month: selectedMonth,
-          year: displayYear,
-        });
+        const gregorianDate = tryConvertCalendarDate(
+          calendarType,
+          "gregorian",
+          {
+            day: selectedDay,
+            month: selectedMonth,
+            year: displayYear,
+          },
+        );
         if (!gregorianDate) return;
         emit(
           "gregorian",
@@ -118,17 +122,13 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      const year =
-        datePrecision === "month_day" && valueToApply !== "full"
-          ? selectedYear
-          : displayYear;
-      // Switching between unfinished Gregorian year and month drafts
-      // must not turn the current month into a user selection.
+      // Keep missing fields open. Defaulting the year can silently clamp
+      // a known month beyond the date limit to the current month.
       const month =
         valueToApply === "month" && displayYear == null && displayMonth === null
           ? null
           : selectedMonth;
-      emit(calendarType, year, month, selectedDay, valueToApply);
+      emit(calendarType, displayYear, month, selectedDay, valueToApply);
     },
 
     handleYearChange(nextYear: number) {

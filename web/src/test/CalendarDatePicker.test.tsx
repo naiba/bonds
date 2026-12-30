@@ -105,6 +105,59 @@ describe("CalendarDatePicker", () => {
   }
 
   it.each([
+    {
+      month: 12,
+      action: "Month & year",
+      precision: "month",
+      maximum: "2026-06-01",
+    },
+    {
+      month: 2,
+      action: "Month & year",
+      precision: "month",
+      maximum: undefined,
+    },
+    {
+      month: 12,
+      action: "Year only",
+      precision: "year",
+      maximum: "2026-06-01",
+    },
+  ])(
+    "keeps Gregorian month $month where applicable and awaits a year for $action",
+    async ({ month, action, precision, maximum }) => {
+      const user = userEvent.setup();
+      const change = vi.fn();
+      render(
+        <YearlessPicker
+          initial={{ calendarType: "gregorian", year: null, month, day: 15 }}
+          maxDate={maximum ? dayjs(maximum) : undefined}
+          onChange={change}
+        />,
+      );
+      const read = () => change.mock.lastCall?.[0];
+      const validate = () =>
+        calendarDateRule("missing", "invalid").validator(null, read());
+      const expected = {
+        calendarType: "gregorian",
+        datePrecision: precision,
+        year: null,
+        month: precision === "month" ? month : null,
+        day: null,
+      };
+      await user.click(screen.getByText(action));
+      expect(read()).toEqual(expected);
+      await expect(validate()).rejects.toThrow("missing");
+      const input = screen.getAllByRole("combobox")[0];
+      fireEvent.mouseDown(input);
+      fireEvent.change(input, { target: { value: "2020" } });
+      await user.click(await screen.findByTitle("2020"));
+      expect(read()).toEqual({ ...expected, year: 2020 });
+      await expect(validate()).resolves.toBeUndefined();
+    },
+  );
+
+  it.each([
     { month: 12, day: 15, action: "Month & year", precision: "month" },
     { month: -6, day: 30, action: "Month & year", precision: "month" },
     { month: 12, day: 15, action: "Year only", precision: "year" },
@@ -121,7 +174,8 @@ describe("CalendarDatePicker", () => {
         />,
       );
       const read = () => change.mock.lastCall?.[0];
-      const validate = () => calendarDateRule("missing", "invalid").validator(null, read());
+      const validate = () =>
+        calendarDateRule("missing", "invalid").validator(null, read());
       await user.click(screen.getByText(action));
       expect(read()).toEqual({
         calendarType: "gregorian",
@@ -154,7 +208,10 @@ describe("CalendarDatePicker", () => {
         await choose(1, "March");
       }
       await expect(validate()).resolves.toBeUndefined();
-      expect(read()).toMatchObject({ year: 2020, month: precision === "month" ? 3 : null });
+      expect(read()).toMatchObject({
+        year: 2020,
+        month: precision === "month" ? 3 : null,
+      });
     },
   );
 

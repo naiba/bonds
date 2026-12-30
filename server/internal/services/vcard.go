@@ -218,6 +218,14 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 	}, nil
 }
 
+// The decoder removes ENCODING after decoding legacy quoted-printable,
+// but retains validated base64 and newer quoted-printable as wire text.
+// Neither can be used verbatim as a phone number or a birthday.
+func vcardTextDecoded(field *vcard.Field) bool {
+	enc, declared := field.Params["ENCODING"]
+	return !declared || len(enc) == 1 && (strings.EqualFold(enc[0], "7bit") || strings.EqualFold(enc[0], "8bit"))
+}
+
 // ImportContactVCardFields parses the shared ORG, TEL, EMAIL, ADR and BDAY projection.
 // Callers must use their contact transaction so invalid fields cannot partially commit.
 func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, accountID string) error {

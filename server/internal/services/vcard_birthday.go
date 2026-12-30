@@ -32,9 +32,7 @@ func parseVCardBirthday(card vcard.Card) (year, month, day int, err error) {
 		return 0, 0, 0, ErrVCardInvalidData
 	}
 	field := fields[0]
-	// Legacy quoted-printable text has already been decoded. Binary
-	// digits and unknown textual encodings cannot establish a date.
-	if enc, ok := field.Params["ENCODING"]; ok && (len(enc) != 1 || !strings.EqualFold(enc[0], "7bit") && !strings.EqualFold(enc[0], "8bit")) {
+	if !vcardTextDecoded(field) {
 		return 0, 0, 0, errUnsupportedBirthday
 	}
 	value := strings.TrimSpace(field.Value)

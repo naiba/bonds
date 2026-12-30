@@ -668,3 +668,56 @@ test('switching calendars preserves a birthday at the upper limit', async ({ pag
   await expect(fields).toHaveText(['2026', 'February', '17']);
   expect(errors).toEqual([]);
 });
+
+test('a yearless December birthday keeps its month when adding only a year', async ({ page }) => {
+  const errors: Error[] = [];
+  page.on('pageerror', error => errors.push(error));
+  await setupContactPage(page);
+  await page.clock.setFixedTime(new Date('2026-06-01T12:00:00Z'));
+  const path = '/api' + new URL(page.url()).pathname;
+  const headers = { Authorization: 'Bearer ' + await page.evaluate(() => localStorage.getItem('token')) };
+  const types = await page.request.get(path.split('/contacts/')[0] + '/settings/dateTypes', { headers });
+  const birthday = (await types.json()).data.find((type: { internal_type: string }) => type.internal_type === 'birthdate');
+  const created = await page.request.post(path + '/dates', {
+    headers,
+    data: {
+      label: 'Birthdate', contact_important_date_type_id: birthday.id, date_precision: 'month_day',
+      calendar_type: 'gregorian', month: 12, day: 15,
+    },
+  });
+  expect(created.status()).toBe(201);
+  const { id } = (await created.json()).data;
+  const edit = async () => {
+    await page.reload();
+    await navigateToContactTab(page, 'Profile and contact');
+    await page.getByRole('button', { name: 'Edit' }).first().click();
+  };
+  await edit();
+  const modal = page.locator('.ant-modal:visible');
+  const field = modal.locator('.ant-form-item').filter({ hasText: 'Birthdate' }).filter({ hasText: 'Month & year' }).last();
+  const fields = field.locator('.ant-space-compact .ant-select');
+  await expect(fields).toHaveText(['December', '15']);
+  let writes = 0;
+  page.on('request', request => {
+    if (request.method() === 'PUT' && request.url().endsWith(path)) writes++;
+  });
+  await field.getByText('Month & year', { exact: true }).click();
+  await expect(fields).toHaveText(['Year', 'December']);
+  await modal.getByRole('button', { name: 'Save' }).click();
+  await expect(modal.getByText(/complete the label and date/i)).toBeVisible();
+  expect(writes).toBe(0);
+  await pickCalendarOption(page, fields.first(), /^2020$/);
+  await expect(fields).toHaveText(['2020', 'December']);
+  const saved = page.waitForResponse(r => r.url().endsWith(path) && r.request().method() === 'PUT');
+  await modal.getByRole('button', { name: 'Save' }).click();
+  const response = await saved;
+  expect(response.status()).toBe(200);
+  const expected = { date_precision: 'month', year: 2020, month: 12 };
+  expect(response.request().postDataJSON().important_date_changes.update[0].important_date).toMatchObject(expected);
+  const reloaded = await page.request.get(path + '/dates', { headers });
+  expect((await reloaded.json()).data).toMatchObject([{ ...expected, id, day: null }]);
+  await edit();
+  await expect(fields).toHaveText(['2020', 'December']);
+  expect(writes).toBe(1);
+  expect(errors).toEqual([]);
+});

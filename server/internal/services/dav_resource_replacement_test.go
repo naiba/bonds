@@ -56,6 +56,7 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 		{"duplicate_marker", "PHOTO:data:image/jpeg;base64;base64,QUJDREU=", "BDAY:"},
 		{"photo_uri", photoURI + "%3DAA%3D%3D", photoURI + "AAA%3D%3D"},
 		{"bad_padding", "PHOTO:data:image/jpeg;base64,QUJ=REU=", "PHOTO:data:image/jpeg;base64,QUJDREU="},
+		{"encoded_phone", "TEL;ENCODING=b:KzEyMw==", "TEL;ENCODING=8bit:+123\r\n" + august},
 		{"bare_encoding", "BDAY;ENCODING:20240815", august},
 		{"bare_photo_encoding", "PHOTO;ENCODING:QUJ", "TEL;HOME;VOICE:555"},
 		{"bare_calendar", "item2.BDAY;cAlScAlE;VALUE=date:20240815", august},
@@ -154,6 +155,13 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 				}
 				var owner models.Contact
 				check(db.First(&owner, "id=?", contact.ID).Error)
+				if tc.name == "encoded_phone" {
+					var phones []models.ContactInformation
+					check(db.Find(&phones, "contact_id=?", contact.ID).Error)
+					if i == 0 && len(phones) != 0 || i > 0 && (len(phones) != 1 || phones[0].Data != "+123") {
+						t.Errorf("step %d: unexpected phones %+v", i, phones)
+					}
+				}
 				if i == 0 && (owner.FirstName == nil || *owner.FirstName != "Cedar") {
 					t.Error("bad revision changed name")
 				}

@@ -14,6 +14,9 @@ func vcardInformationValue(field *vcard.Field, group string) (string, error) {
 	if group != "phone" {
 		return field.Value, nil
 	}
+	if !vcardTextDecoded(field) {
+		return "", ErrVCardInvalidData
+	}
 	if values, present := field.Params[vcard.ParamValue]; present && (len(values) != 1 || strings.TrimSpace(values[0]) == "") {
 		return "", ErrVCardInvalidData
 	}
