@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useState, type ComponentProps } from "react";
 import { Card, Button, Form, Input, Select, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
@@ -10,7 +10,7 @@ import { calendarDateRule } from "@/components/calendarDatePickerValue";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import { hasLunarMonthDay } from "@/utils/importantDatePrecision";
 import { buildImportantDatePickerValue } from "./importantDatesModuleHelpers";
-import { useDateFormat } from "@/utils/dateFormat";
+import { useDateFormat, useViewerToday } from "@/utils/dateFormat";
 import type { NormalizedFeedSource } from "@/utils/feedSourceLink";
 import {
   queryKeyPrefixes,
@@ -29,6 +29,16 @@ import {
 import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS = ["full", "month_day"] as const;
+
+function ReminderDatePicker({
+  timeZone,
+  ...props
+}: ComponentProps<typeof CalendarDatePicker> & { timeZone?: string }) {
+  // Keep the opening zone for this keyed draft, even if preferences refresh.
+  const [draftZone] = useState(timeZone);
+  const today = useViewerToday(draftZone);
+  return <CalendarDatePicker {...props} today={today} />;
+}
 
 // Imported reminders without an initial date must stay empty until
 // the user picks a date. January 1 would start an unintended series.
@@ -52,6 +62,8 @@ export default function RemindersModule({
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const dateFormats = useDateFormat();
+  const waitForPreferences =
+    dateFormats.isPending || dateFormats.isLoadingError;
   const scope = {
     vaultId: String(vaultId),
     contactId: String(contactId),
@@ -126,6 +138,7 @@ export default function RemindersModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
+          disabled={waitForPreferences}
           onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
@@ -139,7 +152,7 @@ export default function RemindersModule({
         alternativeCalendarEnabled={altCalendar}
         dateFormats={dateFormats}
         frequencyOptions={frequencyOptions}
-        onEdit={openEdit}
+        onEdit={waitForPreferences ? undefined : openEdit}
         onDelete={(id) => {
           deleteMutation.mutate({
             kind: "delete",
@@ -203,7 +216,8 @@ export default function RemindersModule({
                 ),
               ]}
             >
-              <CalendarDatePicker
+              <ReminderDatePicker
+                timeZone={dateFormats.tz}
                 enableAlternativeCalendar={altCalendar}
                 enableDatePrecision
                 allowedDatePrecisions={CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS}

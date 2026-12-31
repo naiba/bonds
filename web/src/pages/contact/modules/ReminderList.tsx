@@ -24,7 +24,7 @@ type ReminderListProps = {
   readonly alternativeCalendarEnabled: boolean;
   readonly dateFormats: DateFormatVariants;
   readonly frequencyOptions: readonly ReminderFrequencyOption[];
-  readonly onEdit: (reminder: Reminder) => void;
+  readonly onEdit?: (reminder: Reminder) => void;
   readonly onDelete: (id: number) => void;
 };
 
@@ -73,7 +73,8 @@ export default function ReminderList({
               type="text"
               size="small"
               icon={<EditOutlined />}
-              onClick={() => onEdit(reminder)}
+              disabled={!onEdit}
+              onClick={() => onEdit?.(reminder)}
             />,
             <Popconfirm
               key="delete"

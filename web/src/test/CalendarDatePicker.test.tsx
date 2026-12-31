@@ -1,3 +1,4 @@
+import { tryConvertCalendarDate } from "@/utils/calendar";
 import { calendarDateRule } from "@/components/calendarDatePickerValue";
 import { useState } from "react";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
@@ -790,6 +791,7 @@ describe("dates without a lunar preview", () => {
   });
 
   it.each([
+    { year: 1, month: 1, day: 10, alternative: true },
     { year: 1582, month: 10, day: 10, alternative: true },
     { year: 1999, month: 4, day: 31, alternative: true },
     { year: 1582, month: 10, day: 10, alternative: false },
@@ -814,7 +816,7 @@ describe("dates without a lunar preview", () => {
       }
       expect(onChange).not.toHaveBeenCalled();
       await user.click(fields[2]);
-      await user.click(await screen.findByTitle("1"));
+      await user.click(await screen.findByRole("option", { name: "1" }));
       expect(onChange).toHaveBeenCalledWith({
         calendarType: "gregorian",
         year,
@@ -871,5 +873,42 @@ describe("calendar changes at a maximum date", () => {
       month: 1,
       day: 1,
     });
+  });
+});
+
+describe("persistable calendar conversions", () => {
+  it("checks both ends of a conversion without rejecting yearless dates", async () => {
+    const first = { year: 1, month: 1, day: 10 };
+    expect
+      .soft(tryConvertCalendarDate("gregorian", "lunar", first))
+      .toBeUndefined();
+    const lunar = { year: 1, month: 1, day: 1 };
+    const solar = tryConvertCalendarDate("lunar", "gregorian", lunar);
+    expect(solar).toBeDefined();
+    expect(tryConvertCalendarDate("gregorian", "lunar", solar!)).toEqual(lunar);
+    const rule = calendarDateRule("year", "lunar");
+    for (const year of [0, 10000]) {
+      const date = { ...lunar, year, calendarType: "lunar" } as const;
+      expect
+        .soft(tryConvertCalendarDate("lunar", "gregorian", date))
+        .toBeUndefined();
+      await expect.soft(rule.validator(null, date)).rejects.toThrow();
+    }
+    await expect(
+      rule.validator(null, {
+        calendarType: "lunar",
+        year: 9999,
+        month: 12,
+        day: 30,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      rule.validator(null, {
+        ...lunar,
+        calendarType: "lunar",
+        year: null,
+        datePrecision: "month_day",
+      }),
+    ).resolves.toBeUndefined();
   });
 });

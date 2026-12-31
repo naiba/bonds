@@ -1,4 +1,8 @@
-import { supportedCalendarTypes, validLunarMonthDay } from "@/utils/calendar";
+import {
+  supportedCalendarTypes,
+  tryConvertCalendarDate,
+  validLunarMonthDay,
+} from "@/utils/calendar";
 import type { CalendarType } from "@/utils/calendar";
 
 export type ImportantDatePrecision = "full" | "month" | "year" | "month_day";
@@ -21,8 +25,15 @@ export interface CalendarDatePickerValue {
 // Legacy values may lie outside the picker's options. Keep them editable,
 // but reject them before the request builder attempts a conversion.
 export function hasValidLunarSelection(value: CalendarDatePickerValue) {
-  return value.calendarType !== "lunar" ||
-    (value.month != null && value.day != null && validLunarMonthDay(value.month, value.day));
+  if (value.calendarType !== "lunar") return true;
+  const { year, month, day } = value;
+  if (month == null || day == null || !validLunarMonthDay(month, day)) return false;
+  // Only dated lunar values need a storable Gregorian projection.
+  return (
+    year == null ||
+    value.datePrecision === "month_day" ||
+    tryConvertCalendarDate("lunar", "gregorian", { year, month, day }) != null
+  );
 }
 
 // A full date can be waiting for a year. A month/day anniversary is complete

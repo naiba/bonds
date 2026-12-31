@@ -10,6 +10,37 @@ import {
 } from "./remindersModuleTestHarness";
 
 describe("RemindersModule display", () => {
+  it("uses the opening zone until the reminder draft closes", async () => {
+    vi.setSystemTime(new Date("2027-12-31T16:00:00Z"));
+    try {
+      const user = userEvent.setup();
+      setReminderPreferencesResult({ data: { timezone: "Asia/Tokyo" } });
+      const view = renderRemindersModule();
+      await user.click(screen.getByText("Add"));
+      const picker = () => screen.getByTestId("calendar-date-picker");
+      expect(picker()).toHaveAttribute(
+        "data-today",
+        "2028-01-01T00:00:00.000Z",
+      );
+      setReminderPreferencesResult({
+        data: { timezone: "America/Los_Angeles" },
+      });
+      view.rerenderModule({});
+      expect(picker()).toHaveAttribute(
+        "data-today",
+        "2028-01-01T00:00:00.000Z",
+      );
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await user.click(screen.getByText("Add"));
+      expect(picker()).toHaveAttribute(
+        "data-today",
+        "2027-12-31T00:00:00.000Z",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     { year: null, month: null, day: null },
     { year: null, month: 9, day: 25 },

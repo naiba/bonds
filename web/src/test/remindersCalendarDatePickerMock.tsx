@@ -1,3 +1,5 @@
+import type { Dayjs } from "dayjs";
+
 type ReminderCalendarDatePickerMockProps = {
   readonly onChange?: (value: {
     readonly calendarType: string;
@@ -6,15 +8,17 @@ type ReminderCalendarDatePickerMockProps = {
     readonly year: number | null;
     readonly datePrecision?: string;
   }) => void;
+  readonly today?: Dayjs;
   readonly allowedDatePrecisions?: readonly string[];
 };
 
 export default function ReminderCalendarDatePickerMock({
   onChange,
+  today,
   allowedDatePrecisions,
 }: ReminderCalendarDatePickerMockProps) {
   return (
-    <div data-testid="calendar-date-picker">
+    <div data-testid="calendar-date-picker" data-today={today?.toISOString()}>
       <output data-testid="allowed-date-precisions">
         {JSON.stringify(allowedDatePrecisions ?? [])}
       </output>

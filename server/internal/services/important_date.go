@@ -388,41 +388,55 @@ func (s *ImportantDateService) ensureSingletonAvailable(contactID string, dateTy
 	return nil
 }
 
+// Calendar edits and birthday imports must lock the same set in the same order.
+func linkedReminders(db *gorm.DB, date *models.ContactImportantDate) ([]models.ContactReminder, error) {
+	var reminders []models.ContactReminder
+	err := reminderWrite(db).Where("contact_id = ? AND important_date_id = ?", date.ContactID, date.ID).Order("id").Find(&reminders).Error
+	return reminders, err
+}
+
 func (s *ImportantDateService) ensureReminder(vaultID string, date, previous *models.ContactImportantDate) error {
-	var existing models.ContactReminder
-	err := reminderWrite(s.db).Where("contact_id = ? AND important_date_id = ?", date.ContactID, date.ID).First(&existing).Error
-	if err == nil {
-		if previous == nil || !previous.RemindMe || linkedReminderDateChanged(date, previous) {
-			existing.Label = date.Label
-			return syncLinkedReminderDate(s.db, vaultID, &existing, date)
-		}
-		var columns []string
-		if previous.Label != date.Label {
-			existing.Label = date.Label
-			columns = append(columns, "label")
-		}
-		// A legacy projection year can still be stored on the reminder.
-		// Normalize its own year without moving an independently edited day.
-		if existing.Year != nil && ReminderSourceYear(&existing) == nil {
-			existing.Year = nil
-			columns = append(columns, "year")
-		}
-		if len(columns) == 0 {
-			return nil
-		}
-		return updateContactRecord(s.db, &existing, date.ContactID, vaultID, ErrReminderNotFound, columns...)
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
+	reminders, err := linkedReminders(s.db, date)
+	if err != nil {
 		return err
 	}
-	reminder := models.ContactReminder{
-		ContactID:       date.ContactID,
-		ImportantDateID: &date.ID,
-		Label:           date.Label,
-		Type:            "recurring_year",
+	if len(reminders) == 0 {
+		reminder := models.ContactReminder{
+			ContactID:       date.ContactID,
+			ImportantDateID: &date.ID,
+			Label:           date.Label,
+			Type:            "recurring_year",
+		}
+		setLinkedReminderDate(&reminder, date)
+		return createScheduledReminder(s.db, vaultID, &reminder, nil)
 	}
-	setLinkedReminderDate(&reminder, date)
-	return createScheduledReminder(s.db, vaultID, &reminder, nil)
+	move := previous == nil || !previous.RemindMe || linkedReminderDateChanged(date, previous)
+	for i := range reminders {
+		r := &reminders[i]
+		// A reminder can be renamed independently. Only inherited titles follow a rename.
+		var columns []string
+		if previous != nil && previous.Label != date.Label && r.Label == previous.Label {
+			r.Label = date.Label
+			columns = append(columns, "label")
+		}
+		if move {
+			if err := syncLinkedReminderDate(s.db, vaultID, r, date); err != nil {
+				return err
+			}
+			continue
+		}
+		// Normalize a legacy projection without moving an independently edited day.
+		if r.Year != nil && ReminderSourceYear(r) == nil {
+			r.Year = nil
+			columns = append(columns, "year")
+		}
+		if len(columns) > 0 {
+			if err := updateContactRecord(s.db, r, date.ContactID, vaultID, ErrReminderNotFound, columns...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Compare the important date before and after the edit. A linked reminder

@@ -4004,3 +4004,257 @@ for (const kind of ["date", "reminder"]) {
     },
   );
 }
+
+for (const [browser, timezone, year, day] of [
+  ["America/Los_Angeles", "Asia/Tokyo", 2028, 1],
+  ["Asia/Tokyo", "America/Los_Angeles", 2027, 31],
+  ["Asia/Tokyo", "Asia/Tokyo", 2028, 1],
+] as const) {
+  test.describe(`reminder in ${timezone} from ${browser}`, () => {
+    test.use({ timezoneId: browser });
+    test("completes a reminder month on the viewer's New Year", async ({
+      page,
+    }, info) => {
+      const { api, contacts, token } = await setupEditor(page);
+      const preferences = "/api/settings/preferences";
+      const prefs = await page.request.put(preferences, {
+        headers: { Authorization: "Bearer " + token },
+        data: { timezone, date_format: "YYYY-MM-DD" },
+      });
+      expect((await prefs.json()).data.timezone).toBe(timezone);
+      const contact = await api(contacts, { first_name: "Orchid" });
+      const path = contacts + "/" + contact.id;
+      await api(path + "/reminders", {
+        label: "Keep anniversary",
+        type: "recurring_year",
+        month: 12,
+        day: 24,
+      });
+      await page.clock.setFixedTime(new Date("2027-12-31T16:00:00Z"));
+      const gate = Promise.withResolvers<void>();
+      const loading = page.waitForRequest(preferences);
+      const loaded = page.waitForResponse(preferences);
+      await page.route(preferences, async (route) => {
+        await gate.promise;
+        await route.continue();
+      });
+      const card = page.locator(".ant-card").filter({
+        has: page
+          .locator(".ant-card-head-title")
+          .filter({ hasText: /^Reminders$/ }),
+      });
+      const add = card.getByRole("button", { name: /add/i });
+      const edit = card.getByRole("button", { name: "edit", exact: true });
+      try {
+        await page.goto(path);
+        await loading;
+        await page
+          .getByRole("button", { name: "Notes and records", exact: true })
+          .click();
+        await expect(edit).toBeVisible();
+        expect.soft(await add.isEnabled()).toBe(false);
+        expect.soft(await edit.isEnabled()).toBe(false);
+      } finally {
+        gate.resolve();
+      }
+      expect((await loaded).ok()).toBe(true);
+      const modal = page.locator(".ant-modal:visible");
+      const fields = modal.locator(".ant-space-compact .ant-select");
+      await edit.click();
+      await expect(fields).toHaveText(["December", "24"]);
+      await modal.getByRole("button", { name: "Cancel" }).click();
+      await expect(modal).toBeHidden();
+      await add.click();
+      await expect(modal).toHaveCSS("transform", "none");
+      await modal.locator("input.ant-input").first().fill("Prepare visit");
+      await expect(fields).toHaveCount(3);
+      await pickCalendarOption(page, fields.nth(1), /^March$/);
+      const selected = await fields.allTextContents();
+      await modal.locator(".ant-select").last().click();
+      const dropdown = page.locator(".ant-select-dropdown:visible");
+      await expect(dropdown).toHaveCSS("transform", "none");
+      await dropdown
+        .locator(".ant-select-item-option")
+        .filter({ hasText: /^One time$/ })
+        .click();
+      await expect(dropdown).toBeHidden();
+      await modal.screenshot({ path: info.outputPath("reminder-month.png") });
+      const endpoint = path + "/reminders";
+      const saved = page.waitForResponse(
+        (r) => r.url().endsWith(endpoint) && r.request().method() === "POST",
+      );
+      await modal.getByRole("button", { name: /ok/i }).click();
+      const response = await saved;
+      expect(response.status()).toBe(201);
+      const rows = await api(endpoint);
+      const row = rows.find(
+        (r: { label: string }) => r.label === "Prepare visit",
+      );
+      console.log(
+        timezone,
+        browser,
+        selected,
+        "stored",
+        row.year,
+        row.month,
+        row.day,
+      );
+      expect.soft(selected).toEqual([String(year), "March", String(day)]);
+      const expected = { year, month: 3, day, type: "one_time" };
+      expect.soft(response.request().postDataJSON()).toMatchObject(expected);
+      expect(row).toMatchObject(expected);
+      expect(rows).toHaveLength(2);
+      await expect(modal).toBeHidden();
+      await expect(card).toContainText("Prepare visit");
+      await card
+        .locator(".ant-list-item")
+        .filter({ hasText: "Prepare visit" })
+        .getByRole("button", { name: "edit", exact: true })
+        .click();
+      await expect(fields).toHaveText(selected);
+    });
+  });
+}
+
+test("reminder date actions recover in place after a preference error", async ({
+  page,
+}) => {
+  const { api, contacts, token } = await setupEditor(page);
+  const prefs = "/api/settings/preferences";
+  const settings = await page.request.put(prefs, {
+    headers: { Authorization: "Bearer " + token },
+    data: { timezone: "Asia/Tokyo" },
+  });
+  expect((await settings.json()).data.timezone).toBe("Asia/Tokyo");
+  const path =
+    contacts + "/" + (await api(contacts, { first_name: "Cherry" })).id;
+  const reminder = await api(path + "/reminders", {
+    label: "Visit",
+    type: "one_time",
+    year: 2031,
+    month: 5,
+    day: 9,
+  });
+  await page.clock.setFixedTime(new Date("2027-12-31T16:00:00Z"));
+  let unavailable = true;
+  await page.route(prefs, (route) =>
+    unavailable
+      ? route.fulfill({
+          status: 503,
+          json: { success: false, error: { message: "Unavailable" } },
+        })
+      : route.continue(),
+  );
+  await page.goto(path);
+  await page
+    .getByRole("button", { name: "Notes and records", exact: true })
+    .click();
+  const card = page
+    .locator(".ant-card")
+    .filter({
+      has: page
+        .locator(".ant-card-head-title")
+        .filter({ hasText: /^Reminders$/ }),
+    });
+  const add = card.getByRole("button", { name: /add/i });
+  const edit = card.getByRole("button", { name: "edit", exact: true });
+  const retry = page.getByRole("button", { name: /Reload.*Preferences/ });
+  await expect(retry).toBeVisible();
+  await expect(add).toBeDisabled();
+  await expect(edit).toBeDisabled();
+  unavailable = false;
+  await retry.click();
+  await expect(add).toBeEnabled();
+  await edit.click();
+  const modal = page.locator(".ant-modal:visible");
+  const fields = modal.locator(".ant-space-compact .ant-select");
+  await expect(fields).toHaveText(["2031", "May", "9"]);
+  await pickCalendarOption(page, fields.nth(1), /^April$/);
+  await expect(fields).toHaveText(["2031", "April", "9"]);
+  const saved = page.waitForResponse(
+    (r) =>
+      r.url().endsWith(path + "/reminders/" + reminder.id) &&
+      r.request().method() === "PUT",
+  );
+  await modal.getByRole("button", { name: /ok/i }).click();
+  expect((await saved).status()).toBe(200);
+  expect(await api(path + "/reminders")).toMatchObject([
+    { id: reminder.id, year: 2031, month: 4, day: 9 },
+  ]);
+});
+
+for (const [year, month, day, convertible] of [
+  [1, 1, 10, false],
+  [2026, 2, 17, true],
+] as const) {
+  test(`calendar switching keeps year ${year} saveable`, async ({
+    page,
+  }, info) => {
+    const { api, contacts, token } = await setupEditor(page);
+    const prefs = await page.request.put("/api/settings/preferences", {
+      headers: { Authorization: "Bearer " + token },
+      data: { timezone: "Asia/Tokyo", enable_alternative_calendar: true },
+    });
+    expect((await prefs.json()).data.enable_alternative_calendar).toBe(true);
+    const path =
+      contacts + "/" + (await api(contacts, { first_name: "Maple" })).id;
+    const date = await api(path + "/dates", {
+      label: "Festival",
+      calendar_type: "gregorian",
+      year,
+      month,
+      day,
+      date_precision: "full",
+    });
+    await page.goto(path);
+    await page
+      .getByRole("button", { name: "Profile and contact", exact: true })
+      .click();
+    const card = page
+      .locator(".ant-card")
+      .filter({
+        has: page
+          .locator(".ant-card-head-title")
+          .filter({ hasText: /^Important Dates$/ }),
+      });
+    await card.getByRole("button", { name: "edit", exact: true }).click();
+    const modal = page.locator(".ant-modal:visible");
+    const target = modal.getByText("Chinese Lunar", { exact: true });
+    const fields = modal.locator(".ant-space-compact .ant-select");
+    await expect(fields).toHaveText([
+      String(year),
+      convertible ? "February" : "January",
+      String(day),
+    ]);
+    if (convertible) {
+      await target.click();
+      await expect(modal).toContainText("Gregorian: 2026-02-17");
+    } else {
+      await expect(target.locator("..").locator("input")).toBeDisabled();
+      await expect(modal).not.toContainText("Chinese Lunar:");
+      await expect(fields).toHaveText(["1", "January", "10"]);
+    }
+    await modal.locator("input.ant-input").first().fill("Festival day");
+    await modal.screenshot({
+      path: info.outputPath("calendar-year-" + year + ".png"),
+    });
+    const saved = page.waitForResponse(
+      (r) =>
+        r.url().endsWith(path + "/dates/" + date.id) &&
+        r.request().method() === "PUT",
+    );
+    await modal.getByRole("button", { name: /ok/i }).click();
+    expect((await saved).status()).toBe(200);
+    const expected = convertible
+      ? {
+          calendar_type: "lunar",
+          original_year: 2026,
+          original_month: 1,
+          original_day: 1,
+        }
+      : { calendar_type: "gregorian" };
+    expect(await api(path + "/dates")).toMatchObject([
+      { id: date.id, label: "Festival day", year, month, day, ...expected },
+    ]);
+  });
+}

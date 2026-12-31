@@ -156,7 +156,10 @@ export function tryConvertCalendarDate(
   to: CalendarType,
   date: CalendarDate,
 ): CalendarDate | undefined {
-  if (from === "lunar" && !validLunarMonthDay(date.month, date.day)) {
+  if (
+    !validCalendarYear(date.year) ||
+    (from === "lunar" && !validLunarMonthDay(date.month, date.day))
+  ) {
     return undefined;
   }
   try {
@@ -164,7 +167,15 @@ export function tryConvertCalendarDate(
     if (!calendarDateFromParts(solar.year, solar.month, solar.day)) {
       return undefined;
     }
-    return getCalendarSystem(to).fromGregorian(solar);
+    const result = getCalendarSystem(to).fromGregorian(solar);
+    // Early Gregorian year 1 can map to lunar year 0, which cannot be saved.
+    if (
+      to === "lunar" &&
+      (!validCalendarYear(result.year) || !validLunarMonthDay(result.month, result.day))
+    ) {
+      return undefined;
+    }
+    return result;
   } catch {
     return undefined;
   }

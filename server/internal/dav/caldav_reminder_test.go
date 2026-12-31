@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emersion/go-ical"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/services"
@@ -139,5 +140,141 @@ func TestCalendarReminderDeleteDuringDateSave(t *testing.T) {
 	if len(after.Dates) != 1 || after.Dates[0].Label != "Anniversary" || after.Dates[0].RemindMe ||
 		len(after.Reminders)+len(after.Starts)+len(after.Schedules) != 0 {
 		t.Fatal("concurrent rename and deletion diverged")
+	}
+}
+
+func TestLinkedReminderDateEdits(t *testing.T) {
+	for _, entry := range []string{"CalDAV", "date", "profile"} {
+		for _, interrupt := range []bool{false, true} {
+			name := entry
+			if interrupt {
+				name += "/rollback"
+			}
+			t.Run(name, func(t *testing.T) {
+				b, db, ctx, vault, user := setupCalDAVTest(t)
+				c := createTestContact(t, db, vault, user, "Alice", "Calendar")
+				dates := services.NewImportantDateService(db)
+				reminders := services.NewReminderService(db)
+				year := time.Now().UTC().Year() + 2
+				d, err := dates.Create(c.ID, vault, dto.CreateImportantDateRequest{
+					Label: "Anniversary", Year: &year, Month: new(8), Day: new(15), RemindMe: new(true),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				original := calendarSnapshot(t, db)
+				if len(original.Reminders) != 1 || len(original.Schedules) != 1 {
+					t.Fatal("missing annual reminder")
+				}
+				annual := original.Reminders[0].ID
+				if _, err := reminders.Update(annual, c.ID, vault, dto.UpdateReminderRequest{Label: "Prepare gift", ChangedFields: &[]string{"label"}}); err != nil {
+					t.Fatal(err)
+				}
+				extra, err := reminders.Create(c.ID, vault, dto.CreateReminderRequest{
+					Label: d.Label, Type: "one_time", Year: &year, Month: new(8), Day: new(15),
+					Audience: models.ReminderAudienceSelectedUsers, SelectedUserIDs: []string{user},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Older dates can have several linked reminders with independent audiences.
+				if err := db.Model(&models.ContactReminder{}).Where("id = ?", extra.ID).Update("important_date_id", d.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				events, err := b.ListCalendarObjects(ctx, "/dav/calendars/"+user+"/"+vault+"/", nil)
+				if err != nil || len(events) != 1 {
+					t.Fatalf("events %d: %v", len(events), err)
+				}
+				event := events[0]
+				next := time.Date(year, 9, 26, 9, 0, 0, 0, time.UTC)
+				event.Data.Children[0].Props.Get(ical.PropDateTimeStart).Value = next.Format("20060102")
+				move := func() error {
+					req := dto.UpdateImportantDateRequest{Label: d.Label, Year: &year, Month: new(9), Day: new(26), DatePrecision: "full"}
+					switch entry {
+					case "CalDAV":
+						_, err := b.PutCalendarObject(ctx, event.Path, event.Data, nil)
+						return err
+					case "profile":
+						_, err := services.NewContactService(db).UpdateContact(c.ID, vault, user, dto.UpdateContactRequest{
+							FirstName: "Alice", ImportantDateChanges: &dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: d.ID, ImportantDate: req}}},
+						})
+						return err
+					default:
+						_, err := dates.Update(d.ID, c.ID, vault, req)
+						return err
+					}
+				}
+				before := calendarSnapshot(t, db)
+				if len(before.Schedules) != 2 {
+					t.Fatal("missing initial schedules")
+				}
+				if interrupt {
+					const hook = "calendar:interrupt_second_reschedule"
+					writes := 0
+					if err := db.Callback().Create().Before("gorm:create").Register(hook, func(tx *gorm.DB) {
+						if tx.Statement.Table == "contact_reminder_scheduled" {
+							writes++
+							if writes == 2 {
+								tx.AddError(errors.New("second schedule interrupted"))
+							}
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+					err := move()
+					if removeErr := db.Callback().Create().Remove(hook); removeErr != nil {
+						t.Fatal(removeErr)
+					}
+					if err == nil || writes != 2 || !reflect.DeepEqual(before, calendarSnapshot(t, db)) {
+						t.Fatalf("second schedule rollback: writes=%d err=%v", writes, err)
+					}
+				}
+				check := func(label string) {
+					t.Helper()
+					state := calendarSnapshot(t, db)
+					if len(state.Dates) != 1 || state.Dates[0].ID != d.ID || state.Dates[0].Label != label || *state.Dates[0].Day != 26 || *state.Dates[0].Month != 9 || *state.Dates[0].Year != year {
+						t.Fatal("important date was not saved")
+					}
+					rows, err := reminders.List(c.ID, vault)
+					if err != nil || len(rows) != 2 || len(state.Schedules) != 2 {
+						t.Fatalf("reminders=%d schedules=%d err=%v", len(rows), len(state.Schedules), err)
+					}
+					for _, r := range rows {
+						if r.ID == annual {
+							if r.Label != "Prepare gift" || r.Type != "recurring_year" {
+								t.Errorf("independent title or recurrence overwritten: %q %s", r.Label, r.Type)
+							}
+						} else if r.ID != extra.ID || r.Label != label || r.Type != "one_time" || r.Audience != extra.Audience || !reflect.DeepEqual(r.SelectedUserIDs, []string{user}) {
+							t.Errorf("linked title, type or audience changed: %q %s", r.Label, r.Type)
+						}
+						if r.Year == nil || *r.Year != year || r.Month == nil || *r.Month != 9 || r.Day == nil || *r.Day != 26 {
+							t.Errorf("reminder %d did not follow the new date", r.ID)
+						}
+						count := 0
+						for _, s := range state.Schedules {
+							if s.ContactReminderID == r.ID && s.TriggeredAt == nil {
+								count++
+								if !s.ScheduledAt.Equal(next) {
+									t.Errorf("reminder %d due %v, want %v", r.ID, s.ScheduledAt, next)
+								}
+							}
+						}
+						if count != 1 {
+							t.Errorf("reminder %d has %d pending schedules", r.ID, count)
+						}
+					}
+				}
+				for range 2 {
+					if err := move(); err != nil {
+						t.Fatal(err)
+					}
+					check(d.Label)
+				}
+				if _, err := dates.Update(d.ID, c.ID, vault, dto.UpdateImportantDateRequest{Label: "Celebration", ChangedFields: &[]string{"label"}}); err != nil {
+					t.Fatal(err)
+				}
+				check("Celebration")
+			})
+		}
 	}
 }

@@ -105,8 +105,8 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 	}
 	// Keep reminder identities, recipients and delivery history; pending schedules
 	// must follow the edited birthday instead of continuing to notify on its old day.
-	var reminders []models.ContactReminder
-	if err := reminderWrite(db).Where("contact_id = ? AND important_date_id = ?", current.ID, birthday.ID).Order("id").Find(&reminders).Error; err != nil {
+	reminders, err := linkedReminders(db, birthday)
+	if err != nil {
 		return err
 	}
 	for i := range reminders {
