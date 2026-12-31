@@ -60,7 +60,7 @@ type MonicaImportService struct {
 	DB             *gorm.DB
 	UploadDir      string // Storage.UploadDir — 为空时跳过文件导入
 	feedRecorder   *FeedRecorder
-	searchEngine   search.Engine
+	searchService  *SearchService
 	davPushService *DavPushService
 }
 
@@ -73,7 +73,7 @@ func (s *MonicaImportService) SetFeedRecorder(fr *FeedRecorder) {
 }
 
 func (s *MonicaImportService) SetSearchEngine(se search.Engine) {
-	s.searchEngine = se
+	s.searchService = NewSearchServiceWithDB(s.DB, se)
 }
 
 func (s *MonicaImportService) SetDavPushService(push *DavPushService) {
@@ -156,10 +156,7 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 		if imported {
 			resp.ImportedContacts++
 			requests = append(requests, publication.requests...)
-			if s.searchEngine != nil {
-				props := mc.Properties
-				s.searchEngine.IndexContact(contactID, vaultID, props.FirstName, props.LastName, props.Nickname, props.Job)
-			}
+			s.searchService.RefreshContacts(contactID)
 		}
 	}
 

@@ -7,8 +7,11 @@ import (
 	"testing"
 
 	"github.com/emersion/go-vcard"
+	"github.com/labstack/echo/v5"
 	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/search"
 	"github.com/naiba/bonds/internal/services"
+	"github.com/naiba/bonds/internal/testutil"
 )
 
 func TestDeviceBirthdayNameComponents(t *testing.T) {
@@ -176,4 +179,63 @@ func TestDeviceComponentLists(t *testing.T) {
 		t.Fatal(rec.Code)
 	}
 	read(name, single, "12")
+}
+
+func TestDeviceNameSearchAfterCommit(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	app := echo.New()
+	engine, err := search.NewBleveEngine(t.TempDir() + "/names.bleve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	index := services.NewSearchServiceWithDB(db, engine)
+	SetupDAVRoutesWithServices(app, db, t.TempDir(), nil, index)
+	user, email, password := createDAVHTTPTestUser(t, db)
+	vault, _ := createDAVHTTPTestContact(t, db, user, "Oak", "Branch")
+	path := "/dav/addressbooks/" + user + "/" + vault + "/new.vcf"
+	id := ""
+	for _, step := range []struct {
+		method, name, condition string
+		code                    int
+		visible                 string
+	}{
+		{"PUT", "Rose", "", 201, "Rose"},
+		{"PUT", "Cedar", `"stale"`, 412, "Rose"},
+		{"PUT", "Cedar", "", 201, "Cedar"},
+		{"DELETE", "", "", 204, ""},
+	} {
+		body := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:" + step.name + "\r\nN:;;" + step.name + ";;\r\n"
+		if id != "" {
+			body += "UID:" + id + "\r\n"
+		}
+		req := httptest.NewRequest(step.method, path, strings.NewReader(body+"END:VCARD\r\n"))
+		req.SetBasicAuth(email, password)
+		req.Header.Set("Content-Type", "text/vcard")
+		if step.condition != "" {
+			req.Header.Set("If-Match", step.condition)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != step.code {
+			t.Fatalf("%s %s status %d want %d", step.method, step.name, rec.Code, step.code)
+		}
+		if id == "" {
+			path = rec.Header().Get("Location")
+			id = strings.TrimSuffix(path[strings.LastIndex(path, "/")+1:], ".vcf")
+			if id == "" {
+				t.Fatal("missing device ID")
+			}
+		}
+		for _, term := range []string{"Rose", "Cedar"} {
+			hits, err := index.Search(vault, term, 1, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s %d %s hits=%d want=%q", step.method, rec.Code, term, hits.Total, step.visible)
+			if term == step.visible && (hits.Total != 1 || len(hits.Contacts) != 1 || hits.Contacts[0].ID != id) || term != step.visible && hits.Total != 0 {
+				t.Errorf("incorrect device search for %s", term)
+			}
+		}
+	}
 }

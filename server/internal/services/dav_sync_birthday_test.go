@@ -12,6 +12,7 @@ import (
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/search"
 	"gorm.io/gorm"
 )
 
@@ -452,6 +453,11 @@ func TestSubscriptionBirthdayPrecisionAndDelivery(t *testing.T) {
 
 func TestSubscriptionFormattedName(t *testing.T) {
 	pull, books, _, vault, user, _ := setupDavSyncTest(t)
+	engine, err := search.NewBleveEngine(t.TempDir() + "/names.bleve")
+	checkDavPublication(t, err)
+	t.Cleanup(func() { engine.Close() })
+	index := NewSearchServiceWithDB(pull.db, engine)
+	pull.vcardService.SetSearchService(index)
 	sub := createPushSubscription(t, books, vault, user, SyncWayPull)
 	obj := carddav.AddressObject{Path: "/contacts/rose.vcf"}
 	pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
@@ -487,6 +493,15 @@ func TestSubscriptionFormattedName(t *testing.T) {
 		}
 		person := people[0]
 		id = person.ID
+		for _, term := range []string{"Rose", "June", "Snow"} {
+			hits, err := index.Search(vault, term, 1, 10)
+			checkDavPublication(t, err)
+			want := strings.Contains(step.export, term)
+			t.Logf("%s %s hits=%d expected=%t", step.tag, term, hits.Total, want)
+			if want && (hits.Total != 1 || len(hits.Contacts) != 1 || hits.Contacts[0].ID != id) || !want && hits.Total != 0 {
+				t.Errorf("%s stale or missing search result for %q", step.tag, term)
+			}
+		}
 		var state models.ContactSubscriptionState
 		var book models.AddressBookSubscription
 		checkDavPublication(t, pull.db.First(&state, "contact_id=?", id).Error)

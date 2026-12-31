@@ -25,7 +25,12 @@ func SetupDAVRoutes(e *echo.Echo, db *gorm.DB, uploadDir string, authOptions ...
 // SetupDAVRoutesWithPush shares the application's contact operation locks
 // between REST mutations and changes committed by device clients.
 func SetupDAVRoutesWithPush(e *echo.Echo, db *gorm.DB, uploadDir string, push *services.DavPushService, authOptions ...AuthOption) {
+	SetupDAVRoutesWithServices(e, db, uploadDir, push, nil, authOptions...)
+}
+
+func SetupDAVRoutesWithServices(e *echo.Echo, db *gorm.DB, uploadDir string, push *services.DavPushService, index *services.SearchService, authOptions ...AuthOption) {
 	cardBackend := NewCardDAVBackend(db, uploadDir)
+	cardBackend.search = index
 	calBackend := NewCalDAVBackend(db)
 	cardBackend.push, calBackend.push = push, push
 

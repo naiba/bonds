@@ -25,7 +25,14 @@ import (
 // failing loudly instead of serving an empty Swagger UI.
 var _ = docs.SwaggerInfo
 
-func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version string, backupReloader func(), mailerOverride ...services.Mailer) *services.DavPushService {
+// The scheduler and device routes share the API's search index and DAV services.
+type RegisteredServices struct {
+	DavPush *services.DavPushService
+	DavSync *services.DavSyncService
+	Search  *services.SearchService
+}
+
+func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version string, backupReloader func(), mailerOverride ...services.Mailer) RegisteredServices {
 	e.Use(middleware.SecurityHeaders())
 	e.Use(middleware.Audit(db))
 	authMiddleware := middleware.NewAuthMiddleware(cfg.JWT.Secret, db)
@@ -210,6 +217,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	csvImportService.SetSearchService(searchService)
 	csvImportService.SetDavPushService(davPushService)
 	vcardService.SetDavPushService(davPushService)
+	vcardService.SetSearchService(searchService)
 	monicaImportService.SetDavPushService(davPushService)
 
 	postPhotoHandler := NewPostPhotoHandler(vaultFileService, storageInfoService, systemSettingService)
@@ -950,5 +958,5 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	e.POST("/mcp", mcpHandler.Handle, mcpMiddleware...)
 	e.GET("/mcp", mcpHandler.MethodNotAllowed, mcpMiddleware...)
 	e.DELETE("/mcp", mcpHandler.MethodNotAllowed, mcpMiddleware...)
-	return davPushService
+	return RegisteredServices{DavPush: davPushService, DavSync: davSyncService, Search: searchService}
 }

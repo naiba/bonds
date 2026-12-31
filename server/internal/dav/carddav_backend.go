@@ -23,6 +23,7 @@ import (
 // CardDAVBackend implements the carddav.Backend interface.
 type CardDAVBackend struct {
 	push      *services.DavPushService
+	search    *services.SearchService
 	db        *gorm.DB
 	uploadDir string
 }
@@ -278,6 +279,7 @@ func (b *CardDAVBackend) PutAddressObject(ctx context.Context, path string, card
 	})
 	if err == nil {
 		publication.PublishAsync()
+		b.search.RefreshContacts(owner.ID)
 	}
 	return result, err
 }
@@ -536,6 +538,7 @@ func (b *CardDAVBackend) DeleteAddressObject(ctx context.Context, path string) e
 	contactID = contact.ID
 	contacts := services.NewContactService(b.db.WithContext(ctx))
 	contacts.SetDavPushService(b.push)
+	contacts.SetSearchService(b.search)
 	err := contacts.DeleteVisibleContact(contactID, contact.VaultID, func(tx *gorm.DB) error {
 		var current models.Contact
 		if err := preloadContactForCardDAV(tx).First(&current, "id = ?", contactID).Error; err != nil {

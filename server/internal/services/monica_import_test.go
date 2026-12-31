@@ -1877,3 +1877,29 @@ func TestMonicaImport_SearchIndex(t *testing.T) {
 		t.Errorf("expected 3 contacts, got %d", resp.ImportedContacts)
 	}
 }
+
+func TestMonicaImportMiddleNameSearch(t *testing.T) {
+	svc, vault, user, _ := setupMonicaImportTest(t)
+	engine, err := search.NewBleveEngine(t.TempDir() + "/names.bleve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	svc.SetSearchEngine(engine)
+	raw := []byte(`{"version":"1.0-preview.1","account":{"uuid":"garden","data":[{"count":1,"type":"contacts","values":[{"uuid":"rose","properties":{"middle_name":"Rose"},"data":[]}]}]}}`)
+	index := NewSearchServiceWithDB(svc.DB, engine)
+	for _, want := range []int{1, 0} {
+		resp, err := svc.Import(vault, user, raw)
+		if err != nil || resp.ImportedContacts != want {
+			t.Fatalf("import %+v %v", resp, err)
+		}
+		hits, err := index.SearchForUser(vault, user, "Rose", 1, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("created=%d hits=%d", want, hits.Total)
+		if hits.Total != 1 || len(hits.Contacts) != 1 || hits.Contacts[0].Name != "Rose" {
+			t.Error("middle name not indexed")
+		}
+	}
+}

@@ -747,3 +747,34 @@ func TestContactLabelLostConflict(t *testing.T) {
 	checkDavPublication(t, remove(reserve("")))
 	calendarRowCount(t, db, &models.ContactLabel{}, 0)
 }
+
+func TestFavoriteDuplicateHistory(t *testing.T) {
+	move, contact, vault, _, user := setupContactMoveTest(t)
+	svc := NewContactService(move.db)
+	_, err := svc.ToggleFavorite(contact, user, vault)
+	checkDavPublication(t, err)
+	extra := models.ContactVaultUser{ContactID: contact, VaultID: vault, UserID: user, IsFavorite: true, NumberOfViews: 7}
+	checkDavPublication(t, move.db.Create(&extra).Error)
+	var history []models.ContactVaultUser
+	checkDavPublication(t, move.db.Where("contact_id=? AND user_id=?", contact, user).Order("id").Find(&history).Error)
+	if len(history) != 2 || !history[0].IsFavorite || !history[1].IsFavorite {
+		t.Fatal("expected two historical favorites")
+	}
+	for _, want := range []bool{false, true} {
+		receipt, err := svc.ToggleFavorite(contact, user, vault)
+		checkDavPublication(t, err)
+		list, _, err := svc.ListContacts(vault, user, 1, 20, "", "", "favorites")
+		checkDavPublication(t, err)
+		var after []models.ContactVaultUser
+		checkDavPublication(t, move.db.Where("contact_id=? AND user_id=?", contact, user).Order("id").Find(&after).Error)
+		t.Logf("favorite=%t receipt=%t filtered=%d history=%d", want, receipt.IsFavorite, len(list), len(after))
+		if receipt.IsFavorite != want || (len(list) == 1) != want || len(after) != len(history) {
+			t.Fatal("favorite filter disagrees with the saved choice")
+		}
+		for i, row := range after {
+			if row.ID != history[i].ID || row.IsFavorite != want || row.NumberOfViews != history[i].NumberOfViews {
+				t.Fatal("favorite write lost history or left a stale favorite")
+			}
+		}
+	}
+}

@@ -21,6 +21,7 @@ var ErrVCardInvalidData = errors.New("invalid vcard data")
 type VCardService struct {
 	db             *gorm.DB
 	davPushService *DavPushService
+	searchService  *SearchService
 }
 
 func NewVCardService(db *gorm.DB) *VCardService {
@@ -99,6 +100,10 @@ func preloadVCardDetails(db *gorm.DB) *gorm.DB {
 		Preload("ContactCompanies", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).
 		Preload("ContactCompanies.Company").
 		Preload("File")
+}
+
+func (s *VCardService) SetSearchService(index *SearchService) {
+	s.searchService = index
 }
 
 func (s *VCardService) SetDavPushService(push *DavPushService) {
@@ -215,6 +220,13 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 	}
 
 	publication.PublishAsync()
+	if s.searchService != nil {
+		ids := make([]string, len(imported))
+		for i := range imported {
+			ids[i] = imported[i].ID
+		}
+		s.searchService.RefreshContacts(ids...)
+	}
 	return &dto.VCardImportResponse{
 		ImportedCount: len(imported),
 		SkippedCount:  skippedCount,

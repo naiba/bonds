@@ -229,9 +229,13 @@ describe("ContactEdit Validation", () => {
     is_favorite: true,
   };
 
-  it.each([false, true])(
-    "finishes a background detail read before opening, changed=%s",
-    async (changed) => {
+  it.each([
+    { changed: false, confirmed: true },
+    { changed: false, confirmed: false },
+    { changed: true, confirmed: true },
+  ])(
+    "finishes a background detail read before opening, changed=$changed, confirmed=$confirmed",
+    async ({ changed, confirmed }) => {
       const client = createTestQueryClient();
       vi.mocked(api.contacts.contactsDetail).mockResolvedValueOnce({
         data: original,
@@ -247,12 +251,16 @@ describe("ContactEdit Validation", () => {
         },
       });
       const snapshot = pendingRead();
-      vi.mocked(api.contacts.contactsEditSnapshotList).mockImplementationOnce(
-        async () => {
+      // A refresh and a snapshot can disagree in either direction. The
+      // second snapshot reads after both, without recording another visit.
+      vi.mocked(api.contacts.contactsEditSnapshotList)
+        .mockImplementationOnce(async () => {
           await snapshot.promise;
           return { data: { ...original, is_favorite: false } };
-        },
-      );
+        })
+        .mockResolvedValueOnce({
+          data: { ...original, is_favorite: confirmed },
+        });
       fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
       await waitFor(() =>
         expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledTimes(1),
@@ -270,14 +278,23 @@ describe("ContactEdit Validation", () => {
       expect(client.getQueryData(detailKey)).toEqual({
         ...original,
         first_name: changed ? "Cedar" : "John",
+        is_favorite: confirmed,
       });
+      expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledTimes(
+        changed ? 1 : 2,
+      );
+      expect(api.contacts.contactsDetail).toHaveBeenCalledTimes(1);
       expect(api.contacts.contactsUpdate).not.toHaveBeenCalled();
     },
   );
 
-  it.each(["committed", "not delivered", "later write", "read failed"])(
-    "recovers a lost profile response without resubmission: %s",
-    async (result) => {
+  it.each(
+    ["committed", "not delivered", "later write", "read failed"].flatMap(
+      (result) => [false, true].map((favorite) => ({ result, favorite })),
+    ),
+  )(
+    "recovers a lost profile response without resubmission: $result, favorite=$favorite",
+    async ({ result, favorite }) => {
       const client = createTestQueryClient();
       vi.mocked(api.contacts.contactsDetail).mockResolvedValueOnce({
         data: original,
@@ -296,7 +313,7 @@ describe("ContactEdit Validation", () => {
             data: {
               ...original,
               first_name: result === "not delivered" ? "John" : "Maple",
-              is_favorite: false,
+              is_favorite: favorite,
             },
           };
         });
@@ -305,6 +322,10 @@ describe("ContactEdit Validation", () => {
       fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
       fireEvent.change(await screen.findByLabelText("First name"), {
         target: { value: "Maple" },
+      });
+      expect(client.getQueryData(detailKey)).toEqual({
+        ...original,
+        is_favorite: false,
       });
       const otherKey = ["vaults", "v2", "calendar"];
       for (const key of [...linkedKeys, otherKey]) client.setQueryData(key, []);
@@ -334,6 +355,10 @@ describe("ContactEdit Validation", () => {
       expect(client.getQueryData(detailKey)).toEqual({
         ...original,
         first_name: expected,
+        // The opening snapshot cleared the favorite. A failed read keeps
+        // that choice, and a later local write supersedes the recovery.
+        is_favorite:
+          result === "later write" || (result !== "read failed" && favorite),
       });
       expect(client.getQueryState(detailKey)?.isInvalidated).toBe(
         result === "read failed",

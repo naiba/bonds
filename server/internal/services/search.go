@@ -2,7 +2,9 @@ package services
 
 import (
 	"fmt"
+	"log"
 	"strconv"
+	"strings"
 
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/search"
@@ -145,11 +147,43 @@ func (s *SearchService) hydrateSearchResults(resp *search.SearchResponse, vaultI
 }
 
 func (s *SearchService) IndexContact(contact *models.Contact) error {
-	firstName := ptrToStr(contact.FirstName)
-	lastName := ptrToStr(contact.LastName)
+	// Index all structured name terms. SearchForUser still formats the
+	// result from the original components using the viewer's preferences.
+	firstName := strings.TrimSpace(ptrToStr(contact.Prefix) + " " + ptrToStr(contact.FirstName) + " " + ptrToStr(contact.MiddleName))
+	lastName := strings.TrimSpace(ptrToStr(contact.LastName) + " " + ptrToStr(contact.Suffix))
 	nickname := ptrToStr(contact.Nickname)
 	jobPosition := ptrToStr(contact.JobPosition)
 	return s.engine.IndexContact(contact.ID, contact.VaultID, firstName, lastName, nickname, jobPosition)
+}
+
+// RefreshContacts runs after commit, never inside a rollback-capable
+// import. Index failure must not invite a retry of an already saved batch.
+func (s *SearchService) RefreshContacts(ids ...string) {
+	if s == nil || s.engine == nil || len(ids) == 0 {
+		return
+	}
+	if _, disabled := s.engine.(*search.NoopEngine); disabled {
+		return
+	}
+	if s.db == nil {
+		log.Print("Cannot refresh search without a database. Rebuild the search index.")
+		return
+	}
+	for len(ids) > 0 {
+		n := min(len(ids), 100)
+		var contacts []models.Contact
+		err := s.db.Select("id", "vault_id", "prefix", "first_name", "middle_name", "last_name", "suffix", "nickname", "job_position").Where("id IN ?", ids[:n]).Find(&contacts).Error
+		if err != nil {
+			log.Print("Failed to load contacts for search after import. Rebuild the search index.")
+		} else {
+			for i := range contacts {
+				if err := s.IndexContact(&contacts[i]); err != nil {
+					log.Print("Failed to index an imported contact. Rebuild the search index.")
+				}
+			}
+		}
+		ids = ids[n:]
+	}
 }
 
 func (s *SearchService) IndexNote(note *models.Note) error {

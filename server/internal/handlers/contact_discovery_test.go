@@ -1,0 +1,143 @@
+package handlers_test
+
+import (
+	"encoding/json"
+	"net/url"
+	"testing"
+
+	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/search"
+)
+
+func TestVCardVisibleNameSearch(t *testing.T) {
+	ts := setupTestServerWithStorage(t)
+	token, session := ts.registerTestUser(t, "reader@example.test")
+	const invalid = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Broken\r\nTEL;VALUE=uri:sip:broken@example.test\r\nEND:VCARD\r\n"
+	for _, tc := range []struct{ name, n, middle string }{
+		{"Rose", ";;Rose;;", "Rose"},
+		{"Églantine", ";;Églantine;;", "Églantine"},
+		{"木兰", ";;木兰;;", "木兰"},
+		{"Lily,Rose", ";;Lily\\,Rose;;", "Lily,Rose"},
+		{"Dr Cedar (Leaf) II", ";Cedar;;Dr;II", ""},
+		{"Grove, Maple", "Grove;Maple;;;", ""},
+		{"Dr Cedar II", ";;Cedar;Dr;II", "Cedar"},
+		{"Professor", ";;;Professor;", ""},
+		{"Maple Grove", "Grove;Maple;;;", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault := ts.createTestVault(t, token, tc.name)
+			base := "/api/vaults/" + vault.ID
+			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:" + tc.name + "\r\nN:" + tc.n + "\r\nEND:VCARD\r\n"
+			order := "%first_name% %last_name%"
+			switch tc.name {
+			case "Dr Cedar (Leaf) II":
+				order = "%first_name% %last_name% (%nickname%)"
+				card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Dr Cedar II\r\nN:" + tc.n + "\r\nNICKNAME:Leaf\r\nEND:VCARD\r\n"
+			case "Lily,Rose":
+				card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Lily\\,Rose\r\nN:" + tc.n + "\r\nEND:VCARD\r\n"
+			case "Grove, Maple":
+				card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Maple Grove\r\nN:" + tc.n + "\r\nEND:VCARD\r\n"
+				order = "%last_name%, %first_name%"
+			}
+			if err := ts.db.Model(&models.User{}).Where("id=?", session.User.ID).Update("name_order", order).Error; err != nil {
+				t.Fatal(err)
+			}
+			check := func(stage, scope, id string) {
+				t.Helper()
+				q := url.QueryEscape(tc.name)
+				rec := ts.doRequest("GET", scope+"/contacts?search="+q, "", token)
+				var list []dto.ContactResponse
+				if rec.Code != 200 || json.Unmarshal(parseResponse(t, rec).Data, &list) != nil {
+					t.Fatalf("list %d", rec.Code)
+				}
+				body, _ := json.Marshal(dto.ContactSearchRequest{SearchTerm: tc.name})
+				rec = ts.doRequest("POST", scope+"/search/contacts", string(body), token)
+				var quick []dto.ContactSearchItem
+				if rec.Code != 200 || json.Unmarshal(parseResponse(t, rec).Data, &quick) != nil {
+					t.Fatalf("quick %d", rec.Code)
+				}
+				rec = ts.doRequest("GET", scope+"/search?q="+q, "", token)
+				var found search.SearchResponse
+				if rec.Code != 200 || json.Unmarshal(parseResponse(t, rec).Data, &found) != nil {
+					t.Fatalf("search %d", rec.Code)
+				}
+				t.Logf("%s %s list=%d quick=%d full=%d total=%d", ts.db.Dialector.Name(), stage, len(list), len(quick), len(found.Contacts), found.Total)
+				if id == "" {
+					if len(list)+len(quick)+len(found.Contacts)+found.Total != 0 {
+						t.Error("unexpected contact")
+					}
+					return
+				}
+				if len(list) != 1 || list[0].ID != id {
+					t.Errorf("%s: missing from contact list", stage)
+				}
+				if len(quick) != 1 || quick[0].ID != id || quick[0].Name != tc.name {
+					t.Errorf("%s: quick search mismatch: %+v", stage, quick)
+				}
+				if len(found.Contacts) != 1 || found.Total != 1 || found.Contacts[0].ID != id || found.Contacts[0].Name != tc.name {
+					t.Errorf("%s: full search mismatch: %+v", stage, found.Contacts)
+				}
+			}
+			path := base + "/contacts/import"
+			rec := ts.doMultipartUpload(t, path, token, "file", "names.vcf", "text/vcard", []byte(card+invalid))
+			if rec.Code != 400 {
+				t.Fatalf("expected rollback, got %d", rec.Code)
+			}
+			check("rollback", base, "")
+			rec = ts.doMultipartUpload(t, path, token, "file", "names.vcf", "text/vcard", []byte(card))
+			var result dto.VCardImportResponse
+			if rec.Code != 201 || json.Unmarshal(parseResponse(t, rec).Data, &result) != nil || len(result.Contacts) != 1 {
+				t.Fatalf("import %d", rec.Code)
+			}
+			c := result.Contacts[0]
+			if c.MiddleName != tc.middle || tc.middle != "" && c.FirstName != "" {
+				t.Fatalf("wrong components %q %q", c.FirstName, c.MiddleName)
+			}
+			check("committed", base, c.ID)
+			other := ts.createTestVault(t, token, "Isolated")
+			check("isolated", "/api/vaults/"+other.ID, "")
+			rec = ts.doRequest("POST", "/api/admin/search/rebuild", "", token)
+			if rec.Code != 200 {
+				t.Fatalf("rebuild %d", rec.Code)
+			}
+			check("rebuilt", base, c.ID)
+		})
+	}
+}
+
+func TestFavoriteExplicitIntent(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "reader@example.test")
+	v := ts.createTestVault(t, token, "Garden")
+	c := ts.createTestContact(t, token, v.ID, "Willow")
+	base := "/api/vaults/" + v.ID + "/contacts/" + c.ID
+	for _, tc := range []struct {
+		query  string
+		status int
+		want   bool
+	}{
+		{"?favorite=false", 200, false}, {"?favorite=true", 200, true}, {"?favorite=true", 200, true},
+		{"?favorite=wrong", 400, true}, {"?favorite=", 400, true}, {"?favorite=false&favorite=true", 400, true},
+		{"?favorite=false", 200, false}, {"?favorite=false", 200, false}, {"", 200, true}, {"", 200, false},
+	} {
+		rec := ts.doRequest("PUT", base+"/favorite"+tc.query, "", token)
+		var receipt dto.ContactResponse
+		if rec.Code != tc.status || rec.Code == 200 && (json.Unmarshal(parseResponse(t, rec).Data, &receipt) != nil || receipt.IsFavorite != tc.want) {
+			t.Errorf("PUT %s status=%d favorite=%t want %d %t", tc.query, rec.Code, receipt.IsFavorite, tc.status, tc.want)
+		}
+		snap := ts.doRequest("GET", base+"/edit-snapshot", "", token)
+		var current dto.ContactResponse
+		if snap.Code != 200 || json.Unmarshal(parseResponse(t, snap).Data, &current) != nil {
+			t.Fatal("snapshot failed")
+		}
+		t.Logf("PUT %q %d stored=%t", tc.query, rec.Code, current.IsFavorite)
+		if current.IsFavorite != tc.want {
+			t.Errorf("stored %t want %t", current.IsFavorite, tc.want)
+		}
+	}
+	var rows int64
+	if err := ts.db.Model(&models.ContactVaultUser{}).Where("contact_id=?", c.ID).Count(&rows).Error; err != nil || rows != 1 {
+		t.Fatalf("history rows=%d err=%v", rows, err)
+	}
+}

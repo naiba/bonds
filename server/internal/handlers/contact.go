@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"net/url"
 	"slices"
 	"strconv"
 
@@ -528,12 +529,14 @@ func (h *ContactHandler) ToggleArchive(c *echo.Context) error {
 // ToggleFavorite godoc
 //
 //	@Summary		Toggle contact favorite status
-//	@Description	Mark or unmark a contact as favorite
+//	@Description	Set the requested favorite status. Omit favorite to toggle.
 //	@Tags			contacts
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
 //	@Param			id			path		string	true	"Contact ID"
+//	@Param			favorite	query		bool	false "Desired favorite status"
+//	@Failure		400			{object}	response.APIResponse
 //	@Success		200			{object}	response.APIResponse{data=dto.ContactResponse}
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse
@@ -544,7 +547,18 @@ func (h *ContactHandler) ToggleFavorite(c *echo.Context) error {
 	vaultID := c.Param("vault_id")
 	userID := middleware.GetUserID(c)
 
-	contact, err := h.contactService.ToggleFavorite(contactID, userID, vaultID)
+	// A malformed target must never fall back to the legacy toggle.
+	params, err := url.ParseQuery(c.Request().URL.RawQuery)
+	values, explicit := params["favorite"]
+	if err != nil || explicit && (len(values) != 1 || values[0] != "true" && values[0] != "false") {
+		return response.BadRequest(c, "err.invalid_request_body", nil)
+	}
+	var contact *dto.ContactResponse
+	if explicit {
+		contact, err = h.contactService.SetFavorite(contactID, userID, vaultID, values[0] == "true")
+	} else {
+		contact, err = h.contactService.ToggleFavorite(contactID, userID, vaultID)
+	}
 	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")

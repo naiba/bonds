@@ -929,6 +929,11 @@ func (s *DavSyncService) upsertFromObject(
 
 func (s *DavSyncService) recordDavOutcome(subID string, obj carddav.AddressObject, outcome davPullOutcome, result *dto.TriggerSyncResponse) {
 	action, contactID := outcome.action, outcome.contactID
+	// Both ordinary pulls and coordinated path swaps reach this point
+	// only after the contact and subscription mapping have committed.
+	if action == "created" || action == "updated" {
+		s.vcardService.searchService.RefreshContacts(contactID)
+	}
 	switch action {
 	case "created":
 		result.Created++
@@ -1024,6 +1029,11 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 		case sub.SyncWay == SyncWayPull:
 			result.Skipped++
 		default:
+			if index := s.vcardService.searchService; index != nil {
+				if err := index.DeleteContact(contactID); err != nil {
+					log.Print("Failed to remove deleted contact from search")
+				}
+			}
 			s.logSyncAction(sub.ID, &contactID, path, "", "deleted", "")
 			result.Deleted++
 		}

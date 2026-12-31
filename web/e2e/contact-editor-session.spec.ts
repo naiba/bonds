@@ -4916,3 +4916,273 @@ test("label recovery keeps its order across a failed assignment read", async ({
   await expect(modal).toBeHidden();
   expect(current).toMatchObject([{ id: row.id, label_id: label.id }]);
 });
+
+for (const phase of ["opening", "recovery", "before click"] as const) {
+  test(`favorite intent after another window changes it during ${phase}`, async ({
+    page,
+  }, info) => {
+    const { token, api, createContact, open, firstName, save, modal } =
+      await setupEditor(page);
+    const contact = await createContact("Willow", 1);
+    const endpoint = "/api" + contact.path;
+    const favorite = endpoint + "/favorite";
+    const button = page.getByRole("button", { name: /star (un)?favorite/i });
+    await page.goto(contact.path);
+    await expect(button).toHaveText("Favorite");
+    await page.waitForLoadState("networkidle");
+    let visits = 0;
+    let writes = 0;
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (path === endpoint && request.method() === "GET") visits++;
+      if (path === favorite && request.method() === "PUT") writes++;
+    });
+    if (phase === "recovery") await open(contact);
+    const other = await page.request.put(favorite, {
+      headers: { Authorization: "Bearer " + token },
+    });
+    expect((await other.json()).data.is_favorite).toBe(true);
+    if (phase === "opening") {
+      const arrived = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      await page.route(
+        "**" + endpoint,
+        async (route) => {
+          const response = await route.fetch();
+          expect((await response.json()).data.is_favorite).toBe(true);
+          arrived.resolve();
+          await release.promise;
+          await route.fulfill({ response });
+        },
+        { times: 1 },
+      );
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+      });
+      await arrived.promise;
+      try {
+        await open(contact);
+      } finally {
+        release.resolve();
+      }
+    } else if (phase === "recovery") {
+      await page.route(
+        "**" + endpoint,
+        (route) => route.fulfill({ status: 503, json: { success: false } }),
+        { times: 1 },
+      );
+      const recovery = page.waitForResponse((r) =>
+        r.url().endsWith(endpoint + "/edit-snapshot"),
+      );
+      await firstName.fill("Draft");
+      await save.click();
+      expect((await (await recovery).json()).data.is_favorite).toBe(true);
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      await expect(firstName).toHaveValue("Draft");
+    }
+    if (phase !== "before click") {
+      await modal.getByRole("button", { name: /cancel/i }).click();
+      await expect(modal).toBeHidden();
+    }
+    await page.waitForLoadState("networkidle");
+    expect(visits).toBe(phase === "opening" ? 1 : 0);
+    const visible = await button.innerText();
+    expect
+      .soft(visible)
+      .toBe(phase === "before click" ? "Favorite" : "Unfavorite");
+    await page.screenshot({
+      path: info.outputPath("favorite-intent.png"),
+      animations: "disabled",
+    });
+    const receipt = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === favorite,
+    );
+    await button.click();
+    const confirmed = (await (await receipt).json()).data.is_favorite;
+    const stored = (await api(contact.path + "/edit-snapshot")).is_favorite;
+    console.log({ phase, visible, confirmed, stored, writes });
+    expect(writes).toBe(1);
+    expect(confirmed).toBe(visible === "Favorite");
+    expect(stored).toBe(confirmed);
+    await expect(button).toHaveText(stored ? "Unfavorite" : "Favorite");
+  });
+}
+
+test("favorite receipt survives an older edit snapshot", async ({ page }) => {
+  const { createContact, modal, api, firstName } = await setupEditor(page);
+  const { path } = await createContact("Linden", 1);
+  await page.goto(path);
+  const edit = page
+    .getByRole("button", { name: "edit Edit", exact: true })
+    .first();
+  await expect(edit).toBeVisible();
+  await page.waitForLoadState("networkidle");
+  const hold = await delayCalendarList(
+    page,
+    "**/api" + path + "/edit-snapshot",
+  );
+  await edit.click();
+  await hold.arrived.promise;
+  const refreshed = page.waitForResponse((r) =>
+    r.url().endsWith("/api" + path),
+  );
+  try {
+    await page.getByRole("button", { name: /star Favorite/i }).click();
+    await expect(
+      page.getByRole("button", { name: /Unfavorite/i }),
+    ).toBeVisible();
+    await (await refreshed).finished();
+  } finally {
+    hold.release.resolve();
+  }
+  await hold.done.promise;
+  await expect(firstName).toHaveValue("Linden");
+  await modal.getByRole("button", { name: /cancel/i }).click();
+  await expect(modal).toBeHidden();
+  await expect(page.getByRole("button", { name: /Unfavorite/i })).toBeVisible();
+  expect((await api(path + "/edit-snapshot")).is_favorite).toBe(true);
+});
+
+test("older background detail completes before the new favorite snapshot", async ({
+  page,
+}) => {
+  const { token, createContact, modal, firstName } = await setupEditor(page);
+  const { path } = await createContact("Hazel", 1);
+  const endpoint = "/api" + path;
+  await page.goto(path);
+  const button = page.getByRole("button", { name: /star (un)?favorite/i });
+  await expect(button).toHaveText("Favorite");
+  await page.waitForLoadState("networkidle");
+  const pending = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const snapshot = Promise.withResolvers<void>();
+  const publish = Promise.withResolvers<void>();
+  const refreshed = page.waitForResponse((r) => r.url().endsWith(endpoint));
+  let delayed = false;
+  await page.route(
+    (url) =>
+      url.pathname === endpoint || url.pathname === endpoint + "/edit-snapshot",
+    async (route) => {
+      const response = await route.fetch();
+      const favorite = (await response.json()).data.is_favorite;
+      if (route.request().url().endsWith(endpoint)) {
+        expect(favorite).toBe(false);
+        pending.resolve();
+        await release.promise;
+      } else if (!delayed) {
+        delayed = true;
+        expect(favorite).toBe(true);
+        snapshot.resolve();
+        await publish.promise;
+      }
+      await route.fulfill({ response });
+    },
+  );
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
+  });
+  await pending.promise;
+  const write = await page.request.put(endpoint + "/favorite", {
+    headers: { Authorization: "Bearer " + token },
+  });
+  expect((await write.json()).data.is_favorite).toBe(true);
+  await page
+    .getByRole("button", { name: "edit Edit", exact: true })
+    .first()
+    .click();
+  await snapshot.promise;
+  release.resolve();
+  await (await refreshed).finished();
+  publish.resolve();
+  await expect(firstName).toHaveValue("Hazel");
+  await modal.getByRole("button", { name: /cancel/i }).click();
+  await expect(button).toHaveText("Unfavorite");
+});
+
+test("lost favorite receipt recovers the committed choice without replay", async ({
+  page,
+}) => {
+  const { api, createContact } = await setupEditor(page);
+  const { path } = await createContact("Aspen", 1);
+  await page.goto(path);
+  const button = page.getByRole("button", { name: /star (un)?favorite/i });
+  await expect(button).toHaveText("Favorite");
+  await page.waitForLoadState("networkidle");
+  let writes = 0;
+  let visits = 0;
+  page.on("request", (r) => {
+    const key = new URL(r.url()).pathname;
+    if (key === "/api" + path + "/favorite") writes++;
+    if (key === "/api" + path && r.method() === "GET") visits++;
+  });
+  await page.route(
+    "**/favorite*",
+    async (route) => {
+      const saved = await route.fetch();
+      expect((await saved.json()).data.is_favorite).toBe(true);
+      await route.fulfill({ status: 503, json: { success: false } });
+    },
+    { times: 1 },
+  );
+  await button.click();
+  await expect(button).toHaveText("Unfavorite");
+  expect((await api(path + "/edit-snapshot")).is_favorite).toBe(true);
+  expect({ visits, writes }).toEqual({ visits: 0, writes: 1 });
+});
+
+test("a newer detail refresh survives an older favorite snapshot", async ({
+  page,
+}) => {
+  const { token, createContact, modal, firstName } = await setupEditor(page);
+  const { path } = await createContact("Ash", 1);
+  const endpoint = "/api" + path;
+  await page.goto(path);
+  const button = page.getByRole("button", { name: /star (un)?favorite/i });
+  await expect(button).toHaveText("Favorite");
+  await page.waitForLoadState("networkidle");
+  const arrived = Promise.withResolvers<void>();
+  const publish = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route(
+    (url) =>
+      url.pathname === endpoint || url.pathname === endpoint + "/edit-snapshot",
+    async (route) => {
+      const response = await route.fetch();
+      const detail = route.request().url().endsWith(endpoint);
+      expect((await response.json()).data.is_favorite).toBe(detail);
+      if (detail) {
+        pending.resolve();
+        await release.promise;
+      } else {
+        arrived.resolve();
+        await publish.promise;
+      }
+      await route.fulfill({ response });
+    },
+  );
+  await page
+    .getByRole("button", { name: "edit Edit", exact: true })
+    .first()
+    .click();
+  await arrived.promise;
+  const write = await page.request.put(endpoint + "/favorite", {
+    headers: { Authorization: "Bearer " + token },
+  });
+  expect((await write.json()).data.is_favorite).toBe(true);
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
+  });
+  await pending.promise;
+  publish.resolve();
+  try {
+    await expect(firstName).toHaveValue("Ash");
+  } finally {
+    release.resolve();
+  }
+  await modal.getByRole("button", { name: /cancel/i }).click();
+  await expect(button).toHaveText("Unfavorite");
+});

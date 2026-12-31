@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -111,9 +112,7 @@ func (s *ContactService) readContactPage(vaultID, userID string, page, perPage i
 	if search != "" {
 		like := "%" + strings.ToLower(search) + "%"
 		query = query.Where(
-			s.db.Where("LOWER(first_name) LIKE ?", like).
-				Or("LOWER(last_name) LIKE ?", like).
-				Or("LOWER(nickname) LIKE ?", like).
+			s.contactNameMatches(search).
 				Or(`EXISTS (SELECT 1 FROM contact_companies cc JOIN companies co ON co.id = cc.company_id
 					WHERE cc.contact_id = contacts.id AND co.vault_id = ? AND LOWER(co.name) LIKE ?)`, vaultID, like),
 		)
@@ -599,8 +598,17 @@ func (s *ContactService) ToggleArchive(contactID, vaultID, userID string) (*dto.
 }
 
 func (s *ContactService) ToggleFavorite(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
+	return s.writeFavorite(contactID, userID, vaultID, nil)
+}
+
+// A different window may already have made the requested change.
+func (s *ContactService) SetFavorite(contactID, userID, vaultID string, favorite bool) (*dto.ContactResponse, error) {
+	return s.writeFavorite(contactID, userID, vaultID, &favorite)
+}
+
+func (s *ContactService) writeFavorite(contactID, userID, vaultID string, target *bool) (*dto.ContactResponse, error) {
 	var result *dto.ContactResponse
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		// Use the same contact-first lock order as merging, including first favorites.
 		if err := lockContactHistoryOwner(tx, contactID, vaultID); err != nil {
 			return err
@@ -608,13 +616,13 @@ func (s *ContactService) ToggleFavorite(contactID, userID, vaultID string) (*dto
 		service := *s
 		service.db = tx
 		var err error
-		result, err = service.toggleFavorite(contactID, userID, vaultID)
+		result, err = service.applyFavorite(contactID, userID, vaultID, target)
 		return err
 	})
 	return result, err
 }
 
-func (s *ContactService) toggleFavorite(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
+func (s *ContactService) applyFavorite(contactID, userID, vaultID string, target *bool) (*dto.ContactResponse, error) {
 	var contact models.Contact
 	if err := s.db.Where("id = ? AND vault_id = ?", contactID, vaultID).First(&contact).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -623,23 +631,30 @@ func (s *ContactService) toggleFavorite(contactID, userID, vaultID string) (*dto
 		return nil, err
 	}
 
-	var cvu models.ContactVaultUser
-	err := s.db.Where("contact_id = ? AND user_id = ?", contactID, userID).First(&cvu).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		cvu = models.ContactVaultUser{
-			ContactID:  contactID,
-			UserID:     userID,
-			VaultID:    vaultID,
-			IsFavorite: true,
-		}
-		if err := s.db.Create(&cvu).Error; err != nil {
+	// Historical contacts may have more than one visit row. Compute the
+	// legacy toggle from the same row as the snapshot, then keep all rows
+	// consistent: the favorites filter matches any of them.
+	var history []models.ContactVaultUser
+	if err := s.db.Where("contact_id = ? AND user_id = ?", contactID, userID).Order("id").Find(&history).Error; err != nil {
+		return nil, err
+	}
+	favorite := len(history) == 0 || !history[0].IsFavorite
+	if target != nil {
+		favorite = *target
+	}
+	if len(history) == 0 && favorite {
+		row := models.ContactVaultUser{ContactID: contactID, UserID: userID, VaultID: vaultID, IsFavorite: true}
+		if err := s.db.Create(&row).Error; err != nil {
 			return nil, err
 		}
-	} else if err != nil {
-		return nil, err
-	} else {
-		cvu.IsFavorite = !cvu.IsFavorite
-		if err := updateContactRecord(s.db, &cvu, contactID, vaultID, ErrContactNotFound, "is_favorite"); err != nil {
+	}
+	for i := range history {
+		row := &history[i]
+		if row.IsFavorite == favorite {
+			continue
+		}
+		row.IsFavorite = favorite
+		if err := updateContactRecord(s.db, row, contactID, vaultID, ErrContactNotFound, "is_favorite"); err != nil {
 			return nil, err
 		}
 	}
@@ -652,7 +667,7 @@ func (s *ContactService) toggleFavorite(contactID, userID, vaultID string) (*dto
 	if err != nil {
 		return nil, err
 	}
-	resp, err := toContactResponse(&contact, cvu.IsFavorite, formatter)
+	resp, err := toContactResponse(&contact, favorite, formatter)
 	if err != nil {
 		return nil, err
 	}
@@ -717,21 +732,44 @@ func (s *ContactService) MarkCaughtUp(contactID, vaultID, userID string) (*dto.C
 	}, "last_talked_to", "stay_in_touch_trigger_date")
 }
 
+// A vCard may have only a middle name or honorifics. Look for the
+// displayed words in the same contact, allowing omitted fields and the
+// separators used by surname-first and parenthesized nickname formats.
+func (s *ContactService) contactNameMatches(term string) *gorm.DB {
+	// Keep the literal match: separators can be part of a vCard name.
+	const givenFirst = "LOWER(concat_ws(' ', prefix, first_name, middle_name, last_name, nickname, maiden_name, suffix))"
+	const familyFirst = "LOWER(concat_ws(' ', prefix, last_name, first_name, middle_name, nickname, maiden_name, suffix))"
+
+	// SQLite's lower() handles ASCII only. Lower both sides in SQL so an
+	// exact copy of É still matches. Also retain the previous match for é.
+	query := s.db.Where(givenFirst+" LIKE LOWER(?)", "%"+term+"%")
+	if folded := strings.ToLower(term); folded != term && strings.ContainsFunc(term, func(r rune) bool { return r > unicode.MaxASCII }) {
+		query = query.Or(givenFirst+" LIKE ?", "%"+folded+"%")
+	}
+
+	words := strings.FieldsFunc(term, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ',' || r == '(' || r == ')'
+	})
+	if len(words) != 0 {
+		pattern := strings.Join(words, "% %")
+		if pattern != term {
+			query = query.Or(givenFirst+" LIKE LOWER(?)", "%"+pattern+"%")
+		}
+		if len(words) > 1 {
+			query = query.Or(familyFirst+" LIKE LOWER(?)", "%"+pattern+"%")
+		}
+	}
+	return query
+}
+
 func (s *ContactService) QuickSearch(vaultID, term, userID string) ([]dto.ContactSearchItem, error) {
 	if term == "" {
 		return []dto.ContactSearchItem{}, nil
 	}
 
-	likeTerm := "%" + strings.ToLower(term) + "%"
 	var contacts []models.Contact
 	if err := s.db.Where("vault_id = ?", vaultID).
-		Where(
-			s.db.Where("LOWER(first_name) LIKE ?", likeTerm).
-				Or("LOWER(last_name) LIKE ?", likeTerm).
-				Or("LOWER(nickname) LIKE ?", likeTerm).
-				Or("LOWER(maiden_name) LIKE ?", likeTerm).
-				Or("LOWER(middle_name) LIKE ?", likeTerm),
-		).
+		Where(s.contactNameMatches(term)).
 		Order("first_name ASC, last_name ASC").
 		Limit(5).
 		Find(&contacts).Error; err != nil {
@@ -759,14 +797,7 @@ func (s *ContactService) QuickSearch(vaultID, term, userID string) ([]dto.Contac
 func (s *ContactService) ListSelectableContacts(vaultID, userID, search string) ([]dto.ContactSearchItem, error) {
 	query := s.db.Where("vault_id = ?", vaultID)
 	if search != "" {
-		likeTerm := "%" + strings.ToLower(search) + "%"
-		query = query.Where(
-			s.db.Where("LOWER(first_name) LIKE ?", likeTerm).
-				Or("LOWER(last_name) LIKE ?", likeTerm).
-				Or("LOWER(nickname) LIKE ?", likeTerm).
-				Or("LOWER(maiden_name) LIKE ?", likeTerm).
-				Or("LOWER(middle_name) LIKE ?", likeTerm),
-		)
+		query = query.Where(s.contactNameMatches(search))
 	}
 
 	var contacts []models.Contact

@@ -204,7 +204,12 @@ type ContactEditFormValues = Omit<
   important_dates?: ContactImportantDateDraft[];
 };
 
-const structuredNameFields = ["middle_name", "last_name", "prefix", "suffix"] as const;
+const structuredNameFields = [
+  "middle_name",
+  "last_name",
+  "prefix",
+  "suffix",
+] as const;
 
 type MoveContactMutationOperation = {
   readonly source: ContactQueryScope;
@@ -1209,10 +1214,7 @@ export default function ContactDetail() {
         writer.current() &&
         pending === queryClient.getQueryState(queryKey)
       ) {
-        queryClient.setQueryData<Contact>(queryKey, {
-          ...data,
-          is_favorite: pending.data.is_favorite,
-        });
+        queryClient.setQueryData<Contact>(queryKey, data);
       }
     } catch {
       // Keep the original save error and reservation for an explicit retry.
@@ -1394,8 +1396,10 @@ export default function ContactDetail() {
   });
 
   const toggleFavoriteMutation = useMutation({
-    mutationFn: (source: ContactQueryScope) =>
-      api.contacts.contactsFavoriteUpdate(source.vaultId, source.contactId),
+    mutationFn: (source: ContactQueryScope & { favorite: boolean }) =>
+      api.contacts.contactsFavoriteUpdate(source.vaultId, source.contactId, {
+        favorite: source.favorite,
+      }),
     onMutate: () => writer.current,
     onSuccess: ({ data }, source, isCurrent) => {
       if (!isCurrent()) return;
@@ -1409,9 +1413,12 @@ export default function ContactDetail() {
           (detail) => detail && { ...detail, is_favorite: favorite },
         );
       }
-      void queryClient.invalidateQueries({ queryKey });
+      void queryClient.invalidateQueries({ queryKey, exact: true });
     },
-    onError: (err: APIError) => {
+    onError: async (err: APIError, source, isCurrent) => {
+      if (!isCurrent?.()) return;
+      if (mayHaveCommitted(err)) await recoverProfile(source);
+      if (!isCurrent()) return;
       message.error(err.message || t("contact.detail.delete_failed"));
     },
   });
@@ -1626,25 +1633,40 @@ export default function ContactDetail() {
       assignedLabels = labels;
       snapshot = detail.data;
       const latest = queryClient.getQueryState<Contact>(detailKey);
-      // EditSnapshot omits viewer state. A background refresh may finish
-      // while opening without changing any of the editable data.
-      const detailForViewer =
-        latest?.data?.is_favorite === snapshot.is_favorite
-          ? snapshot
-          : { ...snapshot, is_favorite: latest?.data?.is_favorite };
-      if (
-        previous !== latest &&
-        (latest?.status !== "success" ||
+      // Snapshots include the viewer's favorite. A pre-existing cache can
+      // predate another window's commit. If a refresh or a local receipt
+      // raced the snapshot, response order alone cannot decide which won.
+      if (previous !== latest) {
+        if (
+          latest?.status !== "success" ||
           latest.isInvalidated ||
-          replaceEqualDeep(latest.data, detailForViewer) !== latest.data)
-      )
-        throw new Error();
+          replaceEqualDeep(latest.data, {
+            ...snapshot,
+            is_favorite: latest.data?.is_favorite,
+          }) !== latest.data
+        )
+          throw new Error();
+        if (latest.data?.is_favorite !== snapshot.is_favorite) {
+          if (!editor.isCurrent(source)) return;
+          const confirmed = await api.contacts.contactsEditSnapshotList(
+            source.vaultId,
+            source.contactId,
+          );
+          if (
+            !confirmed.data ||
+            latest !== queryClient.getQueryState(detailKey)
+          )
+            throw new Error();
+          snapshot = confirmed.data;
+        }
+      }
       publish(snapshot.important_dates ?? []);
-      if (previous === latest && previous?.data) {
-        // Cancel only the observed request, once both snapshots are usable.
-        if (previous.fetchStatus !== "idle")
+      if (latest?.data) {
+        // Only a request already in flight before opening can safely be
+        // superseded. A later refresh can carry another window's new choice.
+        if (previous === latest && latest.fetchStatus !== "idle")
           void queryClient.cancelQueries({ queryKey: detailKey, exact: true });
-        queryClient.setQueryData<Contact>(detailKey, detailForViewer);
+        queryClient.setQueryData<Contact>(detailKey, snapshot);
       }
     } catch (error) {
       if (!editor.isCurrent(source)) return;
@@ -2213,7 +2235,13 @@ export default function ContactDetail() {
             icon={contact.is_favorite ? <StarFilled /> : <StarOutlined />}
             type="text"
             size="small"
-            onClick={() => toggleFavoriteMutation.mutate(contactScope)}
+            loading={toggleFavoriteMutation.isPending}
+            onClick={() =>
+              toggleFavoriteMutation.mutate({
+                ...contactScope,
+                favorite: !contact.is_favorite,
+              })
+            }
           >
             {contact.is_favorite
               ? t("contact.detail.unfavorite")
