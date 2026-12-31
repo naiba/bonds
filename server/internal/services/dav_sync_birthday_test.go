@@ -471,6 +471,8 @@ func TestSubscriptionFormattedName(t *testing.T) {
 		{"summer", "June", "June", "Dr June Rose II", "12", 0, 1},
 		{"autumn", "Dr Rose II", "", "Dr Rose II", "13", 0, 1},
 		{"autumn", "Dr Rose II", "", "Dr Rose II", "13", 0, 0},
+		{"winter", "Snow\\NDrop", "Snow\nDrop", "Dr Snow\nDrop Rose II", "14", 0, 1},
+		{"winter", "Snow\\NDrop", "Snow\nDrop", "Dr Snow\nDrop Rose II", "14", 0, 0},
 	} {
 		obj.ETag = step.tag
 		var err error

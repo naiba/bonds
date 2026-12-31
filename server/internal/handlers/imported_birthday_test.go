@@ -42,6 +42,7 @@ func TestBirthdayCharsetImportCommit(t *testing.T) {
 }
 
 func TestPublishedBirthdayAfterNoteContinuation(t *testing.T) {
+	t.Run("missing_version_and_end", func(t *testing.T) { testImportedBirthday(t, "vcard", "before", "unfinished") })
 	for _, scheme := range []string{"ftp:", "ftp=3A", "BEGIN:VCARD", "END:VCARD"} {
 		for _, order := range []string{"before", "after"} {
 			t.Run(scheme+"/"+order, func(t *testing.T) { testImportedBirthday(t, "vcard", order, scheme) })
@@ -122,6 +123,10 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 			if continuation == "charset" {
 				bad := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Bad\r\nADR;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:;;Broken=C3;Town;;;\r\nBDAY:19920411\r\nEND:VCARD\r\n"
 				card += bad + strings.Replace(card, "Pine Reader", "Ash Reader", 1)
+			} else if continuation == "unfinished" {
+				bad := "BEGIN:VCARD\r\nFN:Damaged\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Read=\r\n"
+				card = strings.Replace(card, "Pine Reader", "Pine Reader\r\nTEL:5550101", 1)
+				card += bad + "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Ash Reader\r\nTEL:5550102\r\nBDAY:19920409\r\nADR:;;Grove;Town;;;\r\nEND:VCARD\r\n"
 			} else if continuation != "" {
 				text, want := continuation, "Visit our "+continuation
 				if strings.HasPrefix(text, "ftp") {
@@ -198,8 +203,13 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 	} else if continuation != "" {
 		var imported dto.VCardImportResponse
 		check(json.Unmarshal(parseResponse(t, result).Data, &imported))
-		if imported.ImportedCount != 2 || imported.SkippedCount != 0 || len(imported.Contacts) != 2 {
-			t.Fatalf("imported=%d skipped=%d", imported.ImportedCount, imported.SkippedCount)
+		wantSkipped := 0
+		if continuation == "unfinished" {
+			wantSkipped = 1
+		}
+		t.Logf("imported=%d skipped=%d errors=%d", imported.ImportedCount, imported.SkippedCount, len(imported.Errors))
+		if imported.ImportedCount != 2 || imported.SkippedCount != wantSkipped || len(imported.Errors) != wantSkipped || len(imported.Contacts) != 2 {
+			t.Fatalf("imported=%d skipped=%d expected 2 and %d", imported.ImportedCount, imported.SkippedCount, wantSkipped)
 		}
 		phones := map[string]string{"Pine Reader": "5550101", "Ash Reader": "5550102"}
 		for _, person := range imported.Contacts {
@@ -208,10 +218,13 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 			check(err)
 			name := card.Value("FN")
 			t.Logf("export %s %s %s", name, card.Value("TEL"), card.Value("BDAY"))
-			if phones[name] == "" || !strings.Contains(card.Value("TEL"), phones[name]) || card.Value("BDAY") != "1992-04-09" {
+			if phones[name] == "" || len(card["TEL"]) != 1 || !strings.Contains(card.Value("TEL"), phones[name]) || card.Value("BDAY") != "1992-04-09" {
 				t.Error("invalid exported contact")
 			}
 			delete(phones, name)
+		}
+		if len(phones) != 0 {
+			t.Fatal("missing contacts", phones)
 		}
 	} else if datedCards > 1 && (!strings.Contains(result.Body.String(), `"imported_count":3`) || strings.Contains(result.Body.String(), `"skipped_count":0`)) {
 		t.Fatalf("expected two dated cards, one undated and a skipped record: %s", result.Body)
@@ -344,6 +357,9 @@ func TestInvalidContactTransferAbortsUpload(t *testing.T) {
 	const good = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nBDAY:--0229" + end
 	for _, tc := range []struct{ name, field string }{
 		{"escape", "BDAY;ENCODING=QUOTED-PRINTABLE:1992=ZZ0411"},
+		{"bare_birthday", "BDAY;QUOTED-PRINTABLE:1992=ZZ0411"},
+		{"bare_phone", "TEL;BASE64:KzEyMw=="},
+		{"continued_bare_phone", "NOTE;QUOTED-PRINTABLE:Read=\r\nBEGIN:VCARD\r\nTEL;BASE64:%%%"},
 		{"encoded_phone", "item1.TEL;ENCODING=BASE64:KzEyMw=="},
 		{"grouped", "item1.tel;ENCODING=b:%%%"},
 		{"note_before_birthday", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\nBDAY;ENCODING=QUOTED-PRINTABLE:19=ZZ"},
@@ -367,6 +383,7 @@ func TestInvalidContactTransferAbortsUpload(t *testing.T) {
 						t.Fatalf("HTTP %d, %T count=%d, error=%v, expected %d and %d", status, model, n, err, want, count)
 					}
 				}
+				t.Logf("HTTP %d contacts, links and dates each %d", status, count)
 			}
 			bad := prefix + tc.field + end
 			check(upload(bad+good), 400, 0)

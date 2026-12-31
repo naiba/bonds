@@ -519,3 +519,58 @@ func TestSoftBreakCardMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestUnfinishedCardBeforeLegacyContact(t *testing.T) {
+	const begin = "BEGIN:VCARD\r\n"
+	const end = "END:VCARD\r\n"
+	const version = "VERSION:2.1\r\n"
+	const note = "NOTE;ENCODING=QUOTED-PRINTABLE:Read=\r\n"
+	const fields = "FN:Willow\r\nTEL:123\r\nBDAY:19920411\r\n"
+	for _, tc := range []struct{ name, body string }{
+		{"version_first", version + fields},
+		{"grouped_name", "item.fn;CHARSET=UTF-8:Willow\r\n" + version + "TEL:123\r\nBDAY:19920411\r\n"},
+		{"continued_name", version + "FN;QUOTED-PRINTABLE:Will=\r\now\r\nTEL:123\r\nBDAY:19920411\r\n"},
+		{"version_last", fields + "VER\r\n SION:2.1\r\n"},
+		{"structured", version + "N:;Willow;;;\r\nTEL:123\r\nBDAY:19920411\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := begin + "FN:Cedar\r\n" + note + begin + tc.body + end
+			d := NewDecoder(iotest.OneByteReader(strings.NewReader(wire)))
+			if c, err := d.Decode(); err == nil || c != nil {
+				t.Errorf("merged name=%q phone=%q birthday=%q", c.Value("FN"), c.Value("TEL"), c.Value("BDAY"))
+			}
+			c, err := d.Decode()
+			if err != nil || c.Value("NOTE") != "" || c.Value("TEL") != "123" || c.Value("BDAY") != "19920411" || (c.Value("FN") != "Willow" && c.Value("N") != ";Willow;;;") {
+				t.Errorf("missing independent contact %v %v", c, err)
+			}
+			if _, err := d.Decode(); err != io.EOF {
+				t.Fatal("extra contact", err)
+			}
+			if _, err := NewDecoder(SingleCardBody{io.NopCloser(strings.NewReader(wire))}).Decode(); err == nil {
+				t.Error("accepted merged resource")
+			}
+		})
+	}
+	// Repeated UIDs also establish independent contacts without a formatted name.
+	wire := begin + "UID:first\r\n" + note + begin + version + "UID:second\r\nTEL:123\r\n" + end
+	d := NewDecoder(strings.NewReader(wire))
+	if c, err := d.Decode(); err == nil || c != nil {
+		t.Error("merged two UIDs")
+	}
+	if c, err := d.Decode(); err != nil || c.Value("UID") != "second" || c.Value("TEL") != "123" {
+		t.Errorf("lost second UID %v %v", c, err)
+	}
+	// A single late VERSION need not introduce a second person.
+	for _, body := range []string{
+		"FN:Cedar\r\n" + note + begin + version + "TEL:123\r\n",
+		"FN:Cedar\r\n" + note + begin + "TEL:123\r\n" + version,
+		note + begin + "FN:Cedar\r\nTEL:123\r\n" + version,
+		"N:;Cedar;;;\r\n" + note + begin + "FN:Cedar\r\nTEL:123\r\n" + version,
+		"UID:one\r\n" + note + begin + version + "FN:Cedar\r\nTEL:123\r\n",
+	} {
+		c, err := NewDecoder(strings.NewReader(begin + body + end)).Decode()
+		if err != nil || c.Value("FN") != "Cedar" || c.Value("NOTE") != "ReadBEGIN:VCARD" || c.Value("TEL") != "123" {
+			t.Errorf("lost literal marker %v %v", c, err)
+		}
+	}
+}

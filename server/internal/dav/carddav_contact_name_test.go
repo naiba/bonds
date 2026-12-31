@@ -97,6 +97,10 @@ func TestDeviceBirthdayNameComponents(t *testing.T) {
 	read("Grove;June;;;", "14")
 	write(";;Mary;Rev;IV", "June", "15")
 	read(";June;Mary;Rev;IV", "15", "Rev June Mary IV")
+	write(";;;;", "Willow\\NTree", "16")
+	read(";Willow\\nTree;;;", "16", "Willow\nTree")
+	write(";;;;", "Willow\\\\NTree", "17")
+	read(";Willow\\\\NTree;;;", "17", "Willow\\NTree")
 }
 
 func TestDeviceComponentLists(t *testing.T) {

@@ -19,6 +19,10 @@ func TestVCardTextImportRoundTrip(t *testing.T) {
 		{"crlf", "FN;ENCODING=QUOTED-PRINTABLE:Alice=0D=0ABob", "Alice\nBob"},
 		{"cr", "FN;ENCODING=QUOTED-PRINTABLE:Alice=0DBob", "Alice\nBob"},
 		{"lf", "FN;ENCODING=QUOTED-PRINTABLE:Alice=0ABob", "Alice\nBob"},
+		{"bare_utf8", "FN;CHARSET=UTF-8;QUOTED-PRINTABLE:=E5=BC=A0=E4=B8=89", "张三"},
+		{"bare_continued", "FN;quoted-printable;CHARSET=ISO-8859-1:Andr=\r\n=E9", "André"},
+		{"bare_base64", "FN;BASE64:\r\nQ2Vk\r\nYXI=", "Cedar"},
+		{"escaped_line", "FN:Willow\\NTree", "Willow\nTree"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vault := ts.createTestVault(t, token, tc.name)
@@ -55,6 +59,8 @@ func TestVCardTextIsolation(t *testing.T) {
 	const valid = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nEND:VCARD\r\n"
 	for _, tc := range []struct{ name, version, field string }{
 		{"bad_utf8", "2.1", "FN;ENCODING=BASE64:/w=="},
+		{"bare_corrupt", "2.1", "FN;QUOTED-PRINTABLE:Ced=ZZ"},
+		{"conflicting", "2.1", "FN;BASE64;ENCODING=QUOTED-PRINTABLE:Q2VkYXI="},
 		{"nul", "2.1", "TITLE;ENCODING=b:QQBC"},
 		{"binary", "2.1", "N;VALUE=binary;ENCODING=BASE64:QUJD"},
 		{"newer_base64", "3.0", "NICKNAME;ENCODING=b:QUJD"},

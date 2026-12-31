@@ -40,7 +40,7 @@ type Decoder struct {
 	r         *bufio.Reader
 	single    bool
 	pending   string
-	lookahead *Decoder // buffered lines through the next card's VERSION
+	lookahead *Decoder // buffered prefix of the next card
 	readErr   *ReadError
 }
 
@@ -147,6 +147,29 @@ func (dec *Decoder) readInputLine(wire *strings.Builder) (string, error) {
 	return line, err
 }
 
+// A late VERSION alone can belong to either side of a soft break.
+// Track identity properties outside continued text without interpreting
+// any values or attempting a second decode after a property error.
+type identityFields uint8
+
+const (
+	formattedName identityFields = 1 << iota
+	structuredName
+	uniqueID
+)
+
+func identityField(property string) identityFields {
+	switch {
+	case strings.EqualFold(property, FieldFormattedName):
+		return formattedName
+	case strings.EqualFold(property, FieldName):
+		return structuredName
+	case strings.EqualFold(property, FieldUID):
+		return uniqueID
+	}
+	return 0
+}
+
 // Decode parses a single card. A ReadError terminates the stream.
 func (dec *Decoder) Decode() (Card, error) {
 	// VERSION can follow the properties whose continuation rules it
@@ -157,6 +180,9 @@ func (dec *Decoder) Decode() (Card, error) {
 	var version string
 	var versions int
 	var softBreak bool
+	var before, after identityFields
+	var firstProperty int
+	var versionAfterBegin, versionFirst bool
 	possibleBegin, possibleEnd := -1, -1
 	for {
 		offset := wire.Len()
@@ -192,6 +218,9 @@ func (dec *Decoder) Decode() (Card, error) {
 			switch {
 			case strings.EqualFold(line, "BEGIN:VCARD"):
 				possibleBegin = offset
+				firstProperty = wire.Len()
+				before, after = before|after, 0
+				versionAfterBegin, versionFirst = false, false
 				softBreak = false
 				continue
 			case strings.EqualFold(line, "END:VCARD"):
@@ -221,23 +250,31 @@ func (dec *Decoder) Decode() (Card, error) {
 			softBreak = strings.HasSuffix(line, "=")
 			continue
 		}
-		softBreak = strings.HasSuffix(line, "=") && quotedPrintableProperty(line)
+		softBreak = (versions == 0 || version == "2.1") && strings.HasSuffix(line, "=") && quotedPrintableProperty(line)
 		key, value, _ := strings.Cut(line, ":")
 		property, _, _ := strings.Cut(key, ";")
 		if _, grouped, ok := strings.Cut(property, "."); ok {
 			property = grouped
 		}
+		after |= identityField(property)
 		if strings.EqualFold(property, FieldVersion) {
-			if possibleBegin >= 0 && (versions != 0 || key != property || value != "2.1") {
-				// Replay just the buffered prefix. The remainder is still on
-				// the original stream. No property has been decoded yet.
-				dec.lookahead = NewDecoder(strings.NewReader(wire.String()[possibleBegin:]))
-				return nil, errors.New("vcard: no END field found")
-			}
-			possibleBegin = -1
 			versions++
 			if key == property {
 				version = value
+			}
+			versionAfterBegin = possibleBegin >= 0
+			versionFirst = offset == firstProperty
+		}
+		if versionAfterBegin {
+			// With no VERSION on the damaged card, a second name or
+			// UID can be the first evidence of another person. N and FN
+			// may complement each other on one late-version card. Treat
+			// a new name block headed by BEGIN + VERSION separately.
+			const names = formattedName | structuredName
+			newName := versionFirst && before&names != 0 && after&names != 0
+			if versions != 1 || version != "2.1" || before&after != 0 || newName {
+				dec.lookahead = NewDecoder(strings.NewReader(wire.String()[possibleBegin:]))
+				return nil, errors.New("vcard: no END field found")
 			}
 		}
 	}
@@ -700,11 +737,18 @@ func parseParams(s, version string) (Params, string, error) {
 		if delimiter != '=' {
 			// vCard 2.1 also allows bare type names, e.g. TEL;HOME;VOICE:...
 			// A missing assignment on a reserved parameter is not a type.
+			// Classify shorthand here so framing and transfer decoding
+			// see the same declaration, including duplicate encodings.
+			param := ParamType
 			switch key {
+			case "QUOTED-PRINTABLE", "BASE64", "B", "7BIT", "8BIT":
+				if version == "2.1" {
+					param = "ENCODING"
+				}
 			case "ENCODING", "CHARSET", ParamValue, ParamType, ParamCalendarScale, ParamLanguage, ParamAltID, ParamPID, ParamMediaType, ParamSortAs, ParamGeolocation, ParamTimezone, "X-APPLE-OMIT-YEAR":
 				return nil, "", errors.New("vcard: missing parameter assignment")
 			}
-			params.Add(ParamType, s[:i])
+			params.Add(param, s[:i])
 			s = s[i+1:]
 		} else {
 			s = s[i+1:]
@@ -800,7 +844,13 @@ func parseParamValues(s string, typeList, v4 bool, values []string) ([]string, s
 // RFC 6868 requires a single pass. In particular, ^^n means literal ^n.
 var caretParser = strings.NewReplacer("^^", "^", "^'", `"`, "^n", "\n")
 
-var valueParser = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\\\\", "\\", "\\n", "\n", "\\,", ",")
+// Use one pass so an escaped backslash followed by N stays literal.
+func textParser(extra ...string) *strings.Replacer {
+	escapes := []string{"\r\n", "\n", "\r", "\n", "\\\\", "\\", "\\n", "\n", "\\N", "\n", "\\,", ","}
+	return strings.NewReplacer(append(escapes, extra...)...)
+}
+
+var valueParser = textParser()
 
 func parseValue(s string) string {
 	return valueParser.Replace(s)

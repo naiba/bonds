@@ -82,3 +82,74 @@ func TestTextTransferBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyTransferShorthand(t *testing.T) {
+	const begin = "BEGIN:VCARD\r\n"
+	const version = "VERSION:2.1\r\n"
+	const end = "END:VCARD\r\n"
+	for _, prefix := range []string{"", "ENCODING="} {
+		body := "FN;" + prefix + "Quoted-Printable;CHARSET=UTF-8:Oak=\r\n Tree\r\n" +
+			"item.NICKNAME;" + prefix + "QUOTED-PRINTABLE:Read=\r\nBEGIN:VCARD\r\n" +
+			"TEL;HOME;" + prefix + "8BIT;VOICE:123\r\n" +
+			"TITLE;" + prefix + "7bit:Editor\r\n" +
+			"ORG;" + prefix + "BASE64:\r\nQWJj\r\nO0RlZg==\r\n" +
+			"PHOTO;GIF;" + prefix + "BASE64:/wA=\r\n" +
+			"BDAY;" + prefix + "QUOTED-PRINTABLE:1992=2D04=2D11\r\n"
+		for _, card := range []string{version + body, body + version} {
+			c, err := NewDecoder(strings.NewReader(begin + card + end)).Decode()
+			if err != nil {
+				t.Errorf("prefix %q: %v", prefix, err)
+				continue
+			}
+			if c.Value("FN") != "Oak Tree" || c.Value("NICKNAME") != "ReadBEGIN:VCARD" || c.Value("ORG") != "Abc;Def" || c.Value("BDAY") != "1992-04-11" || c.Value("TEL") != "123" || c.Value("PHOTO") != "/wA=" ||
+				c.Get("PHOTO").Params.Get("ENCODING") != "BASE64" || !c.Get("PHOTO").Params.HasType("gif") || strings.Join(c.Get("TEL").Params.Types(), ",") != "home,voice" || c.Get("TITLE").Params.Get("ENCODING") != "7bit" {
+				t.Errorf("wrong transfer with %q: %v", prefix, c)
+			}
+		}
+	}
+	for _, declaration := range []string{"b", "ENCODING=b"} {
+		c, err := NewDecoder(strings.NewReader(begin + version + "FN;" + declaration + ":T2Fr\r\n" + end)).Decode()
+		if err != nil || c.Value("FN") != "Oak" {
+			t.Errorf("short base64 %q: %q, %v", declaration, c.Value("FN"), err)
+		}
+	}
+	for _, v := range []string{"3.0", "4.0"} {
+		c, err := NewDecoder(strings.NewReader(begin + "VERSION:" + v + "\r\nFN;QUOTED-PRINTABLE:A=\r\nEND:VCARD\r\n")).Decode()
+		if err != nil || c.Value("FN") != "A=" || !c.Get("FN").Params.HasType("QUOTED-PRINTABLE") {
+			t.Errorf("changed a later-version type %s: %v", v, err)
+		}
+	}
+	for _, kind := range []string{"BASE64", "QUOTED-PRINTABLE", "B", "HOME"} {
+		c, err := NewDecoder(strings.NewReader(begin + version + "TEL;TYPE=" + kind + ":123\r\n" + end)).Decode()
+		if err != nil || !c.Get("TEL").Params.HasType(kind) || c.Get("TEL").Params.Get("ENCODING") != "" {
+			t.Errorf("changed explicit type %q: %v", kind, err)
+		}
+	}
+}
+
+func TestEscapedTextLineBreaks(t *testing.T) {
+	const text = "A\\NB\\nC\\\\ND\\\\nE"
+	const want = "A\nB\nC\\ND\\nE"
+	for _, version := range []string{"2.1", "3.0", "4.0"} {
+		raw := "BEGIN:VCARD\r\nVERSION:" + version + "\r\nFN:" + text + "\r\nN:;" + text + ";;;\r\nADR:;;" + text + ";;;;\r\nTITLE:" + text + "\r\nNOTE:" + text + "\r\nEND:VCARD\r\n"
+		for _, stage := range []string{"input", "export"} {
+			c, err := NewDecoder(strings.NewReader(raw)).Decode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key, expected := range map[string]string{"FN": want, "N": ";" + want + ";;;", "ADR": ";;" + want + ";;;;", "TITLE": want, "NOTE": want} {
+				if c.Value(key) != expected {
+					t.Errorf("%s %s %s got %q, want %q", version, stage, key, c.Value(key), expected)
+				}
+			}
+			var out strings.Builder
+			if err := NewEncoder(&out).Encode(c); err != nil {
+				t.Fatal(err)
+			}
+			raw = out.String()
+			if !strings.Contains(raw, "\r\nFN:A\\nB\\nC\\\\ND\\\\nE\r\n") {
+				t.Errorf("incorrect wire escaping %q", raw)
+			}
+		}
+	}
+}

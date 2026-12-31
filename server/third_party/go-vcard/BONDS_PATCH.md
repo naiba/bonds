@@ -35,7 +35,9 @@ data. Their data URIs still require intact payloads. Applying TEXT
 escaping to a data URI produces `data:image/png;base64\,` and breaks vCard 4.0
 photos in clients that follow RFC 6350's URI value grammar. CR, LF and backslash
 are percent-encoded to avoid introducing content lines. TEXT normalizes CRLF, CR and LF to one logical
-line break each. The wire encoder escapes each break as `\n`.
+line break each. Plain and structured text accept both `\n` and `\N` in
+one pass so an escaped backslash before N stays literal. The wire
+encoder escapes each break as `\n`.
 EncodeRevision preserves the historical bytes for receipt comparison.
 
 The decoder reads each parameter value with its own quoting and delimiters.
@@ -48,14 +50,22 @@ lines within the declared property. Soft breaks can precede free text such
 as a URL or a time. A property-like prefix alone is valid text after a soft
 break. After a soft break, BEGIN:VCARD can be text in a single 2.1
 card. A separate version declaration identifies the next card even when
-it follows other properties. END:VCARD inside the payload is text when a
+it follows other properties. If the unfinished card has no version,
+a repeated FN, N or UID across the marker identifies separate contacts.
+A VERSION immediately after BEGIN followed by another name also starts
+a new contact, including a switch between FN and N. A single name with
+a late VERSION can still belong to the continued card.
+END:VCARD inside the payload is text when a
 later line closes the same card. A real boundary, a lost VERSION
 declaration or a complete BDAY
 date or date-time remains a truncation error. A date prefix followed
 by prose, such as `BDAY:19920411Tomorrow`, belongs to the continued
 text. For a literal line indistinguishable from a complete birthday,
 escaping the colon as =3A resolves the ambiguity.
-Transfer declarations must be unambiguous. Validate the whole encoded
+Version 2.1 accepts bare QUOTED-PRINTABLE, BASE64, B, 7BIT and 8BIT
+as ENCODING values for framing and decoding. Explicit TYPE values
+retain their original meaning. Transfer declarations must be unambiguous.
+Validate the whole encoded
 value, including escapes and final padding, and preserve binary data as
 base64. Decode 2.1 Base64 contact text before charset conversion and
 component parsing. Reject unsupported transfers on these text properties

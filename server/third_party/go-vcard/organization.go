@@ -134,7 +134,7 @@ func parseComponents(text string, separators []int, multi bool) ([]string, map[i
 	return parts, lists
 }
 
-var componentParser = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\\\\", "\\", "\\;", ";", "\\,", ",", "\\n", "\n", "\\N", "\n")
+var componentParser = textParser("\\;", ";")
 
 func (f *Field) formatComponents() string {
 	components, lists := f.components(), f.ListSeparators()
