@@ -591,10 +591,14 @@ func createScheduledReminder(tx *gorm.DB, vaultID string, r *models.ContactRemin
 
 // Check both sides of a membership change in SQL. Expanding the entire
 // previous selection as bind parameters fails for large vaults.
-func discardIneligiblePendingReminders(tx *gorm.DB, id uint, recipients *gorm.DB) error {
+func reminderRecipientChannels(tx *gorm.DB, id uint, recipients *gorm.DB) *gorm.DB {
 	users := recipients.Select("v.user_id").Where("r.id = ?", id)
-	channels := channelsForReminderScheduling(tx.Model(&models.UserNotificationChannel{})).
+	return channelsForReminderScheduling(tx.Model(&models.UserNotificationChannel{})).
 		Select("id").Where("user_id IN (?)", users)
+}
+
+func discardIneligiblePendingReminders(tx *gorm.DB, id uint, recipients *gorm.DB) error {
+	channels := reminderRecipientChannels(tx, id, recipients)
 	return deletePendingReminders(tx.Where("user_notification_channel_id NOT IN (?)", channels), "contact_reminder_id = ?", id)
 }
 

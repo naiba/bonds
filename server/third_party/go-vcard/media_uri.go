@@ -61,7 +61,7 @@ func validateRepresentation(key string, field *Field, version string) error {
 			if kind == "binary" {
 				return errors.New("vcard: missing key encoding")
 			}
-			if kind == "" && strings.HasPrefix(strings.ToLower(value), "data:") {
+			if mediaReference(key, field, version) {
 				return ValidateURI(value)
 			}
 		}
@@ -101,9 +101,32 @@ func legacyContentID(key string, field *Field, version string) bool {
 	return strings.EqualFold(location, "cid") || strings.EqualFold(location, "content-id")
 }
 
+// Older cards may omit VALUE for a remote resource or use the 2.1 URL
+// spelling. The same classification must drive validation and wire output:
+// escaping a comma as TEXT makes the next URI validation fail.
+func mediaReference(key string, field *Field, version string) bool {
+	kind := strings.ToLower(field.Params.Get(ParamValue))
+	switch key {
+	case FieldKey:
+		return kind == "" && strings.HasPrefix(strings.ToLower(field.Value), "data:")
+	case FieldPhoto, FieldLogo, FieldSound:
+		switch strings.ToLower(field.Params.Get("ENCODING")) {
+		case "base64", "b":
+			return false
+		}
+		return kind == "uri" || version == "2.1" && kind == "url" ||
+			kind == "" && !nameReading(key, field, version)
+	}
+	return false
+}
+
+func nameReading(key string, field *Field, version string) bool {
+	types := field.Params[ParamType]
+	return version == "2.1" && key == FieldSound && len(types) == 1 && strings.EqualFold(types[0], "X-IRMC-N")
+}
+
 func validateMedia(key string, field *Field, version, kind string, binary bool) error {
 	params := field.Params
-	types := params[ParamType]
 	if binary {
 		// Mixed-version v4 exports support the typed, implicit 2.1 BASE64 form.
 		if version == "4.0" {
@@ -118,21 +141,20 @@ func validateMedia(key string, field *Field, version, kind string, binary bool) 
 	if version == "2.1" {
 		// IrMC name readings are text. For media, VALUE specifies the
 		// storage location, including separate MIME body parts.
-		if key == FieldSound && len(types) == 1 && strings.EqualFold(types[0], "X-IRMC-N") && (kind == "" || kind == "text" || kind == "inline") {
+		if nameReading(key, field, version) && (kind == "" || kind == "text" || kind == "inline") {
 			return nil
 		}
-		switch {
-		case legacyContentID(key, field, version):
+		if legacyContentID(key, field, version) {
 			if id, ok := strings.CutPrefix(field.Value, "<"); ok && strings.HasSuffix(id, ">") {
 				return validateContentID(strings.TrimSuffix(id, ">"))
 			}
 			if !strings.HasPrefix(strings.ToLower(field.Value), "cid:") {
 				return errors.New("vcard: expected content ID")
 			}
-		case kind != "url" && kind != "" && kind != "uri":
-			return errors.New("vcard: invalid media location")
+			return ValidateURI(field.Value)
 		}
-	} else if kind != "" && kind != "uri" {
+	}
+	if !mediaReference(key, field, version) {
 		return errors.New("vcard: invalid media value type")
 	}
 	return ValidateURI(field.Value)

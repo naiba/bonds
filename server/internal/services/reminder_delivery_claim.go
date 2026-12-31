@@ -83,6 +83,12 @@ var liveReminderClaims = struct {
 	claims map[*reminderDeliveryClaim]struct{}
 }{claims: make(map[*reminderDeliveryClaim]struct{})}
 
+// Compare the locked channel with the dispatch snapshot, not sender clocks.
+// A rejection may be recorded long after a manual reactivation.
+func sameFailurePeriod(a, b *time.Time) bool {
+	return a == b || a != nil && b != nil && a.Equal(*b)
+}
+
 // Order outcomes at provider return, before even reading the clock. An
 // earlier rejection can still be waiting to start its first transaction.
 // Retire those pending rejections and snapshot the published ones together.
@@ -93,7 +99,8 @@ func (c *reminderDeliveryClaim) observeResult(channel *models.UserNotificationCh
 		c.rejection = channel
 	} else {
 		for other := range liveReminderClaims.claims {
-			if other.lastFailure == c.lastFailure && other.rejection != nil && sameDeliveryTarget(other.rejection, channel) {
+			if other.lastFailure == c.lastFailure && other.rejection != nil && sameDeliveryTarget(other.rejection, channel) &&
+				sameFailurePeriod(other.rejection.FailureResetAt, channel.FailureResetAt) {
 				other.rejection = nil
 			}
 		}
@@ -107,7 +114,8 @@ func (c *reminderDeliveryClaim) observeResult(channel *models.UserNotificationCh
 func (c *reminderDeliveryClaim) publishFailure(historyID uint, current *models.UserNotificationChannel) bool {
 	liveReminderClaims.Lock()
 	defer liveReminderClaims.Unlock()
-	if c.rejection == nil || !sameDeliveryTarget(c.rejection, current) {
+	if c.rejection == nil || !sameDeliveryTarget(c.rejection, current) ||
+		!sameFailurePeriod(c.rejection.FailureResetAt, current.FailureResetAt) {
 		c.rejection = nil
 		return false
 	}

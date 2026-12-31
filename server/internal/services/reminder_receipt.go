@@ -54,7 +54,8 @@ type reminderReceipt struct {
 
 	// Only the live sender confirms the streak. The durable receipt has
 	// already committed that reset, so replay needs no failure boundary.
-	lastFailure reminderFailure
+	lastFailure    reminderFailure
+	failureResetAt *time.Time
 
 	// Needed only when a channel disappears before its history is recorded.
 	Type, CalendarType                       string
@@ -76,8 +77,8 @@ func reminderTarget(ch *models.UserNotificationChannel) [32]byte {
 func (c *reminderDeliveryClaim) confirm(row *models.ContactReminderScheduled, day time.Time, subject, body string, now time.Time, lastFailure reminderFailure) error {
 	ch, r := &row.UserNotificationChannel, &row.ContactReminder
 	receipt := reminderReceipt{
-		lastFailure: lastFailure,
-		ScheduleID:  row.ID, ScheduledAt: receiptInstant(row.ScheduledAt), CreatedAt: receiptInstant(row.CreatedAt), DueSince: (*receiptInstant)(row.DueSince),
+		lastFailure: lastFailure, failureResetAt: ch.FailureResetAt,
+		ScheduleID: row.ID, ScheduledAt: receiptInstant(row.ScheduledAt), CreatedAt: receiptInstant(row.CreatedAt), DueSince: (*receiptInstant)(row.DueSince),
 		Day: day, SentAt: receiptInstant(now), UserID: *ch.UserID, Target: reminderTarget(ch), Subject: subject, Body: body,
 		Type: r.Type, CalendarType: r.CalendarType, Year: r.Year, Month: r.Month, Date: r.Day,
 		OriginalYear: r.OriginalYear, OriginalMonth: r.OriginalMonth, OriginalDay: r.OriginalDay,
@@ -161,13 +162,16 @@ func confirmChannelSuccess(tx *gorm.DB, channel *models.UserNotificationChannel,
 	if channel.UserID == nil || *channel.UserID != receipt.UserID || reminderTarget(channel) != receipt.Target {
 		return nil
 	}
-	at := time.Time(receipt.SentAt).UTC()
+	if !sameFailurePeriod(channel.FailureResetAt, receipt.failureResetAt) {
+		return nil
+	}
 	// Storage may have been down even for the confirmation itself. Only
 	// reminder failures after this acceptance belong to the current streak.
 	var later int64
 	if channel.Fails == 0 && !channel.DisabledByFailures {
-		// Recording an ordinary success is not a channel preference edit.
-		return tx.Model(channel).UpdateColumn("failure_reset_at", at).Error
+		// Success orders rejections by provider return. Moving the manual
+		// reset marker here would also exclude later in-flight failures.
+		return nil
 	}
 	// A failed commit can roll back or merely lose its reply. SQLite
 	// can reuse a rolled-back history ID, so exclude only the observed
@@ -181,7 +185,7 @@ func confirmChannelSuccess(tx *gorm.DB, channel *models.UserNotificationChannel,
 	// A newer success or manual reset may already have cleared part of
 	// that suffix. A late confirmation can only shorten the current streak.
 	later = min(later, int64(channel.Fails))
-	updates := map[string]any{"failure_reset_at": at, "fails": later}
+	updates := map[string]any{"fails": later}
 	// Auto-paused channels keep their schedules through edits. Resume
 	// those rows in place, including attempts already due before recovery.
 	if channel.DisabledByFailures && later < maxChannelFails {

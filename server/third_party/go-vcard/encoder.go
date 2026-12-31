@@ -122,7 +122,8 @@ func formatContentLine(key string, field *Field, version string, format contentF
 		// A quoted-pair belongs to the MIME address. Neither TEXT nor URI
 		// escaping preserves the bytes of a bracketed Content-ID.
 		s += ":" + field.Value
-	} else if isURIValue(key, field, version) || version == "4.0" && key == FieldClientPIDMap {
+	} else if isURIValue(key, field, version) || version == "4.0" && key == FieldClientPIDMap ||
+		format != legacyRevision && mediaReference(key, field, version) {
 		// URI values are not TEXT: escaping the comma breaks data: PHOTO URIs.
 		// Encode line breaks/backslashes as URI octets, never as content lines.
 		s += ":" + uriValueFormatter.Replace(referenceValue(key, version, field.Value))

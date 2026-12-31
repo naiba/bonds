@@ -136,6 +136,9 @@ func setupSQLiteTestDB(t *testing.T, disableFKConstraintMigration bool) *gorm.DB
 		t.Fatalf("Failed to get underlying sql.DB: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
+	// Each idle connection retains its entire in-memory schema and data.
+	// Release it after this test and its subtests, not at package exit.
+	t.Cleanup(func() { sqlDB.Close() })
 	if err := database.AutoMigrate(db); err != nil {
 		t.Fatalf("Failed to migrate test database: %v", err)
 	}

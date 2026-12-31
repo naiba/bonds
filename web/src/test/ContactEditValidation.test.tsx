@@ -141,7 +141,7 @@ function createTestQueryClient() {
 function renderWithProviders(client = createTestQueryClient()) {
   return render(
     <QueryClientProvider client={client}>
-      <ConfigProvider>
+      <ConfigProvider theme={{ token: { motion: false } }}>
         <App>
           <MemoryRouter initialEntries={["/vaults/v1/contacts/c1"]}>
             <Routes>
@@ -488,6 +488,71 @@ describe("ContactEdit Validation", () => {
       ),
     );
   }, CONTACT_EDIT_VALIDATION_TIMEOUT_MS);
+
+  it.each(["labels", "in flight", "given name"])(
+    "validates the last accepted structured profile when retrying %s",
+    async (mode) => {
+      const data = { id: "c1", last_name: "Hill", suffix: "II" };
+      vi.mocked(api.contacts.contactsDetail).mockResolvedValue({ data });
+      vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValue({
+        data,
+      });
+      const labels = vi.mocked(api.contactLabels.contactsLabelsCreate);
+      const update = vi.mocked(api.contacts.contactsUpdate);
+      const pending = pendingRead();
+      update.mockImplementationOnce(async () => {
+        await pending.promise;
+        return { data };
+      });
+      labels.mockRejectedValueOnce(new Error("Label unavailable"));
+      renderWithProviders();
+      await screen.findByRole("heading", { name: /Hill/, level: 2 });
+      fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+      const suffix = await screen.findByDisplayValue("II");
+      const first = await screen.findByLabelText("First name");
+      if (mode === "given name") {
+        fireEvent.change(first, { target: { value: "June" } });
+      }
+      fireEvent.change(suffix, { target: { value: "III" } });
+      fireEvent.mouseDown(
+        await screen.findByRole("combobox", { name: "Labels" }),
+      );
+      fireEvent.click(await screen.findByText("Friends"));
+      const save = await screen.findByRole("button", { name: /save/i });
+      fireEvent.click(save);
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      if (mode === "in flight") {
+        fireEvent.change(suffix, { target: { value: "IV" } });
+      }
+      pending.resolve();
+      await screen.findByText("Label unavailable");
+      expect(suffix).toHaveValue(mode === "in flight" ? "IV" : "III");
+      if (mode === "given name") {
+        // The imported exception ends once the user commits a given name.
+        fireEvent.change(first, { target: { value: "" } });
+        fireEvent.click(save);
+        await screen.findAllByText(/First name or nickname is required/i);
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(labels).toHaveBeenCalledTimes(1);
+        return;
+      }
+      fireEvent.click(save);
+      await waitFor(() => expect(labels).toHaveBeenCalledTimes(2));
+      expect(labels).toHaveBeenLastCalledWith("v1", "c1", { label_id: 8 });
+      expect(update).toHaveBeenCalledTimes(mode === "in flight" ? 2 : 1);
+      if (mode === "in flight") {
+        expect(update).toHaveBeenLastCalledWith(
+          "v1",
+          "c1",
+          expect.objectContaining({ suffix: "IV", changed_fields: ["suffix"] }),
+        );
+      }
+      await screen.findByText("Contact updated");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(screen.queryByLabelText("First name")).toBeNull();
+    },
+    CONTACT_EDIT_VALIDATION_TIMEOUT_MS,
+  );
 
   it(
     "blocks submission if both first_name and nickname are emptied out",

@@ -50,9 +50,10 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 	if current == nil {
 		return
 	}
-	if !eligible || hasLunarReminderSource(&current.ContactReminder) && !hasReminderDate(&current.ContactReminder) {
+	invalidDate := hasLunarReminderSource(&current.ContactReminder) && !hasReminderDate(&current.ContactReminder)
+	if !eligible || invalidDate {
 		// Materialized schedules are not authorization: membership and audience may change after scheduling.
-		if err := s.discardIneligibleSchedule(current); err != nil {
+		if err := s.discardIneligibleSchedule(current, invalidDate); err != nil {
 			log.Printf("[reminder-scheduler] Discard ineligible scheduled reminder %d: %v", current.ID, err)
 		}
 		return
@@ -97,7 +98,8 @@ func (s *ReminderSchedulerService) processOne(scheduled *models.ContactReminderS
 		Joins("JOIN users u ON u.id = ch.user_id").
 		Where("COALESCE(u.name_order, '') = ? AND COALESCE(u.locale, '') = ? AND COALESCE(u.enable_alternative_calendar, false) = ?", user.NameOrder, user.Locale, user.EnableAlternativeCalendar).
 		Where(map[string]any{
-			"c.id": contact.ID, "c.vault_id": contact.VaultID,
+			"ch.failure_reset_at": channel.FailureResetAt,
+			"c.id":                contact.ID, "c.vault_id": contact.VaultID,
 			"c.first_name": contact.FirstName, "c.middle_name": contact.MiddleName, "c.last_name": contact.LastName,
 			"c.maiden_name": contact.MaidenName, "c.nickname": contact.Nickname,
 			"c.prefix": contact.Prefix, "c.suffix": contact.Suffix,
@@ -211,8 +213,25 @@ func pendingDelivery(db *gorm.DB, row *models.ContactReminderScheduled) *gorm.DB
 		Where("id = ? AND scheduled_at = ? AND triggered_at IS NULL", row.ID, row.ScheduledAt)
 }
 
-func (s *ReminderSchedulerService) discardIneligibleSchedule(row *models.ContactReminderScheduled) error {
-	return pendingDelivery(s.db, row).Delete(&models.ContactReminderScheduled{}).Error
+func (s *ReminderSchedulerService) discardIneligibleSchedule(row *models.ContactReminderScheduled, invalidDate bool) error {
+	pending := pendingDelivery(s.db, row).
+		Where("contact_reminder_id = ? AND user_notification_channel_id = ?", row.ContactReminderID, row.UserNotificationChannelID)
+	if invalidDate {
+		// A concurrent correction may retain the same delivery instant.
+		r := &row.ContactReminder
+		unchanged := s.db.Model(&models.ContactReminder{}).Select("1").Where(map[string]any{
+			"id": row.ContactReminderID, "calendar_type": r.CalendarType,
+			"year": r.Year, "month": r.Month, "day": r.Day,
+			"original_year": r.OriginalYear, "original_month": r.OriginalMonth, "original_day": r.OriginalDay,
+		})
+		pending = pending.Where("EXISTS (?)", unchanged)
+	} else {
+		// The audience and its selection can come from different commits.
+		// Recheck eligibility in the DELETE so an expansion keeps due rows.
+		channels := reminderRecipientChannels(s.db, row.ContactReminderID, reminderRecipients(s.db))
+		pending = pending.Where("user_notification_channel_id NOT IN (?)", channels)
+	}
+	return pending.Delete(&models.ContactReminderScheduled{}).Error
 }
 
 func reminderDeliveryLocale(user *models.User) (string, bool) {

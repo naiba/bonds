@@ -11,8 +11,9 @@ type UserNotificationChannel struct {
 	PreferredTime *string `json:"preferred_time" gorm:"type:varchar(5)"`
 	Active        bool    `json:"active" gorm:"default:false"`
 	Fails         int     `json:"fails" gorm:"default:0"`
+	// Identifies the failure period started by a manual reset or redirect.
+	FailureResetAt *time.Time `json:"-"`
 	// A delayed confirmation can correct an automatic pause, never a user pause.
-	FailureResetAt     *time.Time `json:"-"`
 	DisabledByFailures bool       `json:"-" gorm:"default:false"`
 	VerifiedAt         *time.Time `json:"verified_at"`
 	VerificationToken  *string    `json:"verification_token"`

@@ -100,6 +100,12 @@ test.describe("Contact Summary Card", () => {
     expect(response.status()).toBe(201);
     const imported = (await response.json()).data;
     expect(imported).toMatchObject({ imported_count: 1, skipped_count: 0 });
+    const labelResponse = await page.request.post(
+      "/api" + new URL(page.url()).pathname + "/settings/labels",
+      { headers, data: { name: "Gardeners" } },
+    );
+    expect(labelResponse.ok()).toBe(true);
+    const label = (await labelResponse.json()).data;
     const path = contacts + "/" + imported.contacts[0].id;
     await page.goto(path);
     const title = page.getByRole("heading", { name: "Dr Rose II", exact: true, level: 2 });
@@ -129,6 +135,62 @@ test.describe("Contact Summary Card", () => {
     expect(lines).toEqual(
       expect.arrayContaining(["FN:Dr Rose III", "N:;;Rose;Dr;III", "BDAY:1992-04-11"]),
     );
+
+    // A successful profile update can be followed by a failed label POST.
+    // Retrying that label must not require a given name or a second PUT.
+    const profileStatuses: number[] = [];
+    page.on("response", (result) => {
+      if (
+        result.url().endsWith("/api" + path) &&
+        result.request().method() === "PUT"
+      )
+        profileStatuses.push(result.status());
+    });
+    let attempts = 0;
+    await page.route("**/api" + path + "/labels", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      expect(route.request().postDataJSON()).toEqual({ label_id: label.id });
+      if (++attempts === 1)
+        return route.fulfill({
+          status: 503,
+          json: { success: false, error: { message: "Label unavailable" } },
+        });
+      return route.continue();
+    });
+    await page
+      .getByRole("button", { name: "edit Edit", exact: true })
+      .first()
+      .click();
+    await dialog.locator("#suffix").fill("IV");
+    const labels = dialog.locator(".ant-select").filter({
+      has: page.locator("#label_ids"),
+    });
+    await labels.click();
+    const menu = page.locator(".ant-select-dropdown:visible");
+    await expect(menu).toHaveCSS("transform", "none");
+    await menu.getByText("Gardeners", { exact: true }).click();
+    await expect(labels).toContainText("Gardeners");
+    await dialog.locator("#suffix").click();
+    const save = dialog.getByRole("button", { name: /^Save$/ });
+    await save.click();
+    await expect(page.getByText("Label unavailable")).toBeVisible();
+    await expect(dialog.locator("#first_name")).toHaveValue("");
+    await expect(dialog.locator("#suffix")).toHaveValue("IV");
+    await expect(save).not.toHaveClass(/ant-btn-loading/);
+    await save.click();
+    await expect(dialog).toBeHidden();
+    expect(profileStatuses).toEqual([200]);
+    expect(attempts).toBe(2);
+    await page.reload();
+    const updated = page.getByRole("heading", { name: "Dr Rose IV", level: 2 });
+    await expect(updated).toBeVisible();
+    const assigned = await page.request.get("/api" + path + "/labels", { headers });
+    expect((await assigned.json()).data).toMatchObject([{ label_id: label.id }]);
+    const savedCard = await page.request.get("/api" + path + "/vcard", { headers });
+    expect((await savedCard.text()).split("\r\n")).toEqual(
+      expect.arrayContaining(["FN:Dr Rose IV", "N:;;Rose;Dr;IV", "BDAY:1992-04-11"]),
+    );
+    await updated.screenshot({ path: info.outputPath("structured-name-retry.png") });
     expect(await page.pageErrors()).toEqual([]);
   });
 

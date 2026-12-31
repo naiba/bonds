@@ -136,6 +136,16 @@ func saveChannel(tx *gorm.DB, ch *models.UserNotificationChannel, rebuild bool, 
 	return scheduleAllContactReminders(tx, ch.ID, *ch.UserID)
 }
 
+// Only a user reset or a different destination starts a new period.
+// Two edits under the channel lock can share a database timestamp.
+func nextFailureReset(previous *time.Time, now time.Time) *time.Time {
+	at := now.UTC().Truncate(time.Microsecond)
+	if previous != nil && !at.After(*previous) {
+		at = previous.UTC().Truncate(time.Microsecond).Add(time.Microsecond)
+	}
+	return &at
+}
+
 func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotificationChannelRequest) (*dto.NotificationChannelResponse, error) {
 	// A failed repair only blocks edits that would retime an old delivery.
 	channel := channelsForReminderScheduling(s.db.Model(&models.UserNotificationChannel{})).
@@ -158,7 +168,7 @@ func (s *NotificationService) Update(id uint, userID string, req dto.UpdateNotif
 		// for channels that do not require address verification.
 		if targetChanged {
 			ch.Fails = 0
-			ch.FailureResetAt = new(time.Now().UTC())
+			ch.FailureResetAt = nextFailureReset(ch.FailureResetAt, time.Now())
 			ch.DisabledByFailures = false
 			fields = append(fields, "fails", "failure_reset_at", "disabled_by_failures")
 		}
@@ -207,7 +217,7 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 		}
 		// 手动重新启用后，不能让下一次失败立刻再次停用渠道。
 		ch.Fails = 0
-		ch.FailureResetAt = new(time.Now().UTC())
+		ch.FailureResetAt = nextFailureReset(ch.FailureResetAt, time.Now())
 		ch.DisabledByFailures = false
 		ch.Active = true
 		return saveChannel(tx, ch, true, "active", "verified_at", "fails", "failure_reset_at", "disabled_by_failures")

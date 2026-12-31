@@ -197,3 +197,40 @@ func TestLegacyReferenceRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// Check the actual wire as well as the next decode. TEXT escaping a
+// comma makes even a correctly parsed reference unreadable on reimport.
+func TestMediaReferenceRoundTrip(t *testing.T) {
+	for _, tc := range []struct{ version, property, value string }{
+		{"2.1", "PHOTO;VALUE=URL", "https://example.org/photo?a,b"},
+		{"2.1", "LOGO;VALUE=url", "https://example.org/logo,a%2Cb#part"},
+		{"2.1", "SOUND;VALUE=Url", "data:audio/basic;base64,QUJD"},
+		{"2.1", "PHOTO", "https://example.org/portrait,a"},
+		{"3.0", "LOGO", "https://example.org/brand,a"},
+		{"3.0", "PHOTO", "data:image/png;base64,QUJD"},
+		{"3.0", "KEY", "data:application/octet-stream;base64,QUJD"},
+		{"4.0", "PHOTO", "https://example.org/photo?a,b"},
+	} {
+		t.Run(tc.version+"/"+tc.property, func(t *testing.T) {
+			key, _, _ := strings.Cut(tc.property, ";")
+			text := "BEGIN:VCARD\r\nVERSION:" + tc.version + "\r\nitem." + tc.property + ":" + tc.value + "\r\nNOTE:A\\,B\r\nBDAY:19920411\r\nEND:VCARD\r\n"
+			for round := 0; round <= 2; round++ {
+				card, err := NewDecoder(strings.NewReader(text)).Decode()
+				if err != nil || card.Value(key) != tc.value || card.Value(FieldNote) != "A,B" || card.Value(FieldBirthday) != "19920411" {
+					t.Fatalf("read %d: %q: %v", round, text, err)
+				}
+				var wire, revision strings.Builder
+				if err := NewEncoder(&wire).Encode(card); err != nil {
+					t.Fatal(err)
+				}
+				if err := NewEncoder(&revision).EncodeWireRevision(card); err != nil {
+					t.Fatal(err)
+				}
+				text = wire.String()
+				if !strings.Contains(text, ":"+tc.value+"\r\n") || !strings.Contains(revision.String(), ":"+tc.value+"\r\n") || !strings.Contains(text, "NOTE:A\\,B\r\n") {
+					t.Errorf("wire=%q revision=%q", text, revision.String())
+				}
+			}
+		})
+	}
+}

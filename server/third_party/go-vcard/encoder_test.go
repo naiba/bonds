@@ -201,7 +201,13 @@ func TestEncoderDefaultURIValues(t *testing.T) {
 		}
 		photo := "PHOTO:data:image/png;base64,aGVsbG8=\r\n"
 		if version == "3.0" {
-			photo = "PHOTO:data:image/png;base64\\,aGVsbG8=\r\n"
+			var legacy bytes.Buffer
+			if err := NewEncoder(&legacy).EncodeRevision(card); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(legacy.Bytes(), []byte("PHOTO:data:image/png;base64\\,aGVsbG8=\r\n")) {
+				t.Errorf("lost legacy photo revision: %q", legacy.String())
+			}
 		}
 		for _, expected := range []string{photo, "URL:https://example.test/a,b\r\n", "IMPP:xmpp:person@example.test,a\r\n", "NOTE:Text\\, comma\r\n"} {
 			if !bytes.Contains(output.Bytes(), []byte(expected)) {

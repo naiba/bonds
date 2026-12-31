@@ -451,6 +451,11 @@ func TestBirthdayReceiptRetryAfterHeartbeat(t *testing.T) {
 	withBirthdaySchedulers(t, ctx, func(t *testing.T, first *gorm.DB) {
 		id := decemberBirthdayReminder(t, ctx)
 		ch := reminderChannelForTest(t, ctx)
+		// A clean channel needs no write on success. Start with a failure
+		// so the outage interrupts a real streak reset, not a preference edit.
+		if err := ctx.db.Model(&ch).Update("fails", 1).Error; err != nil {
+			t.Fatal(err)
+		}
 		mail := &preferenceChangeMailer{change: func() {
 			// A slow provider still needs only the normal minute heartbeat.
 			time.Sleep(61 * time.Second)
@@ -468,11 +473,18 @@ func TestBirthdayReceiptRetryAfterHeartbeat(t *testing.T) {
 		if err := ctx.db.First(&claim, "contact_reminder_id=?", id).Error; err != nil || claim.Receipt != nil || renewals.Load() != 2 || failures.Load() < 2 {
 			t.Fatalf("missing partial outage: failures=%d renewals=%d receipt=%v err=%v", failures.Load(), renewals.Load(), claim.Receipt != nil, err)
 		}
+		if got := reminderChannelForTest(t, ctx).Fails; got != 1 {
+			t.Fatalf("streak changed during outage: %d", got)
+		}
 		time.Sleep(5 * time.Second)
 		if err := ctx.db.First(&claim, claim.ID).Error; err != nil || claim.Receipt == nil {
 			t.Errorf("receipt not saved on the first recovered tick: %v", err)
 			time.Sleep(time.Minute)
 		}
+		if got := reminderChannelForTest(t, ctx).Fails; got != 0 {
+			t.Fatalf("streak not reset on recovery: %d", got)
+		}
+		t.Logf("failed writes=%d renewals=%d receipt restored and streak reset", failures.Load(), renewals.Load())
 		replica := NewReminderSchedulerService(ctx.db, mail, nil)
 		replica.ProcessDueReminders()
 		replica.ProcessDueReminders()

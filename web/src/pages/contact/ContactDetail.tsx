@@ -855,7 +855,9 @@ export default function ContactDetail() {
   const editSession = editor.session;
   // Imported contacts can have an N with no given name. Only those
   // profiles may keep a structured name without a first name or nickname.
-  const original = editSession?.value.initialValues;
+  // The form defaults are only available at open. Once a PUT is accepted,
+  // label retries and further edits must validate against that saved name.
+  const original = editSession?.value.profile;
   const retainsStructuredName = (get: (key: string) => string | undefined) =>
     !original?.first_name?.trim() &&
     !original?.nickname?.trim() &&
