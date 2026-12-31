@@ -84,7 +84,7 @@ func (f *DefaultCardDAVClientFactory) NewClient(uri, username, password string, 
 	if err != nil {
 		return nil, err
 	}
-	return davResourceClient{client}, nil
+	return davResourceClient{Client: client, origin: davSubscriptionHost(uri)}, nil
 }
 
 type fallbackAuthTransport struct {

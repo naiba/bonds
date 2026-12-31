@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+
 	"regexp"
 	"strconv"
 	"strings"
@@ -48,7 +49,19 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		condition.cardRejected = false
 		condition.sent = true
 	}
-	response, err := transport.RoundTrip(request)
+	// go-webdav puts the entire href in Path, escaping '%' a second
+	// time. Apply only the path and query, never a different authority.
+	wire := request
+	if target, ok := request.Context().Value(davRequestTargetKey{}).(davRequestTarget); ok && request.URL.Path == target.href {
+		wire = request.Clone(request.Context())
+		wire.URL.Path, wire.URL.RawPath = target.url.Path, target.url.RawPath
+		wire.URL.RawQuery, wire.URL.ForceQuery = target.url.RawQuery, target.url.ForceQuery
+	}
+	response, err := transport.RoundTrip(wire)
+	if wire != request && response != nil {
+		// GetAddressObject reads Request.URL.Path as the resource identity.
+		response.Request = request
+	}
 	if condition != nil && response != nil && (!condition.sent || write) {
 		condition.status = response.StatusCode
 	}

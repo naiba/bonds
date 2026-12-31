@@ -197,30 +197,8 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 		return
 	}
 
-	// Share the contact data across books, but bind the UID to each mapping. For a durable request,
-	// defer even the export until a worker has claimed this attempt.
-	var base vcard.Card
-	export := func() error {
-		if base != nil {
-			return nil
-		}
-		var err error
-		exporter := *s.vcardService
-		exporter.db = exporter.db.WithContext(parent)
-		base, err = exporter.ExportContactToVCard(contactID, vaultID)
-		if err != nil {
-			return fmt.Errorf("export contact to vCard: %w", err)
-		}
-		return nil
-	}
-	if only == nil {
-		// An unqueued notification needs the digest to compare with an
-		// active publisher. Failed preparation must not create a request.
-		if err := export(); err != nil {
-			log.Printf("[dav-push] %v", err)
-			return
-		}
-	}
+	exporter := *s.vcardService
+	exporter.db = exporter.db.WithContext(parent)
 	requeue := func(book string, id uint) {
 		if retry == nil {
 			retry = make(map[string]uint)
@@ -247,9 +225,21 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 				}
 			}()
 
+			// A child row such as ANNIVERSARY can commit during the
+			// previous book's PUT without changing the contact timestamps.
+			// Never reuse that book's card to satisfy this book's request.
+			var base vcard.Card
 			var client CardDAVClient
 			if only == nil {
+				// A one-off call needs the digest for an active lease.
+				// Failed preparation must not create a reservation.
 				var err error
+				base, err = exporter.ExportContactToVCard(contactID, vaultID)
+				if err != nil {
+					failed = true
+					log.Printf("[dav-push] export contact to vCard: %v", err)
+					return
+				}
 				client, err = s.publicationClient(&sub)
 				if err != nil {
 					failed = true
@@ -317,8 +307,13 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 					requeue(sub.ID, state.ID)
 				}
 			}()
-			if only != nil {
-				if err = export(); err == nil {
+			// Even a direct call can claim a queued edit that arrived
+			// during preparation. Read it after consuming the request.
+			if only != nil || state.PushRequested {
+				base, err = exporter.ExportContactToVCard(contactID, vaultID)
+				if err != nil {
+					err = fmt.Errorf("export contact to vCard: %w", err)
+				} else if only != nil {
 					client, err = s.publicationClient(&sub)
 				}
 				if err != nil {

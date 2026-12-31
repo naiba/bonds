@@ -81,9 +81,9 @@ func withPushOwner(db *gorm.DB, sub *models.AddressBookSubscription, id string, 
 	})
 }
 
-// The card is exported once for all subscribers. While another PUT is
-// in flight a pull can replace the birthday and advance its mapping. Never
-// pair that newer ETag with the old export, even if the UID did not change.
+// A pull can replace the birthday and advance its mapping between
+// subscriptions. Never pair that newer ETag with an old local edit,
+// even if the UID did not change.
 var errDavExportOutdated = errors.New("contact edited since vCard export")
 
 func localDavEdit(current, exported *models.Contact) bool {

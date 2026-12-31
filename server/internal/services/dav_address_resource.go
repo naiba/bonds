@@ -13,13 +13,97 @@ import (
 	"github.com/emersion/go-webdav/carddav"
 )
 
-// Only these two REPORTs carry complete cards. SyncCollection returns paths
-// and versions and must not be interpreted as an empty address book.
-type davResourceClient struct{ *carddav.Client }
+type davResourceClient struct {
+	*carddav.Client
+	origin string
+}
+
+type davRequestTargetKey struct{}
+
+type davRequestTarget struct {
+	href string
+	url  *url.URL
+}
+
+// A push-only book can use the endpoint itself as the collection. go-webdav
+// joins anything without a leading slash to that endpoint, including a full
+// URL. Resolve same-origin hrefs before both the write and its recovery.
+func (c davResourceClient) requestPath(ctx context.Context, href string, object bool) (context.Context, string, error) {
+	if !strings.Contains(href, "://") && !strings.HasPrefix(href, "//") && !strings.Contains(href, "%") {
+		return ctx, href, nil
+	}
+	// REPORT returns decoded object names. A literal '%' in a filename
+	// is data, even if the configured collection contains URL escapes.
+	var name string
+	if object && strings.HasPrefix(href, "/") && !strings.HasPrefix(href, "//") {
+		start := strings.LastIndexByte(href, '/') + 1
+		href, name = href[:start], href[start:]
+		if !strings.Contains(href, "%") {
+			return ctx, href + name, nil
+		}
+	}
+	u, err := url.Parse(href)
+	if err != nil {
+		return nil, "", err
+	}
+	if u.IsAbs() || u.Host != "" {
+		if u.User != nil || davSubscriptionHost(href) != c.origin {
+			return nil, "", errDavObjectChanged
+		}
+		if u.Path == "" {
+			u.Path = "/"
+		}
+	}
+	if !strings.HasPrefix(u.Path, "/") {
+		return ctx, href, nil
+	}
+	path := u.RequestURI() + name
+	if path != u.Path+name {
+		if name != "" {
+			u.RawPath = u.EscapedPath() + url.PathEscape(name)
+			u.Path += name
+		}
+		// The library accepts only URL.Path. Preserve escaped separators
+		// on the wire and in the path used to verify the receipt.
+		ctx = context.WithValue(ctx, davRequestTargetKey{}, davRequestTarget{path, u})
+	}
+	return ctx, path, nil
+}
+
+func (c davResourceClient) PutAddressObject(ctx context.Context, href string, card vcard.Card) (*carddav.AddressObject, error) {
+	ctx, path, err := c.requestPath(ctx, href, true)
+	if err != nil {
+		return nil, err
+	}
+	return c.Client.PutAddressObject(ctx, path, card)
+}
+
+func (c davResourceClient) GetAddressObject(ctx context.Context, href string) (*carddav.AddressObject, error) {
+	ctx, path, err := c.requestPath(ctx, href, true)
+	if err != nil {
+		return nil, err
+	}
+	return c.Client.GetAddressObject(ctx, path)
+}
+
+func (c davResourceClient) RemoveAll(ctx context.Context, href string) error {
+	ctx, path, err := c.requestPath(ctx, href, true)
+	if err != nil {
+		return err
+	}
+	return c.Client.RemoveAll(ctx, path)
+}
+
+// Only query and multiget REPORTs carry complete cards. SyncCollection
+// returns paths and versions and must not be treated as an empty book.
 type davAddressReport struct{}
 type davSyncReport struct{}
 
 func (c davResourceClient) SyncCollection(ctx context.Context, book string, query *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+	ctx, book, err := c.requestPath(ctx, book, false)
+	if err != nil {
+		return nil, err
+	}
 	// An incomplete initial listing also makes a missing path look removed.
 	ctx = context.WithValue(ctx, davSyncReport{}, true)
 	return c.Client.SyncCollection(ctx, book, query)
@@ -104,10 +188,18 @@ func checkDavSyncReport(body []byte) error {
 }
 
 func (c davResourceClient) QueryAddressBook(ctx context.Context, book string, query *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+	ctx, book, err := c.requestPath(ctx, book, false)
+	if err != nil {
+		return nil, err
+	}
 	return c.Client.QueryAddressBook(context.WithValue(ctx, davAddressReport{}, true), book, query)
 }
 
 func (c davResourceClient) MultiGetAddressBook(ctx context.Context, book string, query *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+	ctx, book, err := c.requestPath(ctx, book, false)
+	if err != nil {
+		return nil, err
+	}
 	return c.Client.MultiGetAddressBook(context.WithValue(ctx, davAddressReport{}, true), book, query)
 }
 
