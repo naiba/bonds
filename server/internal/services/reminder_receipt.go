@@ -124,6 +124,15 @@ func persistReminderReceipt(db *gorm.DB, owner *models.ContactReminderDeliveryCl
 			}
 			// A commit can succeed even if the sender missed its response.
 			// Check after reclaiming this ID so concurrent consumption is visible.
+			// Channel deletion also deletes history, even when it happens
+			// after consumption. Older deliveries may only have history.
+			var accepted int64
+			if err := tx.Model(&models.ContactReminderAcceptance{}).Where("delivery_id = ?", owner.ID).Count(&accepted).Error; err != nil {
+				return err
+			}
+			if accepted != 0 {
+				return tx.Delete(&copy).Error
+			}
 			var logged int64
 			if err := tx.Model(&models.UserNotificationSent{}).Where("reminder_delivery_id = ?", owner.ID).Count(&logged).Error; err != nil {
 				return err

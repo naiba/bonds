@@ -32,3 +32,22 @@ func TestSQLiteFixtureLifetime(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteFixtureIsolation(t *testing.T) {
+	for _, disableFK := range []bool{false, true, false, true} {
+		db := setupSQLiteTestDB(t, disableFK)
+		var keys int
+		if err := db.Raw("SELECT count(*) FROM pragma_foreign_key_list('contacts')").Scan(&keys).Error; err != nil || (keys == 0) != disableFK {
+			t.Fatalf("disableFK=%t, contacts foreign keys=%d: %v", disableFK, keys, err)
+		}
+		for _, statement := range []string{
+			"CREATE TABLE fixture_changes (payload BLOB)",
+			"INSERT INTO fixture_changes VALUES (zeroblob(4194304))",
+			"INSERT INTO contact_reminder_acceptances (delivery_id,contact_reminder_id) VALUES (1, 1)",
+		} {
+			if err := db.Exec(statement).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

@@ -38,9 +38,12 @@ type ContactSubscriptionState struct {
 	// publication until its exact revision can be withdrawn from this book.
 	RetiringUID *string `json:"-"`
 	// RejectedEtag remembers the last local-wins revision independently of pushes.
-	RejectedEtag string    `json:"-" gorm:"size:256"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	RejectedEtag string `json:"-" gorm:"size:256"`
+	// RejectedDigest suppresses repeated tagless conflicts. It never
+	// authorizes a PUT or DELETE, even if the server later supplies a tag.
+	RejectedDigest string    `json:"-" gorm:"size:64;not null;default:''"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // DavDisplacedPath marks a preferred filename that a publication left

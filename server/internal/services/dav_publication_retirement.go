@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -67,21 +68,21 @@ func claimDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state 
 	return claimed && err == nil, err
 }
 
-func (s *DavPushService) withdrawPublication(sub *models.AddressBookSubscription, state models.ContactSubscriptionState) {
+func (s *DavPushService) withdrawPublication(ctx context.Context, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) {
 	target := contactRemoteDeletionTarget{
 		ContactSubscriptionState: state, DistantUUID: *state.RetiringUID,
 		URI: sub.URI, Username: sub.Username, AddressBookPath: sub.AddressBookPath,
 	}
-	s.pushContactDeleteTargets([]contactRemoteDeletionTarget{target}, true)
+	s.pushContactDeleteTargets(ctx, []contactRemoteDeletionTarget{target}, true)
 }
 
 // Recover a stopped publisher or an interrupted DELETE before starting
 // the next pull. Push-only books can finish their writes without importing.
-func (s *DavPushService) resumeDavWithdrawals(subID, vaultID string) error {
+func (s *DavPushService) resumeDavWithdrawals(ctx context.Context, subID, vaultID string) error {
 	var pending []contactRemoteDeletionTarget
 	// Capture endpoint and mapping together. A change of address book
 	// between this read and a retry must not redirect a queued DELETE.
-	query := s.db.Table("contact_subscription_states AS state").
+	query := s.db.WithContext(ctx).Table("contact_subscription_states AS state").
 		Select("state.*, state.retiring_uid AS distant_uuid, book.uri, book.username, book.address_book_path").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
 		Where("book.id = ? AND book.vault_id = ? AND book.active = ? AND (book.sync_way & ?) != 0", subID, vaultID, true, SyncWayPush).
@@ -93,8 +94,8 @@ func (s *DavPushService) resumeDavWithdrawals(subID, vaultID string) error {
 	if err != nil || len(pending) == 0 {
 		return err
 	}
-	s.pushContactDeleteTargets(pending, true)
-	return nil
+	s.pushContactDeleteTargets(ctx, pending, true)
+	return ctx.Err()
 }
 
 func retiringDavEcho(tx *gorm.DB, sub *models.AddressBookSubscription, obj carddav.AddressObject) (bool, error) {
@@ -142,7 +143,7 @@ func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publi
 	}
 	updates := map[string]any{
 		"retiring_uid": nil, "push_lease_until": nil, "push_attempt_id": "", "push_requested": true, "pending_create": true,
-		"distant_uri": reservation, "distant_etag": "", "rejected_etag": "", "card_digest": "",
+		"distant_uri": reservation, "distant_etag": "", "rejected_etag": "", "rejected_digest": "", "card_digest": "",
 	}
 	if state.RetiringUID != nil {
 		updates["assigned_uid"] = nil

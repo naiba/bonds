@@ -235,7 +235,7 @@ func (s *DavSyncService) discoverAddressBookPath(ctx context.Context, client Car
 // export to this book and never use the queued content as a new revision.
 func (s *DavPushService) resumeDavPushes(ctx context.Context, subID, vaultID string) error {
 	var pending []models.ContactSubscriptionState
-	query := s.db.Table("contact_subscription_states AS state").Select("state.id, state.contact_id").
+	query := s.db.WithContext(ctx).Table("contact_subscription_states AS state").Select("state.id, state.contact_id").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
 		Joins("JOIN contacts ON contacts.id = state.contact_id AND contacts.vault_id = book.vault_id AND contacts.deleted_at IS NULL").
 		Where("book.id = ? AND book.vault_id = ? AND book.active = ? AND (book.sync_way & ?) != 0", subID, vaultID, true, SyncWayPush).
@@ -252,9 +252,9 @@ func (s *DavPushService) resumeDavPushes(ctx context.Context, subID, vaultID str
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.pushContactRevisions(state.ContactID, vaultID, map[string]uint{subID: state.ID})
+		s.pushContactRevisionsContext(ctx, state.ContactID, vaultID, map[string]uint{subID: state.ID})
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID string) (*dto.TriggerSyncResponse, error) {
@@ -265,7 +265,10 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	push := NewDavPushService(s.db, s.clientService, s.vcardService)
 	push.SetClientFactory(s.clientFactory)
 	push.scheduled = scheduled
-	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := CalendarWriteTransaction(s.db.WithContext(ctx), func(tx *gorm.DB) error {
 		var sub models.AddressBookSubscription
 		if err := lockDavBook(tx, subID, vaultID, &sub); err != nil {
 			return err
@@ -274,10 +277,13 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	}); err != nil {
 		return nil, err
 	}
-	if err := push.resumeDavWithdrawals(subID, vaultID); err != nil {
+	if err := push.resumeDavWithdrawals(ctx, subID, vaultID); err != nil {
 		return nil, err
 	}
 	if err := push.resumeDavPushes(ctx, subID, vaultID); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	sub, password, err := s.clientService.beginPull(subID, vaultID)
@@ -638,6 +644,12 @@ func (s *DavSyncService) upsertFromObject(
 				}
 			}
 			echo := uid == incoming && matchesDavCard(state.CardDigest, obj.Card)
+			// A rejected tagless edit can reappear with a strong tag. It
+			// is still a replay, not a receipt for a local publication.
+			if !echo && state.RejectedDigest != "" && state.RejectedDigest == davCardDigest(obj.Card) {
+				contactID, action = state.ContactID, "skipped"
+				return nil
+			}
 			if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) && !echo {
 				contactID, action = state.ContactID, "skipped"
 				if state.ID == 0 {
@@ -717,11 +729,11 @@ func (s *DavSyncService) upsertFromObject(
 			// fields. Preserve the last accepted URI and ETag across this conflict.
 			mapping := models.ContactSubscriptionState{
 				ContactID: contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path,
-				DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag, CardDigest: digest,
+				DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag, RejectedDigest: digest,
 			}
 			return tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-				DoUpdates: clause.AssignmentColumns([]string{"rejected_etag", "pending_create", "card_digest"}),
+				DoUpdates: clause.AssignmentColumns([]string{"rejected_etag", "rejected_digest", "pending_create"}),
 			}).Create(&mapping).Error
 		}
 
@@ -784,7 +796,7 @@ func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, d
 	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "rejected_etag", "pending_create", "card_digest", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "rejected_etag", "rejected_digest", "pending_create", "card_digest", "updated_at"}),
 	}).Create(&state).Error
 }
 
@@ -876,7 +888,7 @@ func (s *DavSyncService) SyncAllDue(ctx context.Context) error {
 			log.Printf("[dav-sync] sync failed for subscription %s: %v", sub.ID, err)
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (s *DavSyncService) GetSyncLogs(subID, vaultID string, page, perPage int) ([]dto.DavSyncLogResponse, response.Meta, error) {

@@ -777,3 +777,47 @@ func TestLunarOneTimeLegacySchedule(t *testing.T) {
 		})
 	}
 }
+
+// Some old one-offs retained their actual Gregorian date but no lunar year.
+// A successful 06:00 delivery must not turn back into a pending 09:00 item.
+func TestLegacyLunarDeliveryOnPreservedStart(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	atReminderTime(t, "2028-10-04 05:00", func(t *testing.T) {
+		ch := reminderChannelForTest(t, ctx)
+		if err := ctx.db.Model(&ch).Update("preferred_time", "06:00").Error; err != nil {
+			t.Fatal(err)
+		}
+		r := models.ContactReminder{ContactID: ctx.contactID, Label: "Festival", Type: "one_time", Year: new(2028), Month: new(10), Day: new(4), CalendarType: "lunar", OriginalMonth: new(8), OriginalDay: new(15), Audience: models.ReminderAudienceAllVaultUsers, CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+		if err := ctx.db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := scheduleReminderRecipients(ctx.db, &r, time.Now(), nil); err != nil {
+			t.Fatal(err)
+		}
+		BackfillImportantDateReminderSchedules(ctx.db)
+		row := onlyPendingReminder(t, ctx, r.ID)
+		if !row.ScheduledAt.Equal(time.Now().Add(time.Hour)) {
+			t.Fatalf("schedule %v", row.ScheduledAt)
+		}
+		checkOnlyReminderDay(t, ctx, r.ID, "2028-10-04")
+		mail := &mockMailer{}
+		time.Sleep(time.Hour)
+		NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+		time.Sleep(time.Hour)
+		for _, step := range []string{"sent", "backfill", "removed"} {
+			if step == "backfill" {
+				BackfillImportantDateReminderSchedules(ctx.db)
+			}
+			if step == "removed" {
+				if err := NewNotificationService(ctx.db).Delete(ch.ID, ctx.userID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+			items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+			if err != nil || len(items) != 1 || items[0].ID != r.ID || items[0].NextOccurrence != nil || items[0].NumberTimesTriggered != 1 || len(mail.calls) != 1 {
+				t.Errorf("%s: want one delivery and no upcoming date, sends=%d list=%+v err=%v", step, len(mail.calls), items, err)
+			}
+		}
+	})
+}

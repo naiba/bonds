@@ -1,13 +1,17 @@
 package testutil
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/naiba/bonds/internal/config"
 	"github.com/naiba/bonds/internal/database"
 	"gorm.io/driver/postgres"
@@ -139,10 +143,81 @@ func setupSQLiteTestDB(t *testing.T, disableFKConstraintMigration bool) *gorm.DB
 	// Each idle connection retains its entire in-memory schema and data.
 	// Release it after this test and its subtests, not at package exit.
 	t.Cleanup(func() { sqlDB.Close() })
-	if err := database.AutoMigrate(db); err != nil {
+	if err := initializeSQLiteFixture(db, sqlDB, disableFKConstraintMigration); err != nil {
 		t.Fatalf("Failed to migrate test database: %v", err)
 	}
 	return db
+}
+
+// Building every table and index for every test can exhaust the service
+// package timeout. Cache only the pristine migrated bytes, separately for
+// each foreign-key mode. No test data, connection or GORM state is shared.
+type sqliteFixture struct {
+	sync.Mutex
+	image []byte
+}
+
+var withConstraints, withoutConstraints sqliteFixture
+
+func initializeSQLiteFixture(db *gorm.DB, pool *sql.DB, disableFK bool) error {
+	fixture := &withConstraints
+	if disableFK {
+		fixture = &withoutConstraints
+	}
+	fixture.Lock()
+	defer fixture.Unlock()
+	if fixture.image == nil {
+		if err := database.AutoMigrate(db); err != nil {
+			return err
+		}
+	} else {
+		// AutoMigrate also initializes GORM's model metadata. Lazy parsing
+		// inside one synctest clock would bind its completion channels to
+		// that clock and break a second clock using the same fixture.
+		for _, model := range database.AllModels() {
+			if err := (&gorm.Statement{DB: db}).Parse(model); err != nil {
+				return err
+			}
+		}
+	}
+	conn, err := pool.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return conn.Raw(func(raw any) error {
+		dest := raw.(*sqlite3.SQLiteConn)
+		if fixture.image == nil {
+			// System SQLite builds without serialization keep using the
+			// freshly migrated connection and migrate again next time.
+			fixture.image, _ = dest.Serialize("main")
+			return nil
+		}
+		// Deserialize has a fixed size. Copy into the test's own growable
+		// database so inserts and schema changes are unrestricted.
+		source, err := (&sqlite3.SQLiteDriver{}).Open(":memory:")
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		src := source.(*sqlite3.SQLiteConn)
+		if err := src.Deserialize(fixture.image, "main"); err != nil {
+			return err
+		}
+		backup, err := dest.Backup("main", src, "main")
+		if err != nil {
+			return err
+		}
+		done, err := backup.Step(-1)
+		finishErr := backup.Finish()
+		if err != nil {
+			return err
+		}
+		if !done {
+			return fmt.Errorf("incomplete SQLite fixture backup")
+		}
+		return finishErr
+	})
 }
 
 func TestJWTConfig() *config.JWTConfig {

@@ -10,6 +10,7 @@ import (
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -182,6 +183,14 @@ func deleteAccountVaults(tx *gorm.DB, accountID string) error {
 }
 
 func deleteVaultCascade(tx *gorm.DB, vaultIDs []string, accountUsers *gorm.DB) error {
+	// Publishers take the book before the contact. Lock all affected
+	// books in the same order before acquiring any contact, including
+	// when an account owns several vaults.
+	var books []string
+	if err := tx.Model(&models.AddressBookSubscription{}).Where("vault_id IN ?", vaultIDs).
+		Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Order("id").Pluck("id", &books).Error; err != nil {
+		return err
+	}
 	for _, id := range vaultIDs {
 		if err := lockVaultCompanyOwnersForDeletion(tx, id); err != nil {
 			return fmt.Errorf("lock vault company owners: %w", err)
@@ -304,7 +313,6 @@ func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 			&models.ContactCompany{},
 			&models.ContactLifeMetric{},
 			&models.ActivityParticipant{},
-			&models.ContactSubscriptionState{},
 		}
 		for _, m := range contactPivotModels {
 			if err := tx.Unscoped().Where("contact_id IN ?", contactIDs).Delete(m).Error; err != nil {
@@ -411,7 +419,9 @@ func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 		}
 	}
 
-	// Remove the subscription history, displaced filenames and live mappings together.
+	// Mappings belong to the book, not the contact. After a move the
+	// original book can still owe a withdrawal even if this vault goes away.
+	// Remove its own mappings and refusal receipts together.
 	var subIDs []string
 	if err := tx.Model(&models.AddressBookSubscription{}).Where("vault_id = ?", vaultID).Pluck("id", &subIDs).Error; err != nil {
 		return fmt.Errorf("pluck AddressBookSubscription ids: %w", err)

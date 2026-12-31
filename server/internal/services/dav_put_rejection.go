@@ -67,7 +67,7 @@ func settleDavRejection(tx *gorm.DB, row *models.ContactSubscriptionState, owned
 			return errDavObjectChanged
 		}
 		if publish {
-			row.DistantURI, row.DistantEtag, row.RejectedEtag = "", "", ""
+			row.DistantURI, row.DistantEtag, row.RejectedEtag, row.RejectedDigest = "", "", "", ""
 			row.RetiringUID, row.PushRequested = nil, true
 		} else {
 			*row = models.ContactSubscriptionState{}

@@ -421,6 +421,12 @@ func matchesReminderDate(r *models.ContactReminder, day time.Time) bool {
 	if reminderSeriesYear(r) != nil {
 		return day.Equal(reminderSeriesStart(r, day))
 	}
+	// A legacy one-off can have an exact Gregorian start which differs
+	// from the projected anniversary. Keep recognizing actual deliveries
+	// on older anniversaries too, just as before start dates were stored.
+	if r.Type == "one_time" && lacksLunarSourceYear(r) && ReminderSourceYear(r) != nil && day.Equal(reminderSeriesStart(r, day)) {
+		return true
+	}
 	for _, candidate := range anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, day.Year()) {
 		if candidate.Equal(day) {
 			return true

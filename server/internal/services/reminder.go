@@ -355,7 +355,7 @@ func deleteReminderDependents(tx, reminders *gorm.DB) error {
 
 func deleteLockedReminderDependents(tx *gorm.DB, ids []uint) error {
 	for batch := range slices.Chunk(ids, reminderQueryBatchSize) {
-		for _, child := range []any{&models.ContactReminderScheduled{}, &models.ContactReminderStart{}, &models.ContactReminderSelectedUser{}} {
+		for _, child := range []any{&models.ContactReminderAcceptance{}, &models.ContactReminderScheduled{}, &models.ContactReminderStart{}, &models.ContactReminderSelectedUser{}} {
 			if err := tx.Where("contact_reminder_id IN ?", batch).Delete(child).Error; err != nil {
 				return err
 			}

@@ -27,7 +27,7 @@ type davWriteCondition struct {
 }
 
 func needsDavRevisionLookup(state models.ContactSubscriptionState) bool {
-	return state.CardDigest != "" || state.DistantEtag == "" || state.RejectedEtag != ""
+	return state.CardDigest != "" || state.DistantEtag == "" || state.RejectedEtag != "" || state.RejectedDigest != ""
 }
 
 // A new href may already be occupied on the server. Existing mappings
@@ -404,7 +404,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 // Both revision columns are nullable on legacy mappings. GORM reads an
 // absent revision into the same empty Go string as an explicit empty tag.
 func matchingDavState(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.DB {
-	return matchingDavWrite(tx, state).Where("COALESCE(rejected_etag, '') = ?", state.RejectedEtag)
+	return matchingDavWrite(tx, state).Where("COALESCE(rejected_etag, '') = ? AND rejected_digest = ?", state.RejectedEtag, state.RejectedDigest)
 }
 
 // A delayed REPORT can record a conflict during a PUT. Its rejected

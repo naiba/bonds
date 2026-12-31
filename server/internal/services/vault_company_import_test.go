@@ -50,11 +50,16 @@ func TestVaultCascadeWithIncomingCompanyContact(t *testing.T) {
 			syncer.db = db
 			inserted, resume := make(chan struct{}), make(chan struct{})
 			var barrier, releaseOnce sync.Once
+			var incomingPID int
 			release := func() { releaseOnce.Do(func() { close(resume) }) }
 			const hook = "test:pause_incoming_contact_after_vault_fk"
 			if err := db.Callback().Create().After("gorm:create").Register(hook, func(tx *gorm.DB) {
 				if tx.Statement.Table == "contacts" {
 					barrier.Do(func() {
+						if err := tx.Session(&gorm.Session{NewDB: true}).Raw("SELECT pg_backend_pid()").Scan(&incomingPID).Error; err != nil {
+							tx.AddError(err)
+							return
+						}
 						close(inserted)
 						select {
 						case <-resume:
@@ -107,6 +112,12 @@ func TestVaultCascadeWithIncomingCompanyContact(t *testing.T) {
 			defer deadline.Stop()
 			tick := time.NewTicker(10 * time.Millisecond)
 			defer tick.Stop()
+			// Pull already holds the book, so the cascade waits for it before
+			// it can reach the vault FK. Import only holds the latter.
+			waitTable := "vaults"
+			if entry == "subscription" {
+				waitTable = (models.AddressBookSubscription{}).TableName()
+			}
 			waiting := false
 			for !waiting {
 				select {
@@ -114,15 +125,20 @@ func TestVaultCascadeWithIncomingCompanyContact(t *testing.T) {
 					cascadeFinished = true
 					t.Fatalf("cascade did not wait for admitted contact: %v", err)
 				case <-deadline.C:
-					t.Fatal("vault FK wait not observed")
+					t.Fatalf("cascade did not wait for incoming transaction on %s", waitTable)
 				case <-tick.C:
 					var count int64
-					if err := db.Raw(`SELECT count(*) FROM pg_stat_activity a WHERE a.pid<>pg_backend_pid() AND a.wait_event_type='Lock' AND a.query LIKE '%vaults%' AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.relation='vaults'::regclass)`).Scan(&count).Error; err != nil {
+					if err := db.Raw(`SELECT count(*) FROM pg_stat_activity a
+                        WHERE a.wait_event_type='Lock' AND a.query LIKE ?
+                        AND ? = ANY(pg_blocking_pids(a.pid))
+                        AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.relation=?::regclass)`,
+						"%"+waitTable+"%", incomingPID, waitTable).Scan(&count).Error; err != nil {
 						t.Fatal(err)
 					}
 					waiting = count > 0
 				}
 			}
+			t.Logf("cascade blocked by incoming transaction on %s", waitTable)
 			release()
 			incomingErr := <-incomingDone
 			incomingFinished = true
@@ -131,7 +147,7 @@ func TestVaultCascadeWithIncomingCompanyContact(t *testing.T) {
 			if incomingErr != nil || cascadeErr != nil {
 				t.Fatalf("incoming employment/cascade must serialize: incoming=%v cascade=%v", incomingErr, cascadeErr)
 			}
-			for _, model := range []any{&models.Vault{}, &models.Contact{}, &models.Company{}} {
+			for _, model := range []any{&models.Vault{}, &models.Contact{}, &models.Company{}, &models.AddressBookSubscription{}} {
 				q := db.Unscoped().Model(model)
 				if _, ok := model.(*models.Vault); ok {
 					q = q.Where("id = ?", vault)
@@ -142,6 +158,10 @@ func TestVaultCascadeWithIncomingCompanyContact(t *testing.T) {
 				if err := q.Count(&count).Error; err != nil || count != 0 {
 					t.Fatalf("cascade left %T: count=%d err=%v", model, count, err)
 				}
+			}
+			var mappings int64
+			if err := db.Model(&models.ContactSubscriptionState{}).Where("address_book_subscription_id = ?", sub.ID).Count(&mappings).Error; err != nil || mappings != 0 {
+				t.Fatalf("orphan mappings=%d %v", mappings, err)
 			}
 			var jobs int64
 			if err := db.Model(&models.ContactCompany{}).Count(&jobs).Error; err != nil || jobs != 0 {

@@ -55,7 +55,7 @@ func TestBirthdayReceiptAfterDisablingAnnualReminder(t *testing.T) {
 }
 
 func TestConfirmedBirthdayReceiptRecovery(t *testing.T) {
-	for _, scenario := range []string{"once", "persistent", "deleted", "redirected", "channel_removed"} {
+	for _, scenario := range []string{"once", "persistent", "deleted", "redirected", "channel_removed", "removed_after_consumption"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
 			atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
@@ -125,7 +125,21 @@ func TestConfirmedBirthdayReceiptRecovery(t *testing.T) {
 				if err := applyReminderReceipt(ctx.db, &pending, &receipt); err != nil {
 					t.Fatal(err)
 				}
-				if scenario == "channel_removed" {
+				if scenario == "removed_after_consumption" {
+					if err := NewNotificationService(ctx.db).Delete(ch.ID, ctx.userID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if scenario == "channel_removed" || scenario == "removed_after_consumption" {
+					// The sender missed the commit response. Another replica
+					// consumed it before the sender could persist the same ID again.
+					for range 2 {
+						if err := persistReminderReceipt(ctx.db, &pending, &receipt); err != nil {
+							t.Fatal(err)
+						}
+						NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+					}
+
 					assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 0)
 					assertRecipientCount(t, ctx.db, &models.ContactReminderScheduled{}, "user_notification_channel_id", ch.ID, 0)
 					assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 0)
@@ -133,6 +147,11 @@ func TestConfirmedBirthdayReceiptRecovery(t *testing.T) {
 					if err := ctx.db.First(&tracked, id).Error; err != nil || len(mail.calls) != 1 || tracked.NumberTimesTriggered != 1 || tracked.LastTriggeredAt == nil || !tracked.LastTriggeredAt.Equal(sentAt) {
 						t.Fatalf("sends=%d count=%d last=%v err=%v", len(mail.calls), tracked.NumberTimesTriggered, tracked.LastTriggeredAt, err)
 					}
+					assertRecipientCount(t, ctx.db, &models.ContactReminderAcceptance{}, "contact_reminder_id", id, 1)
+					if err := NewReminderService(ctx.db).Delete(id, ctx.contactID, ctx.vaultID); err != nil {
+						t.Fatal(err)
+					}
+					assertRecipientCount(t, ctx.db, &models.ContactReminderAcceptance{}, "contact_reminder_id", id, 0)
 					return
 				}
 				logs, err := NewNotificationService(ctx.db).ListLogs(ch.ID, ctx.userID)

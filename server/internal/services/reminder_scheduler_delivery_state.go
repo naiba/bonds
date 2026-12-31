@@ -293,6 +293,14 @@ func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.Conta
 	if parent.Error != nil {
 		return parent.Error
 	}
+	// The parent lock serializes this marker with reminder removal. Roll
+	// it back together with the claim, counter and successor on any error.
+	if parent.RowsAffected != 0 {
+		accepted := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.ContactReminderAcceptance{DeliveryID: deliveryID, ContactReminderID: reminder.ID})
+		if accepted.Error != nil || accepted.RowsAffected == 0 {
+			return accepted.Error
+		}
+	}
 	var channel models.UserNotificationChannel
 	if err := reminderWrite(tx).Preload("User").First(&channel, scheduled.UserNotificationChannelID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

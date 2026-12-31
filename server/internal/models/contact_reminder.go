@@ -71,6 +71,13 @@ type ContactReminderDeliveryClaim struct {
 	Receipt                   *string    `json:"-" gorm:"type:text"`
 }
 
+// A delivery can outlive its channel and its notification history. Only
+// the claim ID and its parent's lifetime are needed to prevent re-accounting.
+type ContactReminderAcceptance struct {
+	DeliveryID        uint `gorm:"primaryKey;autoIncrement:false"`
+	ContactReminderID uint `gorm:"not null;index"`
+}
+
 type ContactReminderScheduled struct {
 	ID                        uint      `json:"id" gorm:"primaryKey;autoIncrement"`
 	UserNotificationChannelID uint      `json:"user_notification_channel_id" gorm:"not null;index"`

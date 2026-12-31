@@ -93,7 +93,9 @@ func (s *NotificationService) Create(userID string, req dto.CreateNotificationCh
 // Channel creation and edits share the recipient lock with date and
 // timezone edits, even if there is no pending row to lock yet.
 func (s *NotificationService) withReminderRecipient(userID string, write func(*gorm.DB) error) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	// SQLite ignores FOR UPDATE. Reserve its writer before reading the
+	// recipient so a concurrent commit cannot invalidate this snapshot.
+	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var user models.User
 		if err := reminderWrite(tx).Select("id").First(&user, "id = ?", userID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
