@@ -67,6 +67,96 @@ async function navigateToTab(
 }
 
 test.describe("Contact Summary Card", () => {
+  test("vCard dial links preserve the entire telephone subscriber", async ({
+    page,
+  }, info) => {
+    await setupVault(page, "dialing");
+    const contacts = new URL(page.url()).pathname + "/contacts";
+    const headers = {
+      Authorization:
+        "Bearer " + (await page.evaluate(() => localStorage.getItem("token"))),
+    };
+    const numbers = [
+      [
+        "*#06#;phone-context=example.com",
+        "*%2306%23;phone-context=example.com",
+      ],
+      [
+        "##21#;PHONE-CONTEXT=+1-202;flag=%23",
+        "%23%2321%23;PHONE-CONTEXT=+1-202;flag=%23",
+      ],
+      [
+        "+123;isub=desk?west%2F2;label=A%20B%3Bext%3D9",
+        "+123;isub=desk%3Fwest%2F2;label=A%20B%3Bext%3D9",
+      ],
+      ["+12025550123;ext=45", "+12025550123;ext=45"],
+    ];
+    const card = [
+      "BEGIN:VCARD",
+      "VERSION:4.0",
+      "FN:Garden Desk",
+      ...numbers.map(([value]) => "TEL;VALUE=uri:tel:" + value),
+      "TEL;VALUE=text:+1 202 555 0100",
+      "TEL;VALUE=text:TeL:+12025550195",
+      "END:VCARD",
+      "",
+    ].join("\r\n");
+    const response = await page.request.post("/api" + contacts + "/import", {
+      headers,
+      multipart: {
+        file: {
+          name: "garden.vcf",
+          mimeType: "text/vcard",
+          buffer: Buffer.from(card),
+        },
+      },
+    });
+    expect(response.status()).toBe(201);
+    const imported = (await response.json()).data;
+    expect(imported).toMatchObject({ imported_count: 1, skipped_count: 0 });
+    const path = contacts + "/" + imported.contacts[0].id;
+    const stored = await page.request.get(
+      "/api" + path + "/contactInformation",
+      { headers },
+    );
+    expect(stored.ok()).toBe(true);
+    const expected = [
+      ...numbers,
+      ["+1 202 555 0100", "+12025550100"],
+      ["TeL:+12025550195", "+12025550195"],
+    ];
+    expect(
+      (await stored.json()).data
+        .map((row: { data: string }) => row.data)
+        .sort(),
+    ).toEqual(expected.map(([value]) => value).sort());
+    await page.goto(path);
+    await navigateToTab(page, "Summary", true);
+    const phones = page.getByTestId("summary-contact-info");
+    await expect(phones.locator('a[href^="tel:"]')).toHaveCount(
+      expected.length,
+    );
+    await phones.screenshot({ path: info.outputPath("phone-links.png") });
+    for (const [display, subscriber] of expected) {
+      const link = phones.getByRole("link", { name: display, exact: true });
+      await expect(link).toBeVisible();
+      // A correct-looking href can still leave the dial string in a URL fragment.
+      const parts = await link.evaluate((node: HTMLAnchorElement) => ({
+        href: node.href,
+        path: node.pathname,
+        search: node.search,
+        hash: node.hash,
+      }));
+      expect.soft(parts).toEqual({
+        href: "tel:" + subscriber,
+        path: subscriber,
+        search: "",
+        hash: "",
+      });
+    }
+    expect(await page.pageErrors()).toEqual([]);
+  });
+
   test("empty summary card should be hidden in read mode", async ({ page }) => {
     await setupVault(page, "summary-visible");
     await goToContacts(page);

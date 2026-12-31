@@ -1,3 +1,4 @@
+import ReloadDatePreferences from "./ReloadDatePreferences";
 import { Spin } from "antd";
 import CalendarDatePicker, {
   type CalendarDatePickerValue,
@@ -17,6 +18,7 @@ export default function ContactFirstMetPicker({
 }: ContactFirstMetPickerProps) {
   const preferences = useDateFormat();
   const today = useViewerToday(timeZone ?? preferences.tz);
+  if (!timeZone && preferences.isLoadingError) return <ReloadDatePreferences />;
   if (!timeZone && preferences.isPending) return <Spin size="small" />;
 
   // Limiting the options alone still lets Today submit the browser's yesterday.

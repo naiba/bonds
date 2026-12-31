@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Locator } from "@playwright/test";
-import { pickCalendarOption } from "./calendar-picker";
+import { pickCalendarOption, selectBirthdateType } from "./calendar-picker";
 
 test.afterEach(async ({ page }) => {
   expect(await page.pageErrors()).toEqual([]);
@@ -2956,11 +2956,239 @@ for (const scenario of ["default", "custom", "unsent"]) {
   );
 }
 
+test("reload date preferences without discarding a new contact", async ({
+  page,
+}, info) => {
+  const { contacts, token } = await setupEditor(page);
+  const prefs = "/api/settings/preferences";
+  const settings = await page.request.put(prefs, {
+    headers: { Authorization: "Bearer " + token },
+    data: { timezone: "Asia/Tokyo" },
+  });
+  expect((await settings.json()).data.timezone).toBe("Asia/Tokyo");
+  await page.clock.setFixedTime(new Date("2026-06-14T16:00:00Z"));
+  let unavailable = true;
+  await page.route(prefs, (route) =>
+    unavailable
+      ? route.fulfill({
+          status: 503,
+          json: {
+            success: false,
+            error: { message: "Preferences unavailable" },
+          },
+        })
+      : route.continue(),
+  );
+  await page.goto(contacts + "/create");
+  const name = page.getByPlaceholder("First name");
+  await name.fill("Iris");
+  const meeting = page
+    .locator(".ant-form-item")
+    .filter({
+      has: page
+        .locator("label")
+        .filter({ hasText: /^First met(?:\s*\(optional\))?$/ }),
+    })
+    .last();
+  const today = meeting.getByRole("button", { name: "Today" });
+  const reload = meeting.getByRole("button", { name: /Reload.*Preferences/ });
+  await expect(reload).toBeVisible();
+  await expect(today).toHaveCount(0);
+  await meeting.screenshot({ path: info.outputPath("preferences-retry.png") });
+  unavailable = false;
+  await reload.click();
+  await today.click();
+  await expect(meeting.locator(".ant-space-compact .ant-select")).toHaveText([
+    "2026",
+    "June",
+    "15",
+  ]);
+  await expect(name).toHaveValue("Iris");
+});
+
+test.describe("Important date precision", () => {
+  test.use({ timezoneId: "America/Los_Angeles" });
+  test("expanding a saved month waits for the viewer day", async ({ page }) => {
+    const { api, token, contacts } = await setupEditor(page);
+    const prefs = "/api/settings/preferences";
+    const settings = await page.request.put(prefs, {
+      headers: { Authorization: "Bearer " + token },
+      data: { timezone: "Asia/Tokyo", date_format: "YYYY-MM-DD" },
+    });
+    expect((await settings.json()).data.timezone).toBe("Asia/Tokyo");
+    const path =
+      contacts + "/" + (await api(contacts, { first_name: "Rose" })).id;
+    const entry = await api(path + "/dates", {
+      label: "Graduation",
+      calendar_type: "gregorian",
+      date_precision: "month",
+      year: 2020,
+      month: 8,
+    });
+    const gate = Promise.withResolvers<void>();
+    await page.clock.setFixedTime(new Date("2026-06-14T16:00:00Z"));
+    await page.route(prefs, async (route) => {
+      await gate.promise;
+      await route.continue();
+    });
+    const card = page
+      .locator(".ant-card")
+      .filter({ hasText: "Important Dates" });
+    const edit = card.getByRole("button", { name: /edit/i });
+    const modal = page.locator(".ant-modal:visible");
+    const fields = modal.locator(".ant-space-compact .ant-select");
+    const ready = page.waitForResponse(prefs);
+    try {
+      await page.goto(path);
+      await page.getByRole("button", { name: "Profile and contact" }).click();
+      await expect(edit).toBeVisible();
+      // A premature opening captures the fallback zone even after preferences arrive.
+      if (await edit.isEnabled()) {
+        await edit.click();
+        await expect(fields).toHaveText(["2020", "August"]);
+      }
+    } finally {
+      gate.resolve();
+    }
+    expect((await ready).ok()).toBe(true);
+    if (!(await modal.isVisible())) await edit.click();
+    await expect(fields).toHaveText(["2020", "August"]);
+    await modal.getByText("Full date", { exact: true }).click();
+    await expect(fields).toHaveCount(3);
+    const selected = await fields.allTextContents();
+    const update = page.waitForResponse(
+      (r) =>
+        r.url().endsWith("/api" + path + "/dates/" + entry.id) &&
+        r.request().method() === "PUT",
+    );
+    await modal.getByRole("button", { name: /ok/i }).click();
+    expect((await update).status()).toBe(200);
+    const [stored] = await api(path + "/dates");
+    expect({
+      selected,
+      year: stored.year,
+      month: stored.month,
+      day: stored.day,
+    }).toEqual({
+      selected: ["2020", "August", "15"],
+      year: 2020,
+      month: 8,
+      day: 15,
+    });
+  });
+});
+
 for (const [browser, timezone, today] of [
   ["America/Los_Angeles", "Asia/Tokyo", 15],
   ["Asia/Tokyo", "America/Los_Angeles", 14],
   ["Asia/Tokyo", "Asia/Tokyo", 15],
 ] as const) {
+  test.describe(`important date in ${timezone} from ${browser}`, () => {
+    test.use({ timezoneId: browser });
+    test("saves the untouched viewer day and schedules its reminder", async ({
+      page,
+    }, info) => {
+      const { api, contacts, token, vault } = await setupEditor(page);
+      const preferences = "/api/settings/preferences";
+      const prefs = await page.request.put(preferences, {
+        headers: { Authorization: "Bearer " + token },
+        data: { timezone, date_format: "YYYY-MM-DD" },
+      });
+      expect((await prefs.json()).data.timezone).toBe(timezone);
+      const contact = await api(contacts, { first_name: "Lily" });
+      const path = contacts + "/" + contact.id;
+      await page.clock.setFixedTime(new Date("2026-06-14T16:00:00Z"));
+      const gate = Promise.withResolvers<void>();
+      const loading = page.waitForRequest(preferences);
+      await page.route(preferences, async (route) => {
+        await gate.promise;
+        await route.continue();
+      });
+      const profile = page.getByRole("button", { name: "Profile and contact" });
+      const card = page
+        .locator(".ant-card")
+        .filter({ hasText: "Important Dates" });
+      const add = card.getByRole("button", { name: /add/i });
+      try {
+        await page.goto(path);
+        await loading;
+        await profile.click();
+        await expect(add).toBeVisible();
+        expect.soft(await add.isEnabled()).toBe(false);
+      } finally {
+        gate.resolve();
+      }
+      await add.click();
+      const modal = page.locator(".ant-modal:visible");
+      await expect(modal).toHaveCSS("transform", "none");
+      const fields = modal.locator(".ant-space-compact .ant-select");
+      await expect(fields).toHaveCount(3);
+      const initial = await fields.allTextContents();
+      await selectBirthdateType(page, modal);
+      await expect(modal.getByRole("switch")).toBeChecked();
+      await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
+      await modal.screenshot({ path: info.outputPath("default-birthday.png") });
+
+      const endpoint = "/api" + path + "/dates";
+      const loseReceipt = browser === timezone;
+      const writes: string[] = [];
+      await page.route(endpoint, async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        writes.push(route.request().postDataJSON().submission_id);
+        if (!loseReceipt || writes.length !== 1) return route.continue();
+        expect((await route.fetch()).status()).toBe(201);
+        await route.fulfill({
+          status: 502,
+          json: { success: false, error: { message: "Lost response" } },
+        });
+      });
+      async function submit() {
+        const saved = page.waitForResponse(
+          (r) => r.url().endsWith(endpoint) && r.request().method() === "POST",
+        );
+        await modal.getByRole("button", { name: /ok/i }).click();
+        return saved;
+      }
+      if (loseReceipt) {
+        expect((await submit()).status()).toBe(502);
+        await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+        expect(await api(path + "/dates")).toMatchObject([{ day: today }]);
+      }
+      const saved = await submit();
+      expect(saved.status()).toBe(201);
+      await expect(modal).toBeHidden();
+      expect(writes[0]).toBeTruthy();
+      expect(writes).toEqual(
+        loseReceipt ? [writes[0], writes[0]] : [writes[0]],
+      );
+      const date = { year: 2026, month: 6, day: today };
+      const birthday = { ...date, remind_me: true };
+      const stored = await api(path + "/dates");
+      const reminders = await api(path + "/reminders");
+      const pending = await api(vault + "/reminders");
+      expect.soft(initial).toEqual(["2026", "June", String(today)]);
+      expect.soft(saved.request().postDataJSON()).toMatchObject(birthday);
+      expect.soft((await saved.json()).data).toMatchObject(birthday);
+      expect.soft(stored).toMatchObject([birthday]);
+      expect.soft(reminders).toMatchObject([date]);
+      expect.soft(pending).toMatchObject([
+        {
+          next_occurrence: expect.stringMatching(
+            new RegExp("-06-" + today + "$"),
+          ),
+        },
+      ]);
+      await page.reload();
+      await profile.click();
+      await expect(
+        card.getByText("2026-06-" + today, { exact: true }),
+      ).toBeVisible();
+      await card.getByRole("button", { name: /edit/i }).click();
+      await expect(fields).toHaveText(["2026", "June", String(today)]);
+      await expect(modal.getByRole("switch")).toBeChecked();
+    });
+  });
+
   test.describe(`first meeting in ${timezone} from ${browser}`, () => {
     test.use({ timezoneId: browser });
     for (const action of ["create", "edit"]) {

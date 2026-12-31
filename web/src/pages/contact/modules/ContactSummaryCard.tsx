@@ -27,6 +27,17 @@ import { contactImportantDatesQuery } from "../contactImportantDatesQuery";
 
 const { Text } = Typography;
 
+function phoneHref(number: string) {
+  // Keep subscriber data out of URL queries and fragments. Encoding the
+  // whole number would double-escape existing escapes and hide parameters.
+  const subscriber = number
+    .replace(/\s+/g, "")
+    // Older imports and text fields can already contain the scheme.
+    .replace(/^tel:/i, "")
+    .replace(/[?#]/g, encodeURIComponent);
+  return `tel:${subscriber}`;
+}
+
 interface ContactSummaryCardProps {
   vaultId: string;
   contactId: string;
@@ -122,8 +133,9 @@ export default function ContactSummaryCard({
   const { data: relationshipTypesWithGroup = [] } = useQuery({
     queryKey: ["vaults", vaultId, "personalize", "relationship-types", "all"],
     queryFn: async () => {
-      const res =
-        await api.relationshipTypes.relationshipTypesList(String(vaultId));
+      const res = await api.relationshipTypes.relationshipTypesList(
+        String(vaultId),
+      );
       return res.data ?? [];
     },
     enabled: relationships.length > 0,
@@ -154,7 +166,10 @@ export default function ContactSummaryCard({
   const { data: genders = [] } = useQuery<PersonalizeItem[]>({
     queryKey: ["vaults", vaultId, "personalize", "genders"],
     queryFn: async () => {
-      const res = await api.personalize.personalizeDetail2(String(vaultId), "genders");
+      const res = await api.personalize.personalizeDetail2(
+        String(vaultId),
+        "genders",
+      );
       return res.data ?? [];
     },
   });
@@ -162,7 +177,10 @@ export default function ContactSummaryCard({
   const { data: pronouns = [] } = useQuery<PersonalizeItem[]>({
     queryKey: ["vaults", vaultId, "personalize", "pronouns"],
     queryFn: async () => {
-      const res = await api.personalize.personalizeDetail2(String(vaultId), "pronouns");
+      const res = await api.personalize.personalizeDetail2(
+        String(vaultId),
+        "pronouns",
+      );
       return res.data ?? [];
     },
   });
@@ -170,7 +188,10 @@ export default function ContactSummaryCard({
   const { data: religions = [] } = useQuery<PersonalizeItem[]>({
     queryKey: ["vaults", vaultId, "personalize", "religions"],
     queryFn: async () => {
-      const res = await api.personalize.personalizeDetail2(String(vaultId), "religions");
+      const res = await api.personalize.personalizeDetail2(
+        String(vaultId),
+        "religions",
+      );
       return res.data ?? [];
     },
   });
@@ -178,7 +199,10 @@ export default function ContactSummaryCard({
   const { data: contactInfoTypes = [] } = useQuery<PersonalizeItem[]>({
     queryKey: ["vaults", vaultId, "personalize", "contact-info-types"],
     queryFn: async () => {
-      const res = await api.personalize.personalizeDetail2(String(vaultId), "contact-info-types");
+      const res = await api.personalize.personalizeDetail2(
+        String(vaultId),
+        "contact-info-types",
+      );
       return res.data ?? [];
     },
   });
@@ -371,13 +395,12 @@ export default function ContactSummaryCard({
                 ) : null}
               </Text>
             ))}
-            {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
-            {phones.map((item: any) => (
+            {phones.map((item) => (
               <Text key={item.id} style={{ fontSize: 13 }}>
                 📱{" "}
                 {item.data ? (
                   <a
-                    href={`tel:${String(item.data).replace(/\s+/g, "")}`}
+                    href={phoneHref(item.data)}
                     rel="noopener noreferrer nofollow"
                     style={{
                       color: token.colorPrimary,

@@ -9,14 +9,10 @@ import type {
   ImportantDateTypeResponse,
 } from "@/api";
 import { useTranslation } from "react-i18next";
-import dayjs from "dayjs";
 import { useDateFormat } from "@/utils/dateFormat";
 import ImportantDatesModuleForm from "./ImportantDatesModuleForm";
 import { buildImportantDateRequest } from "@/utils/importantDatePrecision";
-import {
-  buildDefaultImportantDatePickerValue,
-  buildImportantDatePickerValue,
-} from "./importantDatesModuleHelpers";
+import { buildImportantDatePickerValue } from "./importantDatesModuleHelpers";
 import { contactImportantDatesQuery } from "../contactImportantDatesQuery";
 import type {
   ContactQueryScope,
@@ -72,6 +68,9 @@ export default function ImportantDatesModule({
       return res.data as UserPreferences | undefined;
     },
   });
+  // Editing a partial date can also fill in a day when precision changes.
+  const waitForPreferences =
+    dateFormats.isPending || dateFormats.isLoadingError;
   const altCalendar = prefs?.enable_alternative_calendar ?? false;
 
   const { data: dateTypes = [] } = useQuery<ImportantDateTypeResponse[]>({
@@ -122,6 +121,7 @@ export default function ImportantDatesModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
+          disabled={waitForPreferences}
           onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
@@ -135,7 +135,7 @@ export default function ImportantDatesModule({
         isLoading={isLoading}
         alternativeCalendarEnabled={altCalendar}
         dateFormats={dateFormats}
-        onEdit={openEdit}
+        onEdit={waitForPreferences ? undefined : openEdit}
         onDelete={(id) => {
           deleteMutation.mutate({
             kind: "delete",
@@ -166,13 +166,9 @@ export default function ImportantDatesModule({
           <ImportantDatesModuleForm
             key={session.key}
             formId={formId}
+            timeZone={dateFormats.tz}
             initialValues={
-              session.value
-                ? formValues(session.value)
-                : {
-                    calendarDate: buildDefaultImportantDatePickerValue(dayjs()),
-                    remind_me: false,
-                  }
+              session.value ? formValues(session.value) : undefined
             }
             dateTypes={selectableDateTypes}
             altCalendar={altCalendar}

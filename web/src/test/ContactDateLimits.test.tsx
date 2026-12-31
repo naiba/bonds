@@ -1,3 +1,4 @@
+import ContactFirstMetPicker from "@/pages/contact/ContactFirstMetPicker";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -65,3 +66,56 @@ it.each([
     }
   },
 );
+
+it("does not offer UTC defaults when the first preference read fails", async () => {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, retryOnMount: false, staleTime: Infinity },
+    },
+  });
+  const key = ["settings", "preferences"];
+  await client.prefetchQuery({
+    queryKey: key,
+    queryFn: async () => {
+      throw new Error("Preferences unavailable");
+    },
+  });
+  client.setQueryData(
+    ["vaults", "garden", "settings", "date-types"],
+    [{ id: 1, label: "Birthdate", internal_type: "birthdate" }],
+  );
+  try {
+    vi.setSystemTime(new Date("2026-06-14T16:00:00Z"));
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <ConfigProvider>
+          <App>
+            <Form>
+              <ContactImportantDatesEditor vaultId="garden" />
+              <Form.Item name="first_met">
+                <ContactFirstMetPicker />
+              </Form.Item>
+            </Form>
+          </App>
+        </ConfigProvider>
+      </QueryClientProvider>,
+    );
+    expect(client.getQueryState(key)?.status).toBe("error");
+    expect
+      .soft(container.querySelectorAll(".ant-space-compact"))
+      .toHaveLength(0);
+    expect
+      .soft(screen.queryByRole("button", { name: "Today" }))
+      .not.toBeInTheDocument();
+    client.setQueryData(key, { timezone: "Asia/Tokyo" });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Today" }));
+    expect(container.querySelectorAll(".ant-space-compact")).toHaveLength(2);
+    expect(
+      container.querySelectorAll(".ant-space-compact")[1],
+    ).toHaveTextContent("2026June15");
+  } finally {
+    vi.useRealTimers();
+    client.clear();
+  }
+});

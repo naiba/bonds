@@ -16,6 +16,7 @@ import {
   formatDateOnly,
   timestampToDateInput,
 } from "@/utils/dateOnlyInput";
+import ReloadDatePreferences from "./ReloadDatePreferences";
 import ContactFirstMetPicker from "./ContactFirstMetPicker";
 import { sectionNavCards } from "@/pages/contact/sectionNavCards";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
@@ -2116,11 +2117,12 @@ export default function ContactDetail() {
             icon={<EditOutlined />}
             type="text"
             size="small"
-            disabled={dateFormats.isPending}
+            disabled={dateFormats.isPending || dateFormats.isLoadingError}
             onClick={() => void openEditContactModal()}
           >
             {t("common.edit")}
           </Button>
+          {dateFormats.isLoadingError && <ReloadDatePreferences />}
           <Button
             icon={contact.is_favorite ? <StarFilled /> : <StarOutlined />}
             type="text"

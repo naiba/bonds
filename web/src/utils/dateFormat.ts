@@ -95,8 +95,11 @@ function buildVariants(fmt: string, tz?: string): DateFormatVariants {
  * Hook that returns the user's date format preference and pre-built variants.
  * Shares the same query cache as Preferences page (queryKey: ["settings", "preferences"]).
  */
-export function useDateFormat(): DateFormatVariants & { isPending: boolean } {
-  const { data, isPending } = useQuery({
+export function useDateFormat(): DateFormatVariants & {
+  isPending: boolean;
+  isLoadingError: boolean;
+} {
+  const { data, isPending, isLoadingError } = useQuery({
     queryKey: ["settings", "preferences"],
     queryFn: async () => {
       const res = await api.preferences.preferencesList();
@@ -114,6 +117,7 @@ export function useDateFormat(): DateFormatVariants & { isPending: boolean } {
       data?.timezone || DEFAULT_TIMEZONE,
     ),
     isPending,
+    isLoadingError,
   };
 }
 

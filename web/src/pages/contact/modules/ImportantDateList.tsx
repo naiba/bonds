@@ -15,7 +15,7 @@ type ImportantDateListProps = {
   readonly isLoading: boolean;
   readonly alternativeCalendarEnabled: boolean;
   readonly dateFormats: DateFormatVariants;
-  readonly onEdit: (date: ImportantDate) => void;
+  readonly onEdit?: (date: ImportantDate) => void;
   readonly onDelete: (id: number) => void;
 };
 
@@ -85,7 +85,8 @@ export default function ImportantDateList({
                 type="text"
                 size="small"
                 icon={<EditOutlined />}
-                onClick={() => onEdit(date)}
+                disabled={!onEdit}
+                onClick={() => onEdit?.(date)}
               />,
               <Popconfirm
                 key="delete"

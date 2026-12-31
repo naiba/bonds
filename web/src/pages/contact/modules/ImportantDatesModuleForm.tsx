@@ -1,14 +1,18 @@
+import { useState } from "react";
 import { Form, Input, Select, Switch } from "antd";
 import { useTranslation } from "react-i18next";
 import CalendarDatePicker from "@/components/CalendarDatePicker";
 import { calendarDateRule } from "@/components/calendarDatePickerValue";
+import { useViewerToday } from "@/utils/dateFormat";
+import { buildDefaultImportantDatePickerValue } from "./importantDatesModuleHelpers";
 import type { ImportantDateTypeResponse } from "@/api";
 import { canScheduleImportantDateReminder } from "@/utils/importantDatePrecision";
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
 
 interface ImportantDatesModuleFormProps {
   readonly formId: string;
-  readonly initialValues: Partial<ImportantDateFormValues>;
+  readonly timeZone?: string;
+  readonly initialValues?: Partial<ImportantDateFormValues>;
   readonly dateTypes: readonly ImportantDateTypeResponse[];
   readonly altCalendar: boolean;
   readonly labels: {
@@ -23,6 +27,7 @@ interface ImportantDatesModuleFormProps {
 
 export default function ImportantDatesModuleForm({
   formId,
+  timeZone,
   initialValues,
   dateTypes,
   altCalendar,
@@ -30,6 +35,10 @@ export default function ImportantDatesModuleForm({
   onSubmit,
 }: ImportantDatesModuleFormProps) {
   const { t } = useTranslation();
+  // Each keyed form owns its opening zone. A preference refresh must not
+  // change the reference day used to fill missing parts of this draft.
+  const [draftZone] = useState(timeZone);
+  const today = useViewerToday(draftZone);
   const [form] = Form.useForm<ImportantDateFormValues>();
   const selectedTypeId = Form.useWatch("contact_important_date_type_id", form);
   const selectedType = dateTypes.find((dt) => dt.id === selectedTypeId);
@@ -41,7 +50,12 @@ export default function ImportantDatesModuleForm({
     <Form
       id={formId}
       form={form}
-      initialValues={initialValues}
+      initialValues={
+        initialValues ?? {
+          calendarDate: buildDefaultImportantDatePickerValue(today),
+          remind_me: false,
+        }
+      }
       layout="vertical"
       onFinish={onSubmit}
       onValuesChange={(changedValues: Partial<ImportantDateFormValues>) => {
@@ -102,6 +116,7 @@ export default function ImportantDatesModuleForm({
         ]}
       >
         <CalendarDatePicker
+          today={today}
           enableAlternativeCalendar={altCalendar}
           enableNoYear
           enableDatePrecision

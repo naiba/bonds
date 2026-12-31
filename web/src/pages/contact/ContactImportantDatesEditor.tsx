@@ -1,3 +1,4 @@
+import ReloadDatePreferences from "./ReloadDatePreferences";
 import { useQuery } from "@tanstack/react-query";
 import {
   Button,
@@ -57,11 +58,16 @@ export default function ContactImportantDatesEditor({
       return response.data ?? [];
     },
   });
-  const { data: preferences, isPending } = useQuery<UserPreferences>({
+  const {
+    data: preferences,
+    isPending,
+    isLoadingError,
+  } = useQuery<UserPreferences>({
     queryKey: ["settings", "preferences"],
     queryFn: async () => (await api.preferences.preferencesList()).data ?? {},
   });
   const today = useViewerToday(timeZone ?? preferences?.timezone);
+  if (!timeZone && isLoadingError) return <ReloadDatePreferences />;
   if (isPending) return <Spin size="small" />;
   const alternativeCalendarEnabled =
     preferences?.enable_alternative_calendar ?? false;

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   apiMock,
@@ -142,31 +142,65 @@ describe("ImportantDatesModule payloads", () => {
     expect(payload.year).toBeUndefined();
   }, 15000);
 
-  it("submits a new date with the default calendar date when fields are unchanged", async () => {
+  it("waits for the first usable preference result after an error", async () => {
     const user = userEvent.setup();
-
-    renderImportantDatesModule();
-
-    await user.click(screen.getByRole("button", { name: /add/i }));
-    await user.type(
-      screen.getByRole("textbox", { name: /label/i }),
-      "Graduation Day",
-    );
-    await user.click(screen.getByRole("button", { name: /ok/i }));
-
-    await waitFor(() => {
-      expect(apiMock.contactsDatesCreate).toHaveBeenCalled();
+    Object.assign(mockPrefsReturn as object, {
+      isError: true,
+      isLoadingError: true,
     });
-
-    const payload = apiMock.contactsDatesCreate.mock.calls[0][2];
-    expect(payload).toMatchObject({
-      label: "Graduation Day",
-      date_precision: "full",
-      calendar_type: "gregorian",
+    const { rerenderModule } = renderImportantDatesModule();
+    const add = screen.getByRole("button", { name: /add/i });
+    await user.click(add);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(apiMock.contactsDatesCreate).not.toHaveBeenCalled();
+    Object.assign(mockPrefsReturn as object, {
+      isError: false,
+      isLoadingError: false,
+      data: { timezone: "UTC" },
     });
-    expect(payload.day).toEqual(expect.any(Number));
-    expect(payload.month).toEqual(expect.any(Number));
-    expect(payload.year).toEqual(expect.any(Number));
+    rerenderModule({});
+    await user.click(add);
+    const dialog = await screen.findByRole("dialog");
+    // jsdom never sends the transition end that reveals the dialog.
+    await waitFor(() => expect(dialog).toHaveClass("ant-zoom-appear-active"));
+    fireEvent.transitionEnd(dialog);
+    await waitFor(() => expect(dialog).toBeVisible());
+  });
+
+  it("submits a new date with the default calendar date when fields are unchanged", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-31T16:00:00Z"));
+      Object.assign(mockPrefsReturn as object, {
+        data: { timezone: "Asia/Tokyo" },
+      });
+      const user = userEvent.setup();
+      const { rerenderModule } = renderImportantDatesModule();
+      await user.click(screen.getByRole("button", { name: /add/i }));
+      // A background preference refresh must not replace an open draft.
+      Object.assign(mockPrefsReturn as object, {
+        data: { timezone: "America/Los_Angeles" },
+      });
+      rerenderModule({});
+      await user.type(
+        screen.getByRole("textbox", { name: /label/i }),
+        "Graduation Day",
+      );
+      await user.click(screen.getByRole("button", { name: /ok/i }));
+      await waitFor(() =>
+        expect(apiMock.contactsDatesCreate).toHaveBeenCalledTimes(1),
+      );
+      expect(apiMock.contactsDatesCreate.mock.calls[0][2]).toMatchObject({
+        label: "Graduation Day",
+        date_precision: "full",
+        calendar_type: "gregorian",
+        year: 2027,
+        month: 1,
+        day: 1,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   }, 15000);
 
   it("submits full lunar dates with converted gregorian fields and original fields", async () => {

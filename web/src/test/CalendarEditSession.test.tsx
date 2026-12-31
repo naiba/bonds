@@ -57,9 +57,11 @@ it("mounts only the active calendar dialog and removes it after closing", async 
       </ConfigProvider>
     </QueryClientProvider>,
   );
-  const add = await screen.findAllByText("Add");
+  const add = await screen.findAllByRole("button", { name: /add/i });
   expect(add).toHaveLength(2);
   for (const button of add) {
+    // A date dialog is available only after the initial preferences read.
+    await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     const dialog = await screen.findByRole("dialog");
     // Include hidden shells, whose submit buttons still target a form ID.
