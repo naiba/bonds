@@ -541,3 +541,37 @@ func TestContactCalendarDistinctFields(t *testing.T) {
 		t.Fatal("unrelated name and first meeting changes must both survive")
 	}
 }
+
+func TestContactFavoriteSnapshotAndReceipt(t *testing.T) {
+	move, contact, vault, _, user := setupContactMoveTest(t)
+	db := move.db
+	svc := NewContactService(db)
+	var owner models.User
+	checkDavPublication(t, db.First(&owner, "id=?", user).Error)
+	other := models.User{AccountID: owner.AccountID, Email: "other-editor@example.org"}
+	checkDavPublication(t, db.Create(&other).Error)
+	checkDavPublication(t, db.Create(&models.UserVault{UserID: other.ID, VaultID: vault, Permission: models.PermissionEditor}).Error)
+	for _, want := range []bool{true, false} {
+		toggle, err := svc.ToggleFavorite(contact, user, vault)
+		checkDavPublication(t, err)
+		detail, err := svc.GetContact(contact, user, vault)
+		checkDavPublication(t, err)
+		var before, after models.ContactVaultUser
+		checkDavPublication(t, db.Where("user_id=? AND contact_id=?", user, contact).First(&before).Error)
+		snap, err := svc.EditSnapshot(contact, user, vault)
+		checkDavPublication(t, err)
+		separate, err := svc.EditSnapshot(contact, other.ID, vault)
+		checkDavPublication(t, err)
+		if separate.IsFavorite {
+			t.Fatal("another user's favorite leaked")
+		}
+		assertRecipientCount(t, db, &models.ContactVaultUser{}, "user_id", other.ID, 0)
+		saved, err := svc.UpdateContact(contact, vault, user, dto.UpdateContactRequest{FirstName: "Ash"})
+		checkDavPublication(t, err)
+		checkDavPublication(t, db.First(&after, before.ID).Error)
+		t.Logf("want=%t detail=%t snapshot=%t saved=%t extra visits=%d", want, detail.IsFavorite, snap.IsFavorite, saved.IsFavorite, after.NumberOfViews-before.NumberOfViews)
+		if toggle.IsFavorite != want || detail.IsFavorite != want || snap.IsFavorite != want || saved.IsFavorite != want || after.NumberOfViews != before.NumberOfViews {
+			t.Error("favorite mismatch or additional view")
+		}
+	}
+}

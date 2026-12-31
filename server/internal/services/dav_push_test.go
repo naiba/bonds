@@ -16,20 +16,9 @@ func setupDavPushTest(t *testing.T) (*DavPushService, *DavClientService, *VCardS
 	t.Helper()
 	db := testutil.SetupTestDB(t)
 	cfg := testutil.TestJWTConfig()
-	authSvc := NewAuthService(db, cfg)
+	owner := createCalendarTestOwner(t, db, "dav-push-test@example.com")
 	vaultSvc := NewVaultService(db)
-
-	resp, err := authSvc.Register(dto.RegisterRequest{
-		FirstName: "Test",
-		LastName:  "User",
-		Email:     "dav-push-test@example.com",
-		Password:  "password123",
-	}, "en")
-	if err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-
-	vault, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
+	vault, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault failed: %v", err)
 	}
@@ -39,7 +28,7 @@ func setupDavPushTest(t *testing.T) (*DavPushService, *DavClientService, *VCardS
 	contactSvc := NewContactService(db)
 	pushSvc := NewDavPushService(db, clientSvc, vcardSvc)
 
-	return pushSvc, clientSvc, vcardSvc, contactSvc, vault.ID, resp.User.ID, resp.User.AccountID
+	return pushSvc, clientSvc, vcardSvc, contactSvc, vault.ID, owner.ID, owner.AccountID
 }
 
 func createPushSubscription(t *testing.T, clientSvc *DavClientService, vaultID, userID string, syncWay uint8) *dto.DavSubscriptionResponse {

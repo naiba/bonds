@@ -268,7 +268,7 @@ func (s *ContactService) writeProfile(contactID *string, userID, vaultID string,
 			return writeErr
 		}
 		var err error
-		resp, err = readContactDetail(tx, &contact, *contactID, userID, vaultID, false)
+		resp, err = readContactDetail(tx, &contact, *contactID, userID, vaultID)
 		if err != nil {
 			return err
 		}
@@ -289,14 +289,13 @@ func (s *ContactService) writeProfile(contactID *string, userID, vaultID string,
 
 func (s *ContactService) GetContact(contactID, userID, vaultID string) (*dto.ContactResponse, error) {
 	// Viewing updates history. Keep the write outside the read-only snapshot.
-	isFav, err := recordContactView(s.db, contactID, userID, vaultID)
-	if err != nil {
+	if err := recordContactView(s.db, contactID, userID, vaultID); err != nil {
 		return nil, err
 	}
 	var resp *dto.ContactResponse
-	err = ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
 		var err error
-		resp, err = readContactDetail(tx, &models.Contact{}, contactID, userID, vaultID, isFav)
+		resp, err = readContactDetail(tx, &models.Contact{}, contactID, userID, vaultID)
 		return err
 	})
 	if err != nil {
@@ -314,13 +313,13 @@ func (s *ContactService) EditSnapshot(contactID, userID, vaultID string) (*dto.C
 			return err
 		}
 		var err error
-		resp, err = readContactDetail(tx, &models.Contact{}, contactID, userID, vaultID, false)
+		resp, err = readContactDetail(tx, &models.Contact{}, contactID, userID, vaultID)
 		return err
 	})
 	return resp, err
 }
 
-func readContactDetail(tx *gorm.DB, contact *models.Contact, contactID, userID, vaultID string, isFav bool) (*dto.ContactResponse, error) {
+func readContactDetail(tx *gorm.DB, contact *models.Contact, contactID, userID, vaultID string) (*dto.ContactResponse, error) {
 	if err := tx.Preload("FirstMetThrough", "vault_id = ?", vaultID).Where("id = ? AND vault_id = ?", contactID, vaultID).First(contact).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrContactNotFound
@@ -331,7 +330,13 @@ func readContactDetail(tx *gorm.DB, contact *models.Contact, contactID, userID, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := toContactResponse(contact, isFav, viewer.nameFormatter())
+	// The editor and write receipts do not record visits. Read the same
+	// user's first history row in the detail snapshot, even on replay.
+	var history models.ContactVaultUser
+	if err := tx.Select("is_favorite").Where("contact_id = ? AND user_id = ?", contactID, userID).Order("id").Limit(1).Find(&history).Error; err != nil {
+		return nil, err
+	}
+	resp, err := toContactResponse(contact, history.IsFavorite, viewer.nameFormatter())
 	if err != nil {
 		return nil, err
 	}

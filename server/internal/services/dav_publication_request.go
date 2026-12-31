@@ -151,6 +151,32 @@ func ValidDavPeerID(uid string) bool {
 	return err == nil && id.Version() == 4 && id.Variant() == uuid.RFC4122 && id.String() == uid
 }
 
+// CreateDavPeerContact reserves a canonical peer UID for a new resource.
+// Two different vaults can receive their first PUT concurrently. Let the
+// primary key arbitrate the first insert, then give the other vault its own
+// local ID. Never attach to an existing row or reuse a tombstone in this book.
+func CreateDavPeerContact(tx *gorm.DB, contact *models.Contact) error {
+	insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(contact)
+	if insert.Error != nil || insert.RowsAffected == 1 {
+		return insert.Error
+	}
+	uid := contact.ID
+	var owner models.Contact
+	if err := tx.Unscoped().Select("vault_id").Where("id = ?", uid).Take(&owner).Error; err != nil {
+		return err
+	}
+	if owner.VaultID == contact.VaultID {
+		return gorm.ErrDuplicatedKey
+	}
+	contact.ID = ""
+	contact.DavUID = &uid
+	insert = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(contact)
+	if insert.Error == nil && insert.RowsAffected == 0 {
+		return gorm.ErrDuplicatedKey
+	}
+	return insert.Error
+}
+
 func davPublicationSource(vault, contact string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(vault+"/"+contact)))
 }
@@ -158,16 +184,17 @@ func davPublicationSource(vault, contact string) string {
 // QueueFromPeer still publishes to other books. For a reciprocal book,
 // remember the incoming version without granting a write: a subsequent
 // edit must first GET the exact representation and a strong version.
-func (p *DavPublication) QueueFromPeer(tx *gorm.DB, id, source string, card vcard.Card) error {
+func (p *DavPublication) QueueFromPeer(tx *gorm.DB, contact *models.Contact, source string, card vcard.Card) error {
+	id, uid := contact.ID, contact.AddressBookUID()
 	destinations := p.books[:0]
 	for i := range p.books {
 		book := &p.books[i]
-		href := davCreatePath(book, id)
-		if source != davPublicationSource(path.Base(path.Dir(href)), id) {
+		href := davCreatePath(book, uid)
+		if source != davPublicationSource(path.Base(path.Dir(href)), uid) {
 			destinations = append(destinations, *book)
 			continue
 		}
-		if card.Value(vcard.FieldUID) != id {
+		if card.Value(vcard.FieldUID) != uid {
 			continue
 		}
 		occupied, err := davPathOccupied(tx, book, href, id)
@@ -181,10 +208,36 @@ func (p *DavPublication) QueueFromPeer(tx *gorm.DB, id, source string, card vcar
 			ContactID: id, AddressBookSubscriptionID: book.ID, DistantURI: href,
 			CardDigest: davExportDigest(card), UIDIsText: davUIDIsText(card),
 		}
-		if mapping.CardDigest != "" {
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&mapping).Error; err != nil {
+		if mapping.CardDigest == "" {
+			continue
+		}
+		if uid != davOwnerUID(contact) {
+			mapping.AssignedUID = &uid
+		}
+		// A later accepted PUT supersedes the first digest, not a queued
+		// local edit, an uncertain attempt, or a different remote resource.
+		// Drop the old tag: a reverse PUT must verify this card by GET.
+		var previous models.ContactSubscriptionState
+		found := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("contact_id = ? AND address_book_subscription_id = ?", id, book.ID).Limit(1).Find(&previous)
+		if found.Error != nil {
+			return found.Error
+		}
+		if found.RowsAffected == 0 {
+			if err := tx.Create(&mapping).Error; err != nil {
 				return err
 			}
+			continue
+		}
+		if previous.PushRequested || previous.PendingCreate || previous.PushLeaseUntil != nil || previous.PushAttemptID != "" ||
+			previous.RetiringUID != nil || !sameDavObjectURI(book, previous.DistantURI, href) || davMappingUID(previous, contact) != uid {
+			continue
+		}
+		if err := tx.Model(&previous).UpdateColumns(map[string]any{
+			"card_digest": mapping.CardDigest, "uid_is_text": mapping.UIDIsText, "awaiting_uid": false,
+			"distant_etag": "", "rejected_etag": "", "rejected_digest": "",
+		}).Error; err != nil {
+			return err
 		}
 	}
 	p.books = destinations

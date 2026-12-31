@@ -124,7 +124,7 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 		}
 
 		for {
-			card, err := dec.Decode()
+			card, err := dec.DecodeImport()
 			if err == io.EOF {
 				break
 			}
@@ -823,7 +823,12 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		DistantURI:  strPtrOrNil(distantURI),
 		DistantEtag: strPtrOrNil(distantEtag),
 	}
-	if err := tx.Create(&contact).Error; err != nil {
+	if createID != "" {
+		err = CreateDavPeerContact(tx, &contact)
+	} else {
+		err = tx.Create(&contact).Error
+	}
+	if err != nil {
 		return "", "", err
 	}
 

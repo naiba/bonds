@@ -26,6 +26,11 @@ type addressBookPeer struct {
 
 func startAddressBookPeer(t *testing.T, loseFirst bool) *addressBookPeer {
 	t.Helper()
+	return startAddressBookPeerWithLimit(t, loseFirst, 2)
+}
+
+func startAddressBookPeerWithLimit(t *testing.T, loseFirst bool, limit int32) *addressBookPeer {
+	t.Helper()
 	p := &addressBookPeer{db: testutil.SetupTestDB(t)}
 	p.user, p.email, p.password = createDAVHTTPTestUser(t, p.db)
 	var user models.User
@@ -46,7 +51,7 @@ func startAddressBookPeer(t *testing.T, loseFirst bool) *addressBookPeer {
 		if r.Method == http.MethodPut {
 			n := p.puts.Add(1)
 			// Bound a broken circular publication without hiding the second write.
-			if n > 2 {
+			if n > limit {
 				w.WriteHeader(412)
 				return
 			}
@@ -363,6 +368,169 @@ func TestCardDAVImportedPeerPublication(t *testing.T) {
 			if _, err := importer.Import(a.vault, a.user, []byte(input)); err != nil || a.count(t) != 1 {
 				t.Fatal("import identity changed", err)
 			}
+		})
+	}
+}
+
+func (p *addressBookPeer) rename(t *testing.T, id, name string) {
+	t.Helper()
+	r := p.db.Model(&models.Contact{}).Where("id = ? AND vault_id = ?", id, p.vault).Update("first_name", name)
+	if r.Error != nil || r.RowsAffected != 1 {
+		t.Fatalf("rename: %v rows=%d", r.Error, r.RowsAffected)
+	}
+	p.push.PushContactChange(id, p.vault)
+}
+
+func TestCardDAVPeerRevisionContinuity(t *testing.T) {
+	for _, kind := range []string{"reverse", "conflict"} {
+		t.Run(kind, func(t *testing.T) {
+			a, b := startAddressBookPeer(t, false), startAddressBookPeer(t, false)
+			reverse := b.subscribe(t, a, services.SyncWayPush)
+			a.subscribe(t, b, services.SyncWayPush)
+			id := a.create(t)
+			a.rename(t, id, "Ash")
+			var received models.Contact
+			if err := b.db.First(&received, "id=?", id).Error; err != nil || received.FirstName == nil || *received.FirstName != "Ash" || b.puts.Load() != 2 {
+				t.Fatal("missing second revision", err)
+			}
+			want, puts := "Birch", int32(1)
+			if kind == "conflict" {
+				want, puts = "Independent", 0
+				if err := a.db.Model(&models.Contact{}).Where("id=?", id).Update("first_name", want).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.rename(t, id, "Birch")
+			for range 2 {
+				b.sync(t, reverse)
+			}
+			var person models.Contact
+			if err := a.db.First(&person, "id=?", id).Error; err != nil || person.FirstName == nil {
+				t.Fatal(err)
+			}
+			t.Logf("forward=%d reverse=%d result=%s", b.puts.Load(), a.puts.Load(), *person.FirstName)
+			if *person.FirstName != want || a.puts.Load() != puts || b.puts.Load() != 2 || a.count(t) != 1 || b.count(t) != 1 {
+				t.Error("wrong reverse publication")
+			}
+		})
+	}
+}
+
+func (b *addressBookPeer) anotherBook(t *testing.T) *addressBookPeer {
+	t.Helper()
+	var user models.User
+	if err := b.db.First(&user, "id=?", b.user).Error; err != nil {
+		t.Fatal(err)
+	}
+	v, err := services.NewVaultService(b.db).CreateVault(user.AccountID, b.user, dto.CreateVaultRequest{Name: "Second"}, "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &addressBookPeer{db: b.db, user: b.user, email: b.email, password: b.password, vault: v.ID, path: "/dav/addressbooks/" + b.user + "/" + v.ID + "/", books: b.books, push: b.push, server: b.server}
+}
+
+func TestCardDAVPeerSeparateBooks(t *testing.T) {
+	a, b := startAddressBookPeer(t, false), startAddressBookPeerWithLimit(t, false, 6)
+	second := b.anotherBook(t)
+	first := a.subscribe(t, b, services.SyncWayBoth)
+	id := a.create(t)
+	second.subscribe(t, a, services.SyncWayPush)
+	var lost atomic.Bool
+	// Lose the second book's first receipt after the peer commits.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && !lost.Swap(true) {
+			rec := httptest.NewRecorder()
+			b.server.Config.Handler.ServeHTTP(rec, r)
+			if rec.Code/100 != 2 {
+				t.Errorf("second book PUT status %d", rec.Code)
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		b.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	second.server = proxy
+	other := a.subscribe(t, second, services.SyncWayBoth)
+	a.push.PushContactChange(id, a.vault)
+	t.Logf("first=%d second=%d", b.count(t), second.count(t))
+	if b.count(t) != 1 || second.count(t) != 1 {
+		t.Fatal("missing destination")
+	}
+	for range 2 {
+		a.sync(t, other)
+		a.sync(t, first)
+	}
+	var copy models.Contact
+	if err := b.db.First(&copy, "vault_id=?", second.vault).Error; err != nil || copy.ID == id || copy.FirstName == nil || *copy.FirstName != "Hazel" || a.count(t) != 1 || b.count(t) != 1 || second.count(t) != 1 || b.puts.Load() != 3 {
+		t.Fatalf("bad recovery: %v counts=%d/%d/%d PUTs=%d", err, a.count(t), b.count(t), second.count(t), b.puts.Load())
+	}
+
+	a.rename(t, id, "Pine")
+	second.rename(t, copy.ID, "Elm")
+	waitForPeerPublications(t, a, b)
+	var original, firstCopy, secondCopy models.Contact
+	for _, row := range []struct {
+		peer   *addressBookPeer
+		person *models.Contact
+		want   string
+	}{{a, &original, "Elm"}, {b, &firstCopy, "Elm"}, {second, &secondCopy, "Elm"}} {
+		if err := row.peer.db.Where("vault_id=?", row.peer.vault).First(row.person).Error; err != nil || row.person.FirstName == nil || *row.person.FirstName != row.want || row.peer.count(t) != 1 {
+			t.Errorf("wrong book after reversal: %v %v", err, row.person.FirstName)
+		}
+	}
+	t.Logf("after reversal: forward=%d reverse=%d", b.puts.Load(), a.puts.Load())
+	if a.puts.Load() != 1 || b.puts.Load() != 6 || secondCopy.ID != copy.ID || firstCopy.ID != id {
+		t.Error("reversal did not reach exactly the other book")
+	}
+}
+
+func TestCardDAVPeerBookIdentity(t *testing.T) {
+	for _, method := range []string{"move", "pull"} {
+		t.Run(method, func(t *testing.T) {
+			a, b := startAddressBookPeer(t, false), startAddressBookPeerWithLimit(t, false, 3)
+			second := b.anotherBook(t)
+			a.subscribe(t, b, services.SyncWayPush)
+			id := a.create(t)
+			if method == "pull" {
+				book := second.subscribe(t, a, services.SyncWayBoth)
+				for range 2 {
+					second.sync(t, book)
+				}
+			} else {
+				a.subscribe(t, second, services.SyncWayPush)
+				a.push.PushContactChange(id, a.vault)
+			}
+			var target models.Contact
+			if err := b.db.First(&target, "vault_id=?", second.vault).Error; err != nil || target.ID == id {
+				t.Fatal("missing independent copy", err)
+			}
+			if method == "move" {
+				if _, err := services.NewContactMoveService(b.db).Move(id, b.vault, second.vault, b.user); err != nil {
+					t.Fatal(err)
+				}
+			}
+			backend := NewCardDAVBackend(b.db, t.TempDir())
+			ctx := WithUserID(t.Context(), b.user)
+			path := second.path + id + ".vcf"
+			object, err := backend.GetAddressObject(ctx, path, nil)
+			if err != nil || object.Path != path || object.Card.Value("UID") != id {
+				t.Fatalf("peer path unavailable: %v", err)
+			}
+			if _, err := backend.GetAddressObject(ctx, second.path+target.ID+".vcf", nil); err == nil {
+				t.Error("addressable by private key")
+			}
+			if err := backend.DeleteAddressObject(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			var survivor models.Contact
+			if err := b.db.First(&survivor, "id=?", id).Error; err != nil || b.count(t)+second.count(t) != 1 {
+				t.Fatalf("deleted wrong contact: %v", err)
+			}
+			if method == "move" && (survivor.AddressBookUID() == id || survivor.VaultID != second.vault) {
+				t.Fatal("duplicate resource after move")
+			}
+			t.Logf("%s: exactly one independent survivor", method)
 		})
 	}
 }

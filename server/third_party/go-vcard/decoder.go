@@ -172,6 +172,16 @@ func identityField(property string) identityFields {
 
 // Decode parses a single card. A ReadError terminates the stream.
 func (dec *Decoder) Decode() (Card, error) {
+	return dec.decode(false)
+}
+
+// DecodeImport tolerates legacy derived references only in file imports.
+// Device replacements and subscription responses must remain complete.
+func (dec *Decoder) DecodeImport() (Card, error) {
+	return dec.decode(true)
+}
+
+func (dec *Decoder) decode(fileImport bool) (Card, error) {
 	// VERSION can follow the properties whose continuation rules it
 	// selects. Frame one card using ordinary folds, retaining physical
 	// breaks for the transfer reader. A bad card cannot consume the next.
@@ -299,10 +309,12 @@ func (dec *Decoder) Decode() (Card, error) {
 	if possibleEnd >= 0 {
 		frame = frame[:possibleEnd]
 	}
-	return NewDecoder(strings.NewReader(frame)).decodeProperties(version)
+	return NewDecoder(strings.NewReader(frame)).decodeProperties(version, fileImport)
 }
 
-func (dec *Decoder) decodeProperties(version string) (Card, error) {
+func (dec *Decoder) decodeProperties(version string, fileImport bool) (Card, error) {
+	var references map[string]bool
+	var referenceError error
 	card := make(Card)
 	legacy := version == "2.1"
 	for {
@@ -314,6 +326,15 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 			continue
 		}
 		if strings.EqualFold(line, "END:VCARD") {
+			// Sorted exports put IMPP and URL before X-SOCIALPROFILE.
+			// Defer only redundant references, checking all later fields
+			// (especially TEL and BDAY) before accepting the card.
+			for _, profile := range card["X-SOCIALPROFILE"] {
+				delete(references, profile.Value)
+			}
+			if len(references) != 0 {
+				return nil, referenceError
+			}
 			return card, nil
 		}
 		key, field, err := parseProperty(line, version)
@@ -332,6 +353,16 @@ func (dec *Decoder) decodeProperties(version string) (Card, error) {
 			}
 		}
 		if err := decodeProperty(key, field, version); err != nil {
+			if fileImport && version == "4.0" && (key == FieldIMPP || key == FieldURL) && field.Group == "" &&
+				len(field.Params[ParamValue]) == 0 && len(field.Params["ENCODING"]) == 0 && len(field.Params["CHARSET"]) == 0 &&
+				utf8.ValidString(field.Value) && ValidateURI(field.Value) != nil {
+				if references == nil {
+					references = make(map[string]bool)
+					referenceError = err
+				}
+				references[parseValue(field.Value)] = true
+				continue
+			}
 			return nil, err
 		}
 		card[key] = append(card[key], field)

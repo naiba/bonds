@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -408,4 +409,56 @@ func TestDavRejectionAttemptIdentity(t *testing.T) {
 	count(0)
 	checkDavPublication(t, recordDavRejection(db, current))
 	count(0)
+}
+
+func TestDavPeerMappingReservations(t *testing.T) {
+	for _, kind := range []string{"requested", "create", "leased", "attempt", "withdrawal", "path", "identity"} {
+		t.Run(kind, func(t *testing.T) {
+			push, books, _, contacts, vault, user, _ := setupDavPushTest(t)
+			sub := createPushSubscription(t, books, vault, user, SyncWayPush)
+			db := push.db
+			var book models.AddressBookSubscription
+			checkDavPublication(t, db.First(&book, "id=?", sub.ID).Error)
+			created, err := contacts.CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Ash"})
+			checkDavPublication(t, err)
+			var owner models.Contact
+			checkDavPublication(t, db.First(&owner, "id=?", created.ID).Error)
+			href := davCreatePath(&book, owner.ID)
+			state := models.ContactSubscriptionState{ContactID: owner.ID, AddressBookSubscriptionID: book.ID, DistantURI: href, CardDigest: "unsettled", DistantEtag: "previous"}
+			switch kind {
+			case "requested":
+				state.PushRequested = true
+			case "create":
+				state.PendingCreate = true
+			case "leased":
+				state.PushLeaseUntil = new(time.Now().Add(time.Minute))
+			case "attempt":
+				state.PushAttemptID = "in-flight"
+			case "withdrawal":
+				state.RetiringUID = &owner.ID
+			case "path":
+				state.DistantURI = davCreatePath(&book, "other")
+			case "identity":
+				state.AssignedUID = new("other")
+			}
+			checkDavPublication(t, db.Create(&state).Error)
+			var before models.ContactSubscriptionState
+			checkDavPublication(t, db.First(&before, state.ID).Error)
+			card := BuildContactVCard(&owner)
+			card.SetValue("FN", "Willow")
+			err = CalendarWriteTransaction(db, func(tx *gorm.DB) error {
+				var publication DavPublication
+				if err := publication.LockBooks(tx, push, vault); err != nil {
+					return err
+				}
+				return publication.QueueFromPeer(tx, &owner, davPublicationSource("contacts", owner.ID), card)
+			})
+			checkDavPublication(t, err)
+			var current models.ContactSubscriptionState
+			checkDavPublication(t, db.First(&current, state.ID).Error)
+			if !reflect.DeepEqual(before, current) {
+				t.Fatal("incoming revision displaced a reserved or unrelated mapping")
+			}
+		})
+	}
 }

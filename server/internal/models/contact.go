@@ -12,11 +12,14 @@ import (
 var ErrContactTemplateOutsideVault = errors.New("contact template must belong to the contact vault")
 
 type Contact struct {
-	ID         string `json:"id" gorm:"primaryKey;type:text"`
-	VaultID    string `json:"vault_id" gorm:"type:text;not null;index:idx_contact_vault"`
-	GenderID   *uint  `json:"gender_id" gorm:"index"`
-	PronounID  *uint  `json:"pronoun_id" gorm:"index"`
-	TemplateID *uint  `json:"template_id" gorm:"index"`
+	ID      string `json:"id" gorm:"primaryKey;type:text"`
+	VaultID string `json:"vault_id" gorm:"type:text;not null;index:idx_contact_vault;uniqueIndex:idx_book_uid,where:dav_uid IS NOT NULL"`
+	// A peer may publish the same UID into two vaults. Only the second
+	// book needs a public UID distinct from the global contact key.
+	DavUID     *string `json:"-" gorm:"type:text;uniqueIndex:idx_book_uid,where:dav_uid IS NOT NULL"`
+	GenderID   *uint   `json:"gender_id" gorm:"index"`
+	PronounID  *uint   `json:"pronoun_id" gorm:"index"`
+	TemplateID *uint   `json:"template_id" gorm:"index"`
 	// PreferredJobID is internal selection metadata, not a second employment record.
 	// Resolve it only among this contact's jobs; legacy rows may leave it NULL.
 	PreferredJobID *uint `json:"-"`
@@ -82,6 +85,13 @@ type Contact struct {
 	QuickFacts          []QuickFact            `json:"quick_facts,omitempty" gorm:"foreignKey:ContactID"`
 	// LifeMetrics relation removed: pivot table now used as event log, not a static association
 	ContactCompanies []ContactCompany `json:"contact_companies,omitempty" gorm:"foreignKey:ContactID"`
+}
+
+func (c *Contact) AddressBookUID() string {
+	if c.DavUID != nil {
+		return *c.DavUID
+	}
+	return c.ID
 }
 
 func (c *Contact) BeforeCreate(tx *gorm.DB) error {

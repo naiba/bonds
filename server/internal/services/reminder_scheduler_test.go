@@ -44,27 +44,15 @@ type reminderSchedulerTestContext struct {
 func setupReminderSchedulerTest(t *testing.T) *reminderSchedulerTestContext {
 	t.Helper()
 	db := testutil.SetupTestDB(t)
-	cfg := testutil.TestJWTConfig()
-	authSvc := NewAuthService(db, cfg)
+	owner := createCalendarTestOwner(t, db, "scheduler-test@example.com")
 	vaultSvc := NewVaultService(db)
-
-	resp, err := authSvc.Register(dto.RegisterRequest{
-		FirstName: "Test",
-		LastName:  "User",
-		Email:     "scheduler-test@example.com",
-		Password:  "password123",
-	}, "en")
-	if err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-
-	vault, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
+	vault, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault failed: %v", err)
 	}
 
 	contactSvc := NewContactService(db)
-	contact, err := contactSvc.CreateContact(vault.ID, resp.User.ID, dto.CreateContactRequest{FirstName: "John", LastName: "Doe"})
+	contact, err := contactSvc.CreateContact(vault.ID, owner.ID, dto.CreateContactRequest{FirstName: "John", LastName: "Doe"})
 	if err != nil {
 		t.Fatalf("CreateContact failed: %v", err)
 	}
@@ -78,8 +66,8 @@ func setupReminderSchedulerTest(t *testing.T) *reminderSchedulerTestContext {
 		svc:       svc,
 		db:        db,
 		mailer:    mailer,
-		userID:    resp.User.ID,
-		accountID: resp.User.AccountID,
+		userID:    owner.ID,
+		accountID: owner.AccountID,
 		vaultID:   vault.ID,
 		contactID: contact.ID,
 	}

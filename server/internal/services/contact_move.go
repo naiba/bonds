@@ -7,6 +7,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
@@ -254,13 +255,26 @@ func moveAllContactRows(tx *gorm.DB, contactIDs []string, currentVaultID, target
 		Pluck("id", &noteIDs).Error; err != nil {
 		return err
 	}
+	// A peer UID belongs to its old address book. The target book may
+	// already publish another copy at the incoming primary key. Keep its
+	// href (including tombstones) and allocate a fresh one for the arrival.
+	var occupied []string
+	if err := tx.Unscoped().Model(&models.Contact{}).Where("vault_id = ? AND dav_uid IN ?", targetVaultID, contactIDs).Pluck("dav_uid", &occupied).Error; err != nil {
+		return err
+	}
 	if err := tx.Model(&models.Contact{}).Where("id IN ?", contactIDs).Updates(map[string]interface{}{
 		"vault_id":     targetVaultID,
+		"dav_uid":      nil,
 		"distant_uuid": nil,
 		"distant_etag": nil,
 		"distant_uri":  nil,
 	}).Error; err != nil {
 		return err
+	}
+	for _, id := range occupied {
+		if err := tx.Model(&models.Contact{}).Where("id = ?", id).UpdateColumn("dav_uid", uuid.NewString()).Error; err != nil {
+			return err
+		}
 	}
 	if err := tx.Model(&models.Note{}).Where("contact_id IN ? AND vault_id = ?", contactIDs, currentVaultID).Update("vault_id", targetVaultID).Error; err != nil {
 		return err

@@ -13,27 +13,15 @@ import (
 func setupVCardTest(t *testing.T) (*VCardService, string, string, string) {
 	t.Helper()
 	db := testutil.SetupTestDB(t)
-	cfg := testutil.TestJWTConfig()
-	authSvc := NewAuthService(db, cfg)
+	owner := createCalendarTestOwner(t, db, "vcard-test@example.com")
 	vaultSvc := NewVaultService(db)
-
-	resp, err := authSvc.Register(dto.RegisterRequest{
-		FirstName: "Test",
-		LastName:  "User",
-		Email:     "vcard-test@example.com",
-		Password:  "password123",
-	}, "en")
-	if err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-
-	vault, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
+	vault, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault failed: %v", err)
 	}
 
 	contactSvc := NewContactService(db)
-	contact, err := contactSvc.CreateContact(vault.ID, resp.User.ID, dto.CreateContactRequest{
+	contact, err := contactSvc.CreateContact(vault.ID, owner.ID, dto.CreateContactRequest{
 		FirstName: "John",
 		LastName:  "Doe",
 		Nickname:  "JD",
@@ -42,7 +30,7 @@ func setupVCardTest(t *testing.T) (*VCardService, string, string, string) {
 		t.Fatalf("CreateContact failed: %v", err)
 	}
 
-	return NewVCardService(db), contact.ID, vault.ID, resp.User.ID
+	return NewVCardService(db), contact.ID, vault.ID, owner.ID
 }
 
 func TestExportContact(t *testing.T) {
@@ -551,5 +539,45 @@ func TestImportVCardParameterLists(t *testing.T) {
 		if err != nil || len(card["EMAIL"]) != 1 || card.Value("EMAIL") != "extra@example.org" || strings.ReplaceAll(card.Value("BDAY"), "-", "") != "19920412" {
 			t.Errorf("import lost data: %v %v", card, err)
 		}
+	}
+}
+
+func TestImportLegacySocialReferences(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	const link = "https://example.org/示例"
+	const core = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Willow\r\nN:;Willow;;;\r\nTEL:12345\r\nADR:;;Orchard;Lake;;;\r\n"
+	const social = "IMPP;TYPE=other:" + link + "\r\nURL;TYPE=other:" + link + "\r\nX-SOCIALPROFILE;TYPE=other:" + link + "\r\n"
+	const end = "END:VCARD\r\n"
+	if _, err := vcard.NewDecoder(strings.NewReader(core + social + end)).Decode(); err == nil {
+		t.Fatal("invalid replacement accepted")
+	}
+	got, err := svc.ImportVCard(vault, user, strings.NewReader(core+social+end))
+	if err != nil || got.ImportedCount != 1 || got.SkippedCount != 0 || len(got.Contacts) != 1 {
+		t.Fatalf("legacy import %+v %v", got, err)
+	}
+	data, err := svc.ExportContact(got.Contacts[0].ID, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := mustDecodeVCard(t, data)
+	if card.Value("FN") != "Willow" || !strings.Contains(card.Value("TEL"), "12345") || !strings.Contains(card.Value("ADR"), "Orchard") {
+		t.Fatalf("lost core fields: %s", data)
+	}
+	// A lone optional, unparseable birthday is ignored by the importer.
+	// A damaged transfer or competing values must roll back the entire batch.
+	optional, err := svc.ImportVCard(vault, user, strings.NewReader(core+social+"BDAY:20260231\r\n"+end))
+	if err != nil || optional.ImportedCount != 1 {
+		t.Fatalf("optional birthday: %+v %v", optional, err)
+	}
+	unmatched, err := svc.ImportVCard(vault, user, strings.NewReader(core+"URL:"+link+"\r\n"+end))
+	if err != nil || unmatched.ImportedCount != 0 || unmatched.SkippedCount != 1 {
+		t.Fatalf("unmatched reference: %+v %v", unmatched, err)
+	}
+	for _, bad := range []string{"BDAY;ENCODING=QUOTED-PRINTABLE:=GG", "BDAY:19901214\r\nBDAY:20000415", "TEL;VALUE=uri:invalid"} {
+		_, err = svc.ImportVCard(vault, user, strings.NewReader(core+end+core+social+bad+"\r\n"+end))
+		if err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+		calendarRowCount(t, svc.db, &models.Contact{}, 3)
 	}
 }

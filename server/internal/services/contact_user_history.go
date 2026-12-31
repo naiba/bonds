@@ -17,9 +17,8 @@ func lockContactHistoryOwner(tx *gorm.DB, contactID, vaultID string) error {
 	return err
 }
 
-func recordContactView(db *gorm.DB, contactID, userID, vaultID string) (bool, error) {
-	favorite := false
-	err := db.Transaction(func(tx *gorm.DB) error {
+func recordContactView(db *gorm.DB, contactID, userID, vaultID string) error {
+	return db.Transaction(func(tx *gorm.DB) error {
 		// PostgreSQL needs the same parent lock order as a merge. SQLite
 		// ignores FOR UPDATE and a read snapshot cannot be upgraded after
 		// another view commits. Make the increment its first statement.
@@ -28,7 +27,7 @@ func recordContactView(db *gorm.DB, contactID, userID, vaultID string) (bool, er
 				return err
 			}
 		}
-		// Match First below even for legacy duplicate histories.
+		// Match the detail query even for legacy duplicate histories.
 		first := tx.Model(&models.ContactVaultUser{}).Select("id").
 			Where("contact_id = ? AND user_id = ?", contactID, userID).Order("id").Limit(1)
 		liveOwner := tx.Model(&models.Contact{}).Select("1").Where("id = ? AND vault_id = ?", contactID, vaultID)
@@ -41,10 +40,6 @@ func recordContactView(db *gorm.DB, contactID, userID, vaultID string) (bool, er
 			// A missing history is allowed, a moved or merged owner is not.
 			return lockContactHistoryOwner(tx, contactID, vaultID)
 		}
-		var history models.ContactVaultUser
-		err := tx.Where("contact_id = ? AND user_id = ?", contactID, userID).First(&history).Error
-		favorite = history.IsFavorite
-		return err
+		return nil
 	})
-	return favorite, err
 }

@@ -23,37 +23,25 @@ func setupContactMoveTest(t *testing.T) (*ContactMoveService, string, string, st
 
 func setupContactMoveWithDB(t *testing.T, db *gorm.DB) (*ContactMoveService, string, string, string, string) {
 	t.Helper()
-	cfg := testutil.TestJWTConfig()
-	authSvc := NewAuthService(db, cfg)
+	owner := createCalendarTestOwner(t, db, "move-test@example.com")
 	vaultSvc := NewVaultService(db)
-
-	resp, err := authSvc.Register(dto.RegisterRequest{
-		FirstName: "Test",
-		LastName:  "User",
-		Email:     "move-test@example.com",
-		Password:  "password123",
-	}, "en")
-	if err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-
-	vault1, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Vault 1"}, "en")
+	vault1, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Vault 1"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault 1 failed: %v", err)
 	}
 
-	vault2, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Vault 2"}, "en")
+	vault2, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Vault 2"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault 2 failed: %v", err)
 	}
 
 	contactSvc := NewContactService(db)
-	contact, err := contactSvc.CreateContact(vault1.ID, resp.User.ID, dto.CreateContactRequest{FirstName: "John"})
+	contact, err := contactSvc.CreateContact(vault1.ID, owner.ID, dto.CreateContactRequest{FirstName: "John"})
 	if err != nil {
 		t.Fatalf("CreateContact failed: %v", err)
 	}
 
-	return NewContactMoveService(db), contact.ID, vault1.ID, vault2.ID, resp.User.ID
+	return NewContactMoveService(db), contact.ID, vault1.ID, vault2.ID, owner.ID
 }
 
 func TestMoveContact(t *testing.T) {

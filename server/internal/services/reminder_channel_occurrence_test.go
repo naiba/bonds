@@ -1654,7 +1654,25 @@ func TestReminderLateReceiptAfterChannelDeletion(t *testing.T) {
 					m.sendErr = errors.New("delivery failed")
 				}
 				time.Sleep(10 * time.Minute)
-				NewReminderSchedulerService(ctx.db, m, nil).ProcessDueReminders()
+				sent := time.Now()
+				for range 2 {
+					NewReminderSchedulerService(ctx.db, m, nil).ProcessDueReminders()
+				}
+				if change != "failed" && change != "deleted parent" {
+					var parent models.ContactReminder
+					if err := ctx.db.First(&parent, r.ID).Error; err != nil {
+						t.Fatal(err)
+					}
+					t.Logf("sends=%d count=%d last=%v want=%v", len(m.calls), parent.NumberTimesTriggered, parent.LastTriggeredAt, sent)
+					if parent.NumberTimesTriggered != 1 || parent.LastTriggeredAt == nil || !parent.LastTriggeredAt.Equal(sent) {
+						t.Error("acceptance count or time differs")
+					}
+					assertRecipientCount(t, ctx.db, &models.ContactReminderAcceptance{}, "contact_reminder_id", r.ID, 1)
+				}
+				assertRecipientCount(t, ctx.db, &models.UserNotificationChannel{}, "id", ch.ID, 0)
+				for _, model := range []any{&models.UserNotificationSent{}, &models.ContactReminderScheduled{}} {
+					assertRecipientCount(t, ctx.db, model, "user_notification_channel_id", ch.ID, 0)
+				}
 				if len(m.calls) != 1 {
 					t.Fatalf("sends: %v", m.calls)
 				}

@@ -703,7 +703,7 @@ func (s *DavSyncService) upsertFromObject(
 		if owner.ID == "" && paths.peer && ValidDavPeerID(incoming) &&
 			sameDavObjectURI(sub, obj.Path, davCreatePath(sub, incoming)) {
 			var count int64
-			if err := tx.Unscoped().Model(&models.Contact{}).Where("id = ?", incoming).Count(&count).Error; err != nil {
+			if err := tx.Unscoped().Model(&models.Contact{}).Where("vault_id = ? AND (id = ? OR dav_uid = ?)", vaultID, incoming, incoming).Count(&count).Error; err != nil {
 				return err
 			}
 			if count == 0 {

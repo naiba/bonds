@@ -300,6 +300,12 @@ func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.Conta
 		if accepted.Error != nil || accepted.RowsAffected == 0 {
 			return accepted.Error
 		}
+		// The acceptance belongs to the parent, even after a change of
+		// date, recipient or channel. Only occurrence state depends on
+		// the original series. A later error rolls both writes back.
+		if err := trackReminderAcceptance(tx, &reminder, now); err != nil {
+			return err
+		}
 	}
 	var channel models.UserNotificationChannel
 	if err := reminderWrite(tx).Preload("User").First(&channel, scheduled.UserNotificationChannelID).Error; err != nil {
@@ -317,12 +323,7 @@ func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.Conta
 			if err != nil {
 				return err
 			}
-			if err := retainDeliveredReminderDay(tx, &reminder, viewer, day); err != nil {
-				return err
-			}
-			// The parent still owns the acceptance. Count it in the same
-			// transaction that consumes the receipt, without reviving the channel.
-			return trackReminderAcceptance(tx, &reminder, now)
+			return retainDeliveredReminderDay(tx, &reminder, viewer, day)
 		}
 		return err
 	}
@@ -354,15 +355,7 @@ func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.Conta
 	if result.RowsAffected == 0 {
 		// Sending runs outside the transaction. A rebuild may have
 		// replaced the pending row while the mailer was in flight.
-		if err := recordRebuiltDelivery(tx, scheduled, &channel, &reminder, day, now); err != nil {
-			return err
-		}
-	}
-	if err := trackReminderAcceptance(tx, &reminder, now); err != nil {
-		return err
-	}
-	if result.RowsAffected == 0 {
-		return nil // The replacement, if any, owns the next delivery.
+		return recordRebuiltDelivery(tx, scheduled, &channel, &reminder, day, now)
 	}
 	return rescheduleRecurringReminder(tx, scheduled, &channel, &reminder)
 }

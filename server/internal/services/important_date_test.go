@@ -23,27 +23,15 @@ type importantDateTestCtx struct {
 func setupImportantDateTest(t *testing.T) importantDateTestCtx {
 	t.Helper()
 	db := testutil.SetupTestDB(t)
-	cfg := testutil.TestJWTConfig()
-	authSvc := NewAuthService(db, cfg)
+	owner := createCalendarTestOwner(t, db, "important-date-test@example.com")
 	vaultSvc := NewVaultService(db)
-
-	resp, err := authSvc.Register(dto.RegisterRequest{
-		FirstName: "Test",
-		LastName:  "User",
-		Email:     "important-date-test@example.com",
-		Password:  "password123",
-	}, "en")
-	if err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-
-	vault, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
+	vault, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault failed: %v", err)
 	}
 
 	contactSvc := NewContactService(db)
-	contact, err := contactSvc.CreateContact(vault.ID, resp.User.ID, dto.CreateContactRequest{FirstName: "John"})
+	contact, err := contactSvc.CreateContact(vault.ID, owner.ID, dto.CreateContactRequest{FirstName: "John"})
 	if err != nil {
 		t.Fatalf("CreateContact failed: %v", err)
 	}
@@ -52,7 +40,7 @@ func setupImportantDateTest(t *testing.T) importantDateTestCtx {
 		svc:       NewImportantDateService(db),
 		contactID: contact.ID,
 		vaultID:   vault.ID,
-		userID:    resp.User.ID,
+		userID:    owner.ID,
 		db:        db,
 	}
 }

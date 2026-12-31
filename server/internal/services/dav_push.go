@@ -318,6 +318,9 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 			}
 			outcome = davPushUnconfirmed
 			ctx, condition, err := conditionalDavWrite(ctx, client, &sub, state, card.Value("UID"), card, create)
+			if contact.DavUID != nil {
+				condition.source = davPublicationSource(sub.VaultID, contact.AddressBookUID())
+			}
 			if err == nil && create {
 				condition.path = putPath
 				err = condition.checkCreationPath(ctx, s.db.WithContext(ctx), client, &sub, state, card.Value("UID"))
@@ -430,6 +433,10 @@ func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBoo
 	}
 	// A first publication to another book can inherit the source type
 	// only when the existing mappings agree. Never replace a known mapping.
+	if state.ID == 0 && state.ContactID == "" && contact.DavUID != nil {
+		state.AssignedUID = contact.DavUID
+		return state, nil
+	}
 	if state.ID == 0 && state.ContactID == "" && ptrToStr(contact.DistantUUID) != "" {
 		// An import UID belongs to its source. For a new destination
 		// publish the same ID as our local CardDAV href and export, so
@@ -462,7 +469,11 @@ func davCreatePath(sub *models.AddressBookSubscription, name string) string {
 func davPushPath(db *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, contactID string) (string, error) {
 	path := state.DistantURI
 	if path == "" {
-		path = davCreatePath(sub, contactID)
+		if state.AssignedUID != nil && ValidDavPeerID(*state.AssignedUID) {
+			path = davCreatePath(sub, *state.AssignedUID)
+		} else {
+			path = davCreatePath(sub, contactID)
+		}
 	}
 	occupied, err := davPathOccupied(db, sub, path, contactID)
 	if occupied {

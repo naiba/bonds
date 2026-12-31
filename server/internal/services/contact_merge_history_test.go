@@ -28,12 +28,16 @@ func TestContactMergePreservesConcurrentViewCounts(t *testing.T) {
 		}
 	}
 	req := reviewedContactMerge(t, svc, vaultID, userID, target.ID, source.ID)
-	loaded, resume := make(chan struct{}), make(chan struct{})
+	incremented, resume := make(chan struct{}), make(chan struct{})
 	var paused atomic.Bool
 	callback := "merge:pause_view_history"
-	if err := svc.db.Callback().Query().After("gorm:after_query").Register(callback, func(tx *gorm.DB) {
-		if row, ok := tx.Statement.Dest.(*models.ContactVaultUser); ok && row.ContactID == target.ID && paused.CompareAndSwap(false, true) {
-			close(loaded)
+	// The favorite is now read after the view transaction. Pause the
+	// increment itself while the transaction still owns the view history.
+	if err := svc.db.Callback().Update().After("gorm:update").Register(callback, func(tx *gorm.DB) {
+		changes, _ := tx.Statement.Dest.(map[string]any)
+		if _, ok := tx.Statement.Model.(*models.ContactVaultUser); ok && changes["number_of_views"] != nil &&
+			tx.Error == nil && tx.RowsAffected == 1 && paused.CompareAndSwap(false, true) {
+			close(incremented)
 			select {
 			case <-resume:
 			case <-time.After(15 * time.Second):
@@ -43,14 +47,16 @@ func TestContactMergePreservesConcurrentViewCounts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	defer svc.db.Callback().Query().Remove(callback)
+	defer svc.db.Callback().Update().Remove(callback)
 	viewed := make(chan error, 1)
 	go func() { _, err := svc.GetContact(target.ID, userID, vaultID); viewed <- err }()
 	select {
-	case <-loaded:
+	case <-incremented:
+	case err := <-viewed:
+		t.Fatalf("view completed without a pending increment: %v", err)
 	case <-time.After(15 * time.Second):
 		close(resume)
-		t.Fatal("view did not load")
+		t.Fatal("view increment did not run")
 	}
 	merged := make(chan error, 1)
 	go func() { _, err := svc.MergeContacts(vaultID, userID, req); merged <- err }()
@@ -88,6 +94,9 @@ func TestContactMergePreservesConcurrentViewCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if completed && svc.db.Dialector.Name() == "postgres" {
+		t.Fatal("merge completed before the pending view was released")
+	}
 	var history []models.ContactVaultUser
 	if err := svc.db.Where("contact_id IN ? AND user_id = ?", []string{target.ID, source.ID}, userID).Find(&history).Error; err != nil {
 		t.Fatal(err)
@@ -95,6 +104,7 @@ func TestContactMergePreservesConcurrentViewCounts(t *testing.T) {
 	if len(history) != 1 || history[0].ContactID != target.ID || history[0].NumberOfViews != 31 {
 		t.Fatalf("successful view was lost: %+v", history)
 	}
+	t.Logf("one history retained with %d views after concurrent merge", history[0].NumberOfViews)
 }
 
 func TestContactMergeListsEverySharedAddressHistory(t *testing.T) {
