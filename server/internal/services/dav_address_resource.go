@@ -17,12 +17,11 @@ import (
 // and versions and must not be interpreted as an empty address book.
 type davResourceClient struct{ *carddav.Client }
 type davAddressReport struct{}
-type davIncrementalReport struct{}
+type davSyncReport struct{}
 
 func (c davResourceClient) SyncCollection(ctx context.Context, book string, query *carddav.SyncQuery) (*carddav.SyncResponse, error) {
-	if query.SyncToken != "" {
-		ctx = context.WithValue(ctx, davIncrementalReport{}, true)
-	}
+	// An incomplete initial listing also makes a missing path look removed.
+	ctx = context.WithValue(ctx, davSyncReport{}, true)
 	return c.Client.SyncCollection(ctx, book, query)
 }
 
@@ -45,9 +44,9 @@ func validDavSyncStatus(status []davPropertyText) bool {
 	return ok || parts[0] == "HTTP/2" || parts[0] == "HTTP/3"
 }
 
-// A truncated or ambiguous delta cannot authorize a deletion. The library
+// A truncated or ambiguous listing cannot authorize a deletion. The library
 // otherwise accepts the first XML document and the last token or status.
-func checkDavIncrementalReport(body []byte) error {
+func checkDavSyncReport(body []byte) error {
 	var report struct {
 		XMLName   xml.Name          `xml:"DAV: multistatus"`
 		Text      string            `xml:",chardata"`
@@ -57,7 +56,12 @@ func checkDavIncrementalReport(body []byte) error {
 			Text   string            `xml:",chardata"`
 			Href   []davPropertyText `xml:"href"`
 			Status []davPropertyText `xml:"status"`
-			Props  []struct{}        `xml:"DAV: propstat"`
+			Props  []struct {
+				Status []davPropertyText `xml:"status"`
+				Values []struct {
+					Tags []davPropertyText `xml:"getetag"`
+				} `xml:"DAV: prop"`
+			} `xml:"DAV: propstat"`
 		} `xml:"DAV: response"`
 	}
 	decoder := xml.NewDecoder(bytes.NewReader(body))
@@ -78,6 +82,23 @@ func checkDavIncrementalReport(body []byte) error {
 			return errDavRevisionIncomplete
 		}
 		seen[href.Path] = true
+		// DecodeProp uses the first version. A second one could describe
+		// another revision, even if the first happens to match the read.
+		var tags []davPropertyText
+		for _, prop := range item.Props {
+			if len(prop.Values) != 1 || !validDavSyncStatus(prop.Status) {
+				return errDavRevisionIncomplete
+			}
+			if len(prop.Values[0].Tags) > 0 {
+				if strings.SplitN(prop.Status[0].Text, " ", 3)[1] != "200" {
+					return errDavRevisionIncomplete
+				}
+				tags = append(tags, prop.Values[0].Tags...)
+			}
+		}
+		if len(tags) > 0 && (!singleDavSyncField(tags) || !validDavResourceTag(tags[0].Text)) {
+			return errDavRevisionIncomplete
+		}
 	}
 	return nil
 }

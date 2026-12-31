@@ -395,3 +395,100 @@ func TestContactLabelConcurrentSelection(t *testing.T) {
 		t.Fatalf("expected one shared assignment, returned %d and %d, stored %d, err %v", first.assignment.ID, second.assignment.ID, len(rows), err)
 	}
 }
+
+func TestContactLabelSubmissionRecovery(t *testing.T) {
+	for _, method := range []string{"POST", "DELETE"} {
+		t.Run(method, func(t *testing.T) {
+			svc, contact, vault, db := setupContactLabelTest(t)
+			label := createTestLabel(t, db, vault)
+			var member models.UserVault
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(db.First(&member, "vault_id=?", vault).Error)
+			user := member.UserID
+			request := dto.AddContactLabelRequest{LabelID: label.ID}
+			var pivot uint
+			initial := 0
+			if method == "DELETE" {
+				row, err := svc.Add(contact, vault, request)
+				check(err)
+				pivot = row.ID
+				initial = 1
+			}
+			count := func(want int) {
+				t.Helper()
+				rows, err := svc.List(contact, vault)
+				check(err)
+				if len(rows) != want || want == 1 && rows[0].LabelID != label.ID {
+					t.Fatalf("expected %d assignments, got %+v", want, rows)
+				}
+			}
+			reserve := func(previous string, committed bool) string {
+				t.Helper()
+				receipt, err := NewContactService(db).PrepareContactEdit(contact, vault, user, dto.PrepareProfileSubmissionRequest{Kind: "label", TargetID: label.ID, PreviousSubmissionID: previous})
+				check(err)
+				if receipt.PreviousCommitted != committed || receipt.TargetID != label.ID || receipt.SubmissionID == "" {
+					t.Fatal("incorrect label receipt")
+				}
+				return receipt.SubmissionID
+			}
+			write := func(key string) error {
+				if method == "DELETE" {
+					return svc.RemoveWithSubmission(contact, vault, pivot, &label.ID, user, key)
+				}
+				_, err := svc.AddWithSubmission(contact, vault, request, user, key)
+				return err
+			}
+			// A retry locks the contact before a queued original request.
+			delayed := reserve("", false)
+			next := reserve(delayed, false)
+			if !errors.Is(write(delayed), ErrProfileSubmissionConflict) {
+				t.Fatal("accepted superseded label operation")
+			}
+			count(initial)
+			// Roll back after the pivot changed but before the receipt was written.
+			failure := errors.New("receipt unavailable")
+			const hook = "labels:fail_receipt"
+			check(db.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Model.(*models.ContactProfileSubmission); ok {
+					tx.AddError(failure)
+				}
+			}))
+			err := write(next)
+			check(db.Callback().Update().Remove(hook))
+			if !errors.Is(err, failure) {
+				t.Fatalf("did not reach receipt: %v", err)
+			}
+			count(initial)
+			retry := reserve(next, false)
+			if !errors.Is(write(next), ErrProfileSubmissionConflict) {
+				t.Fatal("rolled-back writer not cancelled")
+			}
+			wrong := dto.AddContactLabelRequest{LabelID: label.ID + 1}
+			if _, err := svc.AddWithSubmission(contact, vault, wrong, user, retry); !errors.Is(err, ErrProfileSubmissionConflict) {
+				t.Fatal("wrong label accepted")
+			}
+			// The write commits first but loses its response. A later independent
+			// change cannot be undone by resolving or replaying that receipt.
+			check(write(retry))
+			count(1 - initial)
+			if method == "POST" {
+				rows, err := svc.List(contact, vault)
+				check(err)
+				check(svc.Remove(contact, vault, rows[0].ID))
+			} else {
+				_, err := svc.Add(contact, vault, request)
+				check(err)
+			}
+			reserve(retry, true)
+			if !errors.Is(write(retry), ErrProfileSubmissionConflict) {
+				t.Fatal("accepted replay after independent edit")
+			}
+			count(initial)
+		})
+	}
+}

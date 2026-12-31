@@ -4545,3 +4545,115 @@ test("removing a label preserves a concurrently replaced assignment", async ({
   await expect(modal).toContainText("Winter");
   await expect(modal).not.toContainText("Spring");
 });
+
+test("reports preserve a Gregorian month without a day or year", async ({
+  page,
+}, info) => {
+  const { api, vault, createContact } = await setupEditor(page);
+  const { path } = await createContact("Spring", 1);
+  const date = await api(path + "/dates", { label: "Orchard", month: 6 });
+  expect(date.month).toBe(6);
+  await page.goto(vault + "/reports");
+  const row = page.getByRole("row", { name: /Orchard/ });
+  await expect(row).toBeVisible();
+  await row.scrollIntoViewIfNeeded();
+  await page.screenshot({
+    path: info.outputPath("month-only-report.png"),
+    animations: "disabled",
+  });
+  await expect(row.getByText("06", { exact: true })).toBeVisible();
+});
+
+for (const method of ["POST", "DELETE"]) {
+  test(
+    "late label " + method + " cannot reverse a confirmed choice",
+    async ({ page }, info) => {
+      const { api, vault, createContact, modal, open, save, firstName, token } =
+        await setupEditor(page);
+      const contact = await createContact("Fern", 1);
+      const endpoint = contact.path + "/labels";
+      const label = await api(vault + "/settings/labels", { name: "Canopy" });
+      const independent = await api(vault + "/settings/labels", {
+        name: "Grove",
+      });
+      const assigned =
+        method === "DELETE"
+          ? await api(endpoint, { label_id: label.id })
+          : undefined;
+      await page.goto(contact.path);
+      await open(contact);
+      const labels = modal
+        .locator(".ant-select")
+        .filter({ has: page.locator("#label_ids") });
+      const toggle = async () => {
+        await labels.click();
+        const menu = page.locator(".ant-select-dropdown:visible");
+        await expect(menu).toHaveCSS("transform", "none");
+        await menu
+          .locator(".ant-select-item-option")
+          .filter({ hasText: "Canopy" })
+          .click();
+        await firstName.click();
+      };
+      await expect(modal).toHaveCSS("transform", "none");
+      await toggle();
+      // The network lost the response while the original request was still queued.
+      let pending: (() => Promise<number>) | undefined;
+      let profiles = 0;
+      page.on("request", (r) => {
+        if (r.method() === "PUT" && r.url().endsWith(contact.path)) profiles++;
+      });
+      await page.route("**/api" + endpoint + "**", async (route) => {
+        const request = route.request();
+        if (request.method() !== method || pending) return route.continue();
+        const key = request.headers()["idempotency-key"];
+        const data = request.postDataBuffer() ?? undefined;
+        pending = async () =>
+          (
+            await page.request.fetch(request.url(), {
+              method,
+              data,
+              headers: {
+                Authorization: "Bearer " + token,
+                "Content-Type": "application/json",
+                ...(key ? { "Idempotency-Key": key } : {}),
+              },
+            })
+          ).status();
+        await route.fulfill({
+          status: 503,
+          json: { success: false, error: { message: "Response unavailable" } },
+        });
+      });
+      await save.click();
+      await expect.poll(() => !!pending).toBe(true);
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      await toggle();
+      const added = await api(endpoint, { label_id: independent.id });
+      await save.click();
+      await expect(modal).toBeHidden();
+      const status = await pending!();
+      const rows = await api(endpoint);
+      expect(rows).toHaveLength(assigned ? 2 : 1);
+      for (const expected of assigned ? [assigned, added] : [added]) {
+        expect(rows).toContainEqual(
+          expect.objectContaining({
+            id: expected.id,
+            label_id: expected.label_id,
+          }),
+        );
+      }
+      expect(status).toBe(409);
+      expect(profiles).toBe(1);
+      await page.reload();
+      await open(contact);
+      await expect(labels).toContainText("Grove");
+      if (assigned) await expect(labels).toContainText("Canopy");
+      else await expect(labels).not.toContainText("Canopy");
+      await page.screenshot({
+        path: info.outputPath("delayed-label-" + method.toLowerCase() + ".png"),
+        animations: "disabled",
+      });
+    },
+  );
+}

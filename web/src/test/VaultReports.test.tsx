@@ -186,6 +186,25 @@ describe("VaultReports", () => {
     expect(within(projected).getByText("12/02/2025")).toBeVisible();
   });
 
+  it("shows only the known month on partial Gregorian dates", async () => {
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { label: "June only", month: 6 },
+        { label: "Zero month", month: 0 },
+        { label: "Out of range", month: 13 },
+      ],
+    });
+    renderPage(<VaultReports />);
+    for (const [label, date] of [
+      ["June only", "06"],
+      ["Zero month", "—"],
+      ["Out of range", "—"],
+    ]) {
+      const row = await screen.findByRole("row", { name: new RegExp(label) });
+      expect(within(row).getByText(date)).toBeVisible();
+    }
+  });
+
   it("shows the original lunar dates and the preferred Gregorian format in the overview", async () => {
     mocks.preferences.mockResolvedValue({
       data: { date_format: "DD/MM/YYYY", timezone: "America/New_York" },

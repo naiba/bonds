@@ -139,6 +139,7 @@ import GroupsModule from "./modules/GroupsModule";
 import ContactSummaryModule from "./modules/ContactSummaryModule";
 import RelationshipNetworkModule from "./modules/RelationshipNetworkModule";
 import {
+  acceptLabelSelection,
   buildContactLabelSyncPlan,
   changedContactLabels,
   type ContactLabelSelection,
@@ -1095,6 +1096,32 @@ export default function ContactDetail() {
   async function saveLabels(operation: SaveProfileOperation) {
     if (operation.labelIds === undefined) return;
     const { labels, contact } = operation;
+    const { vaultId, contactId } = contact;
+    const reserve = async (labelId: number, previous?: string) => {
+      requireCurrentWriter();
+      const { data } = await api.contacts.contactsProfileSubmissionsCreate(
+        vaultId,
+        contactId,
+        { kind: "label", target_id: labelId, previous_submission_id: previous },
+      );
+      requireCurrentWriter();
+      if (!data?.submission_id) throw new Error(t("common.error"));
+      return { key: data.submission_id, committed: data.previous_committed };
+    };
+
+    // A GET can still precede a timed-out POST or DELETE. Under the
+    // contact lock, either confirm that write or cancel it before we
+    // compare assignments. Only advance the baseline on confirmation.
+    const reserved = new Map<number, string>();
+    for (const [id, pending] of labels.uncertain) {
+      const { key, committed } = await reserve(id, pending.key);
+      if (committed && pending.last) {
+        acceptLabelSelection(labels, id, pending.selected);
+      }
+      labels.uncertain.delete(id);
+      reserved.set(id, key);
+    }
+
     const changes = changedContactLabels(labels, operation.labelIds);
     if (!changes.length) return;
     // Bypass a stale or in-flight module query. Retry only unresolved
@@ -1104,32 +1131,35 @@ export default function ContactDetail() {
     const plan = buildContactLabelSyncPlan(assignments, changes);
     const results = await Promise.allSettled(
       plan.map(async ({ labelId, selected, add, removeAssignmentIds }) => {
-        try {
-          if (add) {
+        // Legacy duplicates need one receipt per conditional deletion.
+        const write = async (last: boolean, removeId?: number) => {
+          const key = reserved.get(labelId) ?? (await reserve(labelId)).key;
+          reserved.delete(labelId);
+          const params = { headers: { "Idempotency-Key": key } };
+          labels.uncertain.set(labelId, { key, selected, last });
+          if (removeId === undefined) {
             await api.contactLabels.contactsLabelsCreate(
-              contact.vaultId,
-              contact.contactId,
+              vaultId,
+              contactId,
               { label_id: labelId },
+              params,
             );
-          }
-          for (const id of removeAssignmentIds) {
-            requireCurrentWriter();
+          } else {
             await api.contactLabels.contactsLabelsDelete(
-              contact.vaultId,
-              contact.contactId,
-              id,
+              vaultId,
+              contactId,
+              removeId,
               { expected_label_id: labelId },
+              params,
             );
           }
-          if (selected) labels.accepted.add(labelId);
-          else labels.accepted.delete(labelId);
           labels.uncertain.delete(labelId);
-        } catch (error) {
-          // Even if the user undoes the edit, a lost response may have
-          // committed it. Resolve just this selection on the next save.
-          if (mayHaveCommitted(error)) labels.uncertain.add(labelId);
-          throw error;
+        };
+        if (add) await write(true);
+        for (const [index, id] of removeAssignmentIds.entries()) {
+          await write(index === removeAssignmentIds.length - 1, id);
         }
+        acceptLabelSelection(labels, labelId, selected);
       }),
     );
     const failure = results.find((result) => result.status === "rejected");
@@ -1627,7 +1657,7 @@ export default function ContactDetail() {
       {
         timeZone: dateFormats.tz,
         initialValues: values,
-        labels: { accepted: new Set(values.label_ids), uncertain: new Set() },
+        labels: { accepted: new Set(values.label_ids), uncertain: new Map() },
         dates: drafts,
         profile: buildUpdateContactRequest(values, drafts),
       },

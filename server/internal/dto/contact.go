@@ -29,7 +29,7 @@ type CreateContactRequest struct {
 }
 
 type PrepareProfileSubmissionRequest struct {
-	Kind                 string `json:"kind,omitempty" validate:"omitempty,oneof=profile date reminder del_date del_reminder"`
+	Kind                 string `json:"kind,omitempty" validate:"omitempty,oneof=profile date reminder del_date del_reminder label"`
 	TargetID             uint   `json:"target_id,omitempty"`
 	PreviousSubmissionID string `json:"previous_submission_id,omitempty" validate:"omitempty,uuid"`
 }

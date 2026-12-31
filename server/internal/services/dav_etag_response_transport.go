@@ -60,13 +60,13 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	get := success && request.Method == http.MethodGet && request.Header.Get("Accept") == "text/vcard"
 	report, _ := request.Context().Value(davAddressReport{}).(bool)
 	report = report && success && request.Method == "REPORT"
-	delta, _ := request.Context().Value(davIncrementalReport{}).(bool)
-	delta = delta && request.Method == "REPORT"
-	if delta && (response.Header.Get("Content-Range") != "" || success && response.StatusCode != http.StatusMultiStatus) {
+	syncReport, _ := request.Context().Value(davSyncReport{}).(bool)
+	syncReport = syncReport && request.Method == "REPORT"
+	if syncReport && (response.Header.Get("Content-Range") != "" || success && response.StatusCode != http.StatusMultiStatus) {
 		response.Body.Close()
 		return nil, errDavRevisionIncomplete
 	}
-	if !get && !report && !(delta && success) && !isXMLContentType(response.Header.Get("Content-Type")) {
+	if !get && !report && !(syncReport && success) && !isXMLContentType(response.Header.Get("Content-Type")) {
 		return response, nil
 	}
 	body, readErr := io.ReadAll(response.Body)
@@ -94,19 +94,19 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	if condition != nil && request.Method == http.MethodPut {
 		condition.cardRejected = rejectsDavCard(response.StatusCode, response.Header.Get("Content-Type"), body)
 	}
-	if delta {
+	normalizedBody := normalizeDAVETags(body)
+	if syncReport {
 		if response.StatusCode == http.StatusForbidden && hasDavPrecondition(response.Header.Get("Content-Type"), body, func(name xml.Name) bool {
 			return name.Space == "DAV:" && name.Local == "valid-sync-token"
 		}) {
 			return nil, errDavSyncTokenExpired
 		}
 		if success {
-			if err := checkDavIncrementalReport(body); err != nil {
+			if err := checkDavSyncReport(normalizedBody); err != nil {
 				return nil, err
 			}
 		}
 	}
-	normalizedBody := normalizeDAVETags(body)
 	if report {
 		if response.StatusCode != http.StatusMultiStatus || response.Header.Get("Content-Range") != "" {
 			return nil, errDavRevisionIncomplete

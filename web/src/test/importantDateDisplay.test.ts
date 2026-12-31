@@ -30,6 +30,26 @@ const formats = {
   dateTimeFull: "YYYY-MM-DD HH:mm:ss",
 };
 
+it("preserves only a valid standalone Gregorian month", () => {
+  for (const month of [1, 6, 12]) {
+    expect(
+      formatImportantDateDisplay(
+        { calendar_type: "gregorian", month },
+        formats,
+      ),
+    ).toBe(String(month).padStart(2, "0"));
+  }
+  for (const date of [
+    { month: 0 },
+    { month: 13 },
+    { month: 1.5 },
+    { month: 6, calendar_type: "lunar" },
+    { month: 6, date_precision: "full" },
+  ]) {
+    expect(formatImportantDateDisplay(date, formats)).toBe("");
+  }
+});
+
 describe("lunar date precision", () => {
   it.each([
     { year: 2025, month: 7 },

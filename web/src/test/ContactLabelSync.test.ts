@@ -8,7 +8,7 @@ import {
 describe("contact label synchronization", () => {
   it("builds add and remove operations from changed label selections", () => {
     const changes = changedContactLabels(
-      { accepted: new Set([1, 2]), uncertain: new Set() },
+      { accepted: new Set([1, 2]), uncertain: new Map() },
       [2, 3, 3],
     );
     expect(
@@ -28,7 +28,7 @@ describe("contact label synchronization", () => {
   it("keeps independent additions and removals and accepts converged changes", () => {
     const selection = {
       accepted: new Set([1, 2]),
-      uncertain: new Set<number>(),
+      uncertain: new Map(),
     };
     expect(changedContactLabels(selection, [1, 2, 0, -1, 2])).toEqual([]);
     expect(
@@ -47,7 +47,13 @@ describe("contact label synchronization", () => {
 
   it("resolves only uncertain selections after undo, including duplicate old assignments", () => {
     const changes = changedContactLabels(
-      { accepted: new Set([2, 4]), uncertain: new Set([1, 2]) },
+      {
+        accepted: new Set([2, 4]),
+        uncertain: new Map([
+          [1, { key: "adding", selected: true, last: true }],
+          [2, { key: "removing", selected: false, last: true }],
+        ]),
+      },
       [2, 4],
     );
     expect(

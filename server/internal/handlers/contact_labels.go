@@ -7,6 +7,7 @@ import (
 
 	"github.com/labstack/echo/v5"
 	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/middleware"
 	"github.com/naiba/bonds/internal/services"
 	"github.com/naiba/bonds/pkg/response"
 )
@@ -58,6 +59,8 @@ func (h *ContactLabelHandler) List(c *echo.Context) error {
 //	@Param			vault_id	path		string						true	"Vault ID"
 //	@Param			contact_id	path		string						true	"Contact ID"
 //	@Param			request		body		dto.AddContactLabelRequest	true	"Label details"
+//	@Param Idempotency-Key header string false "Reserved label submission ID"
+//	@Failure 409 {object} response.APIResponse
 //	@Success		201			{object}	response.APIResponse{data=dto.ContactLabelResponse}
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		401			{object}	response.APIResponse
@@ -77,8 +80,11 @@ func (h *ContactLabelHandler) Add(c *echo.Context) error {
 		return response.ValidationError(c, map[string]string{"label_id": "label_id is required"})
 	}
 
-	label, err := h.contactLabelService.Add(contactID, vaultID, req)
+	label, err := h.contactLabelService.AddWithSubmission(contactID, vaultID, req, middleware.GetUserID(c), c.Request().Header.Get("Idempotency-Key"))
 	if err != nil {
+		if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+			return profileSubmissionError(c, err)
+		}
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
 		}
@@ -248,6 +254,8 @@ func (h *ContactLabelHandler) Update(c *echo.Context) error {
 //	@Param			vault_id	path	string	true	"Vault ID"
 //	@Param			contact_id	path	string	true	"Contact ID"
 //	@Param			id			path	integer	true	"Contact Label ID"
+//	@Param Idempotency-Key header string false "Reserved label submission ID"
+//	@Failure 409 {object} response.APIResponse
 //	@Success		204			"No Content"
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		401			{object}	response.APIResponse
@@ -275,7 +283,10 @@ func (h *ContactLabelHandler) Remove(c *echo.Context) error {
 		value := uint(raw)
 		expected = &value
 	}
-	if err := h.contactLabelService.RemoveAssignment(contactID, vaultID, uint(id), expected); err != nil {
+	if err := h.contactLabelService.RemoveWithSubmission(contactID, vaultID, uint(id), expected, middleware.GetUserID(c), c.Request().Header.Get("Idempotency-Key")); err != nil {
+		if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+			return profileSubmissionError(c, err)
+		}
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
 		}

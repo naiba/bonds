@@ -225,7 +225,8 @@ func TestContactCreationOverlappingMerge(t *testing.T) {
 					validated, resume := make(chan struct{}), make(chan struct{})
 					var paused atomic.Bool
 					hook := "merge:pause_creation_for_merge_first"
-					if kind != "company_employee" {
+					pauseBeforeTransaction := kind == "company_employee" || kind == "label"
+					if !pauseBeforeTransaction {
 						if err := db.Callback().Query().After("gorm:after_query").Register(hook, func(tx *gorm.DB) {
 							row, ok := tx.Statement.Dest.(*models.Contact)
 							matches := ok && row.ID == source.ID
@@ -247,8 +248,8 @@ func TestContactCreationOverlappingMerge(t *testing.T) {
 					}
 					done := make(chan error, 1)
 					go func() {
-						if kind == "company_employee" {
-							// AddEmployee enters a transaction before any validation.
+						if pauseBeforeTransaction {
+							// Both services now validate inside the transaction.
 							// SQLite's single connection is already held even before
 							// its first query. Schedule the stale request before entry
 							// so merge-first is possible; the real service must still

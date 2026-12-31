@@ -89,9 +89,7 @@ vi.mock("@/api", () => ({
     contacts: {
       contactsDetail: vi.fn(),
       contactsEditSnapshotList: vi.fn(),
-      contactsProfileSubmissionsCreate: vi.fn().mockResolvedValue({
-        data: { submission_id: "calendar-profile-submission" },
-      }),
+      contactsProfileSubmissionsCreate: vi.fn(),
       contactsUpdate: vi.fn(),
       contactsTabsList: vi.fn(),
       contactsList: vi.fn(),
@@ -160,6 +158,21 @@ function renderWithProviders(client = createTestQueryClient()) {
 describe("ContactEdit Validation", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.contacts.contactsProfileSubmissionsCreate).mockImplementation(
+      async (_vault, _contact, request) => {
+        if (request.kind !== "label") {
+          return { data: { submission_id: "calendar-profile-submission" } };
+        }
+        return {
+          data: {
+            submission_id: request.previous_submission_id
+              ? "friends-label-retry"
+              : "friends-label-add",
+            previous_committed: false,
+          },
+        };
+      },
+    );
     vi.mocked(api.contacts.contactsEditSnapshotList).mockReset();
     vi.mocked(api.contacts.contactsDetail).mockResolvedValue({
       data: { id: "c1", first_name: "John", nickname: "Johnny" },
@@ -526,6 +539,13 @@ describe("ContactEdit Validation", () => {
       }
       pending.resolve();
       await screen.findByText("Label unavailable");
+      expect(labels).toHaveBeenNthCalledWith(
+        1,
+        "v1",
+        "c1",
+        { label_id: 8 },
+        { headers: { "Idempotency-Key": "friends-label-add" } },
+      );
       expect(suffix).toHaveValue(mode === "in flight" ? "IV" : "III");
       if (mode === "given name") {
         // The imported exception ends once the user commits a given name.
@@ -538,7 +558,21 @@ describe("ContactEdit Validation", () => {
       }
       fireEvent.click(save);
       await waitFor(() => expect(labels).toHaveBeenCalledTimes(2));
-      expect(labels).toHaveBeenLastCalledWith("v1", "c1", { label_id: 8 });
+      expect(api.contacts.contactsProfileSubmissionsCreate).toHaveBeenCalledWith(
+        "v1",
+        "c1",
+        {
+          kind: "label",
+          target_id: 8,
+          previous_submission_id: "friends-label-add",
+        },
+      );
+      expect(labels).toHaveBeenLastCalledWith(
+        "v1",
+        "c1",
+        { label_id: 8 },
+        { headers: { "Idempotency-Key": "friends-label-retry" } },
+      );
       expect(update).toHaveBeenCalledTimes(mode === "in flight" ? 2 : 1);
       if (mode === "in flight") {
         expect(update).toHaveBeenLastCalledWith(
@@ -635,6 +669,7 @@ describe("ContactEdit Validation", () => {
           "v1",
           "c1",
           { label_id: 8 },
+          { headers: { "Idempotency-Key": "friends-label-add" } },
         );
       });
       expect(api.contactLabels.contactsLabelsDelete).not.toHaveBeenCalled();

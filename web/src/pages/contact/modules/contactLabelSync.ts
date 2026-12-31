@@ -4,8 +4,20 @@ import type { ContactLabel } from "@/api";
 // not the changes the editor made (or has already saved successfully).
 export type ContactLabelSelection = {
   readonly accepted: Set<number>;
-  readonly uncertain: Set<number>;
+  readonly uncertain: Map<
+    number,
+    { key: string; selected: boolean; last: boolean }
+  >;
 };
+
+export function acceptLabelSelection(
+  selection: ContactLabelSelection,
+  labelId: number,
+  selected: boolean,
+) {
+  if (selected) selection.accepted.add(labelId);
+  else selection.accepted.delete(labelId);
+}
 
 export function changedContactLabels(
   selection: ContactLabelSelection,
@@ -17,7 +29,7 @@ export function changedContactLabels(
   const candidates = new Set([
     ...selection.accepted,
     ...requested,
-    ...selection.uncertain,
+    ...selection.uncertain.keys(),
   ]);
   return [...candidates]
     .filter(

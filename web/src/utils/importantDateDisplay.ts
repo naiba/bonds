@@ -71,6 +71,20 @@ export function formatImportantDateDisplay(
   date: ImportantDate,
   formats: DateFormatVariants,
 ): string {
+  // Reports can include just a Gregorian month. It is neither a
+  // month/day pair nor a projected lunar anniversary.
+  if (
+    !date.date_precision &&
+    (!date.calendar_type || date.calendar_type === "gregorian") &&
+    date.year == null &&
+    date.day == null &&
+    date.month != null &&
+    Number.isInteger(date.month) &&
+    date.month >= 1 &&
+    date.month <= 12
+  ) {
+    return String(date.month).padStart(2, "0");
+  }
   const precision = inferImportantDatePrecision(date);
   if (precision === "full") {
     const gregorianDate =

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,7 +164,9 @@ func TestDavIncompleteRenameKeepsCheckpoint(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var reads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
 		writeDavAddressResults(w, davAddressResult("/people/new.vcf", `"new"`, cedarResource+willowResource))
 	}))
 	defer server.Close()
@@ -177,12 +180,15 @@ func TestDavIncompleteRenameKeepsCheckpoint(t *testing.T) {
 	check(upsertContactSubscriptionState(db, old.ID, sub.ID, *old.DistantURI, "old"))
 	syncer.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
 		syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
-			return &carddav.SyncResponse{SyncToken: "after", Updated: []carddav.AddressObject{{Path: "/people/new.vcf"}}, Deleted: []string{*old.DistantURI}}, nil
+			return &carddav.SyncResponse{SyncToken: "after", Updated: []carddav.AddressObject{{Path: "/people/new.vcf", ETag: "new"}}, Deleted: []string{*old.DistantURI}}, nil
 		},
 		multiGetFn: client.MultiGetAddressBook,
 	}})
 	result, err := syncer.SyncSubscription(context.Background(), sub.ID, vault)
 	check(err)
+	if reads.Load() != 1 {
+		t.Fatalf("expected one multiget of the malformed card, got %d", reads.Load())
+	}
 	var stored models.AddressBookSubscription
 	check(db.First(&stored, "id=?", sub.ID).Error)
 	var state models.ContactSubscriptionState

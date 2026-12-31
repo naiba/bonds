@@ -61,7 +61,7 @@ func (s *ContactService) PrepareContactEdit(contactID, vaultID, userID string, r
 			return nil, ErrProfileSubmissionConflict
 		}
 	case "date", "reminder":
-	case "del_date", "del_reminder":
+	case "del_date", "del_reminder", "label":
 		if req.TargetID == 0 {
 			return nil, ErrProfileSubmissionConflict
 		}

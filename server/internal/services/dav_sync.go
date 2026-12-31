@@ -351,22 +351,24 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 		query.SyncToken = ""
 		resp, syncErr = client.SyncCollection(ctx, addressBookPath, query)
 	}
+	// First sync and expiry recovery can still query cards and versions
+	// together if the listing lacks a usable token or a version.
+	if syncErr == nil && !completeDavSyncListing(resp) {
+		syncErr = errDavRevisionIncomplete
+	}
 	// A full query cannot replay deletion events. Keep both parts of the
 	// checkpoint until an incremental retry succeeds or the server explicitly
 	// rejects the token (RFC 6578, DAV:valid-sync-token).
-	if query.SyncToken != "" && (syncErr != nil || resp == nil || strings.TrimSpace(resp.SyncToken) == "") {
+	if query.SyncToken != "" && syncErr != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
-		}
-		if syncErr == nil {
-			syncErr = errDavRevisionIncomplete
 		}
 		s.logSyncAction(sub.ID, nil, addressBookPath, "", "error", fmt.Sprintf("incremental sync failed: %v", syncErr))
 		result.Errors++
 		return result, nil
 	}
 	var token *string
-	if syncErr == nil && resp != nil && (query.SyncToken != "" || len(resp.Updated) > 0) {
+	if syncErr == nil && (query.SyncToken != "" || len(resp.Updated) > 0) {
 		s.processCollectionUpdates(ctx, client, resp, sub, accountID, result, query.SyncToken == "")
 		// A failed update may be the other half of a rename. Retry both.
 		if query.SyncToken != "" && len(resp.Deleted) > 0 && result.Errors == 0 {
@@ -388,6 +390,18 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 		}
 	}
 	return result, nil
+}
+
+func completeDavSyncListing(resp *carddav.SyncResponse) bool {
+	if resp == nil || strings.TrimSpace(resp.SyncToken) == "" {
+		return false
+	}
+	for _, obj := range resp.Updated {
+		if !strongDavRevision(obj.ETag) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *DavSyncService) processCollectionUpdates(
@@ -414,6 +428,13 @@ func (s *DavSyncService) processCollectionUpdates(
 		}
 	}
 
+	// A swap can span two batches. Validate the complete snapshot before
+	// any upsert, including an apparently independent create in batch one.
+	type revision struct {
+		object carddav.AddressObject
+		peer   bool
+	}
+	verified := make([]revision, len(paths))
 	for i := 0; i < len(paths); i += 50 {
 		end := i + 50
 		if end > len(paths) {
@@ -433,26 +454,41 @@ func (s *DavSyncService) processCollectionUpdates(
 				s.logSyncAction(sub.ID, nil, p, "", "error", fmt.Sprintf("MultiGet failed: %v", err))
 				result.Errors++
 			}
-			continue
+			return
 		}
-
-		// A successful multistatus may omit an individual card. Advancing
-		// the token or applying the deleted half of a rename would lose it.
 		byPath := make(map[string]carddav.AddressObject, len(objects))
 		for _, obj := range objects {
 			for _, path := range davObjectURIs(sub, obj.Path) {
+				if _, duplicate := byPath[path]; duplicate {
+					s.logSyncAction(sub.ID, nil, path, "", "error", "MultiGet returned a duplicate path")
+					result.Errors++
+					return
+				}
 				byPath[path] = obj
 			}
 		}
-		for _, path := range batch {
+		for offset, path := range batch {
 			obj, found := byPath[path]
-			if !found || obj.Card == nil {
-				s.logSyncAction(sub.ID, nil, path, "", "error", "MultiGet did not return the requested card")
+			expected := syncResp.Updated[i+offset].ETag
+			if !found || obj.Card == nil || obj.ETag != expected {
+				s.logSyncAction(sub.ID, nil, path, "", "error", "MultiGet did not return the listed revision")
 				result.Errors++
 				continue
 			}
-			s.upsertFromObject(obj, sub, accountID, result, &changes)
+			verified[i+offset] = revision{obj, changes.peer}
 		}
+		if result.Errors != 0 {
+			return
+		}
+		if len(objects) != len(batch) {
+			s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", "MultiGet returned unexpected cards")
+			result.Errors++
+			return
+		}
+	}
+	for _, item := range verified {
+		changes.peer = item.peer
+		s.upsertFromObject(item.object, sub, accountID, result, &changes)
 	}
 	s.finishCollection(&changes, sub, accountID, result)
 }

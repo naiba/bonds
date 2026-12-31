@@ -316,3 +316,159 @@ func TestDavManualRecoveryResult(t *testing.T) {
 		})
 	}
 }
+
+// Between listing and reading, the two remote cards can trade paths. A
+// partial listing can make that same swap look like a replacement.
+func TestDavSwapSnapshot(t *testing.T) {
+	for _, mode := range []string{"delta", "first", "first_missing_version", "blank_token", "expired", "trailing", "duplicate", "fallback", "missing_version", "ambiguous_version", "last_batch"} {
+		t.Run(mode, func(t *testing.T) {
+			pull, books, _, vault, user, _ := setupDavSyncTest(t)
+			db := pull.db
+			id := createPublishedBirthday(t, db, vault, user)
+			var reminder models.ContactReminder
+			checkDavPublication(t, db.First(&reminder).Error)
+			other, err := NewContactService(db).CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Forest"})
+			checkDavPublication(t, err)
+			const a, b = "/people/a.vcf", "/people/b.vcf"
+			listing := func(path, tag string) string {
+				return fmt.Sprintf(`<d:response><d:href>%s</d:href><d:propstat><d:prop>%s</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`, path, tag)
+			}
+			tag := func(rev string) string { return `<d:getetag>"` + rev + `"</d:getetag>` }
+			card := func(path, rev, uid, day string) string {
+				return davAddressResult(path, `"`+rev+`"`, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:"+uid+"\r\nFN:Reader\r\nBDAY:"+day+"\r\nEND:VCARD\r\n")
+			}
+			left, right := card(a, "new-a", other.ID, "19950711"), card(b, "new-b", id, "19920410")
+			var recovered atomic.Bool
+			var empty, queries, multi atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != "REPORT" || r.URL.Path != "/people/" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				body := string(data)
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case strings.Contains(body, "addressbook-query"):
+					queries.Add(1)
+					if mode == "fallback" || mode == "first_missing_version" {
+						writeDavAddressResults(w, right+left)
+					} else {
+						w.WriteHeader(503)
+					}
+				case strings.Contains(body, "addressbook-multiget"):
+					multi.Add(1)
+					if strings.Contains(body, b) && !strings.Contains(body, a) {
+						writeDavAddressResults(w, right)
+						return
+					}
+					results := left
+					if strings.Contains(body, b) {
+						results += right
+					}
+					if mode == "last_batch" && !recovered.Load() {
+						for i := range 49 {
+							uid := fmt.Sprintf("tree-%d", i)
+							results += card("/people/"+uid+".vcf", uid, uid, "20000101")
+						}
+					}
+					writeDavAddressResults(w, results)
+				case strings.Contains(body, "sync-collection"):
+					if mode == "expired" && strings.Contains(body, "start") {
+						w.WriteHeader(403)
+						fmt.Fprint(w, `<error xmlns="DAV:"><valid-sync-token/></error>`)
+						return
+					}
+					if !strings.Contains(body, "start") && !strings.Contains(body, "next") {
+						empty.Add(1)
+					}
+					results := listing(a, tag("new-a"))
+					if recovered.Load() {
+						results += listing(b, tag("new-b"))
+					} else {
+						switch mode {
+						case "delta":
+							results = listing(a, tag("prior"))
+						case "last_batch":
+							for i := range 49 {
+								uid := fmt.Sprintf("tree-%d", i)
+								results += listing("/people/"+uid+".vcf", tag(uid))
+							}
+							results += listing(b, tag("prior"))
+						case "missing_version", "first_missing_version":
+							results = listing(a, "")
+						case "ambiguous_version":
+							results = listing(a, tag("prior")+tag("new-a"))
+						case "duplicate":
+							results += results
+						case "trailing", "blank_token":
+						default:
+							w.Header().Set("Content-Range", "bytes 0-700/1900")
+						}
+					}
+					token := "next"
+					if mode == "blank_token" && !recovered.Load() {
+						token = "  "
+					}
+					writeDavAddressResults(w, results+"<d:sync-token>"+token+"</d:sync-token>")
+					if mode == "trailing" && !recovered.Load() {
+						fmt.Fprint(w, "<d:response>")
+					}
+				default:
+					t.Errorf("unexpected REPORT")
+				}
+			}))
+			defer server.Close()
+			book, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: server.URL + "/", Username: "test", Password: "test", AddressBookPath: "/people/", SyncWay: SyncWayBoth})
+			checkDavPublication(t, err)
+			checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, a, "old"))
+			checkDavPublication(t, upsertContactSubscriptionState(db, other.ID, book.ID, b, "previous"))
+			var token *string
+			switch mode {
+			case "delta", "expired", "missing_version", "ambiguous_version", "last_batch":
+				token = new("start")
+			}
+			checkpoint := time.Now().UTC().Truncate(time.Microsecond)
+			checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, token, checkpoint))
+			for round := range 3 {
+				recovered.Store(round != 0)
+				res, err := pull.SyncSubscription(context.Background(), book.ID, vault)
+				checkDavPublication(t, err)
+				var current models.AddressBookSubscription
+				checkDavPublication(t, db.First(&current, "id=?", book.ID).Error)
+				got := ptrToStr(current.DistantSyncToken)
+				t.Logf("round=%d empty=%d queries=%d reads=%d token=%q result=%+v", round, empty.Load(), queries.Load(), multi.Load(), got, res)
+				if round == 0 && (token == nil || mode == "expired") && (empty.Load() != 1 || queries.Load() != 1 || multi.Load() != 0) {
+					t.Error("partial initial listing must use an independent query")
+				}
+				if round == 0 && mode != "fallback" && mode != "first_missing_version" {
+					if res.Errors == 0 || res.Deleted+res.Created+res.Updated != 0 || got != ptrToStr(token) || !current.LastSynchronizedAt.Equal(checkpoint) {
+						t.Error("unverified snapshot changed local state or checkpoint")
+					}
+					if mode == "last_batch" && multi.Load() != 2 {
+						t.Error("second batch not reached")
+					}
+					assertBirthdayPublicationState(t, pull, id, book.ID, a, reminder.ID, 9, 2, 1, false)
+					var state models.ContactSubscriptionState
+					checkDavPublication(t, db.First(&state, "contact_id=?", other.ID).Error)
+					if state.DistantURI != b || state.DistantEtag != "previous" {
+						t.Fatal("other binding changed")
+					}
+					continue
+				}
+				want := "next"
+				if round == 0 {
+					want = ""
+				}
+				if res.Errors+res.Deleted+res.Created != 0 || got != want || round == 2 && res.Skipped != 2 {
+					t.Errorf("unexpected recovery or replay")
+				}
+				assertMappedBirthday(t, pull, id, book.ID, b, reminder.ID, 10, 2)
+				var state models.ContactSubscriptionState
+				checkDavPublication(t, db.First(&state, "contact_id=?", other.ID).Error)
+				if state.DistantURI != a || state.DistantEtag != "new-a" {
+					t.Fatal("swap lost other owner")
+				}
+			}
+		})
+	}
+}
