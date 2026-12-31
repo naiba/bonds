@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/emersion/go-vcard"
@@ -146,6 +147,22 @@ func claimDavLease(tx *gorm.DB, state *models.ContactSubscriptionState, deadline
 	return true, nil
 }
 
+// Before discovery, davCreatePath uses the subscription entry point.
+// Only discard an unconfirmed filename directly under that provisional
+// collection. A staged digest can still represent a successful PUT.
+func provisionalDavReservation(sub *models.AddressBookSubscription, state models.ContactSubscriptionState) bool {
+	if sub.AddressBookPath == "" || !unsentDavCreate(state) || state.DistantEtag != "" || state.RetiringUID != nil {
+		return false
+	}
+	slash := strings.LastIndexByte(state.DistantURI, '/')
+	if slash < 0 {
+		return false
+	}
+	suffix := state.DistantURI[slash:]
+	return sameDavObjectURI(sub, state.DistantURI, strings.TrimRight(sub.URI, "/")+suffix) &&
+		!sameDavObjectURI(sub, state.DistantURI, strings.TrimRight(sub.AddressBookPath, "/")+suffix)
+}
+
 // A queued edit belongs to one mapping. Recheck its identity and request
 // under the book lock so a competing worker cannot replay it after success.
 func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *models.Contact, matchesActive func(models.ContactSubscriptionState) bool, deadline time.Time, queuedID uint, scheduled bool) (models.ContactSubscriptionState, bool, error) {
@@ -197,6 +214,20 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 		// staging. An unsent takeover must not discard that reservation.
 		state.PushRequested = state.PushRequested || state.PushLeaseUntil != nil
 		if state.ID != 0 {
+			// Replace the provisional reservation and restart its budget once,
+			// under the same lock as the claim. This also repairs old books
+			// where discovery completed after the last scheduled attempt.
+			if provisionalDavReservation(sub, state) {
+				cleared := matchingDavState(tx, state).UpdateColumns(map[string]any{"distant_uri": "", "scheduled_attempts": 0})
+				if cleared.Error != nil {
+					return cleared.Error
+				}
+				if cleared.RowsAffected != 1 {
+					return errDavObjectChanged
+				}
+				state.DistantURI = ""
+				state.ScheduledAttempts = 0
+			}
 			claimed, err := claimDavLease(tx, &state, deadline, scheduled)
 			if !claimed {
 				state = models.ContactSubscriptionState{}

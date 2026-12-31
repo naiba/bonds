@@ -205,6 +205,8 @@ func (s *DavSyncService) TestConnection(req dto.TestDavConnectionRequest) (*dto.
 	}, nil
 }
 
+var errDavSyncTokenExpired = errors.New("invalid DAV sync token")
+
 var ErrNoAddressBooksFound = fmt.Errorf("no address books found on remote server")
 
 func (s *DavSyncService) discoverAddressBookPath(ctx context.Context, client CardDAVClient) (string, error) {
@@ -233,7 +235,7 @@ func (s *DavSyncService) discoverAddressBookPath(ctx context.Context, client Car
 // If the publisher stopped before draining a concurrent edit, the next
 // sync takes over. An expired lease can also be a stopped retry. Scope the
 // export to this book and never use the queued content as a new revision.
-func (s *DavPushService) resumeDavPushes(ctx context.Context, subID, vaultID string) error {
+func (s *DavPushService) resumeDavPushes(ctx context.Context, subID, vaultID string) (int, error) {
 	var pending []models.ContactSubscriptionState
 	query := s.db.WithContext(ctx).Table("contact_subscription_states AS state").Select("state.id, state.contact_id").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
@@ -242,19 +244,22 @@ func (s *DavPushService) resumeDavPushes(ctx context.Context, subID, vaultID str
 		Where("state.retiring_uid IS NULL AND ((state.push_requested = ? AND state.push_lease_until IS NULL) OR state.push_lease_until <= ?)", true, time.Now().UTC())
 	if s.scheduled {
 		// Still clear an expired fence after a REPORT confirmed the PUT.
-		query = query.Where("state.scheduled_attempts < ? OR state.push_lease_until IS NOT NULL", maxScheduledDavAttempts)
+		// Discovery can invalidate a previously exhausted entry-point
+		// reservation. The claim checks the exact parent before renewing it.
+		query = query.Where("state.scheduled_attempts < ? OR state.push_lease_until IS NOT NULL OR (state.pending_create = ? AND state.card_digest = '' AND state.distant_uri <> '' AND book.address_book_path <> '')", maxScheduledDavAttempts, true)
 	}
 	err := query.Find(&pending).Error
 	if err != nil || len(pending) == 0 {
-		return err
+		return 0, err
 	}
+	failures := 0
 	for _, state := range pending {
 		if err := ctx.Err(); err != nil {
-			return err
+			return failures, err
 		}
-		s.pushContactRevisionsContext(ctx, state.ContactID, vaultID, map[string]uint{subID: state.ID})
+		failures += s.pushContactRevisionsContext(ctx, state.ContactID, vaultID, map[string]uint{subID: state.ID})
 	}
-	return ctx.Err()
+	return failures, ctx.Err()
 }
 
 func (s *DavSyncService) SyncSubscription(ctx context.Context, subID, vaultID string) (*dto.TriggerSyncResponse, error) {
@@ -277,10 +282,12 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	}); err != nil {
 		return nil, err
 	}
-	if err := push.resumeDavWithdrawals(ctx, subID, vaultID); err != nil {
+	withdrawErrors, err := push.resumeDavWithdrawals(ctx, subID, vaultID)
+	if err != nil {
 		return nil, err
 	}
-	if err := push.resumeDavPushes(ctx, subID, vaultID); err != nil {
+	pushErrors, err := push.resumeDavPushes(ctx, subID, vaultID)
+	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -291,11 +298,15 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 		return nil, err
 	}
 
+	// A failed write does not invalidate an independent pull. Include it
+	// in the response only after deletion and checkpoint decisions.
+	result := &dto.TriggerSyncResponse{}
+	defer func() { result.Errors += withdrawErrors + pushErrors }()
 	// 仅推送（push-only）的订阅不能从远端读取：这个函数做的是“拉取”，
 	// 会把远端的联系人导入本地，并且把远端的删除当成本地删除来执行。
 	// 用户选仅推送就是要 Bonds 作为唯一的数据来源。
 	if sub.SyncWay&SyncWayPull == 0 {
-		return &dto.TriggerSyncResponse{}, nil
+		return result, nil
 	}
 
 	startedAt := time.Now()
@@ -316,7 +327,6 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	}
 	accountID := vault.AccountID
 
-	result := &dto.TriggerSyncResponse{}
 	// Discover address book path if not cached
 	addressBookPath := sub.AddressBookPath
 	if addressBookPath == "" {
@@ -336,13 +346,27 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 		SyncToken:   ptrToStr(sub.DistantSyncToken),
 	}
 	resp, syncErr := client.SyncCollection(ctx, addressBookPath, query)
-	if syncErr != nil && query.SyncToken != "" {
+	if query.SyncToken != "" && errors.Is(syncErr, errDavSyncTokenExpired) {
 		log.Printf("[dav-sync] incremental sync failed for sub %s, falling back to full sync: %v", sub.ID, syncErr)
 		query.SyncToken = ""
 		resp, syncErr = client.SyncCollection(ctx, addressBookPath, query)
 	}
+	// A full query cannot replay deletion events. Keep both parts of the
+	// checkpoint until an incremental retry succeeds or the server explicitly
+	// rejects the token (RFC 6578, DAV:valid-sync-token).
+	if query.SyncToken != "" && (syncErr != nil || resp == nil || strings.TrimSpace(resp.SyncToken) == "") {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if syncErr == nil {
+			syncErr = errDavRevisionIncomplete
+		}
+		s.logSyncAction(sub.ID, nil, addressBookPath, "", "error", fmt.Sprintf("incremental sync failed: %v", syncErr))
+		result.Errors++
+		return result, nil
+	}
 	var token *string
-	if syncErr == nil && (query.SyncToken != "" || len(resp.Updated) > 0) {
+	if syncErr == nil && resp != nil && (query.SyncToken != "" || len(resp.Updated) > 0) {
 		s.processCollectionUpdates(ctx, client, resp, sub, accountID, result, query.SyncToken == "")
 		// A failed update may be the other half of a rename. Retry both.
 		if query.SyncToken != "" && len(resp.Deleted) > 0 && result.Errors == 0 {

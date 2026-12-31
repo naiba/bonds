@@ -226,7 +226,7 @@ func birthdaySnapshotClient(mode string, current carddav.AddressObject, edit fun
 	return mockCardDAVClient{
 		syncCollFn: func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
 			if mode == "query" || mode == "full" && q.SyncToken != "" {
-				return nil, errors.New("unsupported sync or expired token")
+				return nil, errDavSyncTokenExpired
 			}
 			response := &carddav.SyncResponse{SyncToken: "snapshot"}
 			if mode == "empty" {

@@ -173,10 +173,13 @@ func TestDavSyncLateResponsePreservesNewerCheckpoint(t *testing.T) {
 			// before its contents (or a removal of this path) reach the database.
 			previous := object("late", 11)
 			finishNewer := func() { applyRevision(object("newer", 12)) }
-			client.syncCollFn = func(_ context.Context, _ string, _ *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+			client.syncCollFn = func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
 				response := &carddav.SyncResponse{SyncToken: "late"}
 				switch late {
 				case "query":
+					if q.SyncToken != "" {
+						return nil, errDavSyncTokenExpired
+					}
 					return nil, fmt.Errorf("sync collection unsupported")
 				case "update":
 					response.Updated = []carddav.AddressObject{previous}

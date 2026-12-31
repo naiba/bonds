@@ -381,7 +381,11 @@ func TestDavReassignedBirthdayDelta(t *testing.T) {
 		var mappings []models.ContactSubscriptionState
 		checkDavPublication(t, db.Find(&mappings).Error)
 		t.Logf("token=%s created=%d mappings=%d", ptrToStr(snapshot.DistantSyncToken), result.Created, len(mappings))
-		if result.Errors != 0 || result.Created != 0 || len(mappings) != 1 {
+		wantErrors := 0
+		if scan == 0 {
+			wantErrors = 1
+		} // The second PUT also lost its response.
+		if result.Errors != wantErrors || result.Created != 0 || len(mappings) != 1 {
 			t.Errorf("unconfirmed update imported as a new contact: %+v", result)
 			continue
 		}

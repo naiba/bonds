@@ -89,6 +89,9 @@ func TestDavPullOverlapsBirthdayPublication(t *testing.T) {
 				}
 				objects = []carddav.AddressObject{remote, other}
 				if phase == "full_query" && first {
+					if q.SyncToken != "" {
+						return nil, errDavSyncTokenExpired
+					}
 					return nil, errors.New("query only")
 				}
 				if q.SyncToken != "start" {
@@ -247,12 +250,16 @@ func TestDavRecoverUncertainBirthdayWrite(t *testing.T) {
 				case "outage":
 					want = 4
 				}
-				for range 3 {
+				for scan := range 3 {
 					worker := NewDavSyncService(db, books, cards)
 					worker.SetClientFactory(factory)
 					res, err := worker.SyncSubscription(context.Background(), book.ID, vault)
 					checkDavPublication(t, err)
-					if res.Errors != 0 || res.Created+res.Deleted != 0 {
+					wantErrors := 0
+					if mode == "outage" || scan == 0 && (strings.HasPrefix(mode, "pull_") || mode == "independent") || scan == 1 && mode == "pull_independent" && way == SyncWayPush {
+						wantErrors = 1
+					}
+					if res.Errors != wantErrors || res.Created+res.Deleted != 0 {
 						t.Fatalf("sync %+v", res)
 					}
 				}

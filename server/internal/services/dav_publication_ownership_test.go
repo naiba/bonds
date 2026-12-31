@@ -213,8 +213,11 @@ func TestDavBirthdayRenameReusesSource(t *testing.T) {
 				}
 			}
 			pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
-				syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+				syncCollFn: func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
 					if mode == "query" {
+						if q.SyncToken != "" {
+							return nil, errDavSyncTokenExpired
+						}
 						return nil, errors.New("query only")
 					}
 					return &carddav.SyncResponse{Updated: objects, SyncToken: "next"}, nil
@@ -390,14 +393,14 @@ func TestDavResumeQueuedBirthday(t *testing.T) {
 			push.SetClientFactory(factory)
 			push.PushContactChange(id, vault)
 			pull.SetClientFactory(factory)
-			syncBook := func() {
+			syncBook := func(wantErrors int) {
 				res, err := pull.SyncSubscription(context.Background(), book.ID, vault)
 				checkDavPublication(t, err)
-				if res.Errors+res.Updated+res.Deleted+res.Created != 0 {
+				if res.Errors != wantErrors || res.Updated+res.Deleted+res.Created != 0 {
 					t.Fatalf("unexpected pull %+v", res)
 				}
 			}
-			syncBook()
+			syncBook(0)
 			var queued models.ContactSubscriptionState
 			checkDavPublication(t, db.First(&queued, state.ID).Error)
 			if writes != 0 || !queued.PushRequested || queued.PushLeaseUntil == nil {
@@ -406,7 +409,7 @@ func TestDavResumeQueuedBirthday(t *testing.T) {
 			createPushSubscription(t, books, vault, user, SyncWayPush)
 			checkDavPublication(t, db.Model(&state).UpdateColumn("push_lease_until", time.Now().UTC().Add(-time.Minute)).Error)
 			if tc.interruption {
-				syncBook()
+				syncBook(1)
 				if attempts != 1 || writes != 0 {
 					t.Fatalf("expected an interrupted recovery, attempts=%d writes=%d", attempts, writes)
 				}
@@ -416,9 +419,9 @@ func TestDavResumeQueuedBirthday(t *testing.T) {
 					t.Fatalf("scheduled retry attempts=%d writes=%d", attempts, writes)
 				}
 			} else {
-				syncBook()
+				syncBook(0)
 			}
-			syncBook()
+			syncBook(0)
 			if writes != 1 || remote.ETag != "second" {
 				t.Fatalf("expected one conditional update, got %d", writes)
 			}

@@ -146,18 +146,21 @@ func (s *DavPushService) pushContactRevisions(contactID, vaultID string, retry m
 	s.pushContactRevisionsContext(context.Background(), contactID, vaultID, retry)
 }
 
-func (s *DavPushService) pushContactRevisionsContext(ctx context.Context, contactID, vaultID string, retry map[string]uint) {
+func (s *DavPushService) pushContactRevisionsContext(ctx context.Context, contactID, vaultID string, retry map[string]uint) (failures int) {
 	// Drain one concurrent edit immediately. If editing continues, the
 	// durable request is available to the next sync without a busy loop.
 	for range 2 {
 		if ctx.Err() != nil {
 			return
 		}
-		retry = s.pushContactRevision(ctx, contactID, vaultID, retry)
+		var failed int
+		retry, failed = s.pushContactRevision(ctx, contactID, vaultID, retry)
+		failures += failed
 		if len(retry) == 0 {
 			return
 		}
 	}
+	return failures
 }
 
 func (s *DavPushService) publicationClient(sub *models.AddressBookSubscription) (CardDAVClient, error) {
@@ -174,9 +177,10 @@ func (s *DavPushService) publicationClient(sub *models.AddressBookSubscription) 
 
 // Only subscriptions that received another edit during this PUT need
 // another export. Always reload both the card and the current subscriptions.
-func (s *DavPushService) pushContactRevision(parent context.Context, contactID, vaultID string, only map[string]uint) (retry map[string]uint) {
+func (s *DavPushService) pushContactRevision(parent context.Context, contactID, vaultID string, only map[string]uint) (retry map[string]uint, failures int) {
 	subs, err := pushSubscriptions(s.db.WithContext(parent), vaultID)
 	if err != nil {
+		failures++
 		log.Printf("[dav-push] failed to find push subscriptions for vault %s: %v", vaultID, err)
 		return
 	}
@@ -186,6 +190,9 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 
 	var contact models.Contact
 	if err := s.db.WithContext(parent).Where("id = ?", contactID).First(&contact).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			failures++
+		}
 		log.Printf("[dav-push] contact %s not found: %v", contactID, err)
 		return
 	}
@@ -228,9 +235,15 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 			continue
 		}
 		func() {
+			// Count a failed attempt once, including preparation and settlement.
+			failed := false
 			defer func() {
 				if r := recover(); r != nil {
+					failed = true
 					log.Printf("[dav-push] panic pushing contact %s to subscription %s: %v", contactID, sub.ID, r)
+				}
+				if failed {
+					failures++
 				}
 			}()
 
@@ -239,6 +252,7 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 				var err error
 				client, err = s.publicationClient(&sub)
 				if err != nil {
+					failed = true
 					s.logPushAction(sub.ID, &contactID, "", "", "error", err.Error())
 					return
 				}
@@ -258,6 +272,7 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 				return
 			}
 			if err != nil {
+				failed = true
 				log.Printf("[dav-push] cannot claim publication for contact %s: %v", contactID, err)
 				return
 			}
@@ -287,15 +302,17 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 				if err != nil && receipt != nil {
 					// A rolled-back confirmation still needs verification, or
 					// withdrawal if the contact left while the PUT was in flight.
+					failed = true
 					s.logPushAction(sub.ID, &contactID, receipt.path, receipt.etag, "error", fmt.Sprintf("save subscription state failed: %v", err))
 					queued, retiring, err = finishDavPush(s.db, state, davPushUnconfirmed, &contact, digest, nil)
 				} else if receipt != nil && !receipt.recovered {
 					s.logPushAction(sub.ID, &contactID, receipt.path, receipt.etag, "pushed", "")
 				}
 				if err != nil {
+					failed = true
 					log.Printf("[dav-push] failed to release publication for mapping %d: %v", state.ID, err)
 				} else if retiring != nil {
-					s.withdrawPublication(parent, &sub, *retiring)
+					failures += s.withdrawPublication(parent, &sub, *retiring)
 				} else if queued {
 					requeue(sub.ID, state.ID)
 				}
@@ -305,6 +322,7 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 					client, err = s.publicationClient(&sub)
 				}
 				if err != nil {
+					failed = true
 					s.logPushAction(sub.ID, &contactID, "", "", "error", err.Error())
 					return
 				}
@@ -313,6 +331,7 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 			digest = davExportDigest(card)
 			putPath, err := davPushPath(s.db.WithContext(ctx), &sub, state, contactID)
 			if err != nil {
+				failed = true
 				s.logPushAction(sub.ID, &contactID, state.DistantURI, "", "error", err.Error())
 				return
 			}
@@ -360,10 +379,12 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 						outcome = davPushRejected
 					}
 				}
+				failed = true
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", err.Error())
 				return
 			}
 			if ctx.Err() != nil {
+				failed = true
 				return
 			}
 			// A GET or REPORT status is not evidence about the PUT.
@@ -378,6 +399,7 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 						log.Printf("[dav-push] cannot record refusal for mapping %d: %v", state.ID, saveErr)
 					}
 				}
+				failed = true
 				s.logPushAction(sub.ID, &contactID, putPath, "", "error", fmt.Sprintf("PUT failed: %v", err))
 				return
 			}
@@ -396,7 +418,7 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 			outcome = davPushFinished
 		}()
 	}
-	return retry
+	return retry, failures
 }
 
 func davPathOccupied(db *gorm.DB, sub *models.AddressBookSubscription, path, contactID string) (bool, error) {
@@ -539,21 +561,28 @@ func (s *DavPushService) pushCapturedContactDelete(targets []contactRemoteDeleti
 	s.pushContactDeleteTargets(context.Background(), targets, false)
 }
 
-func (s *DavPushService) pushContactDeleteTargets(parent context.Context, targets []contactRemoteDeletionTarget, deleteLocalState bool) {
+func (s *DavPushService) pushContactDeleteTargets(parent context.Context, targets []contactRemoteDeletionTarget, deleteLocalState bool) (failures int) {
 	for _, target := range targets {
 		if parent.Err() != nil {
 			return
 		}
 		func() {
+			// Count a failed attempt once, including preparation and settlement.
+			failed := false
 			defer func() {
 				if r := recover(); r != nil {
+					failed = true
 					log.Printf("[dav-push] panic deleting contact %s from subscription %s: %v", target.ContactID, target.AddressBookSubscriptionID, r)
+				}
+				if failed {
+					failures++
 				}
 			}()
 
 			tracked := deleteLocalState || target.RetiringUID != nil
 			var sub models.AddressBookSubscription
 			if err := s.db.WithContext(parent).Where("id = ? AND active = ? AND (sync_way & ?) != 0", target.AddressBookSubscriptionID, true, SyncWayPush).First(&sub).Error; err != nil {
+				failed = !errors.Is(err, gorm.ErrRecordNotFound)
 				if deleteLocalState && target.RetiringUID == nil && errors.Is(err, gorm.ErrRecordNotFound) {
 					if err := matchingDavState(s.db, target.ContactSubscriptionState).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
 						log.Printf("[dav-push] failed to retire state for contact %s: %v", target.ContactID, err)
@@ -571,6 +600,7 @@ func (s *DavPushService) pushContactDeleteTargets(parent context.Context, target
 				deadline, _ := ctx.Deadline()
 				claimed, err := claimDavWithdrawal(s.db.WithContext(ctx), &sub, &target.ContactSubscriptionState, deadline, s.scheduled)
 				if err != nil {
+					failed = true
 					log.Printf("[dav-push] cannot claim withdrawal %d: %v", target.ID, err)
 				}
 				if !claimed {
@@ -580,12 +610,14 @@ func (s *DavPushService) pushContactDeleteTargets(parent context.Context, target
 					// Release failures for the next sync. A completed or superseded
 					// withdrawal no longer matches this specific lease.
 					if err := matchingDavState(s.db, target.ContactSubscriptionState).UpdateColumn("push_lease_until", nil).Error; err != nil {
+						failed = true
 						log.Printf("[dav-push] cannot release withdrawal %d: %v", target.ID, err)
 					}
 				}()
 			}
 			client, err := s.publicationClient(&sub)
 			if err != nil {
+				failed = true
 				s.logPushAction(sub.ID, &target.ContactID, target.DistantURI, "", "error", err.Error())
 				return
 			}
@@ -653,12 +685,14 @@ func (s *DavPushService) pushContactDeleteTargets(parent context.Context, target
 				}
 			}
 			if err != nil {
+				failed = true
 				s.logPushAction(sub.ID, &target.ContactID, target.DistantURI, "", "error", fmt.Sprintf("DELETE failed: %v", err))
 				return
 			}
 
 			if tracked {
 				if err := finishDavWithdrawal(s.db, &sub, target.ContactSubscriptionState, condition.withdrawal); err != nil {
+					failed = true
 					log.Printf("[dav-push] failed to delete state for contact %s: %v", target.ContactID, err)
 					return
 				}
@@ -666,6 +700,7 @@ func (s *DavPushService) pushContactDeleteTargets(parent context.Context, target
 			s.logPushAction(sub.ID, &target.ContactID, condition.path, "", "push_deleted", "")
 		}()
 	}
+	return failures
 }
 
 func (s *DavPushService) logPushAction(subID string, contactID *string, distantURI, distantEtag, action, errMsg string) {

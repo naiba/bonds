@@ -1586,6 +1586,7 @@ describe("ContactDetail", () => {
       contact: { vaultId: SOURCE_VAULT_ID, contactId: SOURCE_CONTACT_ID },
       dates: [],
       labelIds: [],
+      labels: { accepted: new Set(), uncertain: new Set() },
       profileRevision: 0,
       request: expect.objectContaining({ first_name: "John" }),
       revision: 0,

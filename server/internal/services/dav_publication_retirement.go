@@ -68,17 +68,17 @@ func claimDavWithdrawal(db *gorm.DB, sub *models.AddressBookSubscription, state 
 	return claimed && err == nil, err
 }
 
-func (s *DavPushService) withdrawPublication(ctx context.Context, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) {
+func (s *DavPushService) withdrawPublication(ctx context.Context, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) int {
 	target := contactRemoteDeletionTarget{
 		ContactSubscriptionState: state, DistantUUID: *state.RetiringUID,
 		URI: sub.URI, Username: sub.Username, AddressBookPath: sub.AddressBookPath,
 	}
-	s.pushContactDeleteTargets(ctx, []contactRemoteDeletionTarget{target}, true)
+	return s.pushContactDeleteTargets(ctx, []contactRemoteDeletionTarget{target}, true)
 }
 
 // Recover a stopped publisher or an interrupted DELETE before starting
 // the next pull. Push-only books can finish their writes without importing.
-func (s *DavPushService) resumeDavWithdrawals(ctx context.Context, subID, vaultID string) error {
+func (s *DavPushService) resumeDavWithdrawals(ctx context.Context, subID, vaultID string) (int, error) {
 	var pending []contactRemoteDeletionTarget
 	// Capture endpoint and mapping together. A change of address book
 	// between this read and a retry must not redirect a queued DELETE.
@@ -92,10 +92,10 @@ func (s *DavPushService) resumeDavWithdrawals(ctx context.Context, subID, vaultI
 	}
 	err := query.Find(&pending).Error
 	if err != nil || len(pending) == 0 {
-		return err
+		return 0, err
 	}
-	s.pushContactDeleteTargets(ctx, pending, true)
-	return ctx.Err()
+	failures := s.pushContactDeleteTargets(ctx, pending, true)
+	return failures, ctx.Err()
 }
 
 func retiringDavEcho(tx *gorm.DB, sub *models.AddressBookSubscription, obj carddav.AddressObject) (bool, error) {

@@ -109,8 +109,8 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
   });
 
   const updateMutation = useMutation({
-    mutationFn: (values: { id: number; label_id: number }) =>
-      api.contactLabels.contactsLabelsUpdate(String(vaultId), String(contactId), values.id, { label_id: values.label_id }),
+    mutationFn: ({ id, ...change }: { id: number; label_id: number; expected_label_id: number }) =>
+      api.contactLabels.contactsLabelsUpdate(String(vaultId), String(contactId), id, change),
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: ["vaults", vaultId, "contacts", contactId, "labels"],
@@ -119,13 +119,21 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
       setEditingLabel(null);
     },
     onError: (err: APIError) => {
+      if (err.code === "CONFLICT") {
+        setEditingLabel(null);
+        queryClient.invalidateQueries({
+          queryKey: ["vaults", vaultId, "contacts", contactId, "labels"],
+        });
+      }
       message.error(err.message || t("common.error"));
     },
   });
 
   const removeMutation = useMutation({
-    mutationFn: (labelId: number) =>
-      api.contactLabels.contactsLabelsDelete(String(vaultId), String(contactId), labelId),
+    mutationFn: (assignment: { id: number; label_id: number }) =>
+      api.contactLabels.contactsLabelsDelete(String(vaultId), String(contactId), assignment.id, {
+        expected_label_id: assignment.label_id,
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: ["vaults", vaultId, "contacts", contactId, "labels"],
@@ -229,7 +237,7 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
                 />
                 <DeleteOutlined
                   style={{ cursor: "pointer", opacity: 0.6 }}
-                  onClick={() => removeMutation.mutate(label.id)}
+                  onClick={() => removeMutation.mutate(label)}
                 />
               </Tag>
             );
@@ -308,7 +316,11 @@ export default function LabelsModule({ vaultId, contactId }: LabelsModuleProps) 
           layout="vertical"
           onFinish={(values: { label_id: number }) => {
             if (editingLabel) {
-              updateMutation.mutate({ id: editingLabel.id, label_id: values.label_id });
+              updateMutation.mutate({
+                id: editingLabel.id,
+                expected_label_id: editingLabel.label_id,
+                label_id: values.label_id,
+              });
             }
           }}
         >

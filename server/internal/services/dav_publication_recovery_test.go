@@ -108,13 +108,19 @@ func TestDavBirthdayPublicationRecovery(t *testing.T) {
 					return []carddav.AddressObject{*remote}, nil
 				}
 				imported := 0
+				scans := 0
 				syncBook := func() {
 					worker := NewDavSyncService(db, books, cards)
 					worker.SetClientFactory(factory)
 					res, err := worker.SyncSubscription(context.Background(), book.ID, src)
 					checkDavPublication(t, err)
 					imported += res.Created
-					if res.Errors+res.Updated+res.Deleted != 0 || res.Created != 0 && (way == SyncWayPush || action != "replacement" || imported != 1) {
+					wantErrors := 0
+					if scans == 0 && (action == "rate_limit" || action == "replacement") {
+						wantErrors = 1
+					}
+					scans++
+					if res.Errors != wantErrors || res.Updated+res.Deleted != 0 || res.Created != 0 && (way == SyncWayPush || action != "replacement" || imported != 1) {
 						t.Fatalf("sync result %+v", res)
 					}
 				}
@@ -208,12 +214,12 @@ func TestDavBirthdayClaimCompletion(t *testing.T) {
 				p.SetClientFactory(factory)
 				return p
 			}
-			syncBook := func() {
+			syncBook := func(wantErrors int) {
 				worker := NewDavSyncService(db, books, cards)
 				worker.SetClientFactory(factory)
 				result, err := worker.SyncSubscription(context.Background(), book.ID, vault)
 				checkDavPublication(t, err)
-				if result.Errors+result.Created+result.Deleted+result.Updated != 0 {
+				if result.Errors != wantErrors || result.Created+result.Deleted+result.Updated != 0 {
 					t.Fatalf("unexpected pull %+v", result)
 				}
 			}
@@ -243,7 +249,7 @@ func TestDavBirthdayClaimCompletion(t *testing.T) {
 				svc.SetDavPushService(p)
 				checkDavPublication(t, svc.DeleteContact(id, vault))
 				p.operationLocks.lock(id)()
-				syncBook()
+				syncBook(0)
 				assertUnmapped()
 				return
 			}
@@ -275,8 +281,12 @@ func TestDavBirthdayClaimCompletion(t *testing.T) {
 			if mode == "editing" && attempts != 2 || mode != "editing" && attempts != 1 {
 				t.Fatalf("unexpected immediate writes %d", attempts)
 			}
-			for range 3 {
-				syncBook()
+			for scan := range 3 {
+				wantErrors := 0
+				if scan == 0 && mode != "editing" {
+					wantErrors = 1
+				} // takeover was rejected with 412
+				syncBook(wantErrors)
 			}
 			if mode == "occupied" {
 				if attempts != 2 || tag != "" {
@@ -519,7 +529,11 @@ func TestDavInterruptedCreateAtReusedPath(t *testing.T) {
 					next.SetClientFactory(factory)
 					result, err := next.SyncSubscription(context.Background(), book.ID, vault)
 					checkDavPublication(t, err)
-					if result.Errors != 0 {
+					wantErrors := 0
+					if uncertain {
+						wantErrors = 1
+					}
+					if result.Errors != wantErrors {
 						t.Fatalf("recovery failed: %+v", result)
 					}
 				}

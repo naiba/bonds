@@ -181,11 +181,14 @@ func TestDavBirthdayClientPreparation(t *testing.T) {
 					t.Fatal("ordinary dates restarted failed publication")
 				}
 			}
-			manual := func() {
-				_, err := syncer().SyncSubscription(context.Background(), book.ID, vault)
+			manual := func(want int) {
+				result, err := syncer().SyncSubscription(context.Background(), book.ID, vault)
 				checkDavPublication(t, err)
+				if result.Errors != want {
+					t.Errorf("manual preparation errors=%d want %d", result.Errors, want)
+				}
 			}
-			manual()
+			manual(1)
 			checkDavPublication(t, scan())
 			if failures() != 5 || factory.attempts.Load() != 5 {
 				t.Error("manual failure restored scheduled attempts")
@@ -195,7 +198,7 @@ func TestDavBirthdayClientPreparation(t *testing.T) {
 			}
 			_, err = books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{CustomCAPEM: new("")})
 			checkDavPublication(t, err)
-			manual()
+			manual(0)
 			checkDavPublication(t, scan())
 			var reminder models.ContactReminder
 			var date models.ContactImportantDate

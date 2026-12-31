@@ -153,7 +153,8 @@ type ContactLabelResponse struct {
 }
 
 type UpdateContactLabelRequest struct {
-	LabelID uint `json:"label_id" validate:"required" example:"1"`
+	ExpectedLabelID *uint `json:"expected_label_id,omitempty" example:"2"`
+	LabelID         uint  `json:"label_id" validate:"required" example:"1"`
 }
 
 type UpdateContactReligionRequest struct {

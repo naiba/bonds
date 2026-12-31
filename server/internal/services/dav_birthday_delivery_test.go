@@ -118,7 +118,12 @@ func TestDavBirthdayConflictOrder(t *testing.T) {
 					}
 				}
 				checkDavPublication(t, err)
-				if result.Errors+result.Deleted != 0 || writes != 1 {
+				wantErrors := 0
+				// First takeover sees the independent revision after the lost PUT.
+				if unconfirmed && i == 1 {
+					wantErrors = 1
+				}
+				if result.Errors != wantErrors || result.Deleted != 0 || writes != 1 {
 					t.Fatalf("sync %d %+v writes=%d", i, result, writes)
 				}
 				var state models.ContactSubscriptionState
@@ -229,12 +234,16 @@ func TestDavBirthdayVerificationRecovery(t *testing.T) {
 					remote.Card.SetValue("BDAY", "19920412")
 					remote.ETag = "other"
 				}
-				for range 3 {
+				for scan := range 3 {
 					worker := NewDavSyncService(db, books, cards)
 					worker.SetClientFactory(factory)
 					result, err := worker.SyncSubscription(context.Background(), book.ID, vault)
 					checkDavPublication(t, err)
-					if result.Created+result.Deleted+result.Errors != 0 {
+					wantErrors := 0
+					if mode == "weak" || mode == "outage" || scan == 0 && (mode == "independent" || mode == "rejected" || mode == "invalid_card") {
+						wantErrors = 1
+					}
+					if result.Created+result.Deleted != 0 || result.Errors != wantErrors {
 						t.Fatal(result)
 					}
 				}

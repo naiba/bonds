@@ -1,0 +1,318 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/emersion/go-vcard"
+	"github.com/emersion/go-webdav/carddav"
+	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/models"
+)
+
+func TestDavDiscoveryRecoversCreation(t *testing.T) {
+	for _, mode := range []string{"scheduled", "edit", "late_discovery"} {
+		t.Run(mode, func(t *testing.T) {
+			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+			id := createPublishedBirthday(t, pull.db, vault, user)
+			book := createPushSubscription(t, books, vault, user, SyncWayBoth)
+			const actual = "/addressbooks/user/default/"
+			discoveries, refused, created := 0, 0, 0
+			client := &mockCardDAVClient{
+				findAddrBooksFn: func(context.Context, string) ([]carddav.AddressBook, error) {
+					discoveries++
+					if mode == "late_discovery" && discoveries < 3 {
+						return nil, errors.New("discovery unavailable")
+					}
+					return []carddav.AddressBook{{Path: actual}}, nil
+				},
+				queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+					return nil, nil
+				},
+				putAddrObjFn: func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
+					cond := ctx.Value(davConditionKey{}).(*davWriteCondition)
+					cond.sent = true
+					if cond.etag != "" || card.Value("UID") != id {
+						t.Fatal("creation lost its identity")
+					}
+					if path == "https://dav.example.com/contacts/"+id+".vcf" {
+						refused++
+						cond.status = 404
+						return nil, errors.New("no collection here")
+					}
+					want := "1992-04-09"
+					if mode == "edit" {
+						want = "1992-04-10"
+					}
+					if path != actual+id+".vcf" || card.Value("BDAY") != want {
+						t.Fatalf("wrong creation %s %s", path, card.Value("BDAY"))
+					}
+					created++
+					return &carddav.AddressObject{Path: path, ETag: "created", Card: card}, nil
+				},
+			}
+			factory := &mockCardDAVClientFactory{client: client}
+			publish := func() {
+				push := NewDavPushService(pull.db, books, cards)
+				push.SetClientFactory(factory)
+				push.PushContactChange(id, vault)
+			}
+			publish()
+			if refused != 1 {
+				t.Fatal("missing initial 404")
+			}
+			scan := func() error {
+				syncer := NewDavSyncService(pull.db, books, cards)
+				syncer.SetClientFactory(factory)
+				_, err := syncer.syncSubscription(context.Background(), book.ID, vault, true)
+				return err
+			}
+			if mode == "late_discovery" {
+				for range 2 {
+					if scan() == nil {
+						t.Fatal("failed discovery not reported")
+					}
+				}
+			}
+			checkDavPublication(t, scan())
+			var sub models.AddressBookSubscription
+			checkDavPublication(t, pull.db.First(&sub, "id=?", book.ID).Error)
+			if sub.AddressBookPath != actual {
+				t.Fatal("book was not discovered")
+			}
+			attempts := refused
+			if mode == "edit" {
+				editPublishedBirthday(t, pull.db, id, vault, 10)
+				publish()
+			}
+			checkDavPublication(t, scan())
+			checkDavPublication(t, scan())
+			var state models.ContactSubscriptionState
+			checkDavPublication(t, pull.db.First(&state, "contact_id=?", id).Error)
+			t.Logf("discoveries=%d entry PUTs=%d -> %d actual creations=%d pending=%t", discoveries, attempts, refused, created, state.PendingCreate)
+			if refused != attempts || created != 1 || state.DistantURI != actual+id+".vcf" || state.PendingCreate || state.PushRequested || state.DistantEtag != "created" {
+				t.Fatal("discovered book did not receive exactly one creation")
+			}
+		})
+	}
+}
+
+func TestDavDiscoveryPreservesReservations(t *testing.T) {
+	const entry = "https://dav.example.com/people/"
+	for _, tc := range []struct {
+		name, book, path, digest, etag string
+		reset                          bool
+	}{
+		{"entry_point", "/actual/", "/people/new.vcf", "", "", true},
+		{"same_collection", "/people", entry + "alternative.vcf", "", "", false},
+		{"absolute_collection", entry, "/people/alternative.vcf", "", "", false},
+		{"reserved_in_book", "/actual/", "/actual/alternative.vcf", "", "", false},
+		{"unknown_receipt", "/actual/", entry + "pending.vcf", "pending", "", false},
+		{"known_version", "/actual/", entry + "original.vcf", "", "known", false},
+		{"other_collection", "/actual/", entry + "archive/original.vcf", "", "", false},
+		{"unresolved", "", entry + "new.vcf", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			book := models.AddressBookSubscription{URI: entry, AddressBookPath: tc.book}
+			state := models.ContactSubscriptionState{PendingCreate: true, DistantURI: tc.path, CardDigest: tc.digest, DistantEtag: tc.etag}
+			if provisionalDavReservation(&book, state) != tc.reset {
+				t.Fatal("incorrect decision for", tc.path)
+			}
+			state.PendingCreate = false
+			if provisionalDavReservation(&book, state) {
+				t.Fatal("established mapping lost")
+			}
+		})
+	}
+}
+
+func TestDavDeletionCheckpoint(t *testing.T) {
+	for _, mode := range []string{"unavailable", "expired", "nested", "truncated", "missing_token", "range", "partial", "duplicate_href", "conflicting_status", "invalid_text", "malformed_status", "foreign_status", "foreign_token"} {
+		t.Run(mode, func(t *testing.T) {
+			pull, books, _, vault, user, _ := setupDavSyncTest(t)
+			id := createPublishedBirthday(t, pull.db, vault, user)
+			const path = "/people/birthday.vcf"
+			var recovered atomic.Bool
+			var incremental, full atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != "REPORT" || r.URL.Path != "/people/" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				delta := strings.Contains(string(body), "previous")
+				if delta {
+					incremental.Add(1)
+				} else {
+					full.Add(1)
+				}
+				if delta && !recovered.Load() {
+					switch mode {
+					case "expired", "nested", "truncated":
+						w.WriteHeader(403)
+						condition := "<valid-sync-token/>"
+						if mode == "nested" {
+							condition = "<detail>" + condition + "</detail>"
+						}
+						doc := "<error xmlns=\"DAV:\">" + condition + "</error>"
+						if mode == "truncated" {
+							doc = strings.TrimSuffix(doc, "</error>")
+						}
+						fmt.Fprint(w, doc)
+						return
+					case "range":
+						w.Header().Set("Content-Range", "bytes 0-7/500")
+					case "missing_token", "partial", "duplicate_href", "conflicting_status", "invalid_text", "malformed_status", "foreign_status", "foreign_token":
+					default:
+						w.WriteHeader(503)
+						return
+					}
+				}
+				w.WriteHeader(207)
+				fmt.Fprint(w, "<multistatus xmlns=\"DAV:\">")
+				if delta {
+					if !recovered.Load() && mode == "partial" {
+						fmt.Fprint(w, "<response><href>/people/other.vcf</href><status>HTTP/1.1 200 OK</status></response>")
+					}
+					deletion := "<response><href>" + path + "</href><status>HTTP/1.1 404 Not Found</status></response>"
+					if !recovered.Load() {
+						switch mode {
+						case "duplicate_href":
+							fmt.Fprint(w, deletion)
+						case "conflicting_status":
+							deletion = strings.Replace(deletion, "<status>", "<status>HTTP/1.1 200 OK</status><status>", 1)
+						case "malformed_status":
+							deletion = strings.Replace(deletion, "HTTP/1.1 404 Not Found", "unknown 404 status", 1)
+						case "foreign_status":
+							deletion = strings.Replace(deletion, "<status>", "<status>HTTP/1.1 200 OK</status><status xmlns='urn:extension'>", 1)
+						case "invalid_text":
+							fmt.Fprint(w, "incomplete batch")
+						}
+					}
+					fmt.Fprint(w, deletion)
+					if recovered.Load() || mode != "missing_token" {
+						fmt.Fprint(w, "<sync-token>next</sync-token>")
+						if mode == "foreign_token" && !recovered.Load() {
+							fmt.Fprint(w, "<sync-token xmlns='urn:extension'>other</sync-token>")
+						}
+					}
+				}
+				fmt.Fprint(w, "</multistatus>")
+			}))
+			defer server.Close()
+			book, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: server.URL + "/", Username: "test", Password: "test", AddressBookPath: "/people/", SyncWay: SyncWayBoth})
+			checkDavPublication(t, err)
+			checkDavPublication(t, upsertContactSubscriptionState(pull.db, id, book.ID, path, "old"))
+			checkpoint := time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
+			checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, new("previous"), checkpoint))
+			run := func(want int, token string, remaining int64) {
+				t.Helper()
+				result, err := pull.SyncSubscription(context.Background(), book.ID, vault)
+				checkDavPublication(t, err)
+				var sub models.AddressBookSubscription
+				checkDavPublication(t, pull.db.First(&sub, "id=?", book.ID).Error)
+				t.Logf("incremental=%d full=%d token=%q result=%+v", incremental.Load(), full.Load(), ptrToStr(sub.DistantSyncToken), result)
+				if result.Errors != want || ptrToStr(sub.DistantSyncToken) != token || want > 0 && !sub.LastSynchronizedAt.Equal(checkpoint) || result.Deleted != int(1-remaining) {
+					t.Error("wrong deletion or checkpoint")
+				}
+				// Soft deletion keeps reminder history, but hides it and removes future sends.
+				var history, visible int64
+				checkDavPublication(t, pull.db.Model(&models.ContactReminder{}).Where("contact_id=?", id).Count(&history).Error)
+				checkDavPublication(t, pull.db.Model(&models.ContactReminder{}).Joins("JOIN contacts ON contacts.id=contact_reminders.contact_id AND contacts.deleted_at IS NULL").Where("contact_id=?", id).Count(&visible).Error)
+				if history != 1 || visible != remaining {
+					t.Errorf("history=%d visible=%d want 1 and %d", history, visible, remaining)
+				}
+				for _, row := range []any{&models.Contact{}, &models.ContactReminderScheduled{}, &models.ContactSubscriptionState{}} {
+					var count int64
+					checkDavPublication(t, pull.db.Model(row).Count(&count).Error)
+					if count != remaining {
+						t.Errorf("%T remaining=%d want %d", row, count, remaining)
+					}
+				}
+			}
+			if mode == "expired" {
+				run(0, "", 1)
+				if full.Load() != 2 {
+					t.Fatal("expected full REPORT and query")
+				}
+				return
+			}
+			run(1, "previous", 1)
+			recovered.Store(true)
+			run(0, "next", 0)
+			if incremental.Load() != 2 {
+				t.Error("deletion was not replayed")
+			}
+		})
+	}
+}
+
+func TestDavManualRecoveryResult(t *testing.T) {
+	for _, way := range []uint8{SyncWayPush, SyncWayBoth} {
+		t.Run(fmt.Sprint(way), func(t *testing.T) {
+			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+			id := createPublishedBirthday(t, pull.db, vault, user)
+			book := createPushSubscription(t, books, vault, user, way)
+			_, err := books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{AddressBookPath: "/people/"})
+			checkDavPublication(t, err)
+			checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, new("start"), time.Now()))
+			checkDavPublication(t, pull.db.Create(&models.ContactSubscriptionState{ContactID: "departed", AddressBookSubscriptionID: book.ID, DistantURI: "/people/departed.vcf", DistantEtag: "known", RetiringUID: new("departed")}).Error)
+			push := NewDavPushService(pull.db, books, cards)
+			_, err = push.requestDavPushes([]string{id}, vault)
+			checkDavPublication(t, err)
+			puts, deletes, pulls := 0, 0, 0
+			client := &mockCardDAVClient{
+				putAddrObjFn: func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
+					puts++
+					c := ctx.Value(davConditionKey{}).(*davWriteCondition)
+					if c.etag != "" || path != "/people/"+id+".vcf" {
+						t.Fatal("incorrect create")
+					}
+					if puts == 1 {
+						c.sent, c.status = true, 429
+						return nil, errors.New("rate limited")
+					}
+					return &carddav.AddressObject{Path: path, Card: card, ETag: "published"}, nil
+				},
+				removeAllFn: func(ctx context.Context, path string) error {
+					deletes++
+					c := ctx.Value(davConditionKey{}).(*davWriteCondition)
+					if c.etag != "known" || path != "/people/departed.vcf" {
+						t.Fatal("incorrect withdrawal")
+					}
+					if deletes == 1 {
+						c.status = 503
+						return errors.New("offline")
+					}
+					return nil
+				},
+				syncCollFn: func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+					pulls++
+					if way == SyncWayPush || pulls == 1 && q.SyncToken != "start" || pulls > 1 && q.SyncToken != "advanced" {
+						t.Fatal("invalid pull checkpoint")
+					}
+					return &carddav.SyncResponse{SyncToken: "advanced"}, nil
+				},
+			}
+			for index, want := range []int{2, 0, 0} {
+				syncer := NewDavSyncService(pull.db, books, cards)
+				syncer.SetClientFactory(&mockCardDAVClientFactory{client: client})
+				result, err := syncer.SyncSubscription(context.Background(), book.ID, vault)
+				checkDavPublication(t, err)
+				t.Logf("errors=%d PUT=%d DELETE=%d pull=%d", result.Errors, puts, deletes, pulls)
+				if result.Errors != want || puts != min(index+1, 2) || deletes != puts || way == SyncWayBoth && pulls != index+1 {
+					t.Error("wrong operation counts")
+				}
+			}
+			assertPublishedBirthday(t, pull.db, id, book.ID, "/people/"+id+".vcf", "published")
+		})
+	}
+}

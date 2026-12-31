@@ -173,15 +173,22 @@ END:VCARD
 				checkDavPublication(t, err)
 			}
 			syncTwice := func() {
-				pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+				// This pull worker cannot verify pending PUTs. Only the real
+				// publisher below can issue the required GET.
+				failedLookups := 0
+				pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{getAddrObjFn: func(context.Context, string) (*carddav.AddressObject, error) {
+					failedLookups++
+					return nil, fmt.Errorf("verification unavailable")
+				}, queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
 					mu.Lock()
 					defer mu.Unlock()
 					return []carddav.AddressObject{remote}, nil
 				}}})
 				for range 2 {
+					failedLookups = 0
 					result, err := pull.SyncSubscription(context.Background(), book.ID, vault)
 					checkDavPublication(t, err)
-					if result.Errors+result.Created+result.Deleted != 0 || way == SyncWayPush && result.Updated != 0 {
+					if result.Errors != failedLookups || result.Created+result.Deleted != 0 || way == SyncWayPush && result.Updated != 0 {
 						t.Fatalf("unexpected pull %+v", result)
 					}
 				}
@@ -316,7 +323,7 @@ func TestDavBirthdayRenameReusesPath(t *testing.T) {
 			pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
 				syncCollFn: func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
 					if mode == "full" && q.SyncToken != "" {
-						return nil, fmt.Errorf("expired token")
+						return nil, errDavSyncTokenExpired
 					}
 					out := &carddav.SyncResponse{Updated: []carddav.AddressObject{moved}, SyncToken: "next"}
 					if q.SyncToken != "" {

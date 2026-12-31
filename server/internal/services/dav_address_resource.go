@@ -17,6 +17,70 @@ import (
 // and versions and must not be interpreted as an empty address book.
 type davResourceClient struct{ *carddav.Client }
 type davAddressReport struct{}
+type davIncrementalReport struct{}
+
+func (c davResourceClient) SyncCollection(ctx context.Context, book string, query *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+	if query.SyncToken != "" {
+		ctx = context.WithValue(ctx, davIncrementalReport{}, true)
+	}
+	return c.Client.SyncCollection(ctx, book, query)
+}
+
+// go-webdav reads these elements by local name, so a namespaced extension
+// can otherwise override the DAV value after validation.
+func singleDavSyncField(values []davPropertyText) bool {
+	return singleDavText(values) && values[0].XMLName.Space == "DAV:"
+}
+
+func validDavSyncStatus(status []davPropertyText) bool {
+	if !singleDavSyncField(status) {
+		return false
+	}
+	// The client treats any three words with 404 in the middle as deletion.
+	parts := strings.SplitN(status[0].Text, " ", 3)
+	if len(parts) != 3 || len(parts[1]) != 3 {
+		return false
+	}
+	_, _, ok := http.ParseHTTPVersion(parts[0])
+	return ok || parts[0] == "HTTP/2" || parts[0] == "HTTP/3"
+}
+
+// A truncated or ambiguous delta cannot authorize a deletion. The library
+// otherwise accepts the first XML document and the last token or status.
+func checkDavIncrementalReport(body []byte) error {
+	var report struct {
+		XMLName   xml.Name          `xml:"DAV: multistatus"`
+		Text      string            `xml:",chardata"`
+		Tokens    []davPropertyText `xml:"sync-token"`
+		Errors    []struct{}        `xml:"DAV: error"`
+		Responses []struct {
+			Text   string            `xml:",chardata"`
+			Href   []davPropertyText `xml:"href"`
+			Status []davPropertyText `xml:"status"`
+			Props  []struct{}        `xml:"DAV: propstat"`
+		} `xml:"DAV: response"`
+	}
+	decoder := xml.NewDecoder(bytes.NewReader(body))
+	if decoder.Decode(&report) != nil || len(bytes.TrimSpace(body[decoder.InputOffset():])) != 0 ||
+		strings.TrimSpace(report.Text) != "" || len(report.Errors) != 0 || !singleDavSyncField(report.Tokens) {
+		return errDavRevisionIncomplete
+	}
+	seen := make(map[string]bool, len(report.Responses))
+	for _, item := range report.Responses {
+		if strings.TrimSpace(item.Text) != "" || !singleDavSyncField(item.Href) ||
+			len(item.Status) > 0 && (!validDavSyncStatus(item.Status) || len(item.Props) != 0) {
+			return errDavRevisionIncomplete
+		}
+		// The client reduces hrefs to their path. Conflicting entries
+		// would be applied as an update followed by a deletion.
+		href, err := url.Parse(item.Href[0].Text)
+		if err != nil || href.Path == "" || seen[href.Path] {
+			return errDavRevisionIncomplete
+		}
+		seen[href.Path] = true
+	}
+	return nil
+}
 
 func (c davResourceClient) QueryAddressBook(ctx context.Context, book string, query *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
 	return c.Client.QueryAddressBook(context.WithValue(ctx, davAddressReport{}, true), book, query)
@@ -57,6 +121,7 @@ func checkDavAddressObject(response *http.Response, body []byte) error {
 }
 
 type davPropertyText struct {
+	XMLName  xml.Name
 	Text     string     `xml:",chardata"`
 	Children []struct{} `xml:",any"`
 }

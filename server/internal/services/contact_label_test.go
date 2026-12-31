@@ -367,3 +367,31 @@ func TestContactLabelAssignByNameRejectsContactFromOtherVaultWithoutCreatingLabe
 		t.Fatalf("rejected request created %d labels", count)
 	}
 }
+
+// Two editors can both read the same missing assignment before either POST.
+func TestContactLabelConcurrentSelection(t *testing.T) {
+	svc, contact, vault, db := setupContactLabelTest(t)
+	label := createTestLabel(t, db, vault)
+	start := make(chan struct{})
+	type result struct {
+		assignment *dto.ContactLabelResponse
+		err        error
+	}
+	done := make(chan result, 2)
+	for range 2 {
+		go func() {
+			<-start
+			a, err := svc.Add(contact, vault, dto.AddContactLabelRequest{LabelID: label.ID})
+			done <- result{a, err}
+		}()
+	}
+	close(start)
+	first, second := <-done, <-done
+	if first.err != nil || second.err != nil {
+		t.Fatalf("concurrent assignments: %v, %v", first.err, second.err)
+	}
+	rows, err := svc.List(contact, vault)
+	if err != nil || len(rows) != 1 || rows[0].ID != first.assignment.ID || rows[0].ID != second.assignment.ID || rows[0].LabelID != label.ID {
+		t.Fatalf("expected one shared assignment, returned %d and %d, stored %d, err %v", first.assignment.ID, second.assignment.ID, len(rows), err)
+	}
+}

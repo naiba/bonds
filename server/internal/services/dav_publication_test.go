@@ -197,7 +197,11 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 					recovery := NewDavPushService(db, books, cards)
 					recovery.scheduled = true
 					recovery.SetClientFactory(&mockCardDAVClientFactory{err: errors.New("client preparation unavailable")})
-					checkDavPublication(t, recovery.resumeDavPushes(context.Background(), book.ID, vault))
+					failures, err := recovery.resumeDavPushes(context.Background(), book.ID, vault)
+					checkDavPublication(t, err)
+					if failures != 1 {
+						t.Fatalf("preparation errors %d want 1", failures)
+					}
 					var retained models.ContactSubscriptionState
 					checkDavPublication(t, db.First(&retained, pending.ID).Error)
 					if !retained.PushRequested || retained.PushLeaseUntil != nil || retained.ScheduledAttempts != 1 || retained.DistantURI != pending.DistantURI || retained.CardDigest != pending.CardDigest || !retained.PendingCreate || retained.DistantEtag != "" || calls != 1 {
@@ -415,7 +419,7 @@ func TestDavBirthdayRename(t *testing.T) {
 			client := &mockCardDAVClient{
 				syncCollFn: func(_ context.Context, _ string, q *carddav.SyncQuery) (*carddav.SyncResponse, error) {
 					if mode == "query" || (mode == "full" || mode == "legacy_full") && q.SyncToken != "" {
-						return nil, errors.New("expired sync token")
+						return nil, errDavSyncTokenExpired
 					}
 					resp := &carddav.SyncResponse{Updated: []carddav.AddressObject{remote}, SyncToken: "next"}
 					if q.SyncToken != "" {

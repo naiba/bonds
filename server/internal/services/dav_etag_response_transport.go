@@ -60,7 +60,13 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	get := success && request.Method == http.MethodGet && request.Header.Get("Accept") == "text/vcard"
 	report, _ := request.Context().Value(davAddressReport{}).(bool)
 	report = report && success && request.Method == "REPORT"
-	if !get && !report && !isXMLContentType(response.Header.Get("Content-Type")) {
+	delta, _ := request.Context().Value(davIncrementalReport{}).(bool)
+	delta = delta && request.Method == "REPORT"
+	if delta && (response.Header.Get("Content-Range") != "" || success && response.StatusCode != http.StatusMultiStatus) {
+		response.Body.Close()
+		return nil, errDavRevisionIncomplete
+	}
+	if !get && !report && !(delta && success) && !isXMLContentType(response.Header.Get("Content-Type")) {
 		return response, nil
 	}
 	body, readErr := io.ReadAll(response.Body)
@@ -87,6 +93,18 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	// supplies a path or a version for another write.
 	if condition != nil && request.Method == http.MethodPut {
 		condition.cardRejected = rejectsDavCard(response.StatusCode, response.Header.Get("Content-Type"), body)
+	}
+	if delta {
+		if response.StatusCode == http.StatusForbidden && hasDavPrecondition(response.Header.Get("Content-Type"), body, func(name xml.Name) bool {
+			return name.Space == "DAV:" && name.Local == "valid-sync-token"
+		}) {
+			return nil, errDavSyncTokenExpired
+		}
+		if success {
+			if err := checkDavIncrementalReport(body); err != nil {
+				return nil, err
+			}
+		}
 	}
 	normalizedBody := normalizeDAVETags(body)
 	if report {
@@ -115,6 +133,18 @@ func rejectsDavCard(status int, contentType string, body []byte) bool {
 	if status != http.StatusForbidden && status != http.StatusConflict {
 		return false
 	}
+	return hasDavPrecondition(contentType, body, func(name xml.Name) bool {
+		if name.Space == "urn:ietf:params:xml:ns:carddav" {
+			switch name.Local {
+			case "no-uid-conflict", "supported-address-data", "valid-address-data", "valid-address-object-resource", "max-resource-size":
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func hasDavPrecondition(contentType string, body []byte, match func(xml.Name) bool) bool {
 	_, params, err := mime.ParseMediaType(contentType)
 	charset := strings.ToLower(params["charset"])
 	body, encoding, signed := davXMLText(body, charset)
@@ -157,11 +187,8 @@ func rejectsDavCard(status int, contentType string, body []byte) bool {
 				}
 				root = true
 			}
-			if depth == 1 && item.Name.Space == "urn:ietf:params:xml:ns:carddav" {
-				switch item.Name.Local {
-				case "no-uid-conflict", "supported-address-data", "valid-address-data", "valid-address-object-resource", "max-resource-size":
-					rejected = true
-				}
+			if depth == 1 && match(item.Name) {
+				rejected = true
 			}
 			depth++
 		case xml.EndElement:

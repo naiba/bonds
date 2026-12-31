@@ -3961,6 +3961,75 @@ func TestContactDocumentDelete_NotFound(t *testing.T) {
 
 // ==================== Contact Label Update ====================
 
+func TestContactLabelConcurrentReplacement(t *testing.T) {
+	for _, action := range []string{"remove", "replace", "already assigned", "invalid condition"} {
+		t.Run(action, func(t *testing.T) {
+			ts := setupTestServer(t)
+			token, _ := ts.registerTestUser(t, "label-replace@example.com")
+			vault := ts.createTestVault(t, token, "Garden")
+			contact := ts.createTestContact(t, token, vault.ID, "Clover")
+			base := "/api/vaults/" + vault.ID
+			path := base + "/contacts/" + contact.ID + "/labels"
+			request := func(method, url, body string, status int, dest any) {
+				t.Helper()
+				rec := ts.doRequest(method, url, body, token)
+				if rec.Code != status {
+					t.Errorf("%s: got %d, want %d", method, rec.Code, status)
+				}
+				if dest != nil {
+					if err := json.Unmarshal(parseResponse(t, rec).Data, dest); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var first, other, next dto.LabelResponse
+			for i, label := range []*dto.LabelResponse{&first, &other, &next} {
+				request("POST", base+"/settings/labels", fmt.Sprintf(`{"name":"Season%d"}`, i), 201, label)
+			}
+			body := func(label, expected uint) string {
+				return fmt.Sprintf(`{"label_id":%d,"expected_label_id":%d}`, label, expected)
+			}
+			var row dto.ContactLabelResponse
+			request("POST", path, fmt.Sprintf(`{"label_id":%d}`, first.ID), 201, &row)
+			target := fmt.Sprintf("%s/%d", path, row.ID)
+			request("PUT", target, body(other.ID, first.ID), 200, &row)
+			want := map[uint]uint{row.ID: other.ID}
+			switch action {
+			case "remove":
+				request("DELETE", fmt.Sprintf("%s?expected_label_id=%d", target, first.ID), "", 204, nil)
+			case "replace":
+				request("PUT", target, body(next.ID, first.ID), 409, nil)
+			case "already assigned":
+				var independent dto.ContactLabelResponse
+				request("POST", path, fmt.Sprintf(`{"label_id":%d}`, next.ID), 201, &independent)
+				want[independent.ID] = next.ID
+				request("PUT", target, body(next.ID, other.ID), 409, nil)
+			case "invalid condition":
+				for _, q := range []string{"", "0", "invalid", fmt.Sprintf("%d&expected_label_id=%d", other.ID, first.ID)} {
+					request("DELETE", target+"?expected_label_id="+q, "", 400, nil)
+				}
+			}
+			var rows []dto.ContactLabelResponse
+			request("GET", path, "", 200, &rows)
+			got := map[uint]uint{}
+			for _, r := range rows {
+				got[r.ID] = r.LabelID
+			}
+			if !reflect.DeepEqual(got, want) || len(rows) != len(want) {
+				t.Fatalf("labels after concurrent change: got %v want %v", got, want)
+			}
+			for i := 0; i < 2; i++ {
+				request("DELETE", fmt.Sprintf("%s?expected_label_id=%d", target, other.ID), "", 204, nil)
+			}
+			request("DELETE", target, "", 404, nil)
+			request("GET", path, "", 200, &rows)
+			if len(rows) != len(want)-1 {
+				t.Fatal("unexpected rows after guarded deletion", rows)
+			}
+		})
+	}
+}
+
 func TestContactLabelUpdate_Success(t *testing.T) {
 	ts := setupTestServer(t)
 	token, _ := ts.registerTestUser(t, "label-update@example.com")

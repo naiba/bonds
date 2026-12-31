@@ -138,7 +138,11 @@ import JobsModule from "./modules/JobsModule";
 import GroupsModule from "./modules/GroupsModule";
 import ContactSummaryModule from "./modules/ContactSummaryModule";
 import RelationshipNetworkModule from "./modules/RelationshipNetworkModule";
-import { buildContactLabelSyncPlan } from "./modules/contactLabelSync";
+import {
+  buildContactLabelSyncPlan,
+  changedContactLabels,
+  type ContactLabelSelection,
+} from "./modules/contactLabelSync";
 import ContactImportantDatesEditor from "./ContactImportantDatesEditor";
 import {
   areImportantDateDraftsValid,
@@ -215,6 +219,7 @@ type UpdateContactMutationOperation = ContactMutationOperation & {
 };
 
 type ProfileBaseline = {
+  readonly labels: ContactLabelSelection;
   // Keep the zone that projected legacy instants for this draft, even if
   // preferences refresh while a save or a label retry is in flight.
   readonly timeZone?: string;
@@ -229,6 +234,7 @@ type SaveProfileOperation = ContactMutationOperation & {
   readonly dates: readonly ContactImportantDateDraft[];
   readonly revision: number;
   readonly profileRevision: number;
+  readonly labels: ContactLabelSelection;
   readonly labelIds?: readonly number[];
 };
 
@@ -997,6 +1003,7 @@ export default function ContactDetail() {
         {
           dates,
           profile: save.request,
+          labels: save.labels,
           savedRevision: save.profileRevision,
           timeZone: editSession?.value.timeZone,
         },
@@ -1087,33 +1094,44 @@ export default function ContactDetail() {
 
   async function saveLabels(operation: SaveProfileOperation) {
     if (operation.labelIds === undefined) return;
-    // An earlier batch may have succeeded only in part. Its invalidated
-    // assignments need a fresh read even if the labels module is unmounted.
-    const currentAssignments = await queryClient.fetchQuery({
-      ...contactLabelAssignmentsQuery(operation.contact),
-      staleTime: Infinity,
-    });
+    const { labels, contact } = operation;
+    const changes = changedContactLabels(labels, operation.labelIds);
+    if (!changes.length) return;
+    // Bypass a stale or in-flight module query. Retry only unresolved
+    // changes against current assignment IDs, even after cache eviction.
+    const assignments = await contactLabelAssignmentsQuery(contact).queryFn();
     requireCurrentWriter();
-    const syncPlan = buildContactLabelSyncPlan(
-      currentAssignments,
-      operation.labelIds,
+    const plan = buildContactLabelSyncPlan(assignments, changes);
+    const results = await Promise.allSettled(
+      plan.map(async ({ labelId, selected, add, removeAssignmentIds }) => {
+        try {
+          if (add) {
+            await api.contactLabels.contactsLabelsCreate(
+              contact.vaultId,
+              contact.contactId,
+              { label_id: labelId },
+            );
+          }
+          for (const id of removeAssignmentIds) {
+            requireCurrentWriter();
+            await api.contactLabels.contactsLabelsDelete(
+              contact.vaultId,
+              contact.contactId,
+              id,
+              { expected_label_id: labelId },
+            );
+          }
+          if (selected) labels.accepted.add(labelId);
+          else labels.accepted.delete(labelId);
+          labels.uncertain.delete(labelId);
+        } catch (error) {
+          // Even if the user undoes the edit, a lost response may have
+          // committed it. Resolve just this selection on the next save.
+          if (mayHaveCommitted(error)) labels.uncertain.add(labelId);
+          throw error;
+        }
+      }),
     );
-    const results = await Promise.allSettled([
-      ...syncPlan.addLabelIds.map((labelId) =>
-        api.contactLabels.contactsLabelsCreate(
-          operation.contact.vaultId,
-          operation.contact.contactId,
-          { label_id: labelId },
-        ),
-      ),
-      ...syncPlan.removeAssignmentIds.map((assignmentId) =>
-        api.contactLabels.contactsLabelsDelete(
-          operation.contact.vaultId,
-          operation.contact.contactId,
-          assignmentId,
-        ),
-      ),
-    ]);
     const failure = results.find((result) => result.status === "rejected");
     if (failure) throw failure.reason;
   }
@@ -1609,6 +1627,7 @@ export default function ContactDetail() {
       {
         timeZone: dateFormats.tz,
         initialValues: values,
+        labels: { accepted: new Set(values.label_ids), uncertain: new Set() },
         dates: drafts,
         profile: buildUpdateContactRequest(values, drafts),
       },
@@ -2298,6 +2317,7 @@ export default function ContactDetail() {
                   ),
                 ),
                 revision: editRevision.current,
+                labels: baseline.labels,
                 labelIds: values.label_ids?.slice(),
               } satisfies SaveProfileOperation),
             );

@@ -12,6 +12,7 @@ import (
 )
 
 var ErrContactLabelNotFound = errors.New("contact label not found")
+var ErrContactLabelConflict = errors.New("contact label assignment changed")
 var ErrContactLabelNameRequired = errors.New("label name is required")
 
 type ContactLabelService struct {
@@ -63,22 +64,22 @@ func (s *ContactLabelService) List(contactID, vaultID string) ([]dto.ContactLabe
 }
 
 func (s *ContactLabelService) Add(contactID, vaultID string, req dto.AddContactLabelRequest) (*dto.ContactLabelResponse, error) {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
-	}
 	var label models.Label
-	if err := s.db.Where("id = ? AND vault_id = ?", req.LabelID, vaultID).First(&label).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrLabelNotFound
+	var pivot models.ContactLabel
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
+			return err
 		}
-		return nil, err
-	}
-
-	pivot := models.ContactLabel{
-		LabelID:   req.LabelID,
-		ContactID: contactID,
-	}
-	if err := createContactRecord(s.db, &pivot, contactID, vaultID); err != nil {
+		if err := tx.Where("id = ? AND vault_id = ?", req.LabelID, vaultID).First(&label).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrLabelNotFound
+			}
+			return err
+		}
+		_, err := assignContactLabel(tx, contactID, label.ID, &pivot)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -91,6 +92,19 @@ func (s *ContactLabelService) Add(contactID, vaultID string, req dto.AddContactL
 		CreatedAt: pivot.CreatedAt,
 	}
 	return &resp, nil
+}
+
+// Both callers hold the contact lock. Editors may have read the same
+// missing assignment, or be retrying a POST whose response was lost.
+func assignContactLabel(tx *gorm.DB, contactID string, labelID uint, pivot *models.ContactLabel) (alreadyAssigned bool, err error) {
+	if err := tx.Where("label_id = ? AND contact_id = ?", labelID, contactID).Limit(1).Find(pivot).Error; err != nil {
+		return false, err
+	}
+	if pivot.ID != 0 {
+		return true, nil
+	}
+	*pivot = models.ContactLabel{LabelID: labelID, ContactID: contactID}
+	return false, tx.Create(pivot).Error
 }
 
 // AssignByName finds the vault label whose slug matches the name (the same
@@ -112,7 +126,7 @@ func (s *ContactLabelService) AssignByName(contactID, vaultID string, req dto.As
 	var pivot models.ContactLabel
 	labelCreated := false
 	alreadyAssigned := false
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
@@ -134,17 +148,9 @@ func (s *ContactLabelService) AssignByName(contactID, vaultID string, req dto.As
 		if err := tx.Where("vault_id = ? AND slug = ?", vaultID, candidate.Slug).First(&label).Error; err != nil {
 			return err
 		}
-		// The contact row is locked above, so no concurrent request can add
-		// the same assignment between this lookup and the insert.
-		if err := tx.Where("label_id = ? AND contact_id = ?", label.ID, contactID).Limit(1).Find(&pivot).Error; err != nil {
-			return err
-		}
-		if pivot.ID != 0 {
-			alreadyAssigned = true
-			return nil
-		}
-		pivot = models.ContactLabel{LabelID: label.ID, ContactID: contactID}
-		return tx.Create(&pivot).Error
+		var err error
+		alreadyAssigned, err = assignContactLabel(tx, contactID, label.ID, &pivot)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -172,7 +178,7 @@ func (s *ContactLabelService) AddToContacts(vaultID string, labelID uint, contac
 		return nil, err
 	}
 	labeled := 0
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err = CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		if err := lockContactsBelongToVault(tx, uniqueContactIDs, vaultID); err != nil {
 			return err
 		}
@@ -205,25 +211,43 @@ func (s *ContactLabelService) AddToContacts(vaultID string, labelID uint, contac
 }
 
 func (s *ContactLabelService) Update(contactID, vaultID string, pivotID uint, req dto.UpdateContactLabelRequest) (*dto.ContactLabelResponse, error) {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
-	}
 	var pivot models.ContactLabel
-	if err := s.db.Where("id = ? AND contact_id = ?", pivotID, contactID).First(&pivot).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrContactLabelNotFound
-		}
-		return nil, err
-	}
 	var newLabel models.Label
-	if err := s.db.Where("id = ? AND vault_id = ?", req.LabelID, vaultID).First(&newLabel).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrLabelNotFound
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		if err := LockContactForWrite(tx, contactID, vaultID); err != nil {
+			return err
 		}
-		return nil, err
-	}
-	pivot.LabelID = req.LabelID
-	if err := updateContactRecord(s.db, &pivot, contactID, vaultID, ErrContactLabelNotFound, "label_id"); err != nil {
+		if err := tx.Where("id = ? AND contact_id = ?", pivotID, contactID).First(&pivot).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrContactLabelNotFound
+			}
+			return err
+		}
+		// A second editor may have replaced the label in place, or
+		// independently assigned the requested label to this contact.
+		if req.ExpectedLabelID != nil && *req.ExpectedLabelID != pivot.LabelID {
+			return ErrContactLabelConflict
+		}
+		if err := tx.Where("id = ? AND vault_id = ?", req.LabelID, vaultID).First(&newLabel).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrLabelNotFound
+			}
+			return err
+		}
+		if pivot.LabelID == req.LabelID {
+			return nil
+		}
+		var count int64
+		if err := tx.Model(&models.ContactLabel{}).Where("contact_id = ? AND label_id = ?", contactID, req.LabelID).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != 0 {
+			return ErrContactLabelConflict
+		}
+		pivot.LabelID = req.LabelID
+		return updateContactRecord(tx, &pivot, contactID, vaultID, ErrContactLabelNotFound, "label_id")
+	})
+	if err != nil {
 		return nil, err
 	}
 	resp := dto.ContactLabelResponse{
@@ -237,16 +261,28 @@ func (s *ContactLabelService) Update(contactID, vaultID string, pivotID uint, re
 	return &resp, nil
 }
 
-func (s *ContactLabelService) Remove(contactID, vaultID string, labelID uint) error {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return err
-	}
-	result := s.db.Where("id = ? AND contact_id = ?", labelID, contactID).Delete(&models.ContactLabel{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrContactLabelNotFound
-	}
-	return nil
+func (s *ContactLabelService) Remove(contactID, vaultID string, pivotID uint) error {
+	return s.RemoveAssignment(contactID, vaultID, pivotID, nil)
+}
+
+func (s *ContactLabelService) RemoveAssignment(contactID, vaultID string, pivotID uint, expected *uint) error {
+	return CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
+		if err := LockContactForWrite(tx, contactID, vaultID); err != nil {
+			return err
+		}
+		// PUT can reuse the assignment ID between the editor's read and
+		// this DELETE. Only the original pair is part of the user's edit.
+		query := tx.Where("id = ? AND contact_id = ?", pivotID, contactID)
+		if expected != nil {
+			query = query.Where("label_id = ?", *expected)
+		}
+		result := query.Delete(&models.ContactLabel{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 && expected == nil {
+			return ErrContactLabelNotFound
+		}
+		return nil
+	})
 }

@@ -4325,3 +4325,223 @@ for (const concurrent of [true, false]) {
     },
   );
 }
+
+test("birthday save preserves independent label changes after cache eviction", async ({
+  page,
+}, info) => {
+  const { api, vault, createContact, modal, open, save, token } =
+    await setupEditor(page);
+  const contact = await createContact("Cedar", 1);
+  const { path } = contact;
+  const removed = await api(vault + "/settings/labels", { name: "Former" });
+  const added = await api(vault + "/settings/labels", { name: "Newcomer" });
+  const original = await api(path + "/labels", { label_id: removed.id });
+  await page.route("**/api" + path + "/tabs", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const tab of json.data.pages) {
+      tab.modules = tab.modules?.filter(
+        (module: { type: string }) =>
+          module.type !== "labels" && module.type !== "contact_summary",
+      );
+    }
+    await route.fulfill({ response, json });
+  });
+  await page.clock.install({ time: new Date("2025-01-03T12:00:00Z") });
+  await page.goto(path);
+  await open(contact);
+  await expect(modal).toContainText("Former");
+  await expect(modal).toHaveCSS("transform", "none");
+  await expect(page.getByTestId("contact-summary-card")).toHaveCount(0);
+  await page.clock.fastForward(301_000);
+  const deleted = await page.request.delete(
+    "/api" + path + "/labels/" + original.id,
+    {
+      headers: { Authorization: "Bearer " + token },
+    },
+  );
+  expect(deleted.ok()).toBe(true);
+  const other = await api(path + "/labels", { label_id: added.id });
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes(path + "/labels") && request.method() !== "GET")
+      writes.push(request.method());
+  });
+  const day = modal
+    .locator(".ant-form-item")
+    .filter({ has: page.locator("label").filter({ hasText: /^Birthdate$/ }) })
+    .last()
+    .locator(".ant-space-compact .ant-select")
+    .nth(2);
+  await selectJanuaryDay(page, day, 2);
+  await save.click();
+  await expect(modal).toBeHidden();
+  expect(await api(path + "/dates")).toMatchObject([{ day: 2 }]);
+  expect(await api(path + "/reminders")).toMatchObject([{ day: 2 }]);
+  expect.soft(writes).toEqual([]);
+  expect(await api(path + "/labels")).toMatchObject([
+    { id: other.id, label_id: added.id },
+  ]);
+  await page.reload();
+  await open({ ...contact, day: 2 });
+  await expect(modal).toContainText("Newcomer");
+  await expect(modal).not.toContainText("Former");
+  await page.screenshot({
+    path: info.outputPath("birthday-with-independent-label.png"),
+    animations: "disabled",
+  });
+});
+
+for (const lost of [false, true]) {
+  test(
+    "label retry respects later edits, lost receipt=" + lost,
+    async ({ page }) => {
+      const { api, vault, createContact, modal, open, save, firstName, token } =
+        await setupEditor(page);
+      const contact = await createContact("Clover", 1);
+      const { path } = contact;
+      const saved = await api(vault + "/settings/labels", { name: "Meadow" });
+      const retry = await api(vault + "/settings/labels", { name: "Forest" });
+      const independent = await api(vault + "/settings/labels", {
+        name: "Lake",
+      });
+      await page.goto(path);
+      await open(contact);
+      await expect(modal).toHaveCSS("transform", "none");
+      const labels = modal
+        .locator(".ant-select")
+        .filter({ has: page.locator("#label_ids") });
+      const choose = async (names: string[]) => {
+        await labels.click();
+        const menu = page.locator(".ant-select-dropdown:visible");
+        await expect(menu).toHaveCSS("transform", "none");
+        for (const name of names) {
+          await menu
+            .locator(".ant-select-item-option")
+            .filter({ hasText: name })
+            .click();
+        }
+        await firstName.click();
+      };
+      await choose(["Meadow", "Forest"]);
+      await expect(labels).toContainText("Meadow");
+      await expect(labels).toContainText("Forest");
+      const posts: number[] = [];
+      const deletes: string[] = [];
+      let profiles = 0;
+      page.on("request", (r) => {
+        if (r.method() === "PUT" && r.url().endsWith(path)) profiles++;
+        if (r.method() === "DELETE" && r.url().includes(path + "/labels/"))
+          deletes.push(new URL(r.url()).pathname.split("/").pop()!);
+      });
+      await page.route("**/api" + path + "/labels", async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        const id = route.request().postDataJSON().label_id;
+        const first = !posts.includes(id);
+        posts.push(id);
+        if (!first || (id === saved.id && !lost)) return route.continue();
+        if (id === saved.id) expect((await route.fetch()).ok()).toBe(true);
+        return route.fulfill({
+          status: 503,
+          json: { success: false, error: { message: "Label unavailable" } },
+        });
+      });
+      await save.click();
+      await expect.poll(() => posts.length).toBe(2);
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      const rows = await api(path + "/labels");
+      expect(rows).toMatchObject([{ label_id: saved.id }]);
+      if (lost) {
+        await choose(["Meadow"]);
+        await expect(labels).not.toContainText("Meadow");
+      } else {
+        const removed = await page.request.delete(
+          "/api" + path + "/labels/" + rows[0].id,
+          {
+            headers: { Authorization: "Bearer " + token },
+          },
+        );
+        expect(removed.ok()).toBe(true);
+      }
+      const added = await api(path + "/labels", { label_id: independent.id });
+      await save.click();
+      await expect(modal).toBeHidden();
+      expect(profiles).toBe(1);
+      expect(posts.filter((id) => id === saved.id)).toHaveLength(1);
+      expect(posts.filter((id) => id === retry.id)).toHaveLength(2);
+      expect(deletes).toEqual(lost ? [String(rows[0].id)] : []);
+      const final = await api(path + "/labels");
+      expect(final).toHaveLength(2);
+      expect(final).toContainEqual(
+        expect.objectContaining({ id: added.id, label_id: independent.id }),
+      );
+      expect(final).toContainEqual(
+        expect.objectContaining({ label_id: retry.id }),
+      );
+    },
+  );
+}
+
+test("removing a label preserves a concurrently replaced assignment", async ({
+  page,
+}) => {
+  const { api, vault, createContact, modal, open, save, firstName, token } =
+    await setupEditor(page);
+  const contact = await createContact("Heather", 1);
+  const { path } = contact;
+  const original = await api(vault + "/settings/labels", { name: "Spring" });
+  const next = await api(vault + "/settings/labels", { name: "Winter" });
+  const row = await api(path + "/labels", { label_id: original.id });
+  await page.goto(path);
+  await open(contact);
+  await expect(modal).toHaveCSS("transform", "none");
+  const labels = modal
+    .locator(".ant-select")
+    .filter({ has: page.locator("#label_ids") });
+  await expect(labels).toContainText("Spring");
+  await labels.click();
+  const menu = page.locator(".ant-select-dropdown:visible");
+  await expect(menu).toHaveCSS("transform", "none");
+  await menu
+    .locator(".ant-select-item-option")
+    .filter({ hasText: "Spring" })
+    .click();
+  await firstName.click();
+  await expect(menu).toHaveCount(0);
+  await expect(labels).not.toContainText("Spring");
+  const assignment = "/api" + path + "/labels/" + row.id;
+  let removals = 0;
+  await page.route("**" + assignment + "*", async (route) => {
+    expect(route.request().method()).toBe("DELETE");
+    removals++;
+    const replaced = await page.request.put(assignment, {
+      headers: { Authorization: "Bearer " + token },
+      data: { label_id: next.id },
+    });
+    expect(replaced.status()).toBe(200);
+    expect((await replaced.json()).data).toMatchObject({
+      id: row.id,
+      label_id: next.id,
+    });
+    return route.continue();
+  });
+  const day = modal
+    .locator(".ant-form-item")
+    .filter({ has: page.locator("label").filter({ hasText: /^Birthdate$/ }) })
+    .last()
+    .locator(".ant-space-compact .ant-select")
+    .nth(2);
+  await selectJanuaryDay(page, day, 2);
+  await save.click();
+  await expect(modal).toBeHidden();
+  expect(removals).toBe(1);
+  expect(await api(path + "/dates")).toMatchObject([{ day: 2 }]);
+  expect(await api(path + "/reminders")).toMatchObject([{ day: 2 }]);
+  expect(await api(path + "/labels")).toMatchObject([
+    { id: row.id, label_id: next.id },
+  ]);
+  await page.reload();
+  await open({ ...contact, day: 2 });
+  await expect(modal).toContainText("Winter");
+  await expect(modal).not.toContainText("Spring");
+});

@@ -61,6 +61,7 @@ func TestDavWithdrawalAfterPathReuse(t *testing.T) {
 				other.Card.SetValue("BDAY", "1998-07-19")
 				var published *carddav.AddressObject
 				var gets, deletes, puts, searches int
+				var failedRequests int
 				returningAgain := false
 				wantBirthday := "1992-04-11"
 				client := &mockCardDAVClient{}
@@ -68,6 +69,7 @@ func TestDavWithdrawalAfterPathReuse(t *testing.T) {
 				client.getAddrObjFn = func(ctx context.Context, path string) (*carddav.AddressObject, error) {
 					gets++
 					if lookupFailure && gets == 1 {
+						failedRequests++
 						ctx.Value(davConditionKey{}).(*davWriteCondition).status = http.StatusServiceUnavailable
 						return nil, errors.New("replacement not readable yet")
 					}
@@ -80,6 +82,9 @@ func TestDavWithdrawalAfterPathReuse(t *testing.T) {
 						checkDavPublication(t, db.Model(&state).UpdateColumn("push_lease_until", time.Now().UTC().Add(time.Minute)).Error)
 					}
 					if scenario == "return" {
+						if gets >= 2 && gets <= 4 {
+							failedRequests++
+						}
 						uncertain := other
 						switch gets {
 						case 2:
@@ -94,6 +99,7 @@ func TestDavWithdrawalAfterPathReuse(t *testing.T) {
 						}
 					}
 					if gets == 1 && (scenario == "incomplete_tag" || scenario == "return" || scenario == "outage" || preferred && !outage && !laterReturn) {
+						failedRequests++
 						weak := other
 						weak.ETag = ""
 						return &weak, nil
@@ -117,6 +123,7 @@ func TestDavWithdrawalAfterPathReuse(t *testing.T) {
 					if deletes > 2 {
 						c.status = http.StatusPreconditionFailed
 					}
+					failedRequests++
 					return errors.New("withdrawal rejected")
 				}
 				client.putAddrObjFn = func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
@@ -136,6 +143,7 @@ func TestDavWithdrawalAfterPathReuse(t *testing.T) {
 					if scenario == "rate_limit" && puts == 1 {
 						c := ctx.Value(davConditionKey{}).(*davWriteCondition)
 						c.sent, c.status = true, http.StatusTooManyRequests
+						failedRequests++
 						return nil, errors.New("retry later")
 					}
 					published = &carddav.AddressObject{Path: path, ETag: "latest", Card: card}
@@ -200,12 +208,13 @@ func TestDavWithdrawalAfterPathReuse(t *testing.T) {
 				}
 				syncBook := func() {
 					t.Helper()
+					before := failedRequests
 					worker := NewDavSyncService(db, books, cards)
 					worker.SetClientFactory(factory)
 					res, err := worker.SyncSubscription(context.Background(), book.ID, src)
 					checkDavPublication(t, err)
-					if res.Errors+res.Updated+res.Deleted != 0 {
-						t.Fatalf("sync result %+v", res)
+					if res.Errors != failedRequests-before || res.Updated+res.Deleted != 0 {
+						t.Fatalf("sync result %+v, failed requests %d", res, failedRequests-before)
 					}
 				}
 				if scenario == "return" {
