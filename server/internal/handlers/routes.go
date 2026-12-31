@@ -461,6 +461,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	contacts.POST("/:id/profile-submissions", contactHandler.PrepareProfileSubmission, requireEditor)
 	contacts.DELETE("/:id", contactHandler.Delete, requireEditor)
 	contacts.PUT("/:id/archive", contactHandler.ToggleArchive, requireEditor)
+	contacts.GET("/:id/favorite", contactHandler.GetFavorite)
 	contacts.PUT("/:id/favorite", contactHandler.ToggleFavorite)
 	contacts.GET("/export", vcardHandler.ExportVault)
 	contacts.POST("/import", vcardHandler.ImportVCard, requireEditor)

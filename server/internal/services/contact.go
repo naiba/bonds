@@ -329,13 +329,11 @@ func readContactDetail(tx *gorm.DB, contact *models.Contact, contactID, userID, 
 	if err != nil {
 		return nil, err
 	}
-	// The editor and write receipts do not record visits. Read the same
-	// user's first history row in the detail snapshot, even on replay.
-	var history models.ContactVaultUser
-	if err := tx.Select("is_favorite").Where("contact_id = ? AND user_id = ?", contactID, userID).Order("id").Limit(1).Find(&history).Error; err != nil {
+	favorite, err := readContactFavorite(tx, contactID, userID)
+	if err != nil {
 		return nil, err
 	}
-	resp, err := toContactResponse(contact, history.IsFavorite, viewer.nameFormatter())
+	resp, err := toContactResponse(contact, favorite, viewer.nameFormatter())
 	if err != nil {
 		return nil, err
 	}
@@ -595,6 +593,35 @@ func (s *ContactService) ToggleArchive(contactID, vaultID, userID string) (*dto.
 		c.Listed = !c.Listed
 		return nil
 	}, "listed")
+}
+
+// Use the same first history row for snapshots, recovery and legacy toggles.
+// No row means the user has never marked this contact as a favorite.
+func readContactFavorite(tx *gorm.DB, contactID, userID string) (bool, error) {
+	var history models.ContactVaultUser
+	err := tx.Select("is_favorite").Where("contact_id = ? AND user_id = ?", contactID, userID).Order("id").Limit(1).Find(&history).Error
+	return history.IsFavorite, err
+}
+
+// GetFavorite lets viewers recover a lost receipt without opening an editor
+// or registering an extra visit.
+func (s *ContactService) GetFavorite(contactID, userID, vaultID string) (bool, error) {
+	var favorite bool
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		if err := NewVaultService(tx).CheckUserVaultAccess(userID, vaultID, models.PermissionViewer); err != nil {
+			return err
+		}
+		if err := tx.Select("id").Where("id = ? AND vault_id = ?", contactID, vaultID).Take(&models.Contact{}).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrContactNotFound
+			}
+			return err
+		}
+		var err error
+		favorite, err = readContactFavorite(tx, contactID, userID)
+		return err
+	})
+	return favorite, err
 }
 
 func (s *ContactService) ToggleFavorite(contactID, userID, vaultID string) (*dto.ContactResponse, error) {

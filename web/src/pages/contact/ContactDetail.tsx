@@ -1191,7 +1191,10 @@ export default function ContactDetail() {
     if (failure) throw failure.reason;
   }
 
-  async function recoverProfile(source: ContactQueryScope) {
+  async function recoverContact(
+    source: ContactQueryScope,
+    kind: "profile" | "favorite",
+  ) {
     const { vaultId, contactId } = source;
     const queryKey = ["vaults", vaultId, "contacts", contactId];
     // The normal detail request records a visit. Stop any older read and
@@ -1205,19 +1208,29 @@ export default function ContactDetail() {
     const pending = queryClient.getQueryState<Contact>(queryKey);
     if (!pending?.data) return;
     try {
-      const { data } = await api.contacts.contactsEditSnapshotList(
-        vaultId,
-        contactId,
-      );
-      if (
-        data &&
-        writer.current() &&
-        pending === queryClient.getQueryState(queryKey)
-      ) {
+      // Viewers can change their own favorites but cannot read edit snapshots.
+      const { data } =
+        kind === "favorite"
+          ? await api.contacts.contactsFavoriteList(vaultId, contactId)
+          : await api.contacts.contactsEditSnapshotList(vaultId, contactId);
+      if (!writer.current() || pending !== queryClient.getQueryState(queryKey))
+        return;
+      if (typeof data === "boolean") {
+        queryClient.setQueryData<Contact>(queryKey, {
+          ...pending.data,
+          is_favorite: data,
+        });
+        // A favorite read has not refreshed the rest of the profile.
+        void queryClient.invalidateQueries({
+          queryKey,
+          exact: true,
+          refetchType: "none",
+        });
+      } else if (data) {
         queryClient.setQueryData<Contact>(queryKey, data);
       }
     } catch {
-      // Keep the original save error and reservation for an explicit retry.
+      // Keep the original error and leave the detail stale for a later read.
       return;
     }
   }
@@ -1249,7 +1262,7 @@ export default function ContactDetail() {
           const scopes = { vaultIds: [source.vaultId], contacts: [source] };
           cancelCalendarReads(queryClient, source);
           await Promise.all([
-            recoverProfile(source),
+            recoverContact(source, "profile"),
             invalidateCalendarQueries(queryClient, scopes),
             invalidateReminderQueries(queryClient, scopes),
           ]);
@@ -1417,7 +1430,7 @@ export default function ContactDetail() {
     },
     onError: async (err: APIError, source, isCurrent) => {
       if (!isCurrent?.()) return;
-      if (mayHaveCommitted(err)) await recoverProfile(source);
+      if (mayHaveCommitted(err)) await recoverContact(source, "favorite");
       if (!isCurrent()) return;
       message.error(err.message || t("contact.detail.delete_failed"));
     },

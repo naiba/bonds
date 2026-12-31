@@ -526,6 +526,32 @@ func (h *ContactHandler) ToggleArchive(c *echo.Context) error {
 	return response.OK(c, contact)
 }
 
+// GetFavorite godoc
+// @Summary Read the current user's favorite status without recording a visit
+// @Tags contacts
+// @Produce json
+// @Security BearerAuth
+// @Param vault_id path string true "Vault ID"
+// @Param id path string true "Contact ID"
+// @Success 200 {object} response.APIResponse{data=boolean}
+// @Failure 401 {object} response.APIResponse
+// @Failure 403 {object} response.APIResponse
+// @Failure 404 {object} response.APIResponse
+// @Failure 500 {object} response.APIResponse
+// @Router /vaults/{vault_id}/contacts/{id}/favorite [get]
+func (h *ContactHandler) GetFavorite(c *echo.Context) error {
+	favorite, err := h.contactService.GetFavorite(c.Param("id"), middleware.GetUserID(c), c.Param("vault_id"))
+	switch {
+	case errors.Is(err, services.ErrContactNotFound):
+		return response.NotFound(c, "err.contact_not_found")
+	case errors.Is(err, services.ErrVaultForbidden), errors.Is(err, services.ErrInsufficientPerm):
+		return response.Forbidden(c, "err.vault_forbidden")
+	case err != nil:
+		return response.InternalError(c, "err.failed_to_get_contact")
+	}
+	return response.OK(c, favorite)
+}
+
 // ToggleFavorite godoc
 //
 //	@Summary		Toggle contact favorite status

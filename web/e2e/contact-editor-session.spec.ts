@@ -5114,7 +5114,7 @@ test("lost favorite receipt recovers the committed choice without replay", async
   let visits = 0;
   page.on("request", (r) => {
     const key = new URL(r.url()).pathname;
-    if (key === "/api" + path + "/favorite") writes++;
+    if (key === "/api" + path + "/favorite" && r.method() === "PUT") writes++;
     if (key === "/api" + path && r.method() === "GET") visits++;
   });
   await page.route(
@@ -5186,3 +5186,87 @@ test("a newer detail refresh survives an older favorite snapshot", async ({
   await modal.getByRole("button", { name: /cancel/i }).click();
   await expect(button).toHaveText("Unfavorite");
 });
+
+for (const target of [true, false]) {
+  test(`viewer recovers favorite=${target} after a lost receipt`, async ({
+    page,
+  }) => {
+    const { api, vault, createContact, contacts } = await setupEditor(
+      page,
+      false,
+    );
+    const { path, id } = await createContact("Sage", 1);
+    const email = `viewer-${crypto.randomUUID()}@example.test`;
+    const invitation = await api(vault + "/settings/invitations", {
+      email,
+      permission: 300,
+    });
+    const password = crypto.randomUUID();
+    const accepted = await page.request.post("/api/invitations/accept", {
+      data: {
+        first_name: "Viewer",
+        password,
+        token: new URL(invitation.invite_link).searchParams.get("token"),
+      },
+    });
+    expect(accepted.ok()).toBe(true);
+    const login = await page.request.post("/api/auth/login", {
+      data: { email, password },
+    });
+    expect(login.ok()).toBe(true);
+    const { token } = (await login.json()).data;
+    const headers = { Authorization: "Bearer " + token };
+    const endpoint = "/api" + path;
+    const forbidden = await page.request.get(endpoint + "/edit-snapshot", {
+      headers,
+    });
+    expect(forbidden.status()).toBe(403);
+    if (!target) {
+      const seeded = await page.request.put(endpoint + "/favorite", {
+        headers,
+      });
+      expect((await seeded.json()).data.is_favorite).toBe(true);
+    }
+    await page.addInitScript(
+      (value) => localStorage.setItem("token", value),
+      token,
+    );
+    await page.goto(path);
+    const button = page.getByRole("button", { name: /star (un)?favorite/i });
+    await expect(button).toHaveText(target ? "Favorite" : "Unfavorite");
+    await page.waitForLoadState("networkidle");
+    let writes = 0;
+    let visits = 0;
+    let snapshots = 0;
+    page.on("request", (request) => {
+      const key = new URL(request.url()).pathname;
+      if (key === endpoint + "/favorite" && request.method() === "PUT")
+        writes++;
+      if (key === endpoint && request.method() === "GET") visits++;
+      if (key === endpoint + "/edit-snapshot") snapshots++;
+    });
+    await page.route("**/favorite*", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      const saved = await route.fetch();
+      expect((await saved.json()).data.is_favorite).toBe(target);
+      await route.fulfill({ status: 503, json: { success: false } });
+    });
+    const receipt = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === endpoint + "/favorite" &&
+        r.request().method() === "PUT",
+    );
+    await button.click();
+    expect((await receipt).status()).toBe(503);
+    await expect(button).toBeEnabled();
+    const list = await page.request.get("/api" + contacts, { headers });
+    expect((await list.json()).data).toMatchObject([
+      { id, is_favorite: target },
+    ]);
+    expect((await api(path + "/edit-snapshot")).is_favorite).toBe(false);
+    expect
+      .soft({ visits, writes, snapshots })
+      .toEqual({ visits: 0, writes: 1, snapshots: 0 });
+    await expect(button).toHaveText(target ? "Unfavorite" : "Favorite");
+  });
+}

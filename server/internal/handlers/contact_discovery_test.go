@@ -3,6 +3,7 @@ package handlers_test
 import (
 	"encoding/json"
 	"net/url"
+	"strconv"
 	"testing"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -139,5 +140,58 @@ func TestFavoriteExplicitIntent(t *testing.T) {
 	var rows int64
 	if err := ts.db.Model(&models.ContactVaultUser{}).Where("contact_id=?", c.ID).Count(&rows).Error; err != nil || rows != 1 {
 		t.Fatalf("history rows=%d err=%v", rows, err)
+	}
+}
+
+func TestViewerFavoriteRecovery(t *testing.T) {
+	ts := setupTestServer(t)
+	owner, _ := ts.registerTestUser(t, "owner@example.test")
+	reader, session := ts.registerTestUser(t, "member@example.test")
+	v := ts.createTestVault(t, owner, "Shared")
+	other := ts.createTestVault(t, reader, "Isolated")
+	id := ts.createTestContact(t, owner, v.ID, "Sage").ID
+	path := "/api/vaults/" + v.ID + "/contacts/" + id
+	check := func(method, path, token string, status int) []byte {
+		t.Helper()
+		rec := ts.doRequest(method, path, "", token)
+		if rec.Code != status {
+			t.Fatalf("%s expected %d, got %d", method, status, rec.Code)
+		}
+		return parseResponse(t, rec).Data
+	}
+	check("GET", path+"/favorite", reader, 403)
+	member := models.UserVault{VaultID: v.ID, UserID: session.User.ID, Permission: models.PermissionViewer}
+	if err := ts.db.Create(&member).Error; err != nil {
+		t.Fatal(err)
+	}
+	check("GET", path+"/edit-snapshot", reader, 403)
+	check("GET", "/api/vaults/"+other.ID+"/contacts/"+id+"/favorite", reader, 404)
+	read := func(token string, want bool) {
+		t.Helper()
+		raw := check("GET", path+"/favorite", token, 200)
+		if string(raw) != strconv.FormatBool(want) {
+			t.Fatalf("expected favorite %t, got %s", want, raw)
+		}
+	}
+	read(reader, false)
+	var count int64
+	history := ts.db.Where("contact_id = ? AND user_id = ?", id, session.User.ID)
+	if err := history.Model(&models.ContactVaultUser{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatal("reading created a visit")
+	}
+	check("PUT", path+"/favorite?favorite=true", reader, 200)
+	check("PUT", path+"/favorite?favorite=false", reader, 200)
+	check("GET", path, reader, 200)
+	for _, want := range []bool{true, false} {
+		check("PUT", path+"/favorite", reader, 200)
+		read(reader, want)
+		read(reader, want)
+		read(owner, false)
+		check("GET", path+"/edit-snapshot", reader, 403)
+		var rows []models.ContactVaultUser
+		if err := ts.db.Where("contact_id=? AND user_id=?", id, session.User.ID).Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].NumberOfViews != 1 || rows[0].IsFavorite != want {
+			t.Fatal("reading changed visits or favorite")
+		}
+		t.Logf("reader favorite=%t visits=%d snapshots=403 owner=false", want, rows[0].NumberOfViews)
 	}
 }
