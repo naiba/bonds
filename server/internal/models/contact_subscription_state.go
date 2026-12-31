@@ -11,6 +11,12 @@ type ContactSubscriptionState struct {
 	AddressBookSubscriptionID string `json:"address_book_subscription_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub;index:idx_subscription_uri,priority:1;index:idx_dav_retirements,where:retiring_uid IS NOT NULL"`
 	DistantURI                string `json:"distant_uri" gorm:"size:2096;not null;index:idx_subscription_uri,priority:2"`
 	DistantEtag               string `json:"distant_etag" gorm:"size:256"`
+	// A new book can use the local ID instead of an import UID, or
+	// assign its own UID. Neither changes the identity in other books.
+	AssignedUID *string `json:"-" gorm:"type:text"`
+	// Only a confirmed creation can still be waiting for its first
+	// readback. A version learned from a pull never grants this permission.
+	AwaitingUID bool `json:"-" gorm:"not null;default:false"`
 	// UIDIsText records the remote UID representation for this book.
 	// Nil denotes an older mapping or a locally assigned identity.
 	UIDIsText *bool `json:"-"`

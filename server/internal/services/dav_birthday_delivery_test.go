@@ -385,7 +385,7 @@ func TestDavBirthdayPublicationAcrossBooks(t *testing.T) {
 			puts := 0
 			day, wantPuts := 10, tc.editAt+2
 			if tc.name == "same_day" {
-				// The waiting editor saves the birthday already on the wire.
+				// The editor saves the birthday already on the wire.
 				// Its receipt proves completion for this book alone.
 				day, wantPuts = 9, 2
 			}
@@ -404,6 +404,18 @@ func TestDavBirthdayPublicationAcrossBooks(t *testing.T) {
 				if puts == tc.editAt {
 					_, err := editor.Update(date.ID, id, vault, dto.UpdateImportantDateRequest{Label: date.Label, ContactImportantDateTypeID: date.ContactImportantDateTypeID, DatePrecision: "full", CalendarType: "gregorian", Year: date.Year, Month: date.Month, Day: &day, RemindMe: new(true)})
 					checkDavPublication(t, err)
+					if tc.name == "same_day" {
+						// An unchanged birthday must not wake another publisher.
+						// Queue an independent notification of the same card while
+						// the first PUT is in flight to exercise receipt coalescing.
+						var queued int64
+						checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).
+							Where("contact_id = ? AND push_requested", id).Count(&queued).Error)
+						if queued != 0 {
+							t.Fatalf("unchanged birthday queued %d publications", queued)
+						}
+						pub.PushContactChangesAsync([]string{id}, vault)
+					}
 					waitForContactDAVLockReferences(t, &pub.operationLocks, id, 2)
 				}
 				return &carddav.AddressObject{Card: card, Path: path, ETag: tags[path]}, nil

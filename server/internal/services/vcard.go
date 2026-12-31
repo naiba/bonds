@@ -758,18 +758,18 @@ func (s *VCardService) UpsertContactFromVCard(tx *gorm.DB, card vcard.Card, vaul
 		}
 	}
 	_, _, _, parseErr := parseVCardBirthday(card)
-	if err := validateIncomingBirthday(tx, card, vaultID, existing.ID, parseErr); err != nil {
+	if err := validateIncomingBirthday(tx, card, vaultID, models.ContactSubscriptionState{ContactID: existing.ID}, parseErr); err != nil {
 		return "", "", err
 	}
 	if distantEtag != "" && ptrToStr(existing.DistantEtag) == distantEtag {
 		return existing.ID, "skipped", nil
 	}
-	return s.applyVCard(tx, card, vaultID, userID, accountID, existing, distantURI, distantEtag, lastSyncAt)
+	return s.applyVCard(tx, card, vaultID, userID, accountID, existing, "", distantURI, distantEtag, lastSyncAt)
 }
 
 // The caller locks the contact before comparing its revision, so a local
 // edit cannot be overwritten between conflict detection and reconciliation.
-func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID, accountID string, existing models.Contact, distantURI, distantEtag string, lastSyncAt *time.Time) (contactID string, action string, err error) {
+func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID, accountID string, existing models.Contact, createID, distantURI, distantEtag string, lastSyncAt *time.Time) (contactID string, action string, err error) {
 	if existing.ID != "" {
 		// Conflict detection: if contact was locally modified since last sync, local wins
 		if lastSyncAt != nil && existing.LastUpdatedAt != nil && existing.LastUpdatedAt.After(*lastSyncAt) {
@@ -809,6 +809,7 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 	uid := card.Value("UID")
 
 	contact := models.Contact{
+		ID:          createID,
 		VaultID:     vaultID,
 		NameLists:   nameComponents.Field.ListSeparators(),
 		FirstName:   strPtrOrNil(nameComponents.GivenName),

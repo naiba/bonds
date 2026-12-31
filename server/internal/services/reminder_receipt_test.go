@@ -55,7 +55,7 @@ func TestBirthdayReceiptAfterDisablingAnnualReminder(t *testing.T) {
 }
 
 func TestConfirmedBirthdayReceiptRecovery(t *testing.T) {
-	for _, scenario := range []string{"once", "persistent", "deleted", "redirected"} {
+	for _, scenario := range []string{"once", "persistent", "deleted", "redirected", "channel_removed"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := setupImportantDateTest(t)
 			atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
@@ -88,6 +88,11 @@ func TestConfirmedBirthdayReceiptRecovery(t *testing.T) {
 				if err := ctx.db.First(&pending, "contact_reminder_id = ?", id).Error; err != nil || pending.Receipt == nil || strings.Contains(*pending.Receipt, ch.Content) {
 					t.Fatal("expected a recoverable receipt without the channel address")
 				}
+				if scenario == "channel_removed" {
+					if err := NewNotificationService(ctx.db).Delete(ch.ID, ctx.userID); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if scenario == "deleted" {
 					if err := NewReminderService(ctx.db).Delete(id, ctx.contactID, ctx.vaultID); err != nil {
 						t.Fatal(err)
@@ -108,7 +113,7 @@ func TestConfirmedBirthdayReceiptRecovery(t *testing.T) {
 					NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
 					blocked = false
 				}
-				if scenario != "once" && failures < 2 {
+				if scenario != "once" && scenario != "channel_removed" && failures < 2 {
 					t.Errorf("expected repeated receipt outage, got %d faults", failures)
 				}
 				// An overlapping scan may have seen the same confirmation before
@@ -119,6 +124,16 @@ func TestConfirmedBirthdayReceiptRecovery(t *testing.T) {
 				}
 				if err := applyReminderReceipt(ctx.db, &pending, &receipt); err != nil {
 					t.Fatal(err)
+				}
+				if scenario == "channel_removed" {
+					assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 0)
+					assertRecipientCount(t, ctx.db, &models.ContactReminderScheduled{}, "user_notification_channel_id", ch.ID, 0)
+					assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 0)
+					var tracked models.ContactReminder
+					if err := ctx.db.First(&tracked, id).Error; err != nil || len(mail.calls) != 1 || tracked.NumberTimesTriggered != 1 || tracked.LastTriggeredAt == nil || !tracked.LastTriggeredAt.Equal(sentAt) {
+						t.Fatalf("sends=%d count=%d last=%v err=%v", len(mail.calls), tracked.NumberTimesTriggered, tracked.LastTriggeredAt, err)
+					}
+					return
 				}
 				logs, err := NewNotificationService(ctx.db).ListLogs(ch.ID, ctx.userID)
 				if err != nil || len(mail.calls) != 1 || len(logs) != 1 || logs[0].Error != "" || !logs[0].SentAt.Equal(sentAt) || logs[0].Payload != mail.calls[0].Body || logs[0].SubjectLine != mail.calls[0].Subject {

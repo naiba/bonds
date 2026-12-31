@@ -145,6 +145,8 @@ func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publi
 		"distant_uri": reservation, "distant_etag": "", "rejected_etag": "", "card_digest": "",
 	}
 	if state.RetiringUID != nil {
+		updates["assigned_uid"] = nil
+		updates["awaiting_uid"] = false
 		updates["uid_is_text"] = nil
 		updates["scheduled_attempts"] = 0
 	}

@@ -16,6 +16,7 @@ import (
 
 type davConditionKey struct{}
 type davWriteCondition struct {
+	source       string
 	path         string
 	etag         string
 	sent         bool
@@ -33,6 +34,9 @@ func needsDavRevisionLookup(state models.ContactSubscriptionState) bool {
 // require a strong revision, even for a queued deletion after a move.
 func conditionalDavWrite(ctx context.Context, client CardDAVClient, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, uid string, outgoing vcard.Card, create bool) (context.Context, *davWriteCondition, error) {
 	condition := &davWriteCondition{path: state.DistantURI}
+	if outgoing != nil {
+		condition.source = davPublicationSource(sub.VaultID, state.ContactID)
+	}
 	ctx = context.WithValue(ctx, davConditionKey{}, condition)
 	if create {
 		return ctx, condition, nil
@@ -412,7 +416,7 @@ func matchingDavWrite(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.
 
 func matchingDavResource(tx *gorm.DB, state models.ContactSubscriptionState) *gorm.DB {
 	return tx.Model(&models.ContactSubscriptionState{}).
-		Where(map[string]any{"retiring_uid": state.RetiringUID}).
+		Where(map[string]any{"retiring_uid": state.RetiringUID, "assigned_uid": state.AssignedUID, "awaiting_uid": state.AwaitingUID}).
 		Where("id = ? AND contact_id = ? AND address_book_subscription_id = ?", state.ID, state.ContactID, state.AddressBookSubscriptionID).
 		Where("distant_uri = ? AND COALESCE(distant_etag, '') = ? AND pending_create = ?", state.DistantURI, state.DistantEtag, state.PendingCreate)
 }
@@ -518,6 +522,9 @@ func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionStat
 	updates := map[string]any{
 		"distant_uri": path, "distant_etag": etag, "pending_create": false,
 		"card_digest": digest,
+	}
+	if before.PendingCreate && etag != "" && !r.recovered {
+		updates["awaiting_uid"] = true
 	}
 	if moved {
 		updates["rejected_etag"] = ""

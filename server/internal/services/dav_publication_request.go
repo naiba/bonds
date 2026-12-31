@@ -1,8 +1,13 @@
 package services
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"path"
 
+	"github.com/emersion/go-vcard"
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -131,6 +136,59 @@ func (p *DavPublication) LockBooks(tx *gorm.DB, push *DavPushService, vault stri
 	}
 	p.push, p.vault, p.books = push, vault, books
 	return nil
+}
+
+// DavPublicationHeader distinguishes a subscriber's PUT from a device
+// edit. The value is a routing hint, never an authorization or a revision.
+const DavPublicationHeader = "X-Bonds-Publication"
+
+// DavStableContactID advertises that a canonical href and UID identify
+// the same contact in this book, even before any publication.
+const DavStableContactID = "stable-contact-id"
+
+func ValidDavPeerID(uid string) bool {
+	id, err := uuid.Parse(uid)
+	return err == nil && id.Version() == 4 && id.Variant() == uuid.RFC4122 && id.String() == uid
+}
+
+func davPublicationSource(vault, contact string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(vault+"/"+contact)))
+}
+
+// QueueFromPeer still publishes to other books. For a reciprocal book,
+// remember the incoming version without granting a write: a subsequent
+// edit must first GET the exact representation and a strong version.
+func (p *DavPublication) QueueFromPeer(tx *gorm.DB, id, source string, card vcard.Card) error {
+	destinations := p.books[:0]
+	for i := range p.books {
+		book := &p.books[i]
+		href := davCreatePath(book, id)
+		if source != davPublicationSource(path.Base(path.Dir(href)), id) {
+			destinations = append(destinations, *book)
+			continue
+		}
+		if card.Value(vcard.FieldUID) != id {
+			continue
+		}
+		occupied, err := davPathOccupied(tx, book, href, id)
+		if err != nil {
+			return err
+		}
+		if occupied {
+			continue
+		}
+		mapping := models.ContactSubscriptionState{
+			ContactID: id, AddressBookSubscriptionID: book.ID, DistantURI: href,
+			CardDigest: davExportDigest(card), UIDIsText: davUIDIsText(card),
+		}
+		if mapping.CardDigest != "" {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&mapping).Error; err != nil {
+				return err
+			}
+		}
+	}
+	p.books = destinations
+	return p.Queue(tx, id)
 }
 
 // Queue uses the live owner, including any URI assigned by this write.

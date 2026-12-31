@@ -26,7 +26,15 @@ func (enc *Encoder) Encode(c Card) error {
 // receipts. It is only for comparing revisions, never for sending a card.
 func (enc *Encoder) EncodeRevision(c Card) error {
 	return enc.encode(c, func(key string, field *Field, version string) string {
-		return formatContentLine(key, field, version, true)
+		return formatContentLine(key, field, version, legacyRevision)
+	})
+}
+
+// EncodeWireRevision keeps parameter ordering and quoting comparable to
+// previous receipts, but formats text exactly as sent by Encode.
+func (enc *Encoder) EncodeWireRevision(c Card) error {
+	return enc.encode(c, func(key string, field *Field, version string) string {
+		return formatContentLine(key, field, version, wireRevision)
 	})
 }
 
@@ -67,11 +75,19 @@ func (enc *Encoder) encode(c Card, line func(string, *Field, string) string) err
 }
 
 func formatLine(key string, field *Field, version string) string {
-	return formatContentLine(key, field, version, false)
+	return formatContentLine(key, field, version, wireFormat)
 }
 
-func formatContentLine(key string, field *Field, version string, revision bool) string {
-	v4Params := !revision && version == "4.0"
+type contentFormat uint8
+
+const (
+	wireFormat contentFormat = iota
+	wireRevision
+	legacyRevision
+)
+
+func formatContentLine(key string, field *Field, version string, format contentFormat) string {
+	v4Params := format == wireFormat && version == "4.0"
 	var s string
 
 	if field.Group != "" {
@@ -110,7 +126,7 @@ func formatContentLine(key string, field *Field, version string, revision bool) 
 		// URI values are not TEXT: escaping the comma breaks data: PHOTO URIs.
 		// Encode line breaks/backslashes as URI octets, never as content lines.
 		s += ":" + uriValueFormatter.Replace(referenceValue(key, version, field.Value))
-	} else if revision {
+	} else if format == legacyRevision {
 		s += ":" + revisionValueFormatter.Replace(field.Value)
 	} else {
 		s += ":" + formatValue(field.Value)

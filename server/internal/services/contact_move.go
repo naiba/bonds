@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"time"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -314,14 +315,16 @@ func moveContactAddresses(tx *gorm.DB, contactIDs []string, currentVaultID, targ
 		copiedAddress := models.Address{
 			VaultID:       targetVaultID,
 			AddressTypeID: sourceAddress.AddressTypeID,
-			Line1:         cloneStringPtr(sourceAddress.Line1),
-			Line2:         cloneStringPtr(sourceAddress.Line2),
-			City:          cloneStringPtr(sourceAddress.City),
-			Province:      cloneStringPtr(sourceAddress.Province),
-			PostalCode:    cloneStringPtr(sourceAddress.PostalCode),
-			Country:       cloneStringPtr(sourceAddress.Country),
-			Latitude:      cloneFloat64Ptr(sourceAddress.Latitude),
-			Longitude:     cloneFloat64Ptr(sourceAddress.Longitude),
+			// The same address text can encode either list or literal commas.
+			ComponentLists: maps.Clone(sourceAddress.ComponentLists),
+			Line1:          cloneStringPtr(sourceAddress.Line1),
+			Line2:          cloneStringPtr(sourceAddress.Line2),
+			City:           cloneStringPtr(sourceAddress.City),
+			Province:       cloneStringPtr(sourceAddress.Province),
+			PostalCode:     cloneStringPtr(sourceAddress.PostalCode),
+			Country:        cloneStringPtr(sourceAddress.Country),
+			Latitude:       cloneFloat64Ptr(sourceAddress.Latitude),
+			Longitude:      cloneFloat64Ptr(sourceAddress.Longitude),
 		}
 		if err := tx.Create(&copiedAddress).Error; err != nil {
 			return err

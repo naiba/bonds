@@ -100,8 +100,12 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	}
 	fields := map[string]int{}
 	identities := map[string]bool{}
+	// NameLists is private to storage. Bind its roles to both the selected
+	// component and the review token, even when the displayed names agree.
+	nameLists := make(map[string]map[int]string)
 	for _, id := range ids {
 		contact := byID[id]
+		nameLists[id] = contact.NameLists
 		if id != req.TargetContactID && !contact.CanBeDeleted {
 			review.Blockers = append(review.Blockers, "protected")
 		}
@@ -145,7 +149,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 			// nonempty source, and remains the documented fill order.
 			selectedProfile := models.Contact{}
 			value.apply(&selectedProfile)
-			identityJSON, err := json.Marshal(selectedProfile)
+			identityJSON, err := json.Marshal([]any{selectedProfile, selectedProfile.NameLists})
 			if err != nil {
 				return nil, err
 			}
@@ -312,7 +316,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	}
 	// Hashes are only concurrency guards, never persisted snapshots. Include all
 	// contact versions and affected reference contents, even if counts are equal.
-	payload, err := json.Marshal([]any{review, contacts, owners, groups, relationships, review.payerChanges, review.posts, review.content})
+	payload, err := json.Marshal([]any{review, contacts, nameLists, owners, groups, relationships, review.payerChanges, review.posts, review.content})
 	if err != nil {
 		return nil, err
 	}

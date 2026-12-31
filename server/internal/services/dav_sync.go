@@ -391,7 +391,9 @@ func (s *DavSyncService) processCollectionUpdates(
 		}
 		batch := paths[i:end]
 
-		objects, err := client.MultiGetAddressBook(ctx, sub.AddressBookPath, &carddav.AddressBookMultiGet{
+		changes.peer = false
+		report := context.WithValue(ctx, davPeerReportKey{}, &changes.peer)
+		objects, err := client.MultiGetAddressBook(report, sub.AddressBookPath, &carddav.AddressBookMultiGet{
 			Paths:       batch,
 			DataRequest: carddav.AddressDataRequest{AllProp: true},
 		})
@@ -432,7 +434,9 @@ func (s *DavSyncService) queryFullAddressBook(
 	accountID string,
 	result *dto.TriggerSyncResponse,
 ) {
-	objects, err := client.QueryAddressBook(ctx, sub.AddressBookPath, &carddav.AddressBookQuery{
+	changes := davCollectionPaths{full: true}
+	report := context.WithValue(ctx, davPeerReportKey{}, &changes.peer)
+	objects, err := client.QueryAddressBook(report, sub.AddressBookPath, &carddav.AddressBookQuery{
 		DataRequest: carddav.AddressDataRequest{AllProp: true},
 	})
 	if err != nil {
@@ -442,7 +446,7 @@ func (s *DavSyncService) queryFullAddressBook(
 		return
 	}
 
-	changes := davCollectionPaths{full: true, paths: make(map[string]bool, len(objects))}
+	changes.paths = make(map[string]bool, len(objects))
 	for _, obj := range objects {
 		changes.paths[obj.Path] = true
 	}
@@ -542,7 +546,7 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 		var owner models.Contact
 		found := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).
 			Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Limit(1).Find(&owner)
-		if found.Error != nil || found.RowsAffected == 0 || davOwnerUID(&owner) != uid ||
+		if found.Error != nil || found.RowsAffected == 0 || davMappingUID(state, &owner) != uid ||
 			owner.LastUpdatedAt == nil || !owner.LastUpdatedAt.After(*sub.LastSynchronizedAt) {
 			return found.Error
 		}
@@ -607,7 +611,7 @@ func (s *DavSyncService) upsertFromObject(
 			if lookupErr != nil {
 				return lookupErr
 			}
-			if err := validateIncomingBirthday(tx, obj.Card, vaultID, owner.ContactID, err); err != nil {
+			if err := validateIncomingBirthday(tx, obj.Card, vaultID, owner, err); err != nil {
 				return err
 			}
 		}
@@ -617,12 +621,12 @@ func (s *DavSyncService) upsertFromObject(
 		if echo, err := retiringDavEcho(tx, sub, obj); err != nil || echo {
 			return err
 		}
-		state, owner, err := paths.claimDavObject(tx, sub, obj.Path, incoming)
+		state, owner, err := paths.claimDavObject(tx, sub, obj)
 		if err != nil {
 			return err
 		}
 		if state.ContactID != "" {
-			uid := davOwnerUID(&owner)
+			uid := davMappingUID(state, &owner)
 			if state.PendingCreate && incoming == "" {
 				return errDavObjectChanged
 			}
@@ -679,9 +683,24 @@ func (s *DavSyncService) upsertFromObject(
 				}
 			}
 		}
+		// A pull can precede the first push. Allocating a second ID here
+		// makes the following edit look like a new person to the sender.
+		// Only reserve a free ID. Never link an existing row, including
+		// tombstones and contacts owned by a different vault, by UID alone.
+		var createID string
+		if owner.ID == "" && paths.peer && ValidDavPeerID(incoming) &&
+			sameDavObjectURI(sub, obj.Path, davCreatePath(sub, incoming)) {
+			var count int64
+			if err := tx.Unscoped().Model(&models.Contact{}).Where("id = ?", incoming).Count(&count).Error; err != nil {
+				return err
+			}
+			if count == 0 {
+				createID = incoming
+			}
+		}
 		var upsertErr error
 		contactID, action, upsertErr = s.vcardService.applyVCard(
-			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, obj.Path, obj.ETag, sub.LastSynchronizedAt,
+			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
 		)
 		if upsertErr != nil {
 			return upsertErr
@@ -765,7 +784,7 @@ func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, d
 	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "rejected_etag", "pending_create", "card_digest", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "rejected_etag", "pending_create", "card_digest", "updated_at"}),
 	}).Create(&state).Error
 }
 

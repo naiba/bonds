@@ -31,6 +31,9 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	write := request.Method == http.MethodPut || request.Method == http.MethodDelete
 	if condition != nil && write {
 		request = request.Clone(request.Context())
+		if request.Method == http.MethodPut && condition.source != "" {
+			request.Header.Set(DavPublicationHeader, condition.source)
+		}
 		if condition.etag == "" {
 			if request.Method != http.MethodPut {
 				return nil, errDavObjectChanged
@@ -92,6 +95,9 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		}
 		if err := checkDavAddressReport(normalizedBody); err != nil {
 			return nil, err
+		}
+		if peer, ok := request.Context().Value(davPeerReportKey{}).(*bool); ok {
+			*peer = response.Header.Get(DavPublicationHeader) == DavStableContactID
 		}
 	}
 	response.Body = io.NopCloser(bytes.NewReader(normalizedBody))

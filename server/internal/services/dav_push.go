@@ -49,7 +49,7 @@ func captureDavDeleteTargets(tx *gorm.DB, contactIDs []string, vaultID string) (
 	var targets []contactRemoteDeletionTarget
 	err := davPublicationCandidates(tx).
 		Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate, Table: clause.Table{Name: "state"}}).
-		Select("state.*, contacts.distant_uuid, book.active, book.sync_way, book.uri, book.username, book.address_book_path").
+		Select("state.*, COALESCE(state.assigned_uid, contacts.distant_uuid) AS distant_uuid, book.active, book.sync_way, book.uri, book.username, book.address_book_path").
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
 		Joins("JOIN addressbook_subscriptions AS book ON book.id = state.address_book_subscription_id").
 		Where("state.contact_id IN ? AND book.vault_id = ?", contactIDs, vaultID).
@@ -416,6 +416,13 @@ func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBoo
 	// A first publication to another book can inherit the source type
 	// only when the existing mappings agree. Never replace a known mapping.
 	if state.ID == 0 && state.ContactID == "" && ptrToStr(contact.DistantUUID) != "" {
+		// An import UID belongs to its source. For a new destination
+		// publish the same ID as our local CardDAV href and export, so
+		// a peer can recognize retries and reverse publications.
+		if *contact.DistantUUID != contact.ID {
+			state.AssignedUID = &contact.ID
+			return state, nil
+		}
 		var types []bool
 		if err := db.Model(&models.ContactSubscriptionState{}).
 			Where("contact_id = ? AND retiring_uid IS NULL AND uid_is_text IS NOT NULL", contact.ID).

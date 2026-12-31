@@ -290,7 +290,12 @@ func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.Conta
 			if err != nil {
 				return err
 			}
-			return retainDeliveredReminderDay(tx, &reminder, viewer, day)
+			if err := retainDeliveredReminderDay(tx, &reminder, viewer, day); err != nil {
+				return err
+			}
+			// The parent still owns the acceptance. Count it in the same
+			// transaction that consumes the receipt, without reviving the channel.
+			return trackReminderAcceptance(tx, &reminder, now)
 		}
 		return err
 	}
@@ -326,10 +331,20 @@ func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.Conta
 			return err
 		}
 	}
-	tracking := tx.Model(&reminder)
+	if err := trackReminderAcceptance(tx, &reminder, now); err != nil {
+		return err
+	}
+	if result.RowsAffected == 0 {
+		return nil // The replacement, if any, owns the next delivery.
+	}
+	return rescheduleRecurringReminder(tx, scheduled, &channel, &reminder)
+}
+
+func trackReminderAcceptance(tx *gorm.DB, reminder *models.ContactReminder, now time.Time) error {
+	tracking := tx.Model(reminder)
 	// A delivery must not look like an edit when checking one-time
 	// consumption or recovering an imported lunar series start.
-	if reminder.Type == "one_time" || lacksLunarSourceYear(&reminder) {
+	if reminder.Type == "one_time" || lacksLunarSourceYear(reminder) {
 		tracking = tracking.Omit("UpdatedAt")
 	}
 	// The parent is locked. Count every distinct provider acceptance but
@@ -341,10 +356,7 @@ func recordReminderSuccess(tx *gorm.DB, deliveryID uint, scheduled *models.Conta
 	if err := tracking.Updates(updates).Error; err != nil {
 		return fmt.Errorf("update reminder tracking: %w", err)
 	}
-	if result.RowsAffected == 0 {
-		return nil // The replacement, if any, owns the next delivery.
-	}
-	return rescheduleRecurringReminder(tx, scheduled, &channel, &reminder)
+	return nil
 }
 
 // Preserve a successful delivery without reviving deleted reminders or

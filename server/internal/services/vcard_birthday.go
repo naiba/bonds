@@ -79,7 +79,8 @@ func parseVCardBirthday(card vcard.Card) (year, month, day int, err error) {
 
 // Before any ownership change or local-wins acknowledgement, allow a
 // historical invalid date only as a verbatim echo by its current owner.
-func validateIncomingBirthday(tx *gorm.DB, card vcard.Card, vaultID, contactID string, parseErr error) error {
+func validateIncomingBirthday(tx *gorm.DB, card vcard.Card, vaultID string, state models.ContactSubscriptionState, parseErr error) error {
+	contactID := state.ContactID
 	if parseErr != errUnparsedBirthday || contactID == "" {
 		return parseErr
 	}
@@ -87,7 +88,7 @@ func validateIncomingBirthday(tx *gorm.DB, card vcard.Card, vaultID, contactID s
 	if err := tx.Preload("ImportantDates.ContactImportantDateType").First(&current, "id=? AND vault_id=?", contactID, vaultID).Error; err != nil {
 		return err
 	}
-	if uid := card.Value(vcard.FieldUID); uid != "" && uid != davOwnerUID(&current) {
+	if uid := card.Value(vcard.FieldUID); uid != "" && uid != davMappingUID(state, &current) {
 		return parseErr
 	}
 	if card.Value(vcard.FieldBirthday) == contactBirthdayVCardValue(current.ImportantDates) {

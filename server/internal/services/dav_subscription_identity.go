@@ -211,7 +211,10 @@ var errAwaitDavCollection = errors.New("waiting for CardDAV replacement identiti
 
 var errAwaitDavPublication = errors.New("waiting for CardDAV publication verification")
 
+type davPeerReportKey struct{}
+
 type davCollectionPaths struct {
+	peer     bool
 	full     bool
 	paths    map[string]bool
 	updated  map[string]bool
@@ -239,7 +242,7 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 	query := davPublicationCandidates(tx).Select("state.*").
 		Joins("JOIN contacts ON contacts.id = state.contact_id").
 		Where("state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
-		Where("COALESCE(NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
+		Where("COALESCE(state.assigned_uid, NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
 	// Without a deletion or a second changed href, only unfinished
 	// publications can explain a new Location in this delta.
 	onlyPending := !p.full && len(p.paths) == 0 && len(p.updated) <= 1
@@ -347,6 +350,9 @@ func davUIDIsText(card vcard.Card) *bool {
 // Preserve bare local identifiers and the exact spelling of real URIs.
 func davSubscriptionCard(base vcard.Card, owner *models.Contact, state models.ContactSubscriptionState) vcard.Card {
 	uid := ptrToStr(owner.DistantUUID)
+	if state.AssignedUID != nil {
+		uid = *state.AssignedUID
+	}
 	if strings.TrimSpace(uid) == "" {
 		// A remote book can explicitly declare our local UUID as text.
 		if state.UIDIsText == nil || !*state.UIDIsText {
@@ -364,6 +370,13 @@ func davSubscriptionCard(base vcard.Card, owner *models.Contact, state models.Co
 	return card
 }
 
+func davMappingUID(state models.ContactSubscriptionState, owner *models.Contact) string {
+	if state.AssignedUID != nil {
+		return *state.AssignedUID
+	}
+	return davOwnerUID(owner)
+}
+
 func davOwnerUID(owner *models.Contact) string {
 	if uid := ptrToStr(owner.DistantUUID); uid != "" || owner.DistantURI != nil {
 		return uid
@@ -374,7 +387,8 @@ func davOwnerUID(owner *models.Contact) string {
 // Resolve a reused destination and a disappearing source together. Treating
 // them independently would create a duplicate, then delete the original
 // contact and its scheduled reminders when processing the old href.
-func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path, incoming string) (models.ContactSubscriptionState, models.Contact, error) {
+func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, obj carddav.AddressObject) (models.ContactSubscriptionState, models.Contact, error) {
+	path, incoming := obj.Path, obj.Card.Value(vcard.FieldUID)
 	var owner models.Contact
 	state, err := resolveDavObject(tx, sub, path)
 	if err != nil {
@@ -388,7 +402,22 @@ func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookS
 		if err := load(); err != nil {
 			return state, owner, err
 		}
-		uid := davOwnerUID(&owner)
+		uid := davMappingUID(state, &owner)
+		// A creation receipt can establish the server's UID exactly
+		// once, at its acknowledged href and strong version. A tag
+		// learned by pulling an existing card cannot identify a new UID.
+		if state.AwaitingUID && incoming != "" && confirmedDavVersion(state) &&
+			state.DistantEtag == obj.ETag && state.RejectedEtag == "" && state.PushLeaseUntil == nil {
+			if incoming != uid {
+				state.AssignedUID = &incoming
+			}
+			state.AwaitingUID = false
+			state.UIDIsText = davUIDIsText(obj.Card)
+			err := tx.Model(&state).UpdateColumns(map[string]any{
+				"assigned_uid": state.AssignedUID, "uid_is_text": state.UIDIsText, "awaiting_uid": false,
+			}).Error
+			return state, owner, err
+		}
 		if incoming == "" || uid == "" || incoming == uid {
 			return state, owner, nil
 		}
@@ -407,7 +436,7 @@ func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookS
 	if err := load(); err != nil {
 		return state, owner, err
 	}
-	if davOwnerUID(&owner) != incoming {
+	if davMappingUID(state, &owner) != incoming {
 		return state, owner, errDavObjectChanged
 	}
 	err = moveDavMapping(tx, sub, &state, path)
@@ -431,7 +460,7 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Take(&contact).Error; err != nil {
 			return err
 		}
-		uid := davOwnerUID(&contact)
+		uid := davMappingUID(state, &contact)
 		if uid == "" || uid == obj.Card.Value(vcard.FieldUID) {
 			continue
 		}

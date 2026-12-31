@@ -266,8 +266,11 @@ func (b *CardDAVBackend) PutAddressObject(ctx context.Context, path string, card
 		if err != nil {
 			return err
 		}
-		// Newly created cards use the server-assigned ID, not the requested href.
-		return publication.Queue(tx, extractObjectIDFromPath(result.Path, ".vcf"))
+		id := extractObjectIDFromPath(result.Path, ".vcf")
+		if source, ok := ctx.Value(cardDAVPublicationSource{}).(string); ok {
+			return publication.QueueFromPeer(tx, id, source, card)
+		}
+		return publication.Queue(tx, id)
 	})
 	if err == nil {
 		publication.PublishAsync()
@@ -431,6 +434,13 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		JobPosition:   strPtrOrNil(card.Value(vcard.FieldTitle)),
 		LastUpdatedAt: &now,
 	}
+	// A conditional peer create must remain discoverable at the same
+	// href after a lost response. Never adopt a device-supplied UID or
+	// bypass the existing owner, member filter and tombstone checks above.
+	if _, peer := ctx.Value(cardDAVPublicationSource{}).(string); peer && options != nil &&
+		options.IfNoneMatch == "*" && contactID == uid && services.ValidDavPeerID(uid) {
+		contact.ID = uid
+	}
 	applyDeviceName(&contact, card)
 	if err := b.db.Create(&contact).Error; err != nil {
 		return nil, err
@@ -525,6 +535,14 @@ func (b *CardDAVBackend) DeleteAddressObject(ctx context.Context, path string) e
 		}
 		if !view.matches(&current) {
 			return webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
+		}
+		options, _ := ctx.Value(cardDAVDeleteConditions{}).(*carddav.PutAddressObjectOptions)
+		if options != nil && (options.IfMatch.IsSet() || options.IfNoneMatch.IsSet()) {
+			object, err := backend.contactToAddressObject(&current, view, userID, nil)
+			if err != nil {
+				return err
+			}
+			return checkDavPreconditions(options.IfMatch, options.IfNoneMatch, object.ETag)
 		}
 		return nil
 	})

@@ -22,6 +22,12 @@ import (
 // parameters. Normalize the equivalent date and default name forms returned
 // by CardDAV servers without changing the exported card.
 func davCardDigest(card vcard.Card) string {
+	return encodedDavDigest(card, false)
+}
+
+// New receipts must describe the wire, including the conversion of CRLF
+// and CR to a single logical newline. Old digests remain read-only inputs.
+func encodedDavDigest(card vcard.Card, legacy bool) string {
 	if card == nil {
 		return ""
 	}
@@ -51,7 +57,12 @@ func davCardDigest(card vcard.Card) string {
 		}
 	}
 	digest := sha256.New()
-	if err := vcard.NewEncoder(digest).EncodeRevision(normalized); err != nil {
+	encoder := vcard.NewEncoder(digest)
+	encode := encoder.EncodeWireRevision
+	if legacy {
+		encode = encoder.EncodeRevision
+	}
+	if err := encode(normalized); err != nil {
 		return ""
 	}
 	return hex.EncodeToString(digest.Sum(nil))
@@ -146,6 +157,9 @@ func sameDavSubscriptionExport(state models.ContactSubscriptionState, card vcard
 	if staged == "" {
 		return false
 	}
+	if sameDavExport(staged, encodedDavDigest(card, true)) {
+		return true
+	}
 
 	// addSocialVCardFields always exports the handle. Older versions did
 	// not derive an IMPP for a cid with a quoted word, and classified the
@@ -164,7 +178,7 @@ func sameDavSubscriptionExport(state models.ContactSubscriptionState, card vcard
 		if wasText {
 			legacy.Set(vcard.FieldUID, &vcard.Field{Value: uid.Value, Params: vcard.Params{vcard.ParamValue: {"text"}}})
 		}
-		if sameDavExport(staged, davCardDigest(legacy)) {
+		if sameDavExport(staged, encodedDavDigest(legacy, true)) {
 			return true
 		}
 	}
@@ -172,7 +186,7 @@ func sameDavSubscriptionExport(state models.ContactSubscriptionState, card vcard
 		return false
 	}
 	legacy.SetValue(vcard.FieldUID, uid.Value)
-	return sameDavExport(staged, davCardDigest(legacy))
+	return sameDavExport(staged, encodedDavDigest(legacy, true))
 }
 
 // Keep historical digests readable. A receipt must match the entire
@@ -214,7 +228,15 @@ func matchesDavCard(staged string, card vcard.Card) bool {
 
 // Reverse the lossless EMAIL and TEL conversions in BuildContactCardDAVV3.
 func matchesDavProjection(card vcard.Card, version, digest, projected string) bool {
-	if digest == davCardDigest(card) {
+	matches := func(c vcard.Card, alternate string) bool {
+		for _, legacy := range []bool{false, true} {
+			if got := encodedDavDigest(c, legacy); got != "" && (got == digest || got == alternate) {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(card, "") {
 		return true
 	}
 	if version != "3.0" {
@@ -270,7 +292,7 @@ func matchesDavProjection(card vcard.Card, version, digest, projected string) bo
 	// An email may already have TYPE=internet in the staged v4 card.
 	// Check the preference conversion separately before removing defaults.
 	if hasPreference || projected != "" {
-		if restored := davCardDigest(original); restored != "" && (digest == restored || projected == restored) {
+		if matches(original, projected) {
 			return true
 		}
 	}
@@ -290,7 +312,7 @@ func matchesDavProjection(card vcard.Card, version, digest, projected string) bo
 		}
 		removeInternetType(email)
 	}
-	if digest == davCardDigest(original) {
+	if matches(original, "") {
 		return true
 	}
 	if len(explicit) == 0 {
@@ -299,7 +321,7 @@ func matchesDavProjection(card vcard.Card, version, digest, projected string) bo
 	for _, email := range explicit {
 		removeInternetType(email)
 	}
-	return digest == davCardDigest(original)
+	return matches(original, "")
 }
 
 func removeInternetType(email *vcard.Field) {

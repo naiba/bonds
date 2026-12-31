@@ -369,7 +369,7 @@ func (b *CalDAVBackend) PutCalendarObject(ctx context.Context, path string, cale
 // RFC 9110 section 13.1: If-Match needs a strong tag, If-None-Match
 // also matches weak tags. A comma inside an opaque tag is ordinary data.
 // Validate the entire list even after a match so malformed conditions fail closed.
-func calendarTagMatch(field, current string, strong bool) (matched, valid bool) {
+func davTagMatch(field, current string, strong bool) (matched, valid bool) {
 	field = strings.Trim(field, " \t")
 	if field == "*" {
 		return current != "", true
@@ -411,16 +411,20 @@ func checkCalendarPreconditions(options *caldav.PutCalendarObjectOptions, etag s
 	if options == nil {
 		return nil
 	}
-	if options.IfMatch.IsSet() {
-		match, valid := calendarTagMatch(string(options.IfMatch), etag, true)
+	return checkDavPreconditions(options.IfMatch, options.IfNoneMatch, etag)
+}
+
+func checkDavPreconditions(ifMatch, ifNoneMatch webdav.ConditionalMatch, etag string) error {
+	if ifMatch.IsSet() {
+		match, valid := davTagMatch(string(ifMatch), etag, true)
 		if !valid || !match {
-			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("calendar object changed"))
+			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("DAV object changed"))
 		}
 	}
-	if options.IfNoneMatch.IsSet() {
-		match, valid := calendarTagMatch(string(options.IfNoneMatch), etag, false)
+	if ifNoneMatch.IsSet() {
+		match, valid := davTagMatch(string(ifNoneMatch), etag, false)
 		if !valid || match {
-			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("calendar object exists"))
+			return webdav.NewHTTPError(http.StatusPreconditionFailed, fmt.Errorf("DAV object exists"))
 		}
 	}
 	return nil
