@@ -93,6 +93,21 @@ func (s *ContactService) PrepareContactEdit(contactID, vaultID, userID string, r
 					response.TargetID = previous.CreatedID
 				}
 				response.CreatedImportantDateIDs = previous.CreatedImportantDateIDs
+			} else {
+				// The resolution itself can lose its response. There must be
+				// just one replacement key, even for creates with no row ID.
+				var pending models.ContactProfileSubmission
+				found := tx.Select("id").Where("contact_id = ? AND sequence = ? AND user_id = ? AND vault_id = ?", contactID, previous.Sequence, userID, vaultID).
+					Where("kind = ? AND target_id = ? AND request_digest IS NULL AND expires_at > ?", req.Kind, req.TargetID, now).
+					Limit(1).Find(&pending)
+				if found.Error != nil {
+					return found.Error
+				}
+				if found.RowsAffected == 0 {
+					return ErrProfileSubmissionConflict
+				}
+				response.SubmissionID = pending.ID
+				return nil
 			}
 		}
 		// Missing reservations are never accepted, even after cleanup.
@@ -102,22 +117,31 @@ func (s *ContactService) PrepareContactEdit(contactID, vaultID, userID string, r
 		if err := tx.Where("expires_at <= ?", now).Delete(&models.ContactEditOrder{}).Error; err != nil {
 			return err
 		}
-		latest, err := latestContactReservation(tx, contactID)
-		if err != nil {
-			return err
-		}
-		// A receipt may be cleaned up before a resource order (for
-		// example after a clock correction). Never reuse a live order.
-		var accepted int64
-		if err := tx.Model(&models.ContactEditOrder{}).Where("contact_id = ?", contactID).
-			Select("COALESCE(MAX(sequence), 0)").Scan(&accepted).Error; err != nil {
-			return err
+		var sequence int64
+		var expires time.Time
+		if previous != nil && !response.PreviousCommitted {
+			// A lost conflict response is indistinguishable from a request
+			// that never arrived. Neither can renew the old draft or let it
+			// outlive the resource orders that protect newer edits.
+			sequence, expires = previous.Sequence, previous.ExpiresAt
+		} else {
+			latest, err := latestContactReservation(tx, contactID)
+			if err != nil {
+				return err
+			}
+			// A receipt may be cleaned up before a resource order (for
+			// example after a clock correction). Never reuse a live order.
+			var accepted int64
+			if err := tx.Model(&models.ContactEditOrder{}).Where("contact_id = ?", contactID).
+				Select("COALESCE(MAX(sequence), 0)").Scan(&accepted).Error; err != nil {
+				return err
+			}
+			sequence, expires = max(accepted, latest.Sequence)+1, now.Add(7*24*time.Hour)
 		}
 		response.SubmissionID = uuid.NewString()
 		return tx.Create(&models.ContactProfileSubmission{
 			ID: response.SubmissionID, ContactID: contactID, VaultID: vaultID, UserID: userID,
-			Kind: req.Kind, TargetID: response.TargetID, Sequence: max(accepted, latest.Sequence) + 1,
-			ExpiresAt: now.Add(7 * 24 * time.Hour),
+			Kind: req.Kind, TargetID: response.TargetID, Sequence: sequence, ExpiresAt: expires,
 		}).Error
 	})
 	if err != nil {

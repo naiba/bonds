@@ -248,7 +248,13 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		date.RemindMe = *req.RemindMe
 	}
 	hasDay := ImportantDateHasCalendarDay(&date)
-	date.RemindMe = date.RemindMe && hasDay
+	// A legacy lunar day may no longer validate, even though its linked
+	// reminders have since been given valid, independent delivery dates.
+	if changeDate {
+		date.RemindMe = date.RemindMe && hasDay
+	} else if date.RemindMe && !previous.RemindMe && !hasDay {
+		return nil, ErrImportantDateInvalidPrecision
+	}
 	if err := updateContactRecord(s.db, &date, contactID, vaultID, ErrImportantDateNotFound,
 		"label", "date_precision", "is_year_unknown", "day",
 		"month", "year", "contact_important_date_type_id", "calendar_type",
@@ -261,7 +267,7 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		if err := s.ensureReminder(vaultID, &date, &previous); err != nil {
 			return nil, err
 		}
-	} else if !hasDay || req.RemindMe != nil {
+	} else if changeDate && !hasDay || req.RemindMe != nil {
 		if err := s.removeReminder(contactID, date.ID); err != nil {
 			return nil, err
 		}
@@ -380,6 +386,10 @@ func (s *ImportantDateService) ensureReminder(vaultID string, date, previous *mo
 		return err
 	}
 	if len(reminders) == 0 {
+		// A rename cannot manufacture a schedule from an invalid source.
+		if !ImportantDateHasCalendarDay(date) {
+			return nil
+		}
 		reminder := models.ContactReminder{
 			ContactID:       date.ContactID,
 			ImportantDateID: &date.ID,

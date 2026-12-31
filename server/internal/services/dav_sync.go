@@ -415,19 +415,16 @@ type davCollectionRevision struct {
 	offset int64
 }
 
-func (s *DavSyncService) applyCollectionRevision(item davCollectionRevision, changes *davCollectionPaths, sub *models.AddressBookSubscription, accountID string, result *dto.TriggerSyncResponse) bool {
+func (item davCollectionRevision) read(changes *davCollectionPaths) (carddav.AddressObject, error) {
 	changes.peer, changes.offset = item.peer, item.offset
 	if changes.snapshot != nil {
 		card, err := vcard.ReadSnapshot(io.NewSectionReader(changes.snapshot, item.offset, math.MaxInt64-item.offset))
 		if err != nil {
-			s.logSyncAction(sub.ID, nil, item.Path, item.ETag, "error", "could not read verified CardDAV snapshot")
-			result.Errors++
-			return false
+			return carddav.AddressObject{}, fmt.Errorf("could not read verified CardDAV snapshot: %w", err)
 		}
 		item.Card = card
 	}
-	s.upsertFromObject(item.AddressObject, sub, accountID, result, changes)
-	return true
+	return item.AddressObject, nil
 }
 
 func (s *DavSyncService) processCollectionUpdates(
@@ -539,9 +536,13 @@ func (s *DavSyncService) processCollectionUpdates(
 			result.Errors++
 			return
 		}
-		if !s.applyCollectionRevision(item, &changes, sub, accountID, result) {
+		obj, err := item.read(&changes)
+		if err != nil {
+			s.logSyncAction(sub.ID, nil, item.Path, item.ETag, "error", err.Error())
+			result.Errors++
 			return
 		}
+		s.upsertFromObject(obj, sub, accountID, result, &changes)
 	}
 	s.finishCollection(&changes, sub, accountID, result)
 }
@@ -581,20 +582,38 @@ func (s *DavSyncService) finishCollection(changes *davCollectionPaths, sub *mode
 		return
 	}
 	changes.updated = nil
-	err := s.applyPullChange(sub, func(tx *gorm.DB) error { return changes.reconcileReplacements(tx, sub) })
+	// Moving an href can detach another contact. A later field validation
+	// or database failure must roll back both the move and every card in
+	// the plan. Keep only small outcomes until the transaction commits.
+	outcomes := make([]davPullOutcome, len(changes.deferred))
+	path, tag := sub.AddressBookPath, ""
+	err := s.applyPullChange(sub, func(tx *gorm.DB) error {
+		if err := changes.reconcileReplacements(tx, sub); err != nil {
+			return err
+		}
+		for i, item := range changes.deferred {
+			path, tag = item.Path, item.ETag
+			obj, err := item.read(changes)
+			if err != nil {
+				return err
+			}
+			if err := s.applyDavObject(tx, obj, sub, accountID, *changes, &outcomes[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if errors.Is(err, errPullSuperseded) {
 		result.Skipped += len(changes.deferred)
 		return
 	}
 	if err != nil {
 		result.Errors++
-		s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", fmt.Sprintf("reconcile renamed cards: %v", err))
+		s.logSyncAction(sub.ID, nil, path, tag, "error", fmt.Sprintf("reconcile renamed cards: %v", err))
 		return
 	}
-	for _, item := range changes.deferred {
-		if !s.applyCollectionRevision(item, changes, sub, accountID, result) {
-			return
-		}
+	for i, item := range changes.deferred {
+		s.recordDavOutcome(sub.ID, item.AddressObject, outcomes[i], result)
 	}
 }
 
@@ -687,6 +706,181 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 	return rejected, err
 }
 
+type davPullOutcome struct {
+	contactID string
+	action    string
+}
+
+func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, sub *models.AddressBookSubscription, accountID string, paths davCollectionPaths, outcome *davPullOutcome) error {
+	subID, vaultID := sub.ID, sub.VaultID
+	if !ValidDavCardIdentity(obj.Card) {
+		// Older tagless echoes can only suppress a duplicate. They
+		// must never claim an href or settle a pending publication.
+		if len(obj.Card[vcard.FieldVersion]) == 0 && validDavUID(obj.Card) && !strongDavRevision(obj.ETag) {
+			state, err := resolveDavObject(tx, sub, obj.Path)
+			if err != nil {
+				return err
+			}
+			if state.CardDigest != "" && !state.PendingCreate && !state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest == davCardDigest(obj.Card) {
+				outcome.contactID, outcome.action = state.ContactID, "skipped"
+				return nil
+			}
+		}
+		return ErrVCardInvalidData
+	}
+	// A broken revision must never be staged for a path swap, even
+	// when the local edit would otherwise win the conflict.
+	if _, _, _, err := parseVCardBirthday(obj.Card); err != nil {
+		if err != errUnparsedBirthday {
+			return err
+		}
+		owner, lookupErr := resolveDavObject(tx, sub, obj.Path)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if err := validateIncomingBirthday(tx, obj.Card, vaultID, owner, err); err != nil {
+			return err
+		}
+	}
+	incoming := obj.Card.Value(vcard.FieldUID)
+	// A PUT can already be visible at a server-assigned href while
+	// its issuing process is still waiting for the response.
+	if echo, err := retiringDavEcho(tx, sub, obj); err != nil || echo {
+		return err
+	}
+	state, owner, err := paths.claimDavObject(tx, sub, obj)
+	if err != nil {
+		return err
+	}
+	if state.ContactID != "" {
+		uid := davMappingUID(state, &owner)
+		if state.PendingCreate && incoming == "" {
+			return errDavObjectChanged
+		}
+		if uid == "" && incoming != "" {
+			// Legacy imports may predate UID storage. Learn the first known
+			// UID even on an unchanged revision, without marking a local edit.
+			if err := tx.Model(&owner).UpdateColumn("distant_uuid", incoming).Error; err != nil {
+				return err
+			}
+		}
+		echo := uid == incoming && matchesDavCard(state.CardDigest, obj.Card)
+		// A rename invalidates both ETags. Replaying the rejected card
+		// still cannot undo a local edit after the checkpoint advanced.
+		if !echo && state.RejectedDigest != "" && state.RejectedDigest == davCardDigest(obj.Card) {
+			outcome.contactID, outcome.action = state.ContactID, "skipped"
+			return nil
+		}
+		if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) && !echo {
+			outcome.contactID, outcome.action = state.ContactID, "skipped"
+			if state.ID == 0 {
+				return acceptDavRevision(tx, outcome.contactID, subID, obj.Path, obj.ETag, "", davUIDIsText(obj.Card))
+			}
+			// Older pull conflicts stored only the tag. Learn the content
+			// while the original href and its strong tag still match.
+			if state.RejectedDigest == "" && state.RejectedEtag == obj.ETag && strongDavRevision(obj.ETag) {
+				return matchingDavState(tx, state).UpdateColumn("rejected_digest", davCardDigest(obj.Card)).Error
+			}
+			// Backfill a legacy type only from its accepted revision. A
+			// rejected edit or an in-flight PUT is not evidence of the type.
+			if state.UIDIsText == nil && incoming != "" && (uid == "" || uid == incoming) &&
+				state.DistantEtag == obj.ETag && strongDavRevision(obj.ETag) && state.RejectedEtag != obj.ETag &&
+				state.CardDigest == "" && state.PushLeaseUntil == nil && !state.PendingCreate {
+				return matchingDavState(tx, state).Where("uid_is_text IS NULL").UpdateColumn("uid_is_text", davUIDIsText(obj.Card)).Error
+			}
+			return nil
+		}
+		// A matching UID alone does not acknowledge a PUT. Independent
+		// edits (including BDAY removal) need the normal reconciliation.
+		if echo {
+			outcome.contactID, outcome.action = state.ContactID, "skipped"
+			if !strongDavRevision(obj.ETag) {
+				return nil
+			}
+			updates := map[string]any{"pending_create": false, "distant_etag": obj.ETag, "card_digest": ""}
+			// The strong receipt settles the staged PUT, not a later
+			// edit. Keep the deadline as a withdrawal fence until the
+			// original request returns or expires. With no digest or
+			// request it cannot cause another PUT on takeover.
+			if state.PushRequested || state.PushLeaseUntil != nil {
+				changed, err := davExportChanged(tx, state, vaultID, state.CardDigest)
+				if err != nil {
+					return err
+				}
+				updates["push_requested"] = changed
+			}
+			return matchingDavState(tx, state).Updates(updates).Error
+		}
+		// A failed recovery GET can be followed by a successful pull.
+		// Do not replay that uncertain PUT against an independent ETag.
+		// An active publisher owns any edit queued during its lease.
+		if state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest != "" &&
+			uid == incoming && strongDavRevision(obj.ETag) && davCardDigest(obj.Card) != "" {
+			if err := matchingDavState(tx, state).UpdateColumn("push_requested", false).Error; err != nil {
+				return err
+			}
+		}
+	}
+	// A pull can precede the first push. Allocating a second ID here
+	// makes the following edit look like a new person to the sender.
+	// Only reserve a free ID. Never link an existing row, including
+	// tombstones and contacts owned by a different vault, by UID alone.
+	var createID string
+	if owner.ID == "" && paths.peer && ValidDavPeerID(incoming) &&
+		sameDavObjectURI(sub, obj.Path, davCreatePath(sub, incoming)) {
+		var count int64
+		if err := tx.Unscoped().Model(&models.Contact{}).Where("vault_id = ? AND (id = ? OR dav_uid = ?)", vaultID, incoming, incoming).Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			createID = incoming
+		}
+	}
+	var upsertErr error
+	outcome.contactID, outcome.action, upsertErr = s.vcardService.applyVCard(
+		tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
+	)
+	if upsertErr != nil {
+		return upsertErr
+	}
+	digest := ""
+	// A strong ETag identifies an accepted revision at this href.
+	// Rejections also need a digest to survive a change of href.
+	if outcome.action == "conflict_local_wins" || !strongDavRevision(obj.ETag) {
+		digest = davCardDigest(obj.Card)
+	}
+	if outcome.action == "conflict_local_wins" {
+		// The subscription checkpoint advances after a successful pull. Remember
+		// the rejected version separately, or the next pull can restore deleted
+		// fields. Preserve the last accepted URI and ETag across this conflict.
+		mapping := models.ContactSubscriptionState{
+			ContactID: outcome.contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path,
+			DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag, RejectedDigest: digest,
+		}
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"rejected_etag", "rejected_digest", "pending_create"}),
+		}).Create(&mapping).Error
+	}
+
+	// A definite refusal (e.g. HTTP 429) leaves a request but no
+	// digest. Only an accepted independent revision supersedes that
+	// request. The book and contact locks order later edits after this
+	// transaction. A live publisher still owns its queued changes.
+	if state.ContactID == outcome.contactID && state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest == "" {
+		if err := matchingDavState(tx, state).UpdateColumn("push_requested", false).Error; err != nil {
+			return err
+		}
+	}
+	uidType := davUIDIsText(obj.Card)
+	// applyVCard keeps the known UID when an update omits it. Keep the
+	// same book's accepted type too. A reused href has a different owner.
+	if incoming == "" && state.ContactID == outcome.contactID {
+		uidType = state.UIDIsText
+	}
+	return acceptDavRevision(tx, outcome.contactID, subID, obj.Path, obj.ETag, digest, uidType)
+}
+
 func (s *DavSyncService) upsertFromObject(
 	obj carddav.AddressObject,
 	sub *models.AddressBookSubscription,
@@ -698,181 +892,13 @@ func (s *DavSyncService) upsertFromObject(
 		result.Errors++
 		return
 	}
-	subID, vaultID := sub.ID, sub.VaultID
-	var contactID string
-	var action string
-
+	var paths davCollectionPaths
+	if len(collection) > 0 {
+		paths = *collection[0]
+	}
+	var outcome davPullOutcome
 	err := s.applyPullChange(sub, func(tx *gorm.DB) error {
-		var paths davCollectionPaths
-		if len(collection) > 0 {
-			paths = *collection[0]
-		}
-		if !ValidDavCardIdentity(obj.Card) {
-			// Older tagless echoes can only suppress a duplicate. They
-			// must never claim an href or settle a pending publication.
-			if len(obj.Card[vcard.FieldVersion]) == 0 && validDavUID(obj.Card) && !strongDavRevision(obj.ETag) {
-				state, err := resolveDavObject(tx, sub, obj.Path)
-				if err != nil {
-					return err
-				}
-				if state.CardDigest != "" && !state.PendingCreate && !state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest == davCardDigest(obj.Card) {
-					contactID, action = state.ContactID, "skipped"
-					return nil
-				}
-			}
-			return ErrVCardInvalidData
-		}
-		// A broken revision must never be staged for a path swap, even
-		// when the local edit would otherwise win the conflict.
-		if _, _, _, err := parseVCardBirthday(obj.Card); err != nil {
-			if err != errUnparsedBirthday {
-				return err
-			}
-			owner, lookupErr := resolveDavObject(tx, sub, obj.Path)
-			if lookupErr != nil {
-				return lookupErr
-			}
-			if err := validateIncomingBirthday(tx, obj.Card, vaultID, owner, err); err != nil {
-				return err
-			}
-		}
-		incoming := obj.Card.Value(vcard.FieldUID)
-		// A PUT can already be visible at a server-assigned href while
-		// its issuing process is still waiting for the response.
-		if echo, err := retiringDavEcho(tx, sub, obj); err != nil || echo {
-			return err
-		}
-		state, owner, err := paths.claimDavObject(tx, sub, obj)
-		if err != nil {
-			return err
-		}
-		if state.ContactID != "" {
-			uid := davMappingUID(state, &owner)
-			if state.PendingCreate && incoming == "" {
-				return errDavObjectChanged
-			}
-			if uid == "" && incoming != "" {
-				// Legacy imports may predate UID storage. Learn the first known
-				// UID even on an unchanged revision, without marking a local edit.
-				if err := tx.Model(&owner).UpdateColumn("distant_uuid", incoming).Error; err != nil {
-					return err
-				}
-			}
-			echo := uid == incoming && matchesDavCard(state.CardDigest, obj.Card)
-			// A rename invalidates both ETags. Replaying the rejected card
-			// still cannot undo a local edit after the checkpoint advanced.
-			if !echo && state.RejectedDigest != "" && state.RejectedDigest == davCardDigest(obj.Card) {
-				contactID, action = state.ContactID, "skipped"
-				return nil
-			}
-			if obj.ETag != "" && (state.DistantEtag == obj.ETag || state.RejectedEtag == obj.ETag) && !echo {
-				contactID, action = state.ContactID, "skipped"
-				if state.ID == 0 {
-					return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, "", davUIDIsText(obj.Card))
-				}
-				// Older pull conflicts stored only the tag. Learn the content
-				// while the original href and its strong tag still match.
-				if state.RejectedDigest == "" && state.RejectedEtag == obj.ETag && strongDavRevision(obj.ETag) {
-					return matchingDavState(tx, state).UpdateColumn("rejected_digest", davCardDigest(obj.Card)).Error
-				}
-				// Backfill a legacy type only from its accepted revision. A
-				// rejected edit or an in-flight PUT is not evidence of the type.
-				if state.UIDIsText == nil && incoming != "" && (uid == "" || uid == incoming) &&
-					state.DistantEtag == obj.ETag && strongDavRevision(obj.ETag) && state.RejectedEtag != obj.ETag &&
-					state.CardDigest == "" && state.PushLeaseUntil == nil && !state.PendingCreate {
-					return matchingDavState(tx, state).Where("uid_is_text IS NULL").UpdateColumn("uid_is_text", davUIDIsText(obj.Card)).Error
-				}
-				return nil
-			}
-			// A matching UID alone does not acknowledge a PUT. Independent
-			// edits (including BDAY removal) need the normal reconciliation.
-			if echo {
-				contactID, action = state.ContactID, "skipped"
-				if !strongDavRevision(obj.ETag) {
-					return nil
-				}
-				updates := map[string]any{"pending_create": false, "distant_etag": obj.ETag, "card_digest": ""}
-				// The strong receipt settles the staged PUT, not a later
-				// edit. Keep the deadline as a withdrawal fence until the
-				// original request returns or expires. With no digest or
-				// request it cannot cause another PUT on takeover.
-				if state.PushRequested || state.PushLeaseUntil != nil {
-					changed, err := davExportChanged(tx, state, vaultID, state.CardDigest)
-					if err != nil {
-						return err
-					}
-					updates["push_requested"] = changed
-				}
-				return matchingDavState(tx, state).Updates(updates).Error
-			}
-			// A failed recovery GET can be followed by a successful pull.
-			// Do not replay that uncertain PUT against an independent ETag.
-			// An active publisher owns any edit queued during its lease.
-			if state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest != "" &&
-				uid == incoming && strongDavRevision(obj.ETag) && davCardDigest(obj.Card) != "" {
-				if err := matchingDavState(tx, state).UpdateColumn("push_requested", false).Error; err != nil {
-					return err
-				}
-			}
-		}
-		// A pull can precede the first push. Allocating a second ID here
-		// makes the following edit look like a new person to the sender.
-		// Only reserve a free ID. Never link an existing row, including
-		// tombstones and contacts owned by a different vault, by UID alone.
-		var createID string
-		if owner.ID == "" && paths.peer && ValidDavPeerID(incoming) &&
-			sameDavObjectURI(sub, obj.Path, davCreatePath(sub, incoming)) {
-			var count int64
-			if err := tx.Unscoped().Model(&models.Contact{}).Where("vault_id = ? AND (id = ? OR dav_uid = ?)", vaultID, incoming, incoming).Count(&count).Error; err != nil {
-				return err
-			}
-			if count == 0 {
-				createID = incoming
-			}
-		}
-		var upsertErr error
-		contactID, action, upsertErr = s.vcardService.applyVCard(
-			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
-		)
-		if upsertErr != nil {
-			return upsertErr
-		}
-		digest := ""
-		// A strong ETag identifies an accepted revision at this href.
-		// Rejections also need a digest to survive a change of href.
-		if action == "conflict_local_wins" || !strongDavRevision(obj.ETag) {
-			digest = davCardDigest(obj.Card)
-		}
-		if action == "conflict_local_wins" {
-			// The subscription checkpoint advances after a successful pull. Remember
-			// the rejected version separately, or the next pull can restore deleted
-			// fields. Preserve the last accepted URI and ETag across this conflict.
-			mapping := models.ContactSubscriptionState{
-				ContactID: contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path,
-				DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag, RejectedDigest: digest,
-			}
-			return tx.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-				DoUpdates: clause.AssignmentColumns([]string{"rejected_etag", "rejected_digest", "pending_create"}),
-			}).Create(&mapping).Error
-		}
-
-		// A definite refusal (e.g. HTTP 429) leaves a request but no
-		// digest. Only an accepted independent revision supersedes that
-		// request. The book and contact locks order later edits after this
-		// transaction. A live publisher still owns its queued changes.
-		if state.ContactID == contactID && state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest == "" {
-			if err := matchingDavState(tx, state).UpdateColumn("push_requested", false).Error; err != nil {
-				return err
-			}
-		}
-		uidType := davUIDIsText(obj.Card)
-		// applyVCard keeps the known UID when an update omits it. Keep the
-		// same book's accepted type too. A reused href has a different owner.
-		if incoming == "" && state.ContactID == contactID {
-			uidType = state.UIDIsText
-		}
-		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest, uidType)
+		return s.applyDavObject(tx, obj, sub, accountID, paths, &outcome)
 	})
 	if errors.Is(err, errAwaitDavCollection) {
 		paths := collection[0]
@@ -884,20 +910,25 @@ func (s *DavSyncService) upsertFromObject(
 		return
 	}
 	if errors.Is(err, errPullSuperseded) {
-		contactID, err = s.rejectPublishedConflict(sub, obj)
-		if err == nil && contactID == "" {
+		outcome.contactID, err = s.rejectPublishedConflict(sub, obj)
+		if err == nil && outcome.contactID == "" {
 			result.Skipped++
 			return
 		}
-		action = "conflict_local_wins"
+		outcome.action = "conflict_local_wins"
 	}
 	if err != nil {
 		errMsg := fmt.Sprintf("upsert failed: %v", err)
-		s.logSyncAction(subID, nil, obj.Path, obj.ETag, "error", errMsg)
+		s.logSyncAction(sub.ID, nil, obj.Path, obj.ETag, "error", errMsg)
 		result.Errors++
 		return
 	}
 
+	s.recordDavOutcome(sub.ID, obj, outcome, result)
+}
+
+func (s *DavSyncService) recordDavOutcome(subID string, obj carddav.AddressObject, outcome davPullOutcome, result *dto.TriggerSyncResponse) {
+	action, contactID := outcome.action, outcome.contactID
 	switch action {
 	case "created":
 		result.Created++

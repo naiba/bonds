@@ -245,6 +245,10 @@ type PendingProfileSave = SaveProfileOperation & {
   readonly request: UpdateContactRequest & { submission_id: string };
 };
 
+function isLabelConflict(error: unknown) {
+  return (error as APIError | undefined)?.code === "CONFLICT";
+}
+
 type DeleteContactMutationOperation = ContactMutationOperation & {
   readonly contactListUrl: string;
 };
@@ -1118,7 +1122,15 @@ export default function ContactDetail() {
       if (committed && pending.last) {
         acceptLabelSelection(labels, id, pending.selected);
       }
-      labels.uncertain.delete(id);
+      // Keep the original key while the change still needs a write. If
+      // another reservation or the assignment read fails, resolving it
+      // again preserves the original order instead of starting a new edit.
+      if (
+        committed ||
+        labels.accepted.has(id) === operation.labelIds.includes(id)
+      ) {
+        labels.uncertain.delete(id);
+      }
       reserved.set(id, key);
     }
 
@@ -1159,9 +1171,17 @@ export default function ContactDetail() {
         for (const [index, id] of removeAssignmentIds.entries()) {
           await write(index === removeAssignmentIds.length - 1, id);
         }
+        // A fresh read may already match the requested selection.
+        labels.uncertain.delete(labelId);
         acceptLabelSelection(labels, labelId, selected);
       }),
     );
+    // An earlier timeout must not mask a definitive rejection on another label.
+    for (const result of results) {
+      if (result.status === "rejected" && isLabelConflict(result.reason)) {
+        throw result.reason;
+      }
+    }
     const failure = results.find((result) => result.status === "rejected");
     if (failure) throw failure.reason;
   }
@@ -1237,6 +1257,11 @@ export default function ContactDetail() {
       requireCurrentWriter();
       try {
         await saveLabels(operation);
+      } catch (error) {
+        if (writer.current() && isLabelConflict(error)) {
+          editor.closeSaved(operation.contact);
+        }
+        throw error;
       } finally {
         if (writer.current()) await refreshProfile(operation.contact);
       }

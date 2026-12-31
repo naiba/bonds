@@ -524,3 +524,98 @@ func TestDavSnapshotStagingRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestDavReplacementApplicationRollback(t *testing.T) {
+	for _, mode := range []string{"reuse", "swap", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+			db := pull.db
+			check := func(err error) { t.Helper(); checkDavPublication(t, err) }
+			book := createPushSubscription(t, books, vault, user, SyncWayPull)
+			_, err := books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{AddressBookPath: "/people/"})
+			check(err)
+			const a, b = "/people/a.vcf", "/people/b.vcf"
+			original := []carddav.AddressObject{
+				{Path: a, ETag: "one", Card: makeVCard("Aster", "", "aster")},
+				{Path: b, ETag: "two", Card: makeVCard("Birch", "", "birch")},
+			}
+			remote := original
+			token := "initial"
+			var deleted []string
+			client := &mockCardDAVClient{
+				syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+					if mode == "full" {
+						return nil, errors.New("sync unavailable")
+					}
+					return &carddav.SyncResponse{SyncToken: token, Updated: remote, Deleted: deleted}, nil
+				},
+				multiGetFn: func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+					return remote, nil
+				},
+				queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+					return remote, nil
+				},
+			}
+			syncBook := func() *dto.TriggerSyncResponse {
+				svc := NewDavSyncService(db, books, cards)
+				svc.SetClientFactory(&mockCardDAVClientFactory{client: client})
+				result, err := svc.SyncSubscription(t.Context(), book.ID, vault)
+				check(err)
+				return result
+			}
+			if r := syncBook(); r.Created != 2 || r.Errors != 0 {
+				t.Fatalf("initial imports: %+v", r)
+			}
+			var before models.AddressBookSubscription
+			check(db.First(&before, "id=?", book.ID).Error)
+			var left, right models.Contact
+			check(db.Where("distant_uuid=?", "aster").First(&left).Error)
+			check(db.Where("distant_uuid=?", "birch").First(&right).Error)
+			note := models.Note{ContactID: right.ID, VaultID: vault, Body: "Local note"}
+			check(db.Create(&note).Error)
+			invalid := makeVCard("Renamed", "", "aster")
+			invalid.Set(vcard.FieldTelephone, &vcard.Field{Value: "sip:aster@example.org", Params: vcard.Params{"VALUE": {"uri"}}})
+			remote = []carddav.AddressObject{{Path: b, ETag: "renamed", Card: invalid}}
+			token = "replacement"
+			if mode == "swap" {
+				// The first card has already changed the other contact when the second fails.
+				remote = append([]carddav.AddressObject{{Path: a, ETag: "changed", Card: makeVCard("Changed", "", "birch")}}, remote...)
+			} else {
+				deleted = []string{a}
+			}
+			for attempt := range 3 {
+				if attempt > 0 {
+					remote, deleted, token = original, nil, "restored"
+				}
+				result := syncBook()
+				var current models.AddressBookSubscription
+				check(db.First(&current, "id=?", book.ID).Error)
+				var contacts []models.Contact
+				var states []models.ContactSubscriptionState
+				check(db.Where("vault_id=?", vault).Find(&contacts).Error)
+				check(db.Where("address_book_subscription_id=?", book.ID).Find(&states).Error)
+				owners := map[string]string{}
+				for _, state := range states {
+					owners[state.DistantURI] = state.ContactID
+				}
+				t.Logf("attempt=%d contacts=%d mappings=%d token=%q result=%+v", attempt, len(contacts), len(states), ptrToStr(current.DistantSyncToken), result)
+				if len(contacts) != 2 || len(states) != 2 || owners[a] != left.ID || owners[b] != right.ID || result.Created+result.Deleted+result.Updated != 0 {
+					t.Error("partially committed replacement or split original identities")
+				}
+				if attempt == 0 {
+					if result.Errors != 1 || ptrToStr(current.DistantSyncToken) != ptrToStr(before.DistantSyncToken) || !current.LastSynchronizedAt.Equal(*before.LastSynchronizedAt) {
+						t.Error("failure lost checkpoint")
+					}
+				} else if result.Errors != 0 || result.Skipped != 2 || mode != "full" && ptrToStr(current.DistantSyncToken) != "restored" {
+					t.Error("failed to recover original revisions")
+				}
+				for _, c := range contacts {
+					if c.ID == left.ID && (ptrToStr(c.FirstName) != "Aster" || ptrToStr(c.DistantUUID) != "aster") || c.ID == right.ID && (ptrToStr(c.FirstName) != "Birch" || ptrToStr(c.DistantUUID) != "birch") {
+						t.Error("original content changed")
+					}
+				}
+				calendarRowCount(t, db.Where("id=? AND contact_id=?", note.ID, right.ID), &models.Note{}, 1)
+			}
+		})
+	}
+}

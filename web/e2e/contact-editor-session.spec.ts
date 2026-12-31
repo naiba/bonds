@@ -4657,3 +4657,262 @@ for (const method of ["POST", "DELETE"]) {
     },
   );
 }
+
+test("lost profile conflict cannot revive the stale birthday", async ({
+  page,
+}) => {
+  const { api, createContact, open, firstName, modal, token, save } =
+    await setupEditor(page);
+  const contact = await createContact("Willow", 1);
+  const dates = contact.path + "/dates";
+  const [birthday] = await api(dates);
+  await page.goto(contact.path);
+  await open(contact);
+  const day = modal
+    .locator(".ant-form-item")
+    .filter({ has: page.locator("label").filter({ hasText: /^Birthdate$/ }) })
+    .last()
+    .locator(".ant-space-compact .ant-select")
+    .nth(2);
+  await selectJanuaryDay(page, day, 2);
+  await page.route(
+    "**/api" + contact.path,
+    async (route) => {
+      const other = await page.request.put("/api" + dates + "/" + birthday.id, {
+        headers: { Authorization: "Bearer " + token },
+        data: { ...birthday, day: 3, changed_fields: ["date"] },
+      });
+      expect(other.status()).toBe(200);
+      const refused = await route.fetch();
+      expect(refused.status()).toBe(409);
+      await route.fulfill({
+        status: 503,
+        json: { success: false, error: { message: "Lost reply" } },
+      });
+    },
+    { times: 1 },
+  );
+  const submit = async () => {
+    const reply = page.waitForResponse(
+      (r) => r.url().endsWith(contact.path) && r.request().method() === "PUT",
+    );
+    await save.click();
+    return reply;
+  };
+  expect((await submit()).status()).toBe(503);
+  await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+  await firstName.fill("Fern");
+  const retry = await submit();
+  const stored = await api(dates);
+  console.log(
+    "lost conflict retry",
+    retry.status(),
+    "stored day",
+    stored[0].day,
+  );
+  expect(retry.status()).toBe(409);
+  await expect(modal).toBeHidden();
+  expect(stored).toMatchObject([{ id: birthday.id, day: 3 }]);
+  expect(await api(contact.path + "/reminders")).toMatchObject([{ day: 3 }]);
+  await open({ ...contact, day: 3 });
+});
+
+for (const mixed of [false, true]) {
+  test(
+    "explicit label conflict ends the draft" +
+      (mixed ? " with another failed change" : ""),
+    async ({ page }, info) => {
+      const { api, vault, createContact, open, firstName, modal, token, save } =
+        await setupEditor(page);
+      const contact = await createContact("Willow", 1);
+      const endpoint = contact.path + "/labels";
+      const alternate = await api(vault + "/settings/labels", {
+        name: "Autumn",
+      });
+      const label = await api(vault + "/settings/labels", { name: "Spring" });
+      if (mixed) await api(endpoint, { label_id: alternate.id });
+      const row = await api(endpoint, { label_id: label.id });
+      await page.goto(contact.path);
+      await open(contact);
+      const labels = modal
+        .locator(".ant-select")
+        .filter({ has: page.locator("#label_ids") });
+      const toggle = async (name: string) => {
+        await expect(modal).toHaveCSS("transform", "none");
+        await labels.click();
+        const menu = page.locator(".ant-select-dropdown:visible");
+        await expect(menu).toHaveCSS("transform", "none");
+        await menu
+          .locator(".ant-select-item-option")
+          .filter({ hasText: name })
+          .click();
+        await firstName.click();
+        await expect(menu).toHaveCount(0);
+        await expect(labels).not.toContainText(name);
+      };
+      if (mixed) await toggle("Autumn");
+      await toggle("Spring");
+      let deletes = 0;
+      const assignment = "/api" + endpoint + "/" + row.id;
+      await page.route("**/api" + endpoint + "/**", async (route) => {
+        if (route.request().method() !== "DELETE") return route.continue();
+        deletes++;
+        if (!route.request().url().includes(assignment)) {
+          return route.fulfill({
+            status: 503,
+            json: { success: false, error: { message: "Lost reply" } },
+          });
+        }
+        if (deletes <= (mixed ? 2 : 1)) {
+          // Another editor explicitly reconfirms the same assignment after reservation.
+          const confirmed = await page.request.put(assignment, {
+            headers: { Authorization: "Bearer " + token },
+            data: { label_id: label.id },
+          });
+          expect(confirmed.status()).toBe(200);
+        }
+        return route.continue();
+      });
+      const refusal = page.waitForResponse(
+        (r) =>
+          r.url().includes(assignment) && r.request().method() === "DELETE",
+      );
+      await save.click();
+      expect((await refusal).status()).toBe(409);
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      await expect.soft(modal).toBeHidden();
+      if (!(await modal.isVisible())) await open(contact);
+      await firstName.fill("Fern");
+      await save.click();
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      const stored = await api(endpoint);
+      console.log(
+        "label conflict, deletes",
+        deletes,
+        "remaining",
+        stored.length,
+      );
+      expect(stored).toContainEqual(
+        expect.objectContaining({ id: row.id, label_id: label.id }),
+      );
+      expect(deletes).toBe(mixed ? 2 : 1);
+      await expect(modal).toBeHidden();
+      await open({ ...contact, name: "Fern" });
+      await expect(labels).toContainText("Spring");
+      await expect(modal).toHaveCSS("transform", "none");
+      await page.screenshot({
+        path: info.outputPath("reconfirmed-label.png"),
+        animations: "disabled",
+      });
+      await toggle("Spring");
+      await save.click();
+      await expect(modal).toBeHidden();
+      expect(deletes).toBe(mixed ? 3 : 2);
+      expect(await api(endpoint)).toHaveLength(mixed ? 1 : 0);
+    },
+  );
+}
+
+for (const item of ["dates", "reminders"]) {
+  test("lost calendar conflict preserves the newer " + item, async ({ page }) => {
+    const { endpoint, rem, dialog, fields, reopen, submit, state, token } =
+      await standaloneEditor(page, item);
+    expect(await reopen()).toBe("1");
+    await pickCalendarOption(page, fields.nth(2), /^2$/);
+    await page.route(
+      "**/api" + endpoint,
+      async (route) => {
+        const other = await page.request.put("/api" + endpoint, {
+          headers: { Authorization: "Bearer " + token },
+          data: {
+            ...route.request().postDataJSON(),
+            submission_id: undefined,
+            day: 3,
+          },
+        });
+        expect(other.status()).toBe(200);
+        expect((await route.fetch()).status()).toBe(409);
+        await route.fulfill({
+          status: 503,
+          json: { success: false, error: { message: "Lost reply" } },
+        });
+      },
+      { times: 1 },
+    );
+    expect(await submit()).toBe(503);
+    await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
+    const before = await state();
+    expect(before.slice(0, 2)).toEqual([rem ? 1 : 3, 3]);
+    await dialog.locator("input.ant-input").first().fill("Revised");
+    const status = await submit();
+    const after = await state();
+    console.log(item, "lost conflict retry", status, after);
+    expect(status).toBe(409);
+    await expect(dialog).toBeHidden();
+    expect(after).toEqual(before);
+    expect(await reopen()).toBe("3");
+  });
+}
+
+test("label recovery keeps its order across a failed assignment read", async ({
+  page,
+}) => {
+  const { api, vault, createContact, open, firstName, modal, token, save } =
+    await setupEditor(page);
+  const contact = await createContact("Willow", 1);
+  const endpoint = contact.path + "/labels";
+  const label = await api(vault + "/settings/labels", { name: "Spring" });
+  const row = await api(endpoint, { label_id: label.id });
+  const assignment = "/api" + endpoint + "/" + row.id;
+  await page.goto(contact.path);
+  await open(contact);
+  await expect(modal).toHaveCSS("transform", "none");
+  await modal
+    .locator(".ant-select")
+    .filter({ has: page.locator("#label_ids") })
+    .click();
+  const menu = page.locator(".ant-select-dropdown:visible");
+  await expect(menu).toHaveCSS("transform", "none");
+  await menu
+    .locator(".ant-select-item-option")
+    .filter({ hasText: "Spring" })
+    .click();
+  await firstName.click();
+  const lost = {
+    status: 503,
+    json: { success: false, error: { message: "Lost reply" } },
+  };
+  await page.route(
+    "**" + assignment + "*",
+    async (route) => {
+      const other = await page.request.put(assignment, {
+        headers: { Authorization: "Bearer " + token },
+        data: { label_id: label.id },
+      });
+      expect(other.status()).toBe(200);
+      expect((await route.fetch()).status()).toBe(409);
+      await route.fulfill(lost);
+    },
+    { times: 1 },
+  );
+  const submit = async (path: string, method: string) => {
+    const response = page.waitForResponse(
+      (r) => r.url().includes(path) && r.request().method() === method,
+    );
+    await save.click();
+    const status = (await response).status();
+    await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+    return status;
+  };
+  expect(await submit(assignment, "DELETE")).toBe(503);
+  await page.route("**/api" + endpoint, (route) => route.fulfill(lost), {
+    times: 1,
+  });
+  expect(await submit(endpoint, "GET")).toBe(503);
+  const status = await submit(assignment, "DELETE");
+  const current = await api(endpoint);
+  console.log("label after failed read", status, "remaining", current.length);
+  expect(status).toBe(409);
+  await expect(modal).toBeHidden();
+  expect(current).toMatchObject([{ id: row.id, label_id: label.id }]);
+});

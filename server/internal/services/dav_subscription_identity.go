@@ -512,7 +512,7 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 	for _, old := range displaced {
 		if !moving[old.ContactID] && old.PendingCreate && sub.SyncWay&SyncWayPush != 0 &&
 			(old.PushRequested || old.PushLeaseUntil != nil) && !exhaustedDavCreate(old) {
-			return invalidateDavPull(tx, sub)
+			return errAwaitDavPublication
 		}
 	}
 	for path, old := range displaced {

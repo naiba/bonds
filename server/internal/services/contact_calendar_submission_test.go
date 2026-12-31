@@ -575,3 +575,175 @@ func TestContactFavoriteSnapshotAndReceipt(t *testing.T) {
 		}
 	}
 }
+
+func TestContactEditRecoveryKeepsOrder(t *testing.T) {
+	for _, kind := range []string{"profile", "date", "reminder", "del_date", "del_reminder"} {
+		t.Run(kind, func(t *testing.T) {
+			move, contact, vault, _, user := setupContactMoveTest(t)
+			db := move.db
+			dates, reminders := NewImportantDateService(db), NewReminderService(db)
+			date, err := dates.Create(contact, vault, dto.CreateImportantDateRequest{Label: "Garden", Day: new(1), Month: new(4), RemindMe: new(true)})
+			checkDavPublication(t, err)
+			var linked models.ContactReminder
+			checkDavPublication(t, db.First(&linked, "important_date_id=?", date.ID).Error)
+			target := date.ID
+			switch kind {
+			case "profile":
+				target = 0
+			case "reminder", "del_reminder":
+				target = linked.ID
+			}
+			reserve := func(previous string) string {
+				receipt := reserveCalendarEdit(t, db, contact, vault, user, kind, target, previous)
+				if receipt.PreviousCommitted {
+					t.Fatal("conflict acknowledged as committed")
+				}
+				return receipt.SubmissionID
+			}
+			save := func(key, label string) error {
+				edit := dto.UpdateImportantDateRequest{Label: label, Day: new(2), Month: new(4)}
+				switch kind {
+				case "profile":
+					_, err := NewContactService(db).UpdateContact(contact, vault, user, dto.UpdateContactRequest{SubmissionID: key, FirstName: "Old", ImportantDateChanges: &dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: date.ID, ImportantDate: edit}}}})
+					return err
+				case "reminder":
+					_, err := reminders.Update(target, contact, vault, dto.UpdateReminderRequest{SubmissionID: key, SubmissionUserID: user, Label: label, Type: "recurring_year", Month: new(4), Day: new(2)})
+					return err
+				case "del_date":
+					return dates.DeleteWithSubmission(target, contact, vault, user, key)
+				case "del_reminder":
+					return reminders.DeleteWithSubmission(target, contact, vault, user, key)
+				default:
+					edit.SubmissionID, edit.SubmissionUserID = key, user
+					_, err := dates.Update(target, contact, vault, edit)
+					return err
+				}
+			}
+			original := reserve("")
+			newer := reserveCalendarEdit(t, db, contact, vault, user, "date", date.ID, "")
+			_, err = dates.Update(date.ID, contact, vault, dto.UpdateImportantDateRequest{SubmissionID: newer.SubmissionID, SubmissionUserID: user, Label: "Current", Day: new(3), Month: new(4)})
+			checkDavPublication(t, err)
+			if err := save(original, "Draft"); !errors.Is(err, ErrProfileSubmissionConflict) {
+				t.Fatalf("expected initial conflict, got %v", err)
+			}
+			// Lose both the refusal and the first resolution response.
+			reserve(original)
+			retry := reserve(original)
+			err = save(retry, "Revised")
+			var saved models.ContactImportantDate
+			var reminder models.ContactReminder
+			checkDavPublication(t, db.Where("id=?", date.ID).Limit(1).Find(&saved).Error)
+			checkDavPublication(t, db.Where("id=?", linked.ID).Limit(1).Find(&reminder).Error)
+			t.Logf("retry=%v date=%q reminder=%q", err, saved.Label, reminder.Label)
+			if !errors.Is(err, ErrProfileSubmissionConflict) || saved.Label != "Current" || *saved.Day != 3 || reminder.Label != "Current" || *reminder.Day != 3 {
+				t.Fatal("resolution bypassed newer edit")
+			}
+			calendarRowCount(t, db.Where("contact_reminder_id=?", linked.ID), &models.ContactReminderScheduled{}, 1)
+		})
+	}
+}
+
+func TestImportantDateLegacyRenameKeepsSchedule(t *testing.T) {
+	for _, entry := range []string{"date", "profile"} {
+		t.Run(entry, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			check := func(err error) { t.Helper(); checkDavPublication(t, err) }
+			d := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Festival", CalendarType: "lunar", DatePrecision: "full", OriginalYear: new(2000), OriginalMonth: new(1), OriginalDay: new(31), Year: new(2000), Month: new(3), Day: new(5), RemindMe: true}
+			check(ctx.db.Create(&d).Error)
+			for i, label := range []string{"Festival", "Prepare"} {
+				r := models.ContactReminder{ContactID: d.ContactID, ImportantDateID: &d.ID, Label: label, Type: "recurring_year", Month: new(4), Day: new(i + 1), CalendarType: "gregorian"}
+				check(createScheduledReminder(ctx.db, ctx.vaultID, &r, nil))
+			}
+			schedules := func() []models.ContactReminderScheduled {
+				var rows []models.ContactReminderScheduled
+				check(ctx.db.Order("id").Find(&rows).Error)
+				return rows
+			}
+			before := schedules()
+			if len(before) != 2 {
+				t.Fatalf("initial schedules=%d", len(before))
+			}
+			rename := dto.UpdateImportantDateRequest{ChangedFields: &[]string{"label"}, Label: "Garden"}
+			if entry == "date" {
+				_, err := ctx.svc.Update(d.ID, d.ContactID, ctx.vaultID, rename)
+				check(err)
+			} else {
+				_, err := NewContactService(ctx.db).UpdateContact(d.ContactID, ctx.vaultID, ctx.userID, dto.UpdateContactRequest{ChangedFields: &[]string{}, ImportantDateChanges: &dto.ImportantDateChangesRequest{Update: []dto.UpdateImportantDateWithIDRequest{{ID: d.ID, ImportantDate: rename}}}})
+				check(err)
+			}
+			var stored models.ContactImportantDate
+			check(ctx.db.First(&stored, d.ID).Error)
+			after := schedules()
+			t.Logf("remind=%v schedules=%d -> %d", stored.RemindMe, len(before), len(after))
+			if !stored.RemindMe || stored.Label != "Garden" || *stored.OriginalDay != 31 || len(after) != 2 {
+				t.Fatal("rename lost a linked reminder")
+			}
+			for i, row := range before {
+				var r models.ContactReminder
+				check(ctx.db.First(&r, row.ContactReminderID).Error)
+				if r.Label != []string{"Garden", "Prepare"}[i] || *r.Day != i+1 || *r.Month != 4 || *r.ImportantDateID != d.ID || after[i].ID != row.ID || after[i].ContactReminderID != r.ID || !after[i].ScheduledAt.Equal(row.ScheduledAt) || after[i].UserNotificationChannelID != row.UserNotificationChannelID {
+					t.Fatal("rename moved a delivery or lost an independent title")
+				}
+			}
+			_, err := ctx.svc.Update(d.ID, d.ContactID, ctx.vaultID, dto.UpdateImportantDateRequest{ChangedFields: &[]string{"remind_me"}, RemindMe: new(false)})
+			check(err)
+			calendarRowCount(t, ctx.db, &models.ContactReminder{}, 0)
+			calendarRowCount(t, ctx.db, &models.ContactReminderScheduled{}, 0)
+		})
+	}
+}
+
+func TestContactEditResolutionReplay(t *testing.T) {
+	move, contact, vault, _, user := setupContactMoveTest(t)
+	db := move.db
+	reserve := func(previous string) string {
+		return reserveCalendarEdit(t, db, contact, vault, user, "date", 0, previous).SubmissionID
+	}
+	initial := reserve("")
+	first, second := reserve(initial), reserve(initial)
+	create := func(key string) uint {
+		date, err := NewImportantDateService(db).Create(contact, vault, dto.CreateImportantDateRequest{SubmissionID: key, SubmissionUserID: user, Label: "Visit", Month: new(4), Day: new(1), RemindMe: new(true)})
+		checkDavPublication(t, err)
+		return date.ID
+	}
+	a, b := create(first), create(second)
+	t.Logf("replayed resolution date IDs %d and %d", a, b)
+	if a != b {
+		t.Fatal("two deliveries of the resolution duplicated a date")
+	}
+	calendarRowCount(t, db, &models.ContactReminderScheduled{}, 1)
+	var old, replacement models.ContactProfileSubmission
+	checkDavPublication(t, db.First(&old, "id=?", initial).Error)
+	checkDavPublication(t, db.First(&replacement, "id=?", second).Error)
+	if old.Sequence != replacement.Sequence || !old.ExpiresAt.Equal(replacement.ExpiresAt) {
+		t.Fatal("resolution outlived original order protection")
+	}
+}
+
+func TestContactLabelLostConflict(t *testing.T) {
+	svc, c, v, db := setupContactLabelTest(t)
+	a := createTestLabel(t, db, v)
+	var member models.UserVault
+	checkDavPublication(t, db.First(&member, "vault_id=?", v).Error)
+	pivot, err := svc.Add(c, v, dto.AddContactLabelRequest{LabelID: a.ID})
+	checkDavPublication(t, err)
+	reserve := func(previous string) string {
+		return reserveCalendarEdit(t, db, c, v, member.UserID, "label", a.ID, previous).SubmissionID
+	}
+	remove := func(key string) error { return svc.RemoveWithSubmission(c, v, pivot.ID, &a.ID, member.UserID, key) }
+	old := reserve("")
+	_, err = svc.Update(c, v, pivot.ID, dto.UpdateContactLabelRequest{LabelID: a.ID})
+	checkDavPublication(t, err)
+	if !errors.Is(remove(old), ErrProfileSubmissionConflict) {
+		t.Fatal("initial stale removal accepted")
+	}
+	err = remove(reserve(old))
+	rows, readErr := svc.List(c, v)
+	checkDavPublication(t, readErr)
+	t.Logf("retry=%v retained=%d", err, len(rows))
+	if !errors.Is(err, ErrProfileSubmissionConflict) || len(rows) != 1 || rows[0].ID != pivot.ID {
+		t.Fatal("recovered removal revoked a newer choice")
+	}
+	checkDavPublication(t, remove(reserve("")))
+	calendarRowCount(t, db, &models.ContactLabel{}, 0)
+}
