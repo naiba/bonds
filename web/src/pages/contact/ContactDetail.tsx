@@ -108,7 +108,7 @@ import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManag
 
 import {
   contactCalendarWriter,
-  isDuplicateProfileDate,
+  isCorrectableCalendarError,
   mayHaveCommitted,
   cancelCalendarReads,
   useContactEditSession,
@@ -1028,7 +1028,7 @@ export default function ContactDetail() {
     let save = pendingSaves.current.get(contact);
     if (save?.correctable) {
       // A new sequence would let this old draft overwrite a concurrent
-      // profile change made while the user was correcting the date.
+      // profile change made while the user was correcting the draft.
       save = {
         ...operation,
         request: {
@@ -1164,7 +1164,7 @@ export default function ContactDetail() {
         // A missing date or layout also rolls back the whole profile.
         // Keep unrelated edits and let the user undo the stale field.
         const correctable =
-          isDuplicateProfileDate(failure) || failure?.code === "NOT_FOUND";
+          isCorrectableCalendarError(failure) || failure?.code === "NOT_FOUND";
         if (correctable) {
           const pending = pendingSaves.current.get(operation.contact);
           if (pending && !pending.resolving) pending.correctable = true;

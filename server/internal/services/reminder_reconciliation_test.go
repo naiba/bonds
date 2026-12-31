@@ -227,7 +227,7 @@ func TestReminderUpgradeRepeatedMidnight(t *testing.T) {
 		if err := ctx.db.Create(&r).Error; err != nil {
 			t.Fatal(err)
 		}
-		first := time.Now().Add(-time.Minute)
+		first := time.Now().UTC().Add(-time.Minute)
 		for _, at := range []time.Time{first, first.Add(time.Hour)} {
 			row := models.ContactReminderScheduled{ContactReminderID: r.ID, UserNotificationChannelID: ch.ID, ScheduledAt: at}
 			if err := ctx.db.Create(&row).Error; err != nil {
@@ -391,7 +391,8 @@ func TestReminderReconciliationDuringDueScan(t *testing.T) {
 				ctx := setupImportantDateTest(t)
 				ch := reminderChannelForTest(t, ctx)
 				atReminderTime(t, "2026-06-01 09:01", func(t *testing.T) {
-					at := time.Now().Add(-time.Minute)
+					// SQLite compares stored wall times against the UTC due scan.
+					at := time.Now().UTC().Add(-time.Minute)
 					due := at.AddDate(0, 0, 1)
 					if kind == "recurring_year" {
 						due = at.AddDate(1, 0, 0)

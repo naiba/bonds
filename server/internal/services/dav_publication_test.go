@@ -192,7 +192,7 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 					// The takeover never reached a second PUT. Preserve the
 					// evidence of the previous one, including its original href.
 					checkDavPublication(t, db.Model(&pending).UpdateColumns(map[string]any{
-						"push_requested": false, "push_lease_until": time.Now().Add(-time.Minute),
+						"push_requested": false, "push_lease_until": time.Now().UTC().Add(-time.Minute),
 					}).Error)
 					recovery := NewDavPushService(db, books, cards)
 					recovery.scheduled = true

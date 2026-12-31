@@ -396,7 +396,7 @@ func TestDavReservationSurvivesDeletedPath(t *testing.T) {
 	if writes != 0 || pulls != 1 {
 		t.Fatal("first publisher still owns the lease")
 	}
-	checkDavPublication(t, db.Model(&reserved).UpdateColumn("push_lease_until", time.Now().Add(-time.Minute)).Error)
+	checkDavPublication(t, db.Model(&reserved).UpdateColumn("push_lease_until", time.Now().UTC().Add(-time.Minute)).Error)
 	syncBook()
 	syncBook()
 	if writes != 1 || pulls != 3 {

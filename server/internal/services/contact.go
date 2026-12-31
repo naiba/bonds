@@ -386,10 +386,12 @@ func orderProfileEdit(tx *gorm.DB, contactID string, row *models.ContactProfileS
 }
 
 func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dto.UpdateContactRequest) (*dto.UpdateContactResponse, error) {
-	// A partial update need not repeat a name. Validate the merged name
-	// under the contact lock, after recognizing a committed replay.
-	if err := validateContactFirstMetRequest(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay); err != nil {
-		return nil, err
+	// A detail snapshot can contain both a timestamp and its precision.
+	// Their write-time exclusivity only matters when editing this date.
+	if editsProfileField(req, "first_met_at") {
+		if err := validateContactFirstMetRequest(req.FirstMetAt, req.FirstMetDatePrecision, req.FirstMetYear, req.FirstMetMonth, req.FirstMetDay); err != nil {
+			return nil, err
+		}
 	}
 
 	var contact models.Contact
@@ -438,6 +440,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		if !editsProfileField(req, "nickname") {
 			req.Nickname = ptrToStr(contact.Nickname)
 		}
+		// Validate the merged name under the lock, after recognizing replays.
 		if err := validateContactName(req.FirstName, req.Nickname); err != nil && !retainsStructuredName(contact, req) {
 			return err
 		}

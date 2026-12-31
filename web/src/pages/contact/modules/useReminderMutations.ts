@@ -20,6 +20,7 @@ import {
 } from "@/utils/queryInvalidation";
 import {
   contactCalendarWriter,
+  isCorrectableCalendarError,
   mayHaveCommitted,
   cancelCalendarReads,
 } from "../useContactEditSession";
@@ -77,7 +78,10 @@ export function useReminderMutations({
   const { t } = useTranslation();
 
   const { current, options } = contactCalendarWriter(scope);
-  const { reserve, reject } = useCalendarSubmission("reminder", closeSaveForm);
+  const { reserve, reject, allowCorrection } = useCalendarSubmission(
+    "reminder",
+    closeSaveForm,
+  );
   async function refresh(operation: ReminderSaveMutationOperation) {
     cancelCalendarReads(queryClient, operation.source);
     const invalidations = [
@@ -136,7 +140,10 @@ export function useReminderMutations({
     },
     onError: async (error: APIError, operation) => {
       if (!current()) return;
-      if (error.code === "CONFLICT" || error.code === "NOT_FOUND") {
+      if (isCorrectableCalendarError(error)) {
+        allowCorrection(operation.source);
+        await refresh(operation);
+      } else if (error.code === "CONFLICT" || error.code === "NOT_FOUND") {
         // Both editors can be rejected by a change to the same linked date.
         reject(operation.source);
         await refresh(operation);

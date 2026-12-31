@@ -4258,3 +4258,70 @@ for (const [year, month, day, convertible] of [
     ]);
   });
 }
+
+for (const concurrent of [true, false]) {
+  test(
+    "profile validation retry " +
+      (concurrent ? "preserves concurrent name" : "saves corrected fields"),
+    async ({ page }, testInfo) => {
+      const { api, token, createContact, open, modal, firstName, save } =
+        await setupEditor(page);
+      const contact = await createContact("Willow", 1);
+      await page.goto(contact.path);
+      await open(contact);
+      const middle = modal.locator("#middle_name");
+      await firstName.fill("Hazel");
+      await middle.fill("x".repeat(256));
+      async function submit() {
+        const reply = page.waitForResponse(
+          (r) =>
+            r.url().endsWith(contact.path) && r.request().method() === "PUT",
+        );
+        await save.click();
+        return reply;
+      }
+      const refused = await submit();
+      expect(refused.status()).toBe(422);
+      expect((await refused.json()).error.code).toBe("VALIDATION_ERROR");
+      await expect(modal.locator(".ant-btn-loading")).toHaveCount(0);
+      await expect(firstName).toHaveValue("Hazel");
+      expect((await api(contact.path)).first_name).toBe("Willow");
+      if (concurrent) {
+        const other = await page.request.put("/api" + contact.path, {
+          headers: { Authorization: "Bearer " + token },
+          data: { changed_fields: ["first_name"], first_name: "Maple" },
+        });
+        expect(other.status()).toBe(200);
+      }
+      await middle.fill("Branch");
+      const corrected = await submit();
+      const original = refused.request().postDataJSON().submission_id;
+      const retry = corrected.request().postDataJSON();
+      const stored = await api(contact.path);
+      console.log(
+        "profile validation 422, concurrent",
+        concurrent,
+        "retry",
+        corrected.status(),
+        "same reservation",
+        retry.submission_id === original,
+        "stored",
+        stored.first_name,
+        stored.middle_name,
+      );
+      expect(corrected.status()).toBe(concurrent ? 409 : 200);
+      expect(original).toBeTruthy();
+      expect(retry.submission_id).toBe(original);
+      expect(retry.middle_name).toBe("Branch");
+      await expect(modal).toBeHidden();
+      expect(stored.first_name).toBe(concurrent ? "Maple" : "Hazel");
+      expect(stored.middle_name ?? "").toBe(concurrent ? "" : "Branch");
+      expect(await api(contact.path + "/dates")).toHaveLength(1);
+      await open({ ...contact, name: concurrent ? "Maple" : "Hazel" });
+      await expect(middle).toHaveValue(concurrent ? "" : "Branch");
+      await page.screenshot({
+        path: testInfo.outputPath("after-validation-retry.png"),
+      });
+    },
+  );
+}

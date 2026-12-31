@@ -190,7 +190,7 @@ func testRelocatedBirthday(t *testing.T, source string) {
 					_, err = mover.Move(id, vault, target.ID, user)
 					checkDavPublication(t, err)
 				}
-				checkDavPublication(t, db.Model(&first).UpdateColumn("push_lease_until", time.Now().Add(-time.Minute)).Error)
+				checkDavPublication(t, db.Model(&first).UpdateColumn("push_lease_until", time.Now().UTC().Add(-time.Minute)).Error)
 				scan := func() { checkDavPublication(t, NewDavSyncService(db, books, cards).SyncAllDue(t.Context())) }
 				scan()
 				rows = states()

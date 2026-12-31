@@ -400,7 +400,11 @@ func TestDavPublishedBirthdayRejectsOnlyMatchingConflict(t *testing.T) {
 			case "newer_conflict":
 				want = "newer"
 			}
-			if result.Skipped != 1 || result.Created+result.Updated+result.Deleted+result.Errors != 0 || state.DistantEtag != "published" || state.RejectedEtag != want {
+			wantDigest := ""
+			if event == "local_edit" {
+				wantDigest = davCardDigest(previous)
+			}
+			if state.RejectedDigest != wantDigest || result.Skipped != 1 || result.Created+result.Updated+result.Deleted+result.Errors != 0 || state.DistantEtag != "published" || state.RejectedEtag != want {
 				t.Fatalf("stale revision result=%+v state=%+v want rejected %q", result, state, want)
 			}
 			var status models.AddressBookSubscription

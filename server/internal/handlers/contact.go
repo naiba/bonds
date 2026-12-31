@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/labstack/echo/v5"
@@ -294,6 +295,23 @@ func profileSubmissionError(c *echo.Context, err error) error {
 	}
 }
 
+// An imported name may be longer than the limit for a manual edit.
+// Validate only selected name components on a copy. The original request
+// still identifies the submission, and its mask and ID are always checked.
+func validateContactUpdate(req dto.UpdateContactRequest) error {
+	if req.ChangedFields != nil {
+		for field, value := range map[string]*string{
+			"first_name": &req.FirstName, "middle_name": &req.MiddleName, "last_name": &req.LastName,
+			"nickname": &req.Nickname, "maiden_name": &req.MaidenName, "prefix": &req.Prefix, "suffix": &req.Suffix,
+		} {
+			if !slices.Contains(*req.ChangedFields, field) {
+				*value = ""
+			}
+		}
+	}
+	return validateRequest(req)
+}
+
 // Update godoc
 //
 //	@Summary		Update a contact
@@ -325,7 +343,7 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 		}
 		return response.BadRequest(c, "err.invalid_request_body", nil)
 	}
-	if err := validateRequest(req); err != nil {
+	if err := validateContactUpdate(req); err != nil {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
 	}
 

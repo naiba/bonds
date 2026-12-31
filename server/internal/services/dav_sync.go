@@ -563,7 +563,7 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 			Where("COALESCE(rejected_etag, '') = ''").
 			Where("push_lease_until IS NULL OR push_lease_until = ?", state.PushLeaseUntil).
 			Where("card_digest = '' OR card_digest = ?", state.CardDigest).
-			UpdateColumn("rejected_etag", obj.ETag)
+			UpdateColumns(map[string]any{"rejected_etag": obj.ETag, "rejected_digest": davCardDigest(obj.Card)})
 		if changed.RowsAffected == 1 {
 			rejected = owner.ID
 		}
@@ -644,8 +644,8 @@ func (s *DavSyncService) upsertFromObject(
 				}
 			}
 			echo := uid == incoming && matchesDavCard(state.CardDigest, obj.Card)
-			// A rejected tagless edit can reappear with a strong tag. It
-			// is still a replay, not a receipt for a local publication.
+			// A rename invalidates both ETags. Replaying the rejected card
+			// still cannot undo a local edit after the checkpoint advanced.
 			if !echo && state.RejectedDigest != "" && state.RejectedDigest == davCardDigest(obj.Card) {
 				contactID, action = state.ContactID, "skipped"
 				return nil
@@ -654,6 +654,11 @@ func (s *DavSyncService) upsertFromObject(
 				contactID, action = state.ContactID, "skipped"
 				if state.ID == 0 {
 					return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, "", davUIDIsText(obj.Card))
+				}
+				// Older pull conflicts stored only the tag. Learn the content
+				// while the original href and its strong tag still match.
+				if state.RejectedDigest == "" && state.RejectedEtag == obj.ETag && strongDavRevision(obj.ETag) {
+					return matchingDavState(tx, state).UpdateColumn("rejected_digest", davCardDigest(obj.Card)).Error
 				}
 				// Backfill a legacy type only from its accepted revision. A
 				// rejected edit or an in-flight PUT is not evidence of the type.
@@ -718,9 +723,9 @@ func (s *DavSyncService) upsertFromObject(
 			return upsertErr
 		}
 		digest := ""
-		if !strongDavRevision(obj.ETag) {
-			// Tagless responses also need replay detection. Otherwise the
-			// very next pull would undo a local win after its checkpoint.
+		// A strong ETag identifies an accepted revision at this href.
+		// Rejections also need a digest to survive a change of href.
+		if action == "conflict_local_wins" || !strongDavRevision(obj.ETag) {
 			digest = davCardDigest(obj.Card)
 		}
 		if action == "conflict_local_wins" {

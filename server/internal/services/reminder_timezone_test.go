@@ -83,7 +83,7 @@ func TestRescheduleRecurringReminderRespectsUserTimezone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load Asia/Tokyo: %v", err)
 	}
-	due := time.Now().Add(-1 * time.Minute)
+	due := time.Now().UTC().Add(-time.Minute)
 	if err := db.Create(&models.ContactReminderScheduled{
 		UserNotificationChannelID: channel.ID,
 		ContactReminderID:         reminder.ID,

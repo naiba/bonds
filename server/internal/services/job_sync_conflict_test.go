@@ -122,7 +122,9 @@ func TestJobChangesRejectDelayedSubscriptionPull(t *testing.T) {
 					}
 					expectedState := stateBefore
 					expectedState.RejectedEtag = "delayed-remote-revision"
-					if !reflect.DeepEqual(expectedState, stateAfter) {
+					// Only the rejected revision may change after the confirmed push.
+					expectedState.RejectedDigest = davCardDigest(stale)
+					if expectedState.RejectedDigest == "" || !reflect.DeepEqual(expectedState, stateAfter) {
 						t.Fatalf("conflicting pull replaced successful push state: before=%+v after=%+v", stateBefore, stateAfter)
 					}
 					card, err := f.push.vcardService.ExportContactToVCard(id, f.vaultID)

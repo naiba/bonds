@@ -18,7 +18,7 @@ import {
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
 import {
   contactCalendarWriter,
-  isDuplicateProfileDate,
+  isCorrectableCalendarError,
   mayHaveCommitted,
   cancelCalendarReads,
 } from "../useContactEditSession";
@@ -123,7 +123,7 @@ export function useImportantDateMutations({
     },
     onError: async (error: APIError, operation) => {
       if (!current()) return;
-      if (isDuplicateProfileDate(error)) {
+      if (isCorrectableCalendarError(error)) {
         allowCorrection(operation.source);
         await refresh(operation);
       } else if (error.code === "CONFLICT" || error.code === "NOT_FOUND") {

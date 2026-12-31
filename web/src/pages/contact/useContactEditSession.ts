@@ -10,13 +10,15 @@ import {
   type ContactQueryScope,
 } from "@/utils/queryInvalidation";
 
-// Older servers return an undifferentiated conflict. Only an explicit
-// singleton rejection guarantees the transaction rolled back and the
-// reservation is still available for a corrected draft.
-export function isDuplicateProfileDate(error: APIError | undefined) {
+// These responses reject the write before commit. Correct the payload
+// under the same reservation so a later edit cannot be overwritten.
+// An unqualified conflict may instead mean the reservation has expired.
+export function isCorrectableCalendarError(error: APIError | undefined) {
   return (
-    error?.code === "CONFLICT" &&
-    error.details?.reason === "IMPORTANT_DATE_SINGLETON"
+    error?.code === "VALIDATION_ERROR" ||
+    error?.code === "BAD_REQUEST" ||
+    (error?.code === "CONFLICT" &&
+      error.details?.reason === "IMPORTANT_DATE_SINGLETON")
   );
 }
 

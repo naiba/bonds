@@ -276,3 +276,46 @@ it.each([false, true])(
     expect(closeSaveForm).toHaveBeenCalledExactlyOnceWith(source);
   },
 );
+
+for (const kind of ["date", "reminder"] as const) {
+  it.each(["VALIDATION_ERROR", "BAD_REQUEST"])(
+    `preserves the ${kind} order after %s and resolves a lost correction`,
+    async (code) => {
+      const { submit, closeSaveForm } = editor();
+      const source = { vaultId: "garden", contactId: "river" };
+      reserve
+        .mockResolvedValueOnce({ data: { submission_id: "original" } })
+        .mockResolvedValue({ data: { submission_id: "resolved" } });
+      send
+        .mockRejectedValueOnce({ code })
+        .mockRejectedValueOnce({ code: "NETWORK_ERROR" })
+        .mockResolvedValueOnce({});
+      await act(async () => {
+        await expect(submit(kind, 1, source)).rejects.toMatchObject({ code });
+        await expect(submit(kind, 2, source)).rejects.toMatchObject({
+          code: "NETWORK_ERROR",
+        });
+        expect(closeSaveForm).not.toHaveBeenCalled();
+        expect(reserve).toHaveBeenCalledOnce();
+        await submit(kind, 3, source);
+      });
+      expect(reserve).toHaveBeenCalledTimes(2);
+      expect(reserve).toHaveBeenLastCalledWith(
+        "garden",
+        "river",
+        expect.objectContaining({ previous_submission_id: "original" }),
+      );
+      expect(
+        send.mock.calls.map(([, , request]) => [
+          request.day,
+          request.submission_id,
+        ]),
+      ).toEqual([
+        [1, "original"],
+        [2, "original"],
+        [3, "resolved"],
+      ]);
+      expect(closeSaveForm).toHaveBeenCalledExactlyOnceWith(source);
+    },
+  );
+}

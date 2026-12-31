@@ -97,12 +97,12 @@ func TestReminderBodyIncludesDateAndAlternativeCalendar(t *testing.T) {
 	if err := db.Create(&channel).Error; err != nil {
 		t.Fatalf("channel: %v", err)
 	}
-	due := time.Now().Add(-1 * time.Minute)
+	due := time.Now().UTC().Add(-time.Minute)
 	if err := db.Create(&models.ContactReminderScheduled{
 		UserNotificationChannelID: channel.ID,
 		ContactReminderID:         reminder.ID,
 		ScheduledAt:               due,
-		StartDate:                 new(due.UTC().Format(time.DateOnly)),
+		StartDate:                 new(due.Format(time.DateOnly)),
 	}).Error; err != nil {
 		t.Fatalf("scheduled: %v", err)
 	}
@@ -181,12 +181,12 @@ func TestReminderBodyGregorianShowsPlainDate(t *testing.T) {
 	if err := db.Create(&channel).Error; err != nil {
 		t.Fatalf("channel: %v", err)
 	}
-	due := time.Now().Add(-1 * time.Minute)
+	due := time.Now().UTC().Add(-time.Minute)
 	if err := db.Create(&models.ContactReminderScheduled{
 		UserNotificationChannelID: channel.ID,
 		ContactReminderID:         reminder.ID,
 		ScheduledAt:               due,
-		StartDate:                 new(due.UTC().Format(time.DateOnly)),
+		StartDate:                 new(due.Format(time.DateOnly)),
 	}).Error; err != nil {
 		t.Fatalf("scheduled: %v", err)
 	}

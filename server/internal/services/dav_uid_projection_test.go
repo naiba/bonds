@@ -258,12 +258,19 @@ func TestDavUIDTypePerBookAfterUpgrade(t *testing.T) {
 		if phase == "rejected" {
 			check(mapping.Updates(map[string]any{"distant_etag": "older", "rejected_etag": spring.tag}).Error)
 		} else {
-			check(mapping.Updates(map[string]any{"distant_etag": spring.tag, "rejected_etag": "", "push_lease_until": time.Now().Add(time.Minute)}).Error)
+			// Model an accepted revision with an in-flight PUT. Clear
+			// both rejection markers, as acceptDavRevision does.
+			check(mapping.Updates(map[string]any{"distant_etag": spring.tag, "rejected_etag": "", "rejected_digest": "", "push_lease_until": time.Now().UTC().Add(time.Minute)}).Error)
 		}
 		result, err := NewDavSyncService(db, books, cards).SyncSubscription(t.Context(), spring.id, vault)
 		check(err)
 		rows := states()
 		t.Logf("%s %s skipped=%d types=%v/%v", db.Dialector.Name(), phase, result.Skipped, rows[0].UIDIsText, rows[1].UIDIsText)
+		var current models.ContactSubscriptionState
+		check(db.First(&current, "address_book_subscription_id = ?", spring.id).Error)
+		if (current.RejectedDigest != "") != (phase == "rejected") {
+			t.Fatal("unexpected rejection state", phase)
+		}
 		if result.Skipped != 1 || result.Errors != 0 || rows[0].UIDIsText != nil || rows[1].UIDIsText != nil {
 			t.Fatal("learned unconfirmed type", result)
 		}

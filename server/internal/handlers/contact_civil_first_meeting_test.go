@@ -105,3 +105,59 @@ func TestFirstMeetingInstantEcho(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstMeetingSnapshotFieldMask(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "snapshot@example.org")
+	v := ts.createTestVault(t, token, "Meetings")
+	base := "/api/vaults/" + v.ID + "/contacts"
+	create := ts.doRequest("POST", base, `{"first_name":"Willow","first_met_at":"2025-01-01T00:00:00Z"}`, token)
+	var created struct{ ID string }
+	if create.Code != 201 || json.Unmarshal(parseResponse(t, create).Data, &created) != nil || created.ID == "" {
+		t.Fatal("create contact", create.Code)
+	}
+	path := base + "/" + created.ID
+	read := func() map[string]any {
+		t.Helper()
+		result := ts.doRequest("GET", path, "", token)
+		var snapshot map[string]any
+		if result.Code != 200 || json.Unmarshal(parseResponse(t, result).Data, &snapshot) != nil {
+			t.Fatal("read contact", result.Code)
+		}
+		return snapshot
+	}
+	snapshot := read()
+	if snapshot["first_met_date_precision"] != "full" || snapshot["first_met_at"] != "2025-01-01T00:00:00Z" {
+		t.Fatal("expected a complete meeting date")
+	}
+	put := func(want int) {
+		t.Helper()
+		body, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := ts.doRequest("PUT", path, string(body), token)
+		t.Logf("mask=%v status=%d", snapshot["changed_fields"], res.Code)
+		if res.Code != want {
+			t.Fatalf("got %d want %d", res.Code, want)
+		}
+	}
+	snapshot["nickname"] = "Cedar"
+	put(422)
+	snapshot["changed_fields"] = []string{"first_met_at", "nickname"}
+	put(422)
+	if read()["nickname"] == "Cedar" {
+		t.Fatal("invalid update committed nickname")
+	}
+	snapshot["changed_fields"] = []string{"nickname"}
+	put(200)
+	after := read()
+	if after["nickname"] != "Cedar" || after["first_met_at"] != snapshot["first_met_at"] || after["first_met_date_precision"] != "full" {
+		t.Fatal("partial write changed the meeting date or lost the nickname")
+	}
+	snapshot = map[string]any{"changed_fields": []string{"first_met_at"}, "first_met_at": "2025-01-02T00:00:00Z"}
+	put(200)
+	if read()["first_met_at"] != snapshot["first_met_at"] {
+		t.Fatal("valid meeting update lost")
+	}
+}

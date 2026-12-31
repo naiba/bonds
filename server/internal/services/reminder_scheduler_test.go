@@ -131,11 +131,12 @@ func (ctx *reminderSchedulerTestContext) createScheduled(t *testing.T, reminderI
 	if err := ctx.db.Select("timezone").First(&user, "id = ?", ctx.userID).Error; err != nil {
 		t.Fatal(err)
 	}
+	// The scanner compares UTC instants. Keep StartDate in the recipient's zone.
 	s := models.ContactReminderScheduled{
 		StartDate:                 new(scheduledAt.In(userLocation(&user)).Format(time.DateOnly)),
 		UserNotificationChannelID: channelID,
 		ContactReminderID:         reminderID,
-		ScheduledAt:               scheduledAt,
+		ScheduledAt:               scheduledAt.UTC(),
 		TriggeredAt:               triggeredAt,
 	}
 	if err := ctx.db.Create(&s).Error; err != nil {

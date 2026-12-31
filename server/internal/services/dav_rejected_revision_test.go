@@ -165,6 +165,7 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 		}
 		expected := initialState
 		expected.RejectedEtag = remoteETag
+		expected.RejectedDigest = davCardDigest(stale)
 		if !reflect.DeepEqual(expected, state) {
 			t.Fatalf("conflict changed accepted mapping: %+v", state)
 		}
@@ -227,7 +228,7 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 		if err := syncer.db.Where("contact_id = ?", contact.ID).First(&state).Error; err != nil {
 			t.Fatal(err)
 		}
-		if state.RejectedEtag != "" || state.DistantEtag != remoteETag || state.DistantURI != path {
+		if state.RejectedDigest != "" || state.RejectedEtag != "" || state.DistantEtag != remoteETag || state.DistantURI != path {
 			t.Fatal("accepted version did not finish conflict lifecycle")
 		}
 	}
@@ -347,6 +348,7 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 		}
 		expected := newer
 		expected.RejectedEtag = "rejected-before-push"
+		expected.RejectedDigest = davCardDigest(stale)
 		if !reflect.DeepEqual(expected, actual) {
 			t.Fatalf("rejected pull overwrote concurrent push: want=%+v got=%+v", expected, actual)
 		}
@@ -362,5 +364,72 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 	result, err := syncer.SyncSubscription(context.Background(), f.subscriptionID, f.vaultID)
 	if err != nil || result.Errors != 0 || result.Skipped != 1 || result.Updated != 0 {
 		t.Fatalf("push erased rejected revision: %+v %v", result, err)
+	}
+}
+
+func TestDavRejectedBirthdayRename(t *testing.T) {
+	for _, mode := range []string{"strong", "tagless", "legacy_tag"} {
+		t.Run(mode, func(t *testing.T) {
+			pull, books, _, vault, user, _ := setupDavSyncTest(t)
+			db := pull.db
+			id := createPublishedBirthday(t, db, vault, user)
+			book := createPushSubscription(t, books, vault, user, SyncWayPull)
+			_, err := books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{AddressBookPath: "/people/"})
+			checkDavPublication(t, err)
+			remote := carddav.AddressObject{Path: "/people/original.vcf", ETag: "independent", Card: makeVCard("River", "", id)}
+			remote.Card.SetValue("BDAY", "19920409")
+			if mode == "tagless" {
+				remote.ETag = ""
+			}
+			checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, remote.Path, "accepted"))
+			checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, nil, time.Now().UTC().Add(-time.Hour)))
+			var birthday models.ContactImportantDate
+			checkDavPublication(t, db.First(&birthday, "contact_id = ?", id).Error)
+			checkDavPublication(t, NewImportantDateService(db).Delete(birthday.ID, id, vault))
+			pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
+				queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+					return []carddav.AddressObject{remote}, nil
+				},
+			}})
+			syncCard := func(wantDay int) {
+				t.Helper()
+				result, err := pull.SyncSubscription(context.Background(), book.ID, vault)
+				checkDavPublication(t, err)
+				var dates []models.ContactImportantDate
+				checkDavPublication(t, db.Where("contact_id = ?", id).Find(&dates).Error)
+				var mapping models.ContactSubscriptionState
+				checkDavPublication(t, db.First(&mapping, "contact_id = ?", id).Error)
+				t.Logf("path=%s skipped=%d updated=%d birthdays=%d rejection digest=%t", remote.Path, result.Skipped, result.Updated, len(dates), mapping.RejectedDigest != "")
+				if result.Errors+result.Created+result.Deleted != 0 || mapping.DistantURI != remote.Path {
+					t.Fatalf("unexpected sync or mapping: %+v %s", result, mapping.DistantURI)
+				}
+				if wantDay == 0 {
+					if result.Skipped != 1 || result.Updated != 0 || len(dates) != 0 {
+						t.Fatal("rejected remote card restored a deleted birthday")
+					}
+					var reminders int64
+					checkDavPublication(t, db.Model(&models.ContactReminder{}).Where("contact_id = ?", id).Count(&reminders).Error)
+					if reminders != 0 || mapping.CardDigest != "" {
+						t.Fatal("replay recreated a reminder or acknowledged a publication")
+					}
+				} else if result.Updated != 1 || len(dates) != 1 || dates[0].Day == nil || *dates[0].Day != wantDay ||
+					mapping.RejectedDigest != "" || mapping.RejectedEtag != "" || mapping.DistantEtag != remote.ETag {
+					t.Fatal("new birthday revision not accepted exactly once")
+				}
+			}
+			syncCard(0)
+			if mode == "legacy_tag" {
+				// Old versions stored only the rejected ETag. A matching
+				// read at the original href still identifies that revision.
+				checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("contact_id = ?", id).UpdateColumn("rejected_digest", "").Error)
+				syncCard(0)
+			}
+			remote.Path, remote.ETag = "/people/renamed.vcf", "renamed"
+			syncCard(0)
+			syncCard(0)
+			remote.ETag = "new-birthday"
+			remote.Card.SetValue("BDAY", "19920411")
+			syncCard(11)
+		})
 	}
 }

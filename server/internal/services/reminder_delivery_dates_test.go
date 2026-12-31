@@ -335,8 +335,15 @@ func TestReminderSeriesSurvivesMoveAndChannelPause(t *testing.T) {
 					if _, err := channels.Toggle(ch.ID, user); err != nil {
 						t.Fatal(err)
 					}
-					if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ?", r.ID).Update("scheduled_at", time.Now().Add(-time.Hour)).Error; err != nil {
+					if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id = ?", r.ID).Update("scheduled_at", time.Now().UTC().Add(-time.Hour)).Error; err != nil {
 						t.Fatal(err)
+					}
+					// The scan must see a due row before it can reject the paused channel.
+					var due int64
+					if err := ctx.db.Model(&models.ContactReminderScheduled{}).
+						Where("contact_reminder_id = ? AND triggered_at IS NULL AND start_date IS NOT NULL AND scheduled_at <= ?", r.ID, time.Now().UTC().Truncate(time.Minute)).
+						Count(&due).Error; err != nil || due != 1 {
+						t.Fatalf("expected a due reminder on the paused channel, got %d: %v", due, err)
 					}
 					mailer := &mockMailer{}
 					NewReminderSchedulerService(ctx.db, mailer, nil).ProcessDueReminders()

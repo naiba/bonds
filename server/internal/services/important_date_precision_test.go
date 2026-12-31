@@ -561,7 +561,13 @@ func TestImportantDateAgeRequiresValidBirthday(t *testing.T) {
 		t.Fatal(err)
 	}
 	contacts := NewContactService(ctx.db)
-	thisYear := time.Now().Year()
+	// Hold the instant fixed across the host's year boundary. The test
+	// viewer is in UTC, even when the host is already in January.
+	instant := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	thisYear := instant.Year()
+	if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).Update("timezone", "UTC").Error; err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name                  string
 		year, month, day, age *int
@@ -577,7 +583,7 @@ func TestImportantDateAgeRequiresValidBirthday(t *testing.T) {
 		{"year", new(thisYear - 30), nil, nil, nil, "25_34"},
 		{"month", new(thisYear - 30), new(7), nil, nil, "25_34"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		check := func(t *testing.T) {
 			d := models.ContactImportantDate{ContactID: ctx.contactID, Label: "Birthday", ContactImportantDateTypeID: &kind.ID, Year: tc.year, Month: tc.month, Day: tc.day, IsYearUnknown: tc.year == nil}
 			if err := ctx.db.Create(&d).Error; err != nil {
 				t.Fatal(err)
@@ -623,6 +629,9 @@ func TestImportantDateAgeRequiresValidBirthday(t *testing.T) {
 				return
 			}
 			t.Error("report missing age dimension")
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			atReminderTime(t, instant.Format("2006-01-02 15:04"), check)
 		})
 	}
 }
