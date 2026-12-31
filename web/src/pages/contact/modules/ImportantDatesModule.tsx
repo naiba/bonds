@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { Card, Button, theme } from "antd";
+import { Card, Button, ConfigProvider, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
@@ -69,8 +69,10 @@ export default function ImportantDatesModule({
     },
   });
   // Editing a partial date can also fill in a day when precision changes.
-  const waitForPreferences =
-    dateFormats.isPending || dateFormats.isLoadingError;
+  // An explicit disabled={false} overrides the temporary layout's lock.
+  const { componentDisabled } = ConfigProvider.useConfig();
+  const editorDisabled =
+    componentDisabled || dateFormats.isPending || dateFormats.isLoadingError;
   const altCalendar = prefs?.enable_alternative_calendar ?? false;
 
   const { data: dateTypes = [] } = useQuery<ImportantDateTypeResponse[]>({
@@ -121,7 +123,7 @@ export default function ImportantDatesModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
-          disabled={waitForPreferences}
+          disabled={editorDisabled}
           onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
@@ -135,7 +137,7 @@ export default function ImportantDatesModule({
         isLoading={isLoading}
         alternativeCalendarEnabled={altCalendar}
         dateFormats={dateFormats}
-        onEdit={waitForPreferences ? undefined : openEdit}
+        onEdit={editorDisabled ? undefined : openEdit}
         onDelete={(id) => {
           deleteMutation.mutate({
             kind: "delete",

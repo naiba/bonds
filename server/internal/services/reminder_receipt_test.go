@@ -358,3 +358,87 @@ func TestConfirmedBirthdayDuringStorageOutage(t *testing.T) {
 		}
 	})
 }
+
+func TestUpcomingDuringBirthdayReceiptRecovery(t *testing.T) {
+	for _, mode := range []string{"disabled", "deleted", "evening", "active", "other-user", "changed-date"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-19 06:00", func(t *testing.T) {
+				check := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				ch := reminderChannelForTest(t, ctx)
+				check(ctx.db.Model(&ch).Updates(map[string]any{"preferred_time": "07:00", "verified_at": time.Now()}).Error)
+				if mode == "evening" {
+					addEveningChannel(t, ctx)
+				}
+				id := decemberBirthdayReminder(t, ctx)
+				blocked := true
+				const hook = "test:delay_birthday_history"
+				check(ctx.db.Callback().Create().Before("gorm:create").Register(hook, func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Dest.(*models.UserNotificationSent); ok && blocked {
+						tx.AddError(errors.New("history unavailable"))
+					}
+				}))
+				defer ctx.db.Callback().Create().Remove(hook)
+				mail := &mockMailer{}
+				time.Sleep(time.Hour)
+				NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+				var claim models.ContactReminderDeliveryClaim
+				check(ctx.db.First(&claim, "contact_reminder_id=?", id).Error)
+				if claim.Receipt == nil || len(mail.calls) != 1 {
+					t.Fatal("missing durable confirmation")
+				}
+				ns := NewNotificationService(ctx.db)
+				if mode == "deleted" {
+					check(ns.Delete(ch.ID, ctx.userID))
+				} else if mode != "active" {
+					_, err := ns.Toggle(ch.ID, ctx.userID)
+					check(err)
+				}
+				want := "2027-12-19"
+				if mode == "evening" {
+					want = "2026-12-19"
+				}
+				if mode == "other-user" || mode == "changed-date" {
+					var receipt reminderReceipt
+					check(json.Unmarshal([]byte(*claim.Receipt), &receipt))
+					if mode == "other-user" {
+						receipt.UserID = "another-member"
+					} else {
+						receipt.Date = new(18)
+					}
+					altered, err := json.Marshal(receipt)
+					check(err)
+					check(ctx.db.Model(&claim).UpdateColumn("receipt", string(altered)).Error)
+					want = "2026-12-19"
+				}
+				list, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+				check(err)
+				if len(list) != 1 || list[0].ID != id {
+					t.Fatal("missing reminder")
+				}
+				t.Logf("before history next=%s want=%s", ptrToStr(list[0].NextOccurrence), want)
+				if ptrToStr(list[0].NextOccurrence) != want {
+					t.Error("wrong upcoming delivery")
+				}
+				if mode == "other-user" || mode == "changed-date" {
+					return
+				}
+				blocked = false
+				for range 2 {
+					NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+				}
+				var r models.ContactReminder
+				check(ctx.db.First(&r, id).Error)
+				if r.NumberTimesTriggered != 1 || len(mail.calls) != 1 {
+					t.Fatalf("count=%d sends=%d", r.NumberTimesTriggered, len(mail.calls))
+				}
+				assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "contact_reminder_id", id, 0)
+			})
+		})
+	}
+}

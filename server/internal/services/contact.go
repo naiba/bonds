@@ -518,7 +518,6 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		contact.FirstMetThroughContactID = req.FirstMetThroughContactID
 		contact.StayInTouchFrequencyDays = req.StayInTouchFrequencyDays
 		contact.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(req.LastTalkedTo, req.StayInTouchFrequencyDays)
-		contact.LastUpdatedAt = &now
 		// The profile form echoes historical dates, including years no longer
 		// accepted on write. An unrelated edit must leave those columns alone.
 		changeFirstMet := editsProfileField(req, "first_met_at") && !matchesContactFirstMet(&contact, req)
@@ -534,15 +533,22 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			contact.NeedsVerification = *req.NeedsVerification
 		}
 
-		columns = append(columns, "last_updated_at")
+		// last_updated_at arbitrates incoming CardDAV revisions. A form
+		// receipt, label change or local-only field is not a vCard edit.
+		if nameChanged {
+			contact.LastUpdatedAt = &now
+			columns = append(columns, "last_updated_at")
+		}
 		if editsProfileField(req, "last_talked_to") || editsProfileField(req, "stay_in_touch_frequency_days") {
 			columns = append(columns, "stay_in_touch_trigger_date")
 		}
 		if changeFirstMet {
 			columns = append(columns, "first_met_at", "first_met_is_instant", "first_met_date_precision", "first_met_year", "first_met_month", "first_met_day")
 		}
-		if err := updateContactProfile(tx, &contact, vaultID, columns...); err != nil {
-			return err
+		if len(columns) > 0 {
+			if err := updateContactProfile(tx, &contact, vaultID, columns...); err != nil {
+				return err
+			}
 		}
 		// A mixed edit needs one publication even when only the name
 		// changes on the card. A date-only batch can be entirely local.
@@ -559,12 +565,32 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 				return err
 			}
 		} else if req.ImportantDateChanges != nil {
-			if err := publication.WriteCalendarDate(tx, contactID, writeDates); err != nil {
+			// A batch can add and remove a birthday in the same save.
+			// Compare the final card even on a pull-only subscription.
+			before, err := projectedCardDates(tx, contactID)
+			if err != nil {
 				return err
+			}
+			if err := writeDates(); err != nil {
+				return err
+			}
+			after, err := projectedCardDates(tx, contactID)
+			if err != nil {
+				return err
+			}
+			if before.birthday != after.birthday {
+				if err := markLocalVCardChanged(tx, contactID, vaultID); err != nil {
+					return err
+				}
+			}
+			if before != after {
+				if err := publication.Queue(tx, contactID); err != nil {
+					return err
+				}
 			}
 		}
 
-		if s.feedRecorder != nil {
+		if s.feedRecorder != nil && (len(columns) > 0 || req.ImportantDateChanges != nil) {
 			desc := "Updated contact " + req.FirstName
 			if err := NewFeedRecorder(tx).Record(contact.ID, "", ActionContactUpdated, desc, nil, nil); err != nil {
 				return err
@@ -707,9 +733,8 @@ func (s *ContactService) MarkCaughtUp(contactID, vaultID, userID string) (*dto.C
 		now := tx.NowFunc()
 		c.LastTalkedTo = &now
 		c.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(c.LastTalkedTo, c.StayInTouchFrequencyDays)
-		c.LastUpdatedAt = &now
 		return nil
-	}, "last_talked_to", "stay_in_touch_trigger_date", "last_updated_at")
+	}, "last_talked_to", "stay_in_touch_trigger_date")
 }
 
 func (s *ContactService) QuickSearch(vaultID, term, userID string) ([]dto.ContactSearchItem, error) {

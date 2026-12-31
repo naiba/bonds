@@ -1,6 +1,7 @@
 package services
 
 import (
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -84,6 +85,14 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 	if len(ids) == 0 {
 		return nil
 	}
+	// Read durable confirmations first. If the scheduler consumes one
+	// during this read, the later history query sees the committed result.
+	// A disabled or deleted channel may no longer have a joined schedule.
+	var claims []models.ContactReminderDeliveryClaim
+	if err := db.Select("contact_reminder_id", "user_notification_channel_id", "receipt").
+		Where("contact_reminder_id IN ? AND receipt IS NOT NULL", ids).Find(&claims).Error; err != nil {
+		return err
+	}
 	var saved []models.ContactReminderStart
 	if err := db.Where("user_id = ? AND contact_reminder_id IN ?", user.ID, ids).Find(&saved).Error; err != nil {
 		return err
@@ -119,6 +128,24 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		day time.Time
 	}
 	delivered := make(map[occurrence]bool)
+	type channelDay struct {
+		occurrence
+		channel uint
+	}
+	confirmed := make(map[channelDay]time.Time)
+	for _, claim := range claims {
+		var receipt reminderReceipt
+		if err := json.Unmarshal([]byte(*claim.Receipt), &receipt); err != nil {
+			return err
+		}
+		r := byID[claim.ContactReminderID]
+		if receipt.UserID != user.ID || reminderDateChanged(r, receipt.originalSeries()) || receipt.Day.IsZero() {
+			continue
+		}
+		key := occurrence{r.ID, civilDay(receipt.Day)}
+		delivered[key] = true
+		confirmed[channelDay{key, claim.UserNotificationChannelID}] = time.Time(receipt.SentAt)
+	}
 	// Channel deletion removes the joined rows above. The personal date
 	// only suppresses fallback projection, never another real delivery.
 	for _, series := range saved {
@@ -134,6 +161,14 @@ func loadReminderScheduleDates(db *gorm.DB, user *models.User, reminders []model
 		for end < len(rows) && rows[end].ContactReminderID == r.ID {
 			row := &rows[end]
 			row.UserNotificationChannel.User = user
+			// The original row can still look pending, including after
+			// a rebuild. Never consume a different channel's real delivery.
+			if row.TriggeredAt == nil && len(confirmed) > 0 {
+				day := scheduledReminderDay(row, loc)
+				if sent, ok := confirmed[channelDay{occurrence{r.ID, day}, row.UserNotificationChannelID}]; ok {
+					row.TriggeredAt = &sent
+				}
+			}
 			if r.Type != "one_time" && row.TriggeredAt != nil {
 				day, _ := deliveredReminderDay(r, row, loc)
 				delivered[occurrence{r.ID, day}] = true

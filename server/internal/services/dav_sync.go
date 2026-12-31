@@ -6,10 +6,12 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -293,7 +295,7 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sub, password, err := s.clientService.beginPull(subID, vaultID)
+	sub, password, err := s.clientService.beginPull(subID, vaultID, scheduled)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +307,7 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	// 仅推送（push-only）的订阅不能从远端读取：这个函数做的是“拉取”，
 	// 会把远端的联系人导入本地，并且把远端的删除当成本地删除来执行。
 	// 用户选仅推送就是要 Bonds 作为唯一的数据来源。
-	if sub.SyncWay&SyncWayPull == 0 {
+	if sub.SyncWay&SyncWayPull == 0 || scheduled && !sub.Active {
 		return result, nil
 	}
 
@@ -404,6 +406,30 @@ func completeDavSyncListing(resp *carddav.SyncResponse) bool {
 	return true
 }
 
+// Only one batch of full cards stays resident. Deferred renames need
+// the UID and path during planning, then replay the same verified bytes.
+type davCollectionRevision struct {
+	carddav.AddressObject
+	uid    string
+	peer   bool
+	offset int64
+}
+
+func (s *DavSyncService) applyCollectionRevision(item davCollectionRevision, changes *davCollectionPaths, sub *models.AddressBookSubscription, accountID string, result *dto.TriggerSyncResponse) bool {
+	changes.peer, changes.offset = item.peer, item.offset
+	if changes.snapshot != nil {
+		card, err := vcard.ReadSnapshot(io.NewSectionReader(changes.snapshot, item.offset, math.MaxInt64-item.offset))
+		if err != nil {
+			s.logSyncAction(sub.ID, nil, item.Path, item.ETag, "error", "could not read verified CardDAV snapshot")
+			result.Errors++
+			return false
+		}
+		item.Card = card
+	}
+	s.upsertFromObject(item.AddressObject, sub, accountID, result, changes)
+	return true
+}
+
 func (s *DavSyncService) processCollectionUpdates(
 	ctx context.Context,
 	client CardDAVClient,
@@ -430,16 +456,28 @@ func (s *DavSyncService) processCollectionUpdates(
 
 	// A swap can span two batches. Validate the complete snapshot before
 	// any upsert, including an apparently independent create in batch one.
-	type revision struct {
-		object carddav.AddressObject
-		peer   bool
+	const batchSize = 50
+	snapshotError := func() {
+		s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", "could not stage CardDAV snapshot")
+		result.Errors++
 	}
-	verified := make([]revision, len(paths))
-	for i := 0; i < len(paths); i += 50 {
-		end := i + 50
-		if end > len(paths) {
-			end = len(paths)
+	if len(paths) > batchSize {
+		file, err := os.CreateTemp("", "bonds-carddav-*")
+		if err != nil {
+			snapshotError()
+			return
 		}
+		// Unlink the private file immediately where supported, including
+		// on process interruption. Other systems require closing it first.
+		if os.Remove(file.Name()) != nil {
+			defer os.Remove(file.Name())
+		}
+		defer file.Close()
+		changes.snapshot = file
+	}
+	verified := make([]davCollectionRevision, len(paths))
+	for i := 0; i < len(paths); i += batchSize {
+		end := min(i+batchSize, len(paths))
 		batch := paths[i:end]
 
 		changes.peer = false
@@ -475,7 +513,17 @@ func (s *DavSyncService) processCollectionUpdates(
 				result.Errors++
 				continue
 			}
-			verified[i+offset] = revision{obj, changes.peer}
+			item := davCollectionRevision{AddressObject: obj, peer: changes.peer}
+			if file := changes.snapshot; file != nil {
+				position, err := file.Seek(0, io.SeekCurrent)
+				if err != nil || vcard.WriteSnapshot(file, obj.Card) != nil {
+					snapshotError()
+					return
+				}
+				item.offset = position
+				item.Card = nil
+			}
+			verified[i+offset] = item
 		}
 		if result.Errors != 0 {
 			return
@@ -487,8 +535,13 @@ func (s *DavSyncService) processCollectionUpdates(
 		}
 	}
 	for _, item := range verified {
-		changes.peer = item.peer
-		s.upsertFromObject(item.object, sub, accountID, result, &changes)
+		if ctx.Err() != nil {
+			result.Errors++
+			return
+		}
+		if !s.applyCollectionRevision(item, &changes, sub, accountID, result) {
+			return
+		}
 	}
 	s.finishCollection(&changes, sub, accountID, result)
 }
@@ -538,8 +591,10 @@ func (s *DavSyncService) finishCollection(changes *davCollectionPaths, sub *mode
 		s.logSyncAction(sub.ID, nil, sub.AddressBookPath, "", "error", fmt.Sprintf("reconcile renamed cards: %v", err))
 		return
 	}
-	for _, obj := range changes.deferred {
-		s.upsertFromObject(obj, sub, accountID, result, changes)
+	for _, item := range changes.deferred {
+		if !s.applyCollectionRevision(item, changes, sub, accountID, result) {
+			return
+		}
 	}
 }
 
@@ -802,6 +857,15 @@ func (s *DavSyncService) upsertFromObject(
 			}).Create(&mapping).Error
 		}
 
+		// A definite refusal (e.g. HTTP 429) leaves a request but no
+		// digest. Only an accepted independent revision supersedes that
+		// request. The book and contact locks order later edits after this
+		// transaction. A live publisher still owns its queued changes.
+		if state.ContactID == contactID && state.PushRequested && state.PushLeaseUntil == nil && state.CardDigest == "" {
+			if err := matchingDavState(tx, state).UpdateColumn("push_requested", false).Error; err != nil {
+				return err
+			}
+		}
 		uidType := davUIDIsText(obj.Card)
 		// applyVCard keeps the known UID when an update omits it. Keep the
 		// same book's accepted type too. A reused href has a different owner.
@@ -811,7 +875,12 @@ func (s *DavSyncService) upsertFromObject(
 		return acceptDavRevision(tx, contactID, subID, obj.Path, obj.ETag, digest, uidType)
 	})
 	if errors.Is(err, errAwaitDavCollection) {
-		collection[0].deferred = append(collection[0].deferred, obj)
+		paths := collection[0]
+		item := davCollectionRevision{AddressObject: obj, peer: paths.peer, offset: paths.offset, uid: strings.Clone(obj.Card.Value(vcard.FieldUID))}
+		if paths.snapshot != nil {
+			item.Card = nil
+		}
+		paths.deferred = append(paths.deferred, item)
 		return
 	}
 	if errors.Is(err, errPullSuperseded) {
@@ -872,6 +941,13 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 			state, err := resolveDavObject(tx, sub, path)
 			if err != nil || state.ContactID == "" {
 				return err
+			}
+			// The delta cannot prove whose card disappeared at an
+			// unconfirmed create path. Once automatic retries have stopped,
+			// keep its digest for manual readback, but consume this tombstone.
+			// Otherwise the same delta blocks unrelated deletions forever.
+			if sub.SyncWay&SyncWayPush != 0 && exhaustedDavCreate(state) {
+				return nil
 			}
 			// A previous occupant can disappear while our first PUT is
 			// still in flight. Keep the reservation and replay the delta

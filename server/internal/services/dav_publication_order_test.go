@@ -386,7 +386,7 @@ func TestDavPublishedBirthdayRejectsOnlyMatchingConflict(t *testing.T) {
 				push.PushContactChange(id, vault)
 				switch event {
 				case "new_pull":
-					_, _, err := books.beginPull(book.ID, vault)
+					_, _, err := books.beginPull(book.ID, vault, false)
 					checkDavPublication(t, err)
 				case "settings":
 					_, err := books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{SyncWay: SyncWayPull})

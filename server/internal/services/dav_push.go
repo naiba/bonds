@@ -522,8 +522,8 @@ func davURIHasBase(rawURI, rawBase string) bool {
 		return false
 	}
 
-	uriPath := parsedURI.Path
-	basePath := parsedBase.Path
+	uriPath := davEscapedPath(parsedURI)
+	basePath := davEscapedPath(parsedBase)
 	if uriPath == "" {
 		if parsedURI.Host != "" {
 			uriPath = "/"

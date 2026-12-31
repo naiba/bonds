@@ -228,6 +228,33 @@ func lockDavBook(tx *gorm.DB, id, vaultID string, sub *models.AddressBookSubscri
 
 // Host case and collection trailing slashes do not select a different
 // address book. Preserve the mapping and checkpoint on such settings edits.
+// Compare escaped paths before trimming literal separators. RFC 3986
+// permits folding hex case and decoding unreserved characters, but an
+// escaped slash is data inside a segment, not a collection boundary.
+func davEscapedPath(u *url.URL) string {
+	path := u.EscapedPath()
+	if !strings.Contains(path, "%") {
+		return path
+	}
+	var out strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] != '%' {
+			out.WriteByte(path[i])
+			continue
+		}
+		escape := path[i : i+3] // EscapedPath guarantees valid escapes.
+		decoded, _ := url.PathUnescape(escape)
+		c := decoded[0]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-._~", rune(c)) {
+			out.WriteByte(c)
+		} else {
+			out.WriteString(strings.ToUpper(escape))
+		}
+		i += 2
+	}
+	return out.String()
+}
+
 func sameDavLocation(a, b string) bool {
 	if a == b {
 		return true
@@ -241,7 +268,10 @@ func sameDavLocation(a, b string) bool {
 		return false
 	}
 	left.Host, right.Host = strings.ToLower(left.Host), strings.ToLower(right.Host)
-	left.Path, right.Path = strings.TrimSuffix(left.Path, "/"), strings.TrimSuffix(right.Path, "/")
+	if strings.TrimSuffix(davEscapedPath(left), "/") != strings.TrimSuffix(davEscapedPath(right), "/") {
+		return false
+	}
+	left.Path, left.RawPath, right.Path, right.RawPath = "", "", "", ""
 	return left.String() == right.String()
 }
 
@@ -299,14 +329,16 @@ func (s *DavClientService) ListDue() ([]models.AddressBookSubscription, error) {
 
 // Claim the subscription and read the corresponding checkpoint together.
 // A new pull replaces even an interrupted batch. No locks span remote I/O.
-func (s *DavClientService) beginPull(id, vaultID string) (*models.AddressBookSubscription, string, error) {
+func (s *DavClientService) beginPull(id, vaultID string, scheduled bool) (*models.AddressBookSubscription, string, error) {
 	var sub *models.AddressBookSubscription
 	var password string
 	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		// A push-only book has already handled preparation under the
 		// publication lease. Do not retry it here after the budget expires.
 		sub = &models.AddressBookSubscription{}
-		if err := lockDavBook(tx, id, vaultID, sub); err != nil || sub.SyncWay&SyncWayPull == 0 {
+		// Recovery can spend several network round trips outside the lock.
+		// Disabling the book during that time revokes only scheduled pulls.
+		if err := lockDavBook(tx, id, vaultID, sub); err != nil || sub.SyncWay&SyncWayPull == 0 || scheduled && !sub.Active {
 			return err
 		}
 		var err error

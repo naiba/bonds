@@ -79,6 +79,49 @@ it("mounts only the active calendar dialog and removes it after closing", async 
 });
 
 for (const Module of [ImportantDatesModule, RemindersModule]) {
+  it(
+    Module.name + " respects the initial layout lock after preferences load",
+    async () => {
+      list.mockResolvedValue({
+        data: [
+          {
+            id: 21,
+            label: "Trip",
+            year: 2025,
+            month: 2,
+            day: 3,
+            type: "one_time",
+          },
+        ],
+      });
+      const client = new QueryClient();
+      const card = (pending: boolean) => (
+        <QueryClientProvider client={client}>
+          <ConfigProvider componentDisabled={pending}>
+            <App>
+              <MemoryRouter>
+                <Module vaultId="garden" contactId="cedar" />
+              </MemoryRouter>
+            </App>
+          </ConfigProvider>
+        </QueryClientProvider>
+      );
+      // Prime the same preferences cache used by the temporary layout.
+      const view = render(card(false));
+      const add = () => screen.getByRole("button", { name: /add/i });
+      const edit = () => screen.getByRole("button", { name: "edit" });
+      await waitFor(() => expect(edit()).toBeEnabled());
+      expect(add()).toBeEnabled();
+      view.rerender(card(true));
+      expect.soft(add()).toBeDisabled();
+      expect(edit()).toBeDisabled();
+      view.rerender(card(false));
+      expect(add()).toBeEnabled();
+      expect(edit()).toBeEnabled();
+      expect(reserve).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([0, 1])(
     Module.name + " discards pending validation on reopening row %i",
     async (next) => {

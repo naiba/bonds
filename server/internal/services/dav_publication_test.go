@@ -123,7 +123,7 @@ func TestDavFirstPublicationRecovery(t *testing.T) {
 				if scenario == "during_confirmation" {
 					// Start after staging so this reader still owns a live batch
 					// when the confirmation transaction takes the book lock.
-					confirming, _, err = books.beginPull(book.ID, vault)
+					confirming, _, err = books.beginPull(book.ID, vault, false)
 					checkDavPublication(t, err)
 				}
 				if scenario == "during_put" || scenario == "assigned_during_put" {

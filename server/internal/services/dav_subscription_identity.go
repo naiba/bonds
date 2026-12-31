@@ -4,12 +4,14 @@ import (
 	"errors"
 	"maps"
 	"net/url"
+	"os"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav/carddav"
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -52,8 +54,9 @@ func matchesDavBook(path string, sub *models.AddressBookSubscription) bool {
 	if err != nil || !davURIHasBase(path, sub.URI) {
 		return false
 	}
-	parent := strings.LastIndex(u.Path, "/")
-	return sub.AddressBookPath == "" || parent > 0 && strings.TrimRight(base.Path, "/") == u.Path[:parent]
+	objectPath := davEscapedPath(u)
+	parent := strings.LastIndex(objectPath, "/")
+	return sub.AddressBookPath == "" || parent > 0 && strings.TrimRight(davEscapedPath(base), "/") == objectPath[:parent]
 }
 
 func subscriptionBooks(db *gorm.DB, vaultID string) ([]models.AddressBookSubscription, error) {
@@ -89,6 +92,14 @@ func legacyDavContacts(db *gorm.DB, sub *models.AddressBookSubscription) *gorm.D
 func davPublicationCandidates(tx *gorm.DB) *gorm.DB {
 	return tx.Table("contact_subscription_states AS state").
 		Where("state.retiring_uid IS NULL AND (state.pending_create = ? OR state.card_digest <> '')", false)
+}
+
+// An exhausted create has no scheduled worker left to settle it.
+// Preserve its staged digest for explicit recovery, without holding
+// unrelated pull changes behind a checkpoint that can never advance.
+func exhaustedDavCreate(state models.ContactSubscriptionState) bool {
+	return state.PendingCreate && state.PushRequested && state.PushLeaseUntil == nil &&
+		state.ScheduledAttempts >= maxScheduledDavAttempts
 }
 
 func unsentDavCreate(state models.ContactSubscriptionState) bool {
@@ -218,7 +229,9 @@ type davCollectionPaths struct {
 	full     bool
 	paths    map[string]bool
 	updated  map[string]bool
-	deferred []carddav.AddressObject
+	snapshot *os.File
+	offset   int64
+	deferred []davCollectionRevision
 }
 
 func (p davCollectionPaths) removed(sub *models.AddressBookSubscription, path string) bool {
@@ -461,7 +474,7 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 			return err
 		}
 		uid := davMappingUID(state, &contact)
-		if uid == "" || uid == obj.Card.Value(vcard.FieldUID) {
+		if uid == "" || uid == obj.uid {
 			continue
 		}
 		displaced[obj.Path] = state
@@ -479,7 +492,7 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 	moves := make(map[string]models.ContactSubscriptionState)
 	moving := make(map[string]bool)
 	for _, obj := range p.deferred {
-		source, err := p.renamedObject(tx, sub, obj.Card.Value(vcard.FieldUID))
+		source, err := p.renamedObject(tx, sub, obj.uid)
 		if err != nil {
 			return err
 		}
@@ -498,8 +511,19 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 	// replacement. Keep the checkpoint and defer the entire move plan.
 	for _, old := range displaced {
 		if !moving[old.ContactID] && old.PendingCreate && sub.SyncWay&SyncWayPush != 0 &&
-			(old.PushRequested || old.PushLeaseUntil != nil) {
+			(old.PushRequested || old.PushLeaseUntil != nil) && !exhaustedDavCreate(old) {
 			return invalidateDavPull(tx, sub)
+		}
+	}
+	for path, old := range displaced {
+		if !moving[old.ContactID] && sub.SyncWay&SyncWayPush != 0 && exhaustedDavCreate(old) {
+			// The old name has a different owner. Move only the reservation,
+			// as for a reused href on PUT recovery. Explicit recovery must
+			// still check the UID and digest before creating another card.
+			if err := moveDavMapping(tx, sub, &old, davCreatePath(sub, uuid.NewString())); err != nil {
+				return err
+			}
+			delete(displaced, path)
 		}
 	}
 	for path, state := range moves {

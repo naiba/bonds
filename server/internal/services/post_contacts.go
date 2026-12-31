@@ -35,8 +35,10 @@ func advanceContactsLastTalkedTo(tx *gorm.DB, vaultID string, contactIDs []strin
 			continue
 		}
 		values := map[string]any{"last_talked_to": when, "stay_in_touch_trigger_date": calculateStayInTouchTriggerDate(&when, c.StayInTouchFrequencyDays)}
-		if markUpdated {
-			values["last_updated_at"] = tx.NowFunc()
+		// Preserve the historical fallback for contacts without a
+		// revision, without advertising a post as a local card change.
+		if markUpdated && c.LastUpdatedAt == nil {
+			values["last_updated_at"] = c.CreatedAt
 		}
 		result := tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ?", c.ID, vaultID).Updates(values)
 		if result.Error != nil {

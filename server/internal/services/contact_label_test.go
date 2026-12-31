@@ -492,3 +492,144 @@ func TestContactLabelSubmissionRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestContactLabelReservationOrder(t *testing.T) {
+	for _, op := range []string{"other-editor", "legacy", "replace", "by-name", "bulk", "same", "independent"} {
+		t.Run(op, func(t *testing.T) {
+			svc, c, v, db := setupContactLabelTest(t)
+			a := createTestLabel(t, db, v)
+			b := models.Label{VaultID: v, Name: "Separate", Slug: "separate"}
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(db.Create(&b).Error)
+			var member models.UserVault
+			check(db.First(&member, "vault_id=?", v).Error)
+			user := member.UserID
+			reserve := func(label uint) string {
+				r, err := NewContactService(db).PrepareContactEdit(c, v, user, dto.PrepareProfileSubmissionRequest{Kind: "label", TargetID: label})
+				check(err)
+				return r.SubmissionID
+			}
+			req := dto.AddContactLabelRequest{LabelID: a.ID}
+			removing := op == "by-name" || op == "bulk" || op == "same"
+			var pivot uint
+			if removing {
+				p, err := svc.Add(c, v, req)
+				check(err)
+				pivot = p.ID
+			}
+			delayed := reserve(a.ID)
+			want := 1
+			switch op {
+			case "other-editor":
+				p, err := svc.AddWithSubmission(c, v, req, user, reserve(a.ID))
+				check(err)
+				check(svc.RemoveWithSubmission(c, v, p.ID, &a.ID, user, reserve(a.ID)))
+				want = 0
+			case "legacy", "replace":
+				p, err := svc.Add(c, v, req)
+				check(err)
+				if op == "legacy" {
+					check(svc.Remove(c, v, p.ID))
+					want = 0
+				} else {
+					_, err = svc.Update(c, v, p.ID, dto.UpdateContactLabelRequest{LabelID: b.ID})
+					check(err)
+				}
+			case "by-name":
+				_, err := svc.AssignByName(c, v, dto.AssignContactLabelByNameRequest{Name: a.Name})
+				check(err)
+			case "bulk":
+				_, err := svc.AddToContacts(v, a.ID, []string{c})
+				check(err)
+			case "same":
+				_, err := svc.Update(c, v, pivot, dto.UpdateContactLabelRequest{LabelID: a.ID})
+				check(err)
+			case "independent":
+				_, err := svc.AddWithSubmission(c, v, dto.AddContactLabelRequest{LabelID: b.ID}, user, reserve(b.ID))
+				check(err)
+				want = 2
+			}
+			var err error
+			if removing {
+				err = svc.RemoveWithSubmission(c, v, pivot, &a.ID, user, delayed)
+			} else {
+				_, err = svc.AddWithSubmission(c, v, req, user, delayed)
+			}
+			rows, readErr := NewContactLabelService(db).List(c, v)
+			check(readErr)
+			t.Logf("late request=%v assignments=%d", err, len(rows))
+			if (op != "independent" && !errors.Is(err, ErrProfileSubmissionConflict)) || (op == "independent" && err != nil) || len(rows) != want || want == 1 && ((rows[0].LabelID == a.ID) != removing) {
+				t.Fatal("late request changed the accepted assignment")
+			}
+		})
+	}
+}
+
+// A conditional delete has already achieved its goal if the original
+// assignment disappeared, even if its ID now belongs to another label.
+func TestContactLabelConditionalDeleteReceipt(t *testing.T) {
+	for _, change := range []string{"remove", "replace", "restore"} {
+		t.Run(change, func(t *testing.T) {
+			svc, contact, vault, db := setupContactLabelTest(t)
+			first := createTestLabel(t, db, vault)
+			next := models.Label{VaultID: vault, Name: "Winter", Slug: "winter"}
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(db.Create(&next).Error)
+			var member models.UserVault
+			check(db.First(&member, "vault_id=?", vault).Error)
+			row, err := svc.Add(contact, vault, dto.AddContactLabelRequest{LabelID: first.ID})
+			check(err)
+			reserve := func(previous string) *dto.ProfileSubmissionResponse {
+				r, err := NewContactService(db).PrepareContactEdit(contact, vault, member.UserID, dto.PrepareProfileSubmissionRequest{Kind: "label", TargetID: first.ID, PreviousSubmissionID: previous})
+				check(err)
+				return r
+			}
+			key := reserve("").SubmissionID
+			if change == "remove" {
+				check(svc.Remove(contact, vault, row.ID))
+			} else {
+				_, err := svc.Update(contact, vault, row.ID, dto.UpdateContactLabelRequest{LabelID: next.ID})
+				check(err)
+				if change == "restore" {
+					_, err = svc.Update(contact, vault, row.ID, dto.UpdateContactLabelRequest{LabelID: first.ID})
+					check(err)
+				}
+			}
+			remove := func() error {
+				return svc.RemoveWithSubmission(contact, vault, row.ID, &first.ID, member.UserID, key)
+			}
+			err = remove()
+			accepted := reserve(key).PreviousCommitted
+			t.Logf("conditional delete: %v, committed=%v", err, accepted)
+			if change == "restore" {
+				if !errors.Is(err, ErrProfileSubmissionConflict) || accepted {
+					t.Fatal("stale removal accepted for a restored assignment")
+				}
+			} else if err != nil || !accepted {
+				t.Fatal("missing receipt for a completed conditional removal")
+			}
+			if !errors.Is(remove(), ErrProfileSubmissionConflict) {
+				t.Fatal("replayed a resolved submission")
+			}
+			rows, err := NewContactLabelService(db).List(contact, vault)
+			check(err)
+			if change == "remove" {
+				if len(rows) != 0 {
+					t.Fatal("removed assignment returned")
+				}
+			} else if len(rows) != 1 || rows[0].ID != row.ID || change == "restore" && rows[0].LabelID != first.ID || change == "replace" && rows[0].LabelID != next.ID {
+				t.Fatal("lost the new assignment")
+			}
+		})
+	}
+}

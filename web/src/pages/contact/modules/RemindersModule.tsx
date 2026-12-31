@@ -1,5 +1,5 @@
 import { useId, useState, type ComponentProps } from "react";
-import { Card, Button, Form, Input, Select, theme } from "antd";
+import { Card, Button, Form, Input, Select, ConfigProvider, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
@@ -62,8 +62,10 @@ export default function RemindersModule({
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const dateFormats = useDateFormat();
-  const waitForPreferences =
-    dateFormats.isPending || dateFormats.isLoadingError;
+  // An explicit disabled={false} overrides the temporary layout's lock.
+  const { componentDisabled } = ConfigProvider.useConfig();
+  const editorDisabled =
+    componentDisabled || dateFormats.isPending || dateFormats.isLoadingError;
   const scope = {
     vaultId: String(vaultId),
     contactId: String(contactId),
@@ -138,7 +140,7 @@ export default function RemindersModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
-          disabled={waitForPreferences}
+          disabled={editorDisabled}
           onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
@@ -152,7 +154,7 @@ export default function RemindersModule({
         alternativeCalendarEnabled={altCalendar}
         dateFormats={dateFormats}
         frequencyOptions={frequencyOptions}
-        onEdit={waitForPreferences ? undefined : openEdit}
+        onEdit={editorDisabled ? undefined : openEdit}
         onDelete={(id) => {
           deleteMutation.mutate({
             kind: "delete",
