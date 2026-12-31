@@ -43,7 +43,7 @@ func TestDeviceBirthdayNameComponents(t *testing.T) {
 			path = rec.Header().Get("Location")
 		}
 	}
-	read := func(expected, day string) {
+	read := func(expected, day string, formatted ...string) {
 		t.Helper()
 		req := httptest.NewRequest("GET", path, nil)
 		req.SetBasicAuth(email, password)
@@ -55,12 +55,23 @@ func TestDeviceBirthdayNameComponents(t *testing.T) {
 			t.Fatal("device GET", rec.Code, err)
 		}
 		id, tag = card.Value("UID"), rec.Header().Get("ETag")
+		if len(formatted) > 0 && card.Value("FN") != formatted[0] {
+			t.Errorf("expected FN %q, got %q", formatted[0], card.Value("FN"))
+		}
 		t.Logf("%s expected N=%q day=%s response=%q", db.Dialector.Name(), expected, day, raw)
 		if !strings.Contains(raw, "\r\nN:"+expected+"\r\n") || strings.ReplaceAll(card.Value("BDAY"), "-", "") != "199204"+day {
 			t.Error("incorrect name or birthday")
 		}
 	}
 	const original = `Grove\;West;June;Rose;Dr;II`
+	write(";;Rose;Dr;II", "Dr Rose II", "07")
+	read(";;Rose;Dr;II", "07", "Dr Rose II")
+	write("", "Dr Rose II", "08")
+	read(";;Rose;Dr;II", "08", "Dr Rose II")
+	write(";;Rose", "Dr Rose Rose II", "09")
+	read(";Rose;Rose;Dr;II", "09", "Dr Rose Rose II")
+	write(";;Rose;Dr;II", "Dr Rose II", "10")
+	read(";;Rose;Dr;II", "10", "Dr Rose II")
 	write(original, "June", "11")
 	read(original, "11")
 	svc := services.NewContactService(db)
@@ -85,7 +96,7 @@ func TestDeviceBirthdayNameComponents(t *testing.T) {
 	write("Grove;June;;;", "June", "14")
 	read("Grove;June;;;", "14")
 	write(";;Mary;Rev;IV", "June", "15")
-	read(";June;Mary;Rev;IV", "15")
+	read(";June;Mary;Rev;IV", "15", "Rev June Mary IV")
 }
 
 func TestDeviceComponentLists(t *testing.T) {

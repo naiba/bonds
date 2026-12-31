@@ -449,3 +449,50 @@ func TestSubscriptionBirthdayPrecisionAndDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscriptionFormattedName(t *testing.T) {
+	pull, books, _, vault, user, _ := setupDavSyncTest(t)
+	sub := createPushSubscription(t, books, vault, user, SyncWayPull)
+	obj := carddav.AddressObject{Path: "/contacts/rose.vcf"}
+	pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
+		syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+			return &carddav.SyncResponse{SyncToken: obj.ETag, Updated: []carddav.AddressObject{obj}}, nil
+		},
+		multiGetFn: func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+			return []carddav.AddressObject{obj}, nil
+		},
+	}})
+	var id string
+	for _, step := range []struct {
+		tag, fn, first, export, day string
+		created, updated            int
+	}{
+		{"spring", "Dr Rose II", "", "Dr Rose II", "11", 1, 0},
+		{"summer", "June", "June", "Dr June Rose II", "12", 0, 1},
+		{"autumn", "Dr Rose II", "", "Dr Rose II", "13", 0, 1},
+		{"autumn", "Dr Rose II", "", "Dr Rose II", "13", 0, 0},
+	} {
+		obj.ETag = step.tag
+		var err error
+		obj.Card, err = vcard.NewDecoder(strings.NewReader("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:rose\r\nN:;;Rose;Dr;II\r\nFN:" + step.fn + "\r\nBDAY:199204" + step.day + "\r\nEND:VCARD\r\n")).Decode()
+		checkDavPublication(t, err)
+		result, err := pull.SyncSubscription(t.Context(), sub.ID, vault)
+		checkDavPublication(t, err)
+		var people []models.Contact
+		checkDavPublication(t, preloadContactVCardRelations(pull.db).Find(&people).Error)
+		if len(people) != 1 || id != "" && people[0].ID != id || result.Errors != 0 || result.Created != step.created || result.Updated != step.updated || result.Skipped != 1-step.created-step.updated {
+			t.Fatalf("%s contacts=%d result=%+v", step.tag, len(people), result)
+		}
+		person := people[0]
+		id = person.ID
+		var state models.ContactSubscriptionState
+		var book models.AddressBookSubscription
+		checkDavPublication(t, pull.db.First(&state, "contact_id=?", id).Error)
+		checkDavPublication(t, pull.db.First(&book, "id=?", sub.ID).Error)
+		card := BuildContactVCard(&person)
+		t.Logf("%s first=%q FN=%q N=%q birthday=%q result=%+v", step.tag, ptrToStr(person.FirstName), card.Value("FN"), card.Value("N"), card.Value("BDAY"), result)
+		if ptrToStr(person.FirstName) != step.first || card.Value("FN") != step.export || card.Value("N") != ";"+step.first+";Rose;Dr;II" || len(person.ImportantDates) != 1 || card.Value("BDAY") != "1992-04-"+step.day || state.DistantEtag != step.tag || ptrToStr(book.DistantSyncToken) != step.tag || state.PushRequested {
+			t.Errorf("%s invalid name, date or revision, expected %q", step.tag, step.export)
+		}
+	}
+}

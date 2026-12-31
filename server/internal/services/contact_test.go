@@ -1763,3 +1763,24 @@ func TestUpdateContact_KeepsTemplateWhenRequestOmitsIt(t *testing.T) {
 		t.Fatalf("stored template_id = %v, want %d", stored.TemplateID, template.ID)
 	}
 }
+
+func TestEditStructuredNameWithoutGivenName(t *testing.T) {
+	svc, vault, user, _ := setupContactTest(t)
+	person := models.Contact{VaultID: vault, MiddleName: new("Rose"), Prefix: new("Dr"), Suffix: new("II")}
+	if err := svc.db.Create(&person).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.UpdateContact(person.ID, vault, user, dto.UpdateContactRequest{ChangedFields: &[]string{"suffix"}, Suffix: "III"})
+	if err != nil || result.FirstName != "" || result.MiddleName != "Rose" || result.Suffix != "III" {
+		t.Fatalf("editing an imported structured name failed: %v", err)
+	}
+	if _, err := svc.UpdateContact(person.ID, vault, user, dto.UpdateContactRequest{}); !errors.Is(err, ErrContactNameRequired) {
+		t.Fatalf("allowed removing the whole name: %v", err)
+	}
+	if _, err := svc.UpdateContact(person.ID, vault, user, dto.UpdateContactRequest{FirstName: "June", MiddleName: "Rose"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpdateContact(person.ID, vault, user, dto.UpdateContactRequest{MiddleName: "Rose"}); !errors.Is(err, ErrContactNameRequired) {
+		t.Fatalf("allowed clearing the given name: %v", err)
+	}
+}

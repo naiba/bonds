@@ -140,3 +140,11 @@ describe("formatContactInitials", () => {
     expect(formatContactInitials("%first_name% {nickname? (%nickname%)} %last_name%", noNickname)).toBe("JB");
   });
 });
+
+it("uses the sole middle name for the display and initials", () => {
+  const name = { middle_name: "Rose", prefix: "Dr", suffix: "II" };
+  for (const order of ["%first_name% %last_name%", "%first_name% %middle_name%"]) {
+    expect(formatContactName(order, name)).toBe("Dr Rose II");
+    expect(formatContactInitials(order, name)).toBe("R");
+  }
+});

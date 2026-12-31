@@ -199,6 +199,8 @@ type ContactEditFormValues = Omit<
   important_dates?: ContactImportantDateDraft[];
 };
 
+const structuredNameFields = ["middle_name", "last_name", "prefix", "suffix"] as const;
+
 type MoveContactMutationOperation = {
   readonly source: ContactQueryScope;
   readonly target: ContactQueryScope;
@@ -851,6 +853,14 @@ export default function ContactDetail() {
   const contactScope = createContactQueryScope(vaultId, cId);
   const editor = useContactEditSession<ProfileBaseline>(contactScope);
   const editSession = editor.session;
+  // Imported contacts can have an N with no given name. Only those
+  // profiles may keep a structured name without a first name or nickname.
+  const original = editSession?.value.initialValues;
+  const retainsStructuredName = (get: (key: string) => string | undefined) =>
+    !original?.first_name?.trim() &&
+    !original?.nickname?.trim() &&
+    structuredNameFields.some((key) => original?.[key]?.trim()) &&
+    structuredNameFields.some((key) => get(key)?.trim());
   const editRevision = useRef(0);
   const profileRevision = useRef(0);
   const pendingSaves = useRef(
@@ -2303,12 +2313,16 @@ export default function ContactDetail() {
               name="first_name"
               label={t("contact.detail.first_name")}
               style={{ flex: 2 }}
-              dependencies={["nickname"]}
+              dependencies={["nickname", ...structuredNameFields]}
               rules={[
                 ({ getFieldValue }) => ({
                   validator: (_, value) => {
                     const nickname = getFieldValue("nickname");
-                    if (!value?.trim() && !nickname?.trim()) {
+                    if (
+                      !value?.trim() &&
+                      !nickname?.trim() &&
+                      !retainsStructuredName(getFieldValue)
+                    ) {
                       return Promise.reject(
                         new Error(t("contact.form.name_or_nickname_required")),
                       );
@@ -2349,12 +2363,16 @@ export default function ContactDetail() {
               name="nickname"
               label={t("contact.detail.nickname")}
               style={{ flex: 1 }}
-              dependencies={["first_name"]}
+              dependencies={["first_name", ...structuredNameFields]}
               rules={[
                 ({ getFieldValue }) => ({
                   validator: (_, value) => {
                     const firstName = getFieldValue("first_name");
-                    if (!value?.trim() && !firstName?.trim()) {
+                    if (
+                      !value?.trim() &&
+                      !firstName?.trim() &&
+                      !retainsStructuredName(getFieldValue)
+                    ) {
                       return Promise.reject(
                         new Error(t("contact.form.name_or_nickname_required")),
                       );

@@ -467,3 +467,55 @@ func TestSoftBreakBeforeCompleteBirthday(t *testing.T) {
 		})
 	}
 }
+
+func TestSoftBreakCardMarkers(t *testing.T) {
+	const begin = "BEGIN:VCARD\r\n"
+	const version = "VERSION:2.1\r\n"
+	const note = "NOTE;ENCODING=QUOTED-PRINTABLE:Read=20=\r\n"
+	const end = "END:VCARD\r\n"
+	const next = begin + "VERSION:4.0\r\nFN:Willow\r\n" + end
+	for _, marker := range []string{"BEGIN:VCARD", "end:vcard"} {
+		for _, order := range []string{"early", "late"} {
+			t.Run(marker+"/"+order, func(t *testing.T) {
+				body := "FN:Cedar\r\n" + note + marker + "\r\nTEL:123\r\nBDAY:19920411\r\n"
+				if order == "early" {
+					body = version + body
+				} else {
+					body += "VER\r\n SION:2.1\r\n"
+				}
+				wire := begin + body + end
+				d := NewDecoder(iotest.OneByteReader(strings.NewReader(wire + next)))
+				for _, decoder := range []*Decoder{d, NewDecoder(SingleCardBody{io.NopCloser(strings.NewReader(wire))})} {
+					c, err := decoder.Decode()
+					if err != nil || c.Value("NOTE") != "Read "+marker || c.Value("FN") != "Cedar" || c.Value("BDAY") != "19920411" || c.Value("TEL") != "123" || len(c["VERSION"]) != 1 {
+						t.Errorf("lost continued text or owner: note=%q name=%q birthday=%q err=%v", c.Value("NOTE"), c.Value("FN"), c.Value("BDAY"), err)
+					}
+				}
+				if c, err := d.Decode(); err != nil || c.Value("FN") != "Willow" || c.Value("BDAY") != "" {
+					t.Errorf("next contact %q %v", c.Value("FN"), err)
+				}
+				if _, err := d.Decode(); err != io.EOF {
+					t.Errorf("extra contact: %v", err)
+				}
+			})
+		}
+	}
+	for _, boundary := range []string{"", end} {
+		for _, newVersion := range []string{"VERSION:4.0\r\n", version} {
+			wire := begin + version + note + boundary + begin + "FN:Willow\r\n" + newVersion + "BDAY:--0229\r\n" + end
+			d := NewDecoder(strings.NewReader(wire))
+			if c, err := d.Decode(); err == nil || c != nil {
+				t.Errorf("merged truncated note with next card: %v", c)
+			}
+			if c, err := d.Decode(); err != nil || c.Value("FN") != "Willow" || c.Value("BDAY") != "--0229" || c.Value("NOTE") != "" {
+				t.Errorf("lost real boundary %q %v", c.Value("FN"), err)
+			}
+		}
+	}
+	d := NewDecoder(io.MultiReader(strings.NewReader(begin+version+note+begin+"TEL:12"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+	for range 2 {
+		if c, err := d.Decode(); c != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("expected terminal failure in continued text, got %v", err)
+		}
+	}
+}

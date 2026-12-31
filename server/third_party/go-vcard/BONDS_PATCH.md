@@ -46,7 +46,11 @@ Groups, property names and parameter names must be complete tokens. For vCard
 2.1 the decoder consumes quoted-printable soft breaks and BASE64 continuation
 lines within the declared property. Soft breaks can precede free text such
 as a URL or a time. A property-like prefix alone is valid text after a soft
-break. A card boundary, a lost VERSION declaration or a complete BDAY
+break. After a soft break, BEGIN:VCARD can be text in a single 2.1
+card. A separate version declaration identifies the next card even when
+it follows other properties. END:VCARD inside the payload is text when a
+later line closes the same card. A real boundary, a lost VERSION
+declaration or a complete BDAY
 date or date-time remains a truncation error. A date prefix followed
 by prose, such as `BDAY:19920411Tomorrow`, belongs to the continued
 text. For a literal line indistinguishable from a complete birthday,

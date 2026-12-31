@@ -469,6 +469,26 @@ describe("ContactEdit Validation", () => {
     expect(await screen.findByLabelText("First name")).toHaveValue("John");
   });
 
+  it("keeps a structured name editable without inventing a given name", async () => {
+    const data = { id: "c1", prefix: "Dr", middle_name: "Rose", suffix: "II" };
+    vi.mocked(api.contacts.contactsDetail).mockResolvedValue({ data });
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValue({ data });
+    renderWithProviders();
+    await screen.findByRole("heading", { name: "Dr Rose II", level: 2 });
+    fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+    fireEvent.change(await screen.findByDisplayValue("II"), {
+      target: { value: "III" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /save/i }));
+    await waitFor(() =>
+      expect(api.contacts.contactsUpdate).toHaveBeenCalledWith(
+        "v1",
+        "c1",
+        expect.objectContaining({ suffix: "III", changed_fields: ["suffix"] }),
+      ),
+    );
+  }, CONTACT_EDIT_VALIDATION_TIMEOUT_MS);
+
   it(
     "blocks submission if both first_name and nickname are emptied out",
     async () => {

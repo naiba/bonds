@@ -50,6 +50,11 @@ func FormatContactName(nameOrder string, contact *models.Contact, fallback strin
 
 	result = emptyParenthesesRegex.ReplaceAllString(result, "")
 
+	// A structured vCard may supply only an additional name. Default
+	// templates omit it, leaving just the honorifics.
+	if strings.TrimSpace(result) == "" && fields["first_name"] == "" && fields["last_name"] == "" {
+		result = fields["middle_name"]
+	}
 	if prefix := strings.TrimSpace(ptrToString(contact.Prefix)); prefix != "" {
 		result = prefix + " " + result
 	}

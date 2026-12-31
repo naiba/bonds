@@ -52,6 +52,11 @@ export function formatContactName(
   // Remove empty parentheses like "()" left when nickname is empty
   result = result.replace(EMPTY_PARENS, "");
 
+  // Default templates omit middle names, which may be the only name in N.
+  if (!result.trim() && !fieldMap.first_name && !fieldMap.last_name) {
+    result = fieldMap.middle_name;
+  }
+
   // Prepend prefix if present
   const prefix = (contact.prefix ?? "").trim();
   if (prefix) {
@@ -103,6 +108,9 @@ export function formatContactInitials(
     }
   }
 
+  if (!initials.length && !fieldMap.first_name && !fieldMap.last_name) {
+    initials.push(fieldMap.middle_name.trim().charAt(0));
+  }
   return initials.slice(0, 2).join("").toUpperCase() || "?";
 }
 

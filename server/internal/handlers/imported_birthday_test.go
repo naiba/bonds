@@ -42,7 +42,7 @@ func TestBirthdayCharsetImportCommit(t *testing.T) {
 }
 
 func TestPublishedBirthdayAfterNoteContinuation(t *testing.T) {
-	for _, scheme := range []string{"ftp:", "ftp=3A"} {
+	for _, scheme := range []string{"ftp:", "ftp=3A", "BEGIN:VCARD", "END:VCARD"} {
 		for _, order := range []string{"before", "after"} {
 			t.Run(scheme+"/"+order, func(t *testing.T) { testImportedBirthday(t, "vcard", order, scheme) })
 		}
@@ -123,14 +123,19 @@ func testImportedBirthday(t *testing.T, source, mode, continuation string) {
 				bad := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Bad\r\nADR;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:;;Broken=C3;Town;;;\r\nBDAY:19920411\r\nEND:VCARD\r\n"
 				card += bad + strings.Replace(card, "Pine Reader", "Ash Reader", 1)
 			} else if continuation != "" {
-				note := "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\n" + continuation + "//files.example.org/map"
+				text, want := continuation, "Visit our "+continuation
+				if strings.HasPrefix(text, "ftp") {
+					text += "//files.example.org/map"
+					want = "Visit our ftp://files.example.org/map"
+				}
+				note := "NOTE;ENCODING=QUOTED-PRINTABLE:Visit=20=\r\nour=20=\r\n" + text
 				a, b := note, "BDAY:1992-04-09"
 				if mode == "after" {
 					a, b = b, a
 				}
 				first := "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Pine Reader\r\n" + a + "\r\nTEL;HOME:5550101\r\n" + b + "\r\nADR:;;Grove;Town;;;\r\nEND:VCARD\r\n"
 				decoded, err := vcard.NewDecoder(strings.NewReader(first)).Decode()
-				if err != nil || decoded.Value("NOTE") != "Visit our ftp://files.example.org/map" {
+				if err != nil || decoded.Value("NOTE") != want {
 					t.Errorf("note=%q err=%v", decoded.Value("NOTE"), err)
 				}
 				card = first + strings.Replace(card, "FN:Pine Reader", "FN:Ash Reader\r\nTEL:5550102", 1)
@@ -342,6 +347,8 @@ func TestInvalidContactTransferAbortsUpload(t *testing.T) {
 		{"encoded_phone", "item1.TEL;ENCODING=BASE64:KzEyMw=="},
 		{"grouped", "item1.tel;ENCODING=b:%%%"},
 		{"note_before_birthday", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\nBDAY;ENCODING=QUOTED-PRINTABLE:19=ZZ"},
+		{"marker_before_phone", "NOTE;ENCODING=QUOTED-PRINTABLE:Read=\r\nBEGIN:VCARD\r\nTEL;ENCODING=b:%%%"},
+		{"marker_before_birthday", "NOTE;ENCODING=QUOTED-PRINTABLE:Read=\r\nEND:VCARD\r\nBDAY;ENCODING=QUOTED-PRINTABLE:19=ZZ"},
 		{"note_before_phone", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21\r\nTEL;ENCODING=b:%%%"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,6 +392,8 @@ func TestTransferBirthdayFileIsolation(t *testing.T) {
 		{"unsupported_birthday_encoding", prefix + "BDAY;ENCODING=UNKNOWN:19920411" + end, "", ""},
 		{"empty", prefix + "BDAY;ENCODING=:20240815" + end, "", ""},
 		{"duplicate", prefix + "BDAY;ENCODING=b;ENCODING=b:20240815" + end, "", ""},
+		{"begin_text", prefix + "NICKNAME;ENCODING=QUOTED-PRINTABLE:Read=\r\nBEGIN:VCARD\r\nBDAY:19920411" + end, "Cedar", "19920411"},
+		{"end_text", prefix + "NICKNAME;ENCODING=QUOTED-PRINTABLE:Read=\r\nEND:VCARD\r\nBDAY:19920411" + end, "Cedar", "19920411"},
 		{"unclosed", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\n", "", ""},
 		{"truncated", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=" + end, "", ""},
 		{"before_group", prefix + "NOTE;ENCODING=QUOTED-PRINTABLE:Back=\r\nitem1.BDAY:19920411" + end, "", ""},
@@ -412,6 +421,12 @@ func TestTransferBirthdayFileIsolation(t *testing.T) {
 				card, e := vcard.NewDecoder(res.Body).Decode()
 				name := card.Value("FN")
 				date, ok := want[name]
+				if name == "Cedar" && strings.HasSuffix(tc.name, "_text") {
+					marker := strings.ToUpper(strings.TrimSuffix(tc.name, "_text")) + ":VCARD"
+					if card.Value("NICKNAME") != "Read"+marker {
+						t.Errorf("lost nickname %q", card.Value("NICKNAME"))
+					}
+				}
 				t.Log(name, card.Value("BDAY"))
 				if e != nil || res.Code != 200 || !ok || (date == "--0229" && card.Value("BDAY") != "--0229" && card.Value("BDAY") != "--02-29") || strings.ReplaceAll(card.Value("BDAY"), "-", "") != strings.ReplaceAll(date, "-", "") {
 					t.Fatalf("incorrect re-export %v %v", card, e)

@@ -78,3 +78,40 @@ func TestVCardTextIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestVCardFormattedNameRoundTrip(t *testing.T) {
+	ts := setupTestServerWithStorage(t)
+	token, _ := ts.registerTestUser(t, "reader@example.test")
+	vault := ts.createTestVault(t, token, "Names")
+	path := "/api/vaults/" + vault.ID + "/contacts"
+	for _, tc := range []struct{ label, name, formatted, first, expected, export string }{
+		{"represented", ";;Rose;Dr;II", "Dr Rose II", "", ";;Rose;Dr;II", "Dr Rose II"},
+		{"spacing", ";;Rose;Dr;II", "Dr  Rose\tII", "", ";;Rose;Dr;II", "Dr Rose II"},
+		{"independent", ";;Mary;Rev;IV", "June", "June", ";June;Mary;Rev;IV", "Rev June Mary IV"},
+		{"repeated", ";;Rose;Dr;II", "Dr Rose Rose II", "Rose", ";Rose;Rose;Dr;II", "Dr Rose Rose II"},
+		{"partial", ";;Rose;Dr;II", "Dr Juniper II", "Juniper", ";Juniper;Rose;Dr;II", "Dr Juniper Rose II"},
+		{"substring", ";;Rose;Dr;II", "Drake PrimRose", "Drake PrimRose", ";Drake PrimRose;Rose;Dr;II", "Dr Drake PrimRose Rose II"},
+		{"explicit", ";Rose;Rose;Dr;II", "Dr Rose II", "Rose", ";Rose;Rose;Dr;II", "Dr Rose Rose II"},
+		{"list", `;;Rose,May\,Jo;Dr;II`, `Dr Rose\,May\,Jo II`, "", `;;Rose,May\,Jo;Dr;II`, "Dr Rose,May,Jo II"},
+		{"only_middle", ";;Rose;;", "Rose", "", ";;Rose;;", "Rose"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			wire := "BEGIN:VCARD\r\nVERSION:4.0\r\nN:" + tc.name + "\r\nFN:" + tc.formatted + "\r\nBDAY:19920411\r\nEND:VCARD\r\n"
+			for _, stage := range []string{"upload", "reimport"} {
+				rec := ts.doMultipartUpload(t, path+"/import", token, "file", "names.vcf", "text/vcard", []byte(wire))
+				var result dto.VCardImportResponse
+				if rec.Code != 201 || json.Unmarshal(parseResponse(t, rec).Data, &result) != nil || len(result.Contacts) != 1 || result.SkippedCount != 0 {
+					t.Fatal(stage, rec.Code)
+				}
+				contact := result.Contacts[0]
+				get := ts.doRequest("GET", path+"/"+contact.ID+"/vcard", "", token)
+				wire = get.Body.String()
+				card, err := vcard.NewDecoder(strings.NewReader(wire)).Decode()
+				t.Logf("%s first=%q FN=%q N=%q", stage, contact.FirstName, card.Value("FN"), card.Value("N"))
+				if err != nil || get.Code != 200 || contact.FirstName != tc.first || card.Value("FN") != tc.export || card.Value("BDAY") != "1992-04-11" || !strings.Contains(wire, "\r\nN:"+tc.expected+"\r\n") {
+					t.Errorf("want first=%q FN=%q N=%q, got %q %v", tc.first, tc.export, tc.expected, wire, err)
+				}
+			}
+		})
+	}
+}

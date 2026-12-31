@@ -647,7 +647,7 @@ func preloadContactForCardDAV(db *gorm.DB) *gorm.DB {
 // they support. Update supplied components (including explicit blanks)
 // without dropping stored names on an FN-only or shortened PUT.
 func applyDeviceName(contact *models.Contact, card vcard.Card) {
-	name := services.ContactNameFromVCard(card)
+	name := services.ContactNameFromVCard(card, contact)
 	contact.FirstName = strPtrOrNil(name.GivenName)
 	contact.LastName = strPtrOrNil(name.FamilyName)
 	count := name.ComponentCount()

@@ -67,6 +67,71 @@ async function navigateToTab(
 }
 
 test.describe("Contact Summary Card", () => {
+  test("structured vCard name stays editable across a birthday import", async ({
+    page,
+  }, info) => {
+    await setupVault(page, "structured-name");
+    const contacts = new URL(page.url()).pathname + "/contacts";
+    const headers = {
+      Authorization:
+        "Bearer " + (await page.evaluate(() => localStorage.getItem("token"))),
+    };
+    const card = [
+      "BEGIN:VCARD",
+      "VERSION:2.1",
+      "N:;;Rose;Dr;II",
+      "FN:Dr Rose II",
+      "NOTE;ENCODING=QUOTED-PRINTABLE:Read=",
+      "BEGIN:VCARD",
+      "BDAY:19920411",
+      "END:VCARD",
+      "",
+    ].join("\r\n");
+    const response = await page.request.post("/api" + contacts + "/import", {
+      headers,
+      multipart: {
+        file: {
+          name: "structured-name.vcf",
+          mimeType: "text/vcard",
+          buffer: Buffer.from(card),
+        },
+      },
+    });
+    expect(response.status()).toBe(201);
+    const imported = (await response.json()).data;
+    expect(imported).toMatchObject({ imported_count: 1, skipped_count: 0 });
+    const path = contacts + "/" + imported.contacts[0].id;
+    await page.goto(path);
+    const title = page.getByRole("heading", { name: "Dr Rose II", exact: true, level: 2 });
+    await expect(title).toBeVisible();
+    await title.screenshot({ path: info.outputPath("structured-name.png") });
+    await page
+      .getByRole("button", { name: "edit Edit", exact: true })
+      .first()
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Edit Contact" });
+    await expect(dialog.locator("#first_name")).toHaveValue("");
+    await expect(dialog.locator("#middle_name")).toHaveValue("Rose");
+    await dialog.locator("#suffix").fill("III");
+    const saved = page.waitForResponse(
+      (r) => r.url().endsWith("/api" + path) && r.request().method() === "PUT",
+    );
+    await dialog.getByRole("button", { name: /^Save$/ }).click();
+    expect((await saved).status()).toBe(200);
+    await expect(dialog).toBeHidden();
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Dr Rose III", exact: true, level: 2 }),
+    ).toBeVisible();
+    const exported = await page.request.get("/api" + path + "/vcard", { headers });
+    expect(exported.status()).toBe(200);
+    const lines = (await exported.text()).split("\r\n");
+    expect(lines).toEqual(
+      expect.arrayContaining(["FN:Dr Rose III", "N:;;Rose;Dr;III", "BDAY:1992-04-11"]),
+    );
+    expect(await page.pageErrors()).toEqual([]);
+  });
+
   test("vCard dial links preserve the entire telephone subscriber", async ({
     page,
   }, info) => {

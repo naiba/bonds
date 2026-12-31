@@ -17,5 +17,8 @@ func BuildContactName(c *models.Contact) string {
 	if len(parts) == 0 && c.Nickname != nil && *c.Nickname != "" {
 		parts = append(parts, *c.Nickname)
 	}
+	if len(parts) == 0 && c.MiddleName != nil {
+		return *c.MiddleName
+	}
 	return strings.Join(parts, " ")
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/dto"
@@ -154,7 +155,7 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			if _, _, _, err := parseVCardBirthday(card); err == errUnsupportedBirthday || err == errUnparsedBirthday {
 				delete(card, vcard.FieldBirthday)
 			}
-			nameComponents := ContactNameFromVCard(card)
+			nameComponents := ContactNameFromVCard(card, nil)
 			nickname := card.Value(vcard.FieldNickname)
 
 			title := card.Value(vcard.FieldTitle)
@@ -680,18 +681,60 @@ func buildVCardFormattedName(prefix, firstName, middleName, lastName, suffix str
 	return strings.Join(filled, " ")
 }
 
-// ContactNameFromVCard uses FN as a fallback for missing given and family
-// names. Keep any additional components and the original N field so that
-// a device omitting those components cannot erase them on a birthday edit.
-func ContactNameFromVCard(card vcard.Card) *vcard.Name {
+// ContactNameFromVCard keeps the wire field for list roles and component
+// counts. Only a partial device PUT inherits omitted components.
+func ContactNameFromVCard(card vcard.Card, deviceContact *models.Contact) *vcard.Name {
 	name := card.Name()
 	if name == nil {
 		name = new(vcard.Name)
 	}
+	if deviceContact != nil {
+		count := name.ComponentCount()
+		if count < 3 {
+			name.AdditionalName = ptrToStr(deviceContact.MiddleName)
+		}
+		if count < 4 {
+			name.HonorificPrefix = ptrToStr(deviceContact.Prefix)
+		}
+		if count < 5 {
+			name.HonorificSuffix = ptrToStr(deviceContact.Suffix)
+		}
+	}
 	if name.GivenName == "" && name.FamilyName == "" {
-		name.GivenName = card.Value(vcard.FieldFormattedName)
+		// FN may already include the retained N components. Undo only
+		// one occurrence at each position used by buildVCardFormattedName.
+		// Explicit given names and repetitions inside the name are data.
+		given := card.Value(vcard.FieldFormattedName)
+		given = trimFormattedComponent(given, name.HonorificPrefix, true)
+		given = trimFormattedComponent(given, name.HonorificSuffix, false)
+		name.GivenName = trimFormattedComponent(given, name.AdditionalName, false)
 	}
 	return name
+}
+
+// Require a whole component at the edge, so Dr cannot shorten Drake.
+// Preserve the original text, including spacing, when there is no match.
+func trimFormattedComponent(formatted, part string, prefix bool) string {
+	part = strings.TrimSpace(part)
+	if part == "" {
+		return formatted
+	}
+	text := strings.TrimSpace(formatted)
+	if text == part {
+		return ""
+	}
+	if prefix {
+		if rest, ok := strings.CutPrefix(text, part); ok {
+			if given := strings.TrimLeftFunc(rest, unicode.IsSpace); given != rest {
+				return given
+			}
+		}
+	} else if rest, ok := strings.CutSuffix(text, part); ok {
+		if given := strings.TrimRightFunc(rest, unicode.IsSpace); given != rest {
+			return given
+		}
+	}
+	return formatted
 }
 
 // UpsertContactFromVCard supports direct imports without a subscription.
@@ -734,7 +777,7 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		}
 
 		before := existing
-		nameComponents := ContactNameFromVCard(card)
+		nameComponents := ContactNameFromVCard(card, nil)
 		nickname := card.Value(vcard.FieldNickname)
 		existing.NameLists = nameComponents.Field.ListSeparators()
 		existing.FirstName = strPtrOrNil(nameComponents.GivenName)
@@ -760,7 +803,7 @@ func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID,
 		return existing.ID, "updated", nil
 	}
 
-	nameComponents := ContactNameFromVCard(card)
+	nameComponents := ContactNameFromVCard(card, nil)
 	nickname := card.Value(vcard.FieldNickname)
 	title := card.Value(vcard.FieldTitle)
 	uid := card.Value("UID")

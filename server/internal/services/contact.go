@@ -433,7 +433,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		if !editsProfileField(req, "nickname") {
 			req.Nickname = ptrToStr(contact.Nickname)
 		}
-		if err := validateContactName(req.FirstName, req.Nickname); err != nil {
+		if err := validateContactName(req.FirstName, req.Nickname); err != nil && !retainsStructuredName(contact, req) {
 			return err
 		}
 		if !editsProfileField(req, "last_talked_to") {
@@ -789,6 +789,33 @@ func validateContactBelongsToVault(db *gorm.DB, contactID, vaultID string) error
 		return ErrContactNotFound
 	}
 	return nil
+}
+
+// Imported names can consist entirely of structured components. Keep
+// those profiles editable without allowing an ordinary name to be cleared.
+func retainsStructuredName(contact models.Contact, req dto.UpdateContactRequest) bool {
+	if validateContactName(ptrToStr(contact.FirstName), ptrToStr(contact.Nickname)) == nil {
+		return false
+	}
+	var before, after bool
+	for _, component := range []struct {
+		key    string
+		stored *string
+		value  string
+	}{
+		{"middle_name", contact.MiddleName, req.MiddleName},
+		{"last_name", contact.LastName, req.LastName},
+		{"prefix", contact.Prefix, req.Prefix},
+		{"suffix", contact.Suffix, req.Suffix},
+	} {
+		present := strings.TrimSpace(ptrToStr(component.stored)) != ""
+		before = before || present
+		if editsProfileField(req, component.key) {
+			present = strings.TrimSpace(component.value) != ""
+		}
+		after = after || present
+	}
+	return before && after
 }
 
 func validateContactName(firstName, nickname string) error {

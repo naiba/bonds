@@ -37,10 +37,11 @@ func (e *ReadError) Unwrap() error { return e.Err }
 
 // A Decoder parses cards.
 type Decoder struct {
-	r       *bufio.Reader
-	single  bool
-	pending string
-	readErr *ReadError
+	r         *bufio.Reader
+	single    bool
+	pending   string
+	lookahead *Decoder // buffered lines through the next card's VERSION
+	readErr   *ReadError
 }
 
 // SingleCardBody marks a resource replacement. A file import, in
@@ -131,6 +132,13 @@ func (dec *Decoder) readInputLine(wire *strings.Builder) (string, error) {
 	if dec.readErr != nil {
 		return "", dec.readErr
 	}
+	if dec.lookahead != nil {
+		line, err := dec.lookahead.readLine(false, false, wire)
+		if err != io.EOF {
+			return line, err
+		}
+		dec.lookahead = nil
+	}
 	line, err := dec.readLine(false, false, wire)
 	if err != nil && err != io.EOF {
 		dec.readErr = &ReadError{Err: err}
@@ -149,8 +157,24 @@ func (dec *Decoder) Decode() (Card, error) {
 	var version string
 	var versions int
 	var softBreak bool
+	possibleBegin, possibleEnd := -1, -1
 	for {
+		offset := wire.Len()
 		line, err := dec.readInputLine(body)
+		// An END after a soft break is text if there are still properties
+		// or another END in this card. Never take the next card with it.
+		if possibleEnd >= 0 {
+			if err == io.EOF {
+				break
+			}
+			if err == nil && strings.EqualFold(line, "BEGIN:VCARD") {
+				dec.pending = line
+				break
+			}
+			if line != "" {
+				possibleEnd = -1
+			}
+		}
 		if err == io.EOF && body != nil {
 			return nil, errors.New("vcard: no END field found")
 		}
@@ -160,6 +184,21 @@ func (dec *Decoder) Decode() (Card, error) {
 		if line == "" {
 			softBreak = false
 			continue
+		}
+		if softBreak && (versions == 0 || versions == 1 && version == "2.1") {
+			// A marker can be a whole line of quoted-printable text.
+			// Wait for version evidence before splitting an unfinished
+			// card from its neighbour, including a late VERSION.
+			switch {
+			case strings.EqualFold(line, "BEGIN:VCARD"):
+				possibleBegin = offset
+				softBreak = false
+				continue
+			case strings.EqualFold(line, "END:VCARD"):
+				possibleEnd = wire.Len()
+				softBreak = false
+				continue
+			}
 		}
 		if strings.EqualFold(line, "BEGIN:VCARD") {
 			if body != nil {
@@ -189,6 +228,13 @@ func (dec *Decoder) Decode() (Card, error) {
 			property = grouped
 		}
 		if strings.EqualFold(property, FieldVersion) {
+			if possibleBegin >= 0 && (versions != 0 || key != property || value != "2.1") {
+				// Replay just the buffered prefix. The remainder is still on
+				// the original stream. No property has been decoded yet.
+				dec.lookahead = NewDecoder(strings.NewReader(wire.String()[possibleBegin:]))
+				return nil, errors.New("vcard: no END field found")
+			}
+			possibleBegin = -1
 			versions++
 			if key == property {
 				version = value
@@ -212,7 +258,11 @@ func (dec *Decoder) Decode() (Card, error) {
 	if versions != 1 {
 		version = ""
 	}
-	return NewDecoder(strings.NewReader(wire.String())).decodeProperties(version)
+	frame := wire.String()
+	if possibleEnd >= 0 {
+		frame = frame[:possibleEnd]
+	}
+	return NewDecoder(strings.NewReader(frame)).decodeProperties(version)
 }
 
 func (dec *Decoder) decodeProperties(version string) (Card, error) {
@@ -469,7 +519,7 @@ func (dec *Decoder) decodePayload(key string, field *Field, legacy, binary bool)
 			if err != nil {
 				return errors.New("vcard: truncated encoded property")
 			}
-			if binary && strings.Contains(next, ":") || qp && endsSoftBreak(next) {
+			if binary && strings.Contains(next, ":") || qp && dec.endsSoftBreak(next) {
 				dec.pending = next
 				break
 			}
@@ -541,9 +591,11 @@ func decodeQuotedPrintable(value string, quoted map[int]bool) (string, error) {
 // A soft break owns the following text, even "TEL:123". Preserve the
 // existing protection against silently swallowing a complete birthday
 // (including grouped BDAY) when a legacy exporter truncates a note.
-func endsSoftBreak(line string) bool {
+func (dec *Decoder) endsSoftBreak(line string) bool {
 	if strings.EqualFold(line, "END:VCARD") {
-		return true
+		// Only the final line of the framed payload closes the card.
+		_, err := dec.r.Peek(1)
+		return err == io.EOF
 	}
 	if strings.HasSuffix(line, "=") || !strings.Contains(line, ":") {
 		return false
