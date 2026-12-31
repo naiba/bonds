@@ -972,6 +972,7 @@ func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, d
 
 func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.AddressBookSubscription, result *dto.TriggerSyncResponse) {
 	for _, path := range deletedPaths {
+		var work contactDeletionWork
 		var contactID string
 		err := s.applyPullChange(sub, func(tx *gorm.DB) error {
 			state, err := resolveDavObject(tx, sub, path)
@@ -1015,7 +1016,7 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 			if err != nil {
 				return err
 			}
-			_, err = NewContactService(tx).deleteContactInTransaction(tx, &owners[0])
+			work, err = NewContactService(tx).deleteContactInTransaction(tx, &owners[0])
 			return err
 		})
 		switch {
@@ -1029,11 +1030,7 @@ func (s *DavSyncService) processDeletedPaths(deletedPaths []string, sub *models.
 		case sub.SyncWay == SyncWayPull:
 			result.Skipped++
 		default:
-			if index := s.vcardService.searchService; index != nil {
-				if err := index.DeleteContact(contactID); err != nil {
-					log.Print("Failed to remove deleted contact from search")
-				}
-			}
+			work.removeFromSearch(s.vcardService.searchService)
 			s.logSyncAction(sub.ID, &contactID, path, "", "deleted", "")
 			result.Deleted++
 		}

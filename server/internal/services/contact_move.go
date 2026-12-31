@@ -201,6 +201,10 @@ func (s *ContactMoveService) reindexMovedSearchDocuments(contactIDs []string, co
 	if s.searchService == nil {
 		return nil
 	}
+	if s.searchService.db != nil {
+		return s.searchService.refreshOwnership(contactIDs)
+	}
+	// An engine without a database must use the committed move snapshot.
 	errs := make([]error, 0)
 	for i := range contacts {
 		contacts[i].VaultID = targetVaultID

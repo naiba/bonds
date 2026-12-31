@@ -1,6 +1,7 @@
 package services
 
 import (
+	"log"
 	"sort"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -13,6 +14,22 @@ type contactDeletionWork struct {
 	contactID           string
 	noteIDs             []uint
 	remoteDeleteTargets []contactRemoteDeletionTarget
+}
+
+// Notes are independent search documents even when the contact is soft
+// deleted. Use the IDs captured by the transaction only after it commits.
+func (work contactDeletionWork) removeFromSearch(index *SearchService) {
+	if index == nil {
+		return
+	}
+	if err := index.DeleteContact(work.contactID); err != nil {
+		log.Print("Failed to remove deleted contact from search")
+	}
+	for _, id := range work.noteIDs {
+		if err := index.DeleteNote(id); err != nil {
+			log.Print("Failed to remove deleted contact note from search")
+		}
+	}
 }
 
 func (s *ContactService) DeleteContact(contactID, vaultID string) error {
@@ -84,12 +101,7 @@ func (s *ContactService) deleteContacts(contactIDs []string, vaultID string, che
 
 	// Search and DAV cannot move into the transaction: neither side effect can roll back with the database.
 	for _, work := range works {
-		if s.searchService != nil {
-			_ = s.searchService.DeleteContact(work.contactID)
-			for _, noteID := range work.noteIDs {
-				_ = s.searchService.DeleteNote(noteID)
-			}
-		}
+		work.removeFromSearch(s.searchService)
 	}
 	if s.davPushService != nil {
 		remoteDeleteTargets := make([]contactRemoteDeletionTarget, 0)

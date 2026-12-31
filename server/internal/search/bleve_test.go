@@ -269,3 +269,82 @@ func TestSearchPartialMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestVisibleSearchUpgrade(t *testing.T) {
+	engine, err := NewBleveEngine(t.TempDir() + "/visibility.bleve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	// Earlier versions acknowledged only the name scan, even for hidden contacts.
+	if err := engine.index.SetInternal([]byte("bonds:structured-contact-names:v1"), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := engine.HasStructuredNames(); err != nil || current {
+		t.Fatalf("legacy marker: current=%t err=%v", current, err)
+	}
+	if err := engine.IndexContact("visible", "garden", "Willow", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.IndexNote("1", "garden", "hidden", "", "Willow"); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.IndexContact("other", "elsewhere", "Willow", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ids   []string
+		total int
+	}{
+		{nil, 2}, {[]string{}, 0}, {[]string{"contact:visible", "contact:other"}, 1},
+	} {
+		page, err := engine.SearchVisible("garden", "Wil", 1, 0, tc.ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != tc.total || len(page.Contacts)+len(page.Notes) != min(tc.total, 1) || tc.total == 1 && (len(page.Contacts) != 1 || page.Contacts[0].ID != "visible") {
+			t.Errorf("allowed %v: %+v", tc.ids, page)
+		}
+	}
+}
+
+func TestSearchEqualScoresAcrossPages(t *testing.T) {
+	for _, filtered := range []bool{false, true} {
+		engine, err := NewBleveEngine(t.TempDir() + "/pages")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer engine.Close()
+		var ids []string
+		for _, id := range []string{"3", "1", "2"} {
+			if err := engine.IndexNote(id, "garden", "owner", "", "Cypress"); err != nil {
+				t.Fatal(err)
+			}
+			if filtered {
+				ids = append(ids, "note:"+id)
+			}
+		}
+		seen := make(map[string]bool)
+		for offset := range 3 {
+			page, err := engine.SearchVisible("garden", "Cypress", 1, offset, ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if page.Total != 3 || len(page.Notes) != 1 {
+				t.Fatalf("page %d: %+v", offset, page)
+			}
+			id := page.Notes[0].ID
+			t.Logf("filtered=%t offset=%d id=%s", filtered, offset, id)
+			if seen[id] {
+				t.Errorf("duplicate note %s after unchanged publication", id)
+			}
+			seen[id] = true
+			if offset == 0 {
+				// An unchanged refresh can move the hit to a new segment.
+				if err := engine.IndexNote(id, "garden", "owner", "", "Cypress"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}

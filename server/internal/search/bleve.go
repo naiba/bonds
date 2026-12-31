@@ -71,7 +71,7 @@ func NewBleveEngine(indexPath string) (*BleveEngine, error) {
 
 // The marker belongs to this index, not the database: replacing an
 // index independently must also restore search for existing contacts.
-const structuredNameKey = "bonds:structured-contact-names:v1"
+const structuredNameKey = "bonds:visible-contacts-and-notes:v2"
 
 func (e *BleveEngine) HasStructuredNames() (bool, error) {
 	done, err := e.index.GetInternal([]byte(structuredNameKey))
@@ -80,6 +80,14 @@ func (e *BleveEngine) HasStructuredNames() (bool, error) {
 
 func (e *BleveEngine) MarkStructuredNames() error {
 	return e.index.SetInternal([]byte(structuredNameKey), []byte{1})
+}
+
+// RequireRefresh leaves the existing index readable. A later startup
+// must finish both contact and note batches before marking it current.
+func (e *BleveEngine) RequireRefresh() error {
+	e.rebuild.RLock()
+	defer e.rebuild.RUnlock()
+	return e.index.DeleteInternal([]byte(structuredNameKey))
 }
 
 func (e *BleveEngine) IndexContact(id, vaultID, firstName, lastName, nickname, jobPosition string) error {
@@ -132,17 +140,36 @@ func buildTextQuery(q string) query.Query {
 }
 
 func (e *BleveEngine) Search(vaultID, query string, limit, offset int) (*SearchResponse, error) {
+	return e.SearchVisible(vaultID, query, limit, offset, nil)
+}
+
+// SearchVisible filters both kinds of documents before ranking and paging.
+// A nil list is unrestricted. An empty list has no eligible documents.
+func (e *BleveEngine) SearchVisible(vaultID, text string, limit, offset int, ids []string) (*SearchResponse, error) {
 	e.rebuild.RLock()
 	defer e.rebuild.RUnlock()
 	start := time.Now()
 	// Bug #31 fix: Use both MatchQuery (exact word) and PrefixQuery (prefix/partial)
 	// so that typing "Ali" matches "Alice", matching user expectations from SQL LIKE search.
-	textQuery := buildTextQuery(query)
+	textQuery := buildTextQuery(text)
 	vaultQuery := bleve.NewTermQuery(vaultID)
 	vaultQuery.SetField("vault_id")
-	conjunction := bleve.NewConjunctionQuery(textQuery, vaultQuery)
+	var conjunction query.Query = bleve.NewConjunctionQuery(textQuery, vaultQuery)
+	if ids != nil {
+		if len(ids) == 0 {
+			conjunction = bleve.NewMatchNoneQuery()
+		} else {
+			allowed := bleve.NewBooleanQuery()
+			allowed.AddMust(conjunction)
+			allowed.AddFilter(bleve.NewDocIDQuery(ids))
+			conjunction = allowed
+		}
+	}
 
 	searchRequest := bleve.NewSearchRequestOptions(conjunction, limit, offset, false)
+	// Equal scores otherwise use segment order. An unchanged refresh or a
+	// segment merge between pages can then repeat a hit and hide another.
+	searchRequest.SortBy([]string{"-_score", "_id"})
 	searchRequest.Highlight = bleve.NewHighlightWithStyle("html")
 	searchRequest.Fields = []string{"entity_type", "vault_id", "first_name", "last_name", "nickname", "title", "body", "contact_id"}
 

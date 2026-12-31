@@ -28,11 +28,11 @@ func NewSearchService(engine search.Engine) *SearchService {
 func NewSearchServiceWithDB(db *gorm.DB, engine search.Engine) *SearchService {
 	s := &SearchService{db: db, engine: engine}
 	if bleve, ok := engine.(*search.BleveEngine); ok && db != nil {
-		// Upgrade only contacts, preserving notes. Failed batches are safe
-		// to repeat by document ID on the next startup.
+		// Upgrade in place. Repeating a failed batch by ID is safe and
+		// preserves unrelated documents in an existing index.
 		current, err := bleve.HasStructuredNames()
 		if err == nil && !current {
-			_, err = s.indexAllContacts(db)
+			_, _, err = s.indexDocuments(db)
 		}
 		if err != nil {
 			log.Print("Failed to upgrade contact search. Restart or rebuild the search index.")
@@ -60,7 +60,46 @@ func (s *SearchService) SearchForUser(vaultID, userID, query string, page, perPa
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	return s.hydrateSearchResults(resp, vaultID, userID)
+	// Hydrating a single page cannot repair gaps or count stale matches
+	// on other pages. Only the multi-page case needs a vault-wide ID list.
+	err = ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		if engine, ok := s.engine.(*search.BleveEngine); ok && resp.Total > len(resp.Contacts)+len(resp.Notes) {
+			ids, err := visibleDocumentIDs(tx, vaultID)
+			if err != nil {
+				return err
+			}
+			resp, err = engine.SearchVisible(vaultID, query, perPage, offset, ids)
+			if err != nil {
+				return err
+			}
+		}
+		var err error
+		resp, err = hydrateSearchResults(tx, resp, vaultID, userID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func visibleDocumentIDs(db *gorm.DB, vaultID string) ([]string, error) {
+	var contacts []string
+	if err := db.Model(&models.Contact{}).Where("vault_id = ? AND listed = ?", vaultID, true).Pluck("id", &contacts).Error; err != nil {
+		return nil, err
+	}
+	var notes []uint
+	if err := searchableNotes(db).Where("notes.vault_id = ?", vaultID).Pluck("notes.id", &notes).Error; err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(contacts)+len(notes))
+	for _, id := range contacts {
+		ids = append(ids, "contact:"+id)
+	}
+	for _, id := range notes {
+		ids = append(ids, fmt.Sprintf("note:%d", id))
+	}
+	return ids, nil
 }
 
 func normalizeSearchPagination(page, perPage int) (int, int) {
@@ -73,7 +112,7 @@ func normalizeSearchPagination(page, perPage int) (int, int) {
 	return page, perPage
 }
 
-func (s *SearchService) hydrateSearchResults(resp *search.SearchResponse, vaultID, userID string) (*search.SearchResponse, error) {
+func hydrateSearchResults(db *gorm.DB, resp *search.SearchResponse, vaultID, userID string) (*search.SearchResponse, error) {
 	indexedResultCount := len(resp.Contacts) + len(resp.Notes)
 	contactIDs := make([]string, 0, len(resp.Contacts))
 	for _, result := range resp.Contacts {
@@ -81,13 +120,13 @@ func (s *SearchService) hydrateSearchResults(resp *search.SearchResponse, vaultI
 	}
 	var contacts []models.Contact
 	if len(contactIDs) > 0 {
-		if err := s.db.Where("id IN ? AND vault_id = ? AND listed = ?", contactIDs, vaultID, true).Find(&contacts).Error; err != nil {
+		if err := db.Where("id IN ? AND vault_id = ? AND listed = ?", contactIDs, vaultID, true).Find(&contacts).Error; err != nil {
 			return nil, err
 		}
 	}
 	nameByID := make(map[string]string, len(contacts))
 	if len(contacts) > 0 {
-		formatter, err := newContactNameFormatter(s.db, userID)
+		formatter, err := newContactNameFormatter(db, userID)
 		if err != nil {
 			return nil, err
 		}
@@ -125,11 +164,9 @@ func (s *SearchService) hydrateSearchResults(resp *search.SearchResponse, vaultI
 	var notes []visibleNote
 	if len(noteIDs) > 0 {
 		// Note vault_id alone is insufficient: hidden, soft-deleted, or inconsistent contacts would produce invalid deep links.
-		if err := s.db.Table("notes").
+		if err := searchableNotes(db).
 			Select("notes.id, notes.contact_id").
-			Joins("JOIN contacts ON contacts.id = notes.contact_id").
 			Where("notes.id IN ? AND notes.vault_id = ?", noteIDs, vaultID).
-			Where("contacts.vault_id = ? AND contacts.listed = ? AND contacts.deleted_at IS NULL", vaultID, true).
 			Scan(&notes).Error; err != nil {
 			return nil, err
 		}
@@ -170,7 +207,7 @@ func (s *SearchService) IndexContact(contact *models.Contact) error {
 func (s *SearchService) publishContact(contact *models.Contact, moved bool) error {
 	// A post-commit callback can be overtaken by an edit or move.
 	if s.db != nil {
-		return s.refreshBatch([]string{contact.ID}, moved)
+		return s.refreshBatch([]string{contact.ID})
 	}
 	s.publish.Lock()
 	defer s.publish.Unlock()
@@ -207,20 +244,20 @@ func (s *SearchService) RefreshContacts(ids ...string) {
 	}
 	for len(ids) > 0 {
 		n := min(len(ids), 100)
-		if err := s.refreshBatch(ids[:n], false); err != nil {
+		if err := s.refreshBatch(ids[:n]); err != nil {
 			log.Print("Failed to refresh imported contacts. Rebuild the search index.")
 		}
 		ids = ids[n:]
 	}
 }
 
-func (s *SearchService) refreshBatch(ids []string, moved bool) error {
+func (s *SearchService) refreshBatch(ids []string) error {
 	if _, disabled := s.engine.(*search.NoopEngine); disabled {
 		return nil
 	}
 	var contacts []models.Contact
 	load := func() error {
-		return s.db.Select("id", "vault_id", "prefix", "first_name", "middle_name", "last_name", "suffix", "nickname", "maiden_name", "job_position").Where("id IN ?", ids).Find(&contacts).Error
+		return s.db.Select("id", "vault_id", "prefix", "first_name", "middle_name", "last_name", "suffix", "nickname", "maiden_name", "job_position").Where("id IN ? AND listed = ?", ids, true).Find(&contacts).Error
 	}
 	// Keep bulk reads outside the publication lock. A competing publisher
 	// invalidates the snapshot, so refresh under the lock in that case.
@@ -241,9 +278,6 @@ func (s *SearchService) refreshBatch(ids []string, moved bool) error {
 	for i := range contacts {
 		live[contacts[i].ID] = true
 		if err := s.indexContact(&contacts[i]); err != nil {
-			if moved {
-				err = errors.Join(err, s.engine.DeleteDocument("contact:"+contacts[i].ID))
-			}
 			failures = append(failures, err)
 		}
 	}
@@ -257,14 +291,58 @@ func (s *SearchService) refreshBatch(ids []string, moved bool) error {
 	return errors.Join(failures...)
 }
 
+// A move or visibility change commits before search publication. Retry
+// from the database, never from the original snapshot or by repeating the
+// business operation. A blind delete on error could undo a newer publisher.
+func (s *SearchService) refreshOwnership(ids []string) error {
+	if _, disabled := s.engine.(*search.NoopEngine); disabled {
+		return nil
+	}
+	contactErr := s.refreshBatch(ids)
+	noteErr := s.refreshContactNotes(ids)
+	if contactErr != nil {
+		contactErr = s.refreshBatch(ids)
+	}
+	if noteErr != nil {
+		noteErr = s.refreshContactNotes(ids)
+	}
+	err := errors.Join(contactErr, noteErr)
+	if err == nil {
+		return nil
+	}
+	// The source is excluded by the query snapshot even during a persistent
+	// outage. Leave the index unconfirmed so startup repairs the destination.
+	if engine, ok := s.engine.(*search.BleveEngine); ok {
+		err = errors.Join(err, engine.RequireRefresh())
+	}
+	return err
+}
+
+// Include hidden notes: publishing them evicts their old documents.
+func (s *SearchService) refreshContactNotes(ids []string) error {
+	var notes []models.Note
+	if err := s.db.Select("id").Where("contact_id IN ?", ids).Find(&notes).Error; err != nil {
+		return err
+	}
+	var failures []error
+	for i := range notes {
+		if err := s.IndexNote(&notes[i]); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
 func (s *SearchService) IndexNote(note *models.Note) error {
 	return s.publishNote(note, false)
 }
 
+const visibleNoteOwner = "c.id = notes.contact_id AND c.vault_id = notes.vault_id AND c.deleted_at IS NULL AND c.listed = ?"
+
 // A contact is soft deleted; its notes can still exist when an old
 // import callback completes or an administrator rebuilds the index.
 func searchableNotes(db *gorm.DB) *gorm.DB {
-	return db.Model(&models.Note{}).Joins("JOIN contacts c ON c.id = notes.contact_id AND c.vault_id = notes.vault_id AND c.deleted_at IS NULL")
+	return db.Model(&models.Note{}).Joins("JOIN contacts c ON "+visibleNoteOwner, true)
 }
 
 func (s *SearchService) publishNote(note *models.Note, moved bool) error {
@@ -305,22 +383,62 @@ func (s *SearchService) DeleteNote(id uint) error {
 	return s.engine.DeleteDocument(fmt.Sprintf("note:%d", id))
 }
 
-func (s *SearchService) indexAllContacts(db *gorm.DB) (int, error) {
+// Upgrading an existing index must also evict previously indexed hidden
+// rows. Rebuilding and upgrading use the same ownership rules.
+func (s *SearchService) indexDocuments(db *gorm.DB) (int, int, error) {
 	var contacts []models.Contact
-	count := 0
-	err := db.FindInBatches(&contacts, 100, func(_ *gorm.DB, _ int) error {
+	contactCount, noteCount := 0, 0
+	err := db.Unscoped().FindInBatches(&contacts, 100, func(_ *gorm.DB, _ int) error {
 		for i := range contacts {
-			if err := s.indexContact(&contacts[i]); err != nil {
-				return fmt.Errorf("failed to index contact %s: %w", contacts[i].ID, err)
+			c := &contacts[i]
+			if !c.Listed || c.DeletedAt.Valid {
+				if err := s.engine.DeleteDocument("contact:" + c.ID); err != nil {
+					return err
+				}
+				continue
 			}
-			count++
+			if err := s.indexContact(c); err != nil {
+				return fmt.Errorf("failed to index contact %s: %w", c.ID, err)
+			}
+			contactCount++
 		}
 		return nil
 	}).Error
-	if bleve, ok := s.engine.(*search.BleveEngine); ok && err == nil {
+	if err != nil {
+		return contactCount, 0, fmt.Errorf("failed to rebuild contact index: %w", err)
+	}
+
+	var notes []struct {
+		models.Note
+		Visible bool
+	}
+	// Let GORM derive the batch cursor from the projection. Using Note as
+	// the model reads the embedded struct instead of its ID after row 100.
+	err = db.Table("notes").Select("notes.*, c.id IS NOT NULL AS visible").
+		Joins("LEFT JOIN contacts c ON "+visibleNoteOwner, true).
+		FindInBatches(&notes, 100, func(_ *gorm.DB, _ int) error {
+			for i := range notes {
+				n := &notes[i]
+				if !n.Visible {
+					if err := s.engine.DeleteDocument(fmt.Sprintf("note:%d", n.ID)); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := s.indexNote(&n.Note); err != nil {
+					return fmt.Errorf("failed to index note %d: %w", n.ID, err)
+				}
+				noteCount++
+			}
+			return nil
+		}).Error
+	if err != nil {
+		return contactCount, noteCount, fmt.Errorf("failed to rebuild note index: %w", err)
+	}
+	if bleve, ok := s.engine.(*search.BleveEngine); ok {
 		err = bleve.MarkStructuredNames()
 	}
-	return count, err
+	return contactCount, noteCount, err
 }
 
 // RebuildIndex clears the search index and re-indexes all contacts and notes.
@@ -332,21 +450,5 @@ func (s *SearchService) RebuildIndex(db *gorm.DB) (int, int, error) {
 		return 0, 0, fmt.Errorf("failed to rebuild index: %w", err)
 	}
 
-	contactCount, err := s.indexAllContacts(db)
-	if err != nil {
-		return contactCount, 0, fmt.Errorf("failed to rebuild contact index: %w", err)
-	}
-	var notes []models.Note
-	if err := searchableNotes(db).Find(&notes).Error; err != nil {
-		return contactCount, 0, fmt.Errorf("failed to load notes: %w", err)
-	}
-	noteCount := 0
-	for i := range notes {
-		if err := s.indexNote(&notes[i]); err != nil {
-			return contactCount, noteCount, fmt.Errorf("failed to index note %d: %w", notes[i].ID, err)
-		}
-		noteCount++
-	}
-
-	return contactCount, noteCount, nil
+	return s.indexDocuments(db)
 }

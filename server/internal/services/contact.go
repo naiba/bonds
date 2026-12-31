@@ -2,6 +2,7 @@ package services
 
 import (
 	"errors"
+	"log"
 	"math"
 	"slices"
 	"sort"
@@ -281,7 +282,9 @@ func (s *ContactService) writeProfile(contactID *string, userID, vaultID string,
 		return nil, err
 	}
 	if s.searchService != nil {
-		s.searchService.IndexContact(&contact)
+		if err := s.searchService.IndexContact(&contact); err != nil {
+			s.refreshSearchVisibility(contact.ID)
+		}
 	}
 	return resp, nil
 }
@@ -399,6 +402,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 		return nil, err
 	}
 	var createdIDs []uint
+	var visibilityChanged bool
 	detail, err := s.writeProfile(&contact.ID, userID, vaultID, func(tx *gorm.DB, publication *DavPublication) error {
 		owners := []string{contactID}
 		if editsProfileField(req, "first_met_through_contact_id") && req.FirstMetThroughContactID != nil {
@@ -524,6 +528,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 			}
 		}
 		if req.Listed != nil {
+			visibilityChanged = contact.Listed != *req.Listed
 			contact.Listed = *req.Listed
 		}
 		if req.NeedsVerification != nil {
@@ -582,17 +587,36 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	if err != nil {
 		return nil, err
 	}
+	// writeProfile already published the contact. The remaining documents
+	// follow the same visibility change, including notes saved while archived.
+	if visibilityChanged && s.searchService != nil && s.searchService.db != nil {
+		if err := s.searchService.refreshContactNotes([]string{contactID}); err != nil {
+			s.refreshSearchVisibility(contactID)
+		}
+	}
 	return &dto.UpdateContactResponse{ContactResponse: *detail, CreatedImportantDateIDs: createdIDs}, nil
 }
 
 func (s *ContactService) ToggleArchive(contactID, vaultID, userID string) (*dto.ContactResponse, error) {
-	return changeContactProfile(s.db, contactID, vaultID, userID, func(_ *gorm.DB, c *models.Contact) error {
+	resp, err := changeContactProfile(s.db, contactID, vaultID, userID, func(_ *gorm.DB, c *models.Contact) error {
 		if !c.CanBeDeleted {
 			return ErrContactCannotBeDeleted
 		}
 		c.Listed = !c.Listed
 		return nil
 	}, "listed")
+	if err == nil {
+		s.refreshSearchVisibility(contactID)
+	}
+	return resp, err
+}
+
+func (s *ContactService) refreshSearchVisibility(id string) {
+	if s.searchService != nil && s.searchService.db != nil {
+		if err := s.searchService.refreshOwnership([]string{id}); err != nil {
+			log.Print("Failed to refresh contact and notes in search")
+		}
+	}
 }
 
 // Use the same first history row for snapshots, recovery and legacy toggles.
