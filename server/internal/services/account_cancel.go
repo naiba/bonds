@@ -43,10 +43,7 @@ func (s *AccountCancelService) Cancel(userID, accountID, password string) error 
 		if err := deleteAccountVaults(tx, accountID); err != nil {
 			return err
 		}
-		if err := tx.Where("account_id = ?", accountID).Delete(&models.Invitation{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("account_id = ?", accountID).Delete(&models.AccountMembership{}).Error; err != nil {
+		if err := deleteAccountSettings(tx, accountID); err != nil {
 			return err
 		}
 		for _, member := range members {

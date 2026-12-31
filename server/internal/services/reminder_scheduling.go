@@ -206,18 +206,9 @@ func reconcileLegacySchedules(db, schedules *gorm.DB, startedAt time.Time) error
 	return firstFailure
 }
 
-func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, startedAt time.Time) error {
-	// Older imports could materialize a pending January 1 from a missing
-	// initial date. Keep the editable reminder and any delivery history.
-	if !hasReminderDate(r) {
-		if err := deletePendingReminders(db, "contact_reminder_id = ?", r.ID); err != nil {
-			return err
-		}
-	}
-	// Establish local history first, even when imported IDs put a pending
-	// row before the delivery it might replace. Both passes share the lock.
+func backfillDeliveredReminderDays(db *gorm.DB, r *models.ContactReminder) error {
 	var rows []models.ContactReminderScheduled
-	if err := db.Preload("UserNotificationChannel.User").
+	return db.Preload("UserNotificationChannel.User").
 		Where("contact_reminder_id = ? AND start_date IS NULL AND triggered_at IS NOT NULL", r.ID).
 		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
 			for i := range rows {
@@ -232,9 +223,23 @@ func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, started
 				}
 			}
 			return nil
-		}).Error; err != nil {
+		}).Error
+}
+
+func reconcileReminderDeliveries(db *gorm.DB, r *models.ContactReminder, startedAt time.Time) error {
+	// Older imports could materialize a pending January 1 from a missing
+	// initial date. Keep the editable reminder and any delivery history.
+	if !hasReminderDate(r) {
+		if err := deletePendingReminders(db, "contact_reminder_id = ?", r.ID); err != nil {
+			return err
+		}
+	}
+	// Establish local history first, even when imported IDs put a pending
+	// row before the delivery it might replace. Both passes share the lock.
+	if err := backfillDeliveredReminderDays(db, r); err != nil {
 		return err
 	}
+	var rows []models.ContactReminderScheduled
 	return db.Preload("UserNotificationChannel.User").
 		Where("contact_reminder_id = ? AND start_date IS NULL AND triggered_at IS NULL", r.ID).
 		FindInBatches(&rows, 100, func(tx *gorm.DB, _ int) error {
@@ -541,8 +546,14 @@ func deletePendingReminders(db *gorm.DB, condition string, value any) error {
 	return db.Where(condition, value).Where("triggered_at IS NULL").Delete(&models.ContactReminderScheduled{}).Error
 }
 
-func rescheduleEditedReminder(db *gorm.DB, r *models.ContactReminder, previouslyEligible func(string) bool) error {
+func rescheduleEditedReminder(db *gorm.DB, r, previous *models.ContactReminder, previouslyEligible func(string) bool) error {
 	if err := lockReminderRecipients(db, r.ID); err != nil {
+		return err
+	}
+	// Resolve legacy deliveries against the *old* series while recipients
+	// are locked. Across the date line the same instant can also match
+	// tomorrow's new occurrence, suppressing it permanently.
+	if err := backfillDeliveredReminderDays(db, previous); err != nil {
 		return err
 	}
 	if err := db.Where("contact_reminder_id = ?", r.ID).Delete(&models.ContactReminderStart{}).Error; err != nil {

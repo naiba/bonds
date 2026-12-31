@@ -204,9 +204,8 @@ func (s *ContactMoveService) reindexMovedSearchDocuments(contactIDs []string, co
 	errs := make([]error, 0)
 	for i := range contacts {
 		contacts[i].VaultID = targetVaultID
-		if err := s.searchService.IndexContact(&contacts[i]); err != nil {
-			deleteErr := s.searchService.DeleteContact(contacts[i].ID)
-			errs = append(errs, fmt.Errorf("failed to reindex moved contact %s: %w", contacts[i].ID, errors.Join(err, deleteErr)))
+		if err := s.searchService.publishContact(&contacts[i], true); err != nil {
+			errs = append(errs, fmt.Errorf("failed to reindex moved contact %s: %w", contacts[i].ID, err))
 		}
 	}
 	var notes []models.Note
@@ -215,9 +214,8 @@ func (s *ContactMoveService) reindexMovedSearchDocuments(contactIDs []string, co
 		return errors.Join(errs...)
 	}
 	for i := range notes {
-		if err := s.searchService.IndexNote(&notes[i]); err != nil {
-			deleteErr := s.searchService.DeleteNote(notes[i].ID)
-			errs = append(errs, fmt.Errorf("failed to reindex moved note %d: %w", notes[i].ID, errors.Join(err, deleteErr)))
+		if err := s.searchService.publishNote(&notes[i], true); err != nil {
+			errs = append(errs, fmt.Errorf("failed to reindex moved note %d: %w", notes[i].ID, err))
 		}
 	}
 	return errors.Join(errs...)

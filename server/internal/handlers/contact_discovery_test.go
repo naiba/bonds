@@ -17,6 +17,7 @@ func TestVCardVisibleNameSearch(t *testing.T) {
 	const invalid = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Broken\r\nTEL;VALUE=uri:sip:broken@example.test\r\nEND:VCARD\r\n"
 	for _, tc := range []struct{ name, n, middle string }{
 		{"Rose", ";;Rose;;", "Rose"},
+		{"Sage", ";;Sage;;", "Sage"},
 		{"Églantine", ";;Églantine;;", "Églantine"},
 		{"木兰", ";;木兰;;", "木兰"},
 		{"Lily,Rose", ";;Lily\\,Rose;;", "Lily,Rose"},
@@ -32,6 +33,8 @@ func TestVCardVisibleNameSearch(t *testing.T) {
 			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:" + tc.name + "\r\nN:" + tc.n + "\r\nEND:VCARD\r\n"
 			order := "%first_name% %last_name%"
 			switch tc.name {
+			case "Sage":
+				order = "%last_name%, %first_name%"
 			case "Dr Cedar (Leaf) II":
 				order = "%first_name% %last_name% (%nickname%)"
 				card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Dr Cedar II\r\nN:" + tc.n + "\r\nNICKNAME:Leaf\r\nEND:VCARD\r\n"
@@ -193,5 +196,60 @@ func TestViewerFavoriteRecovery(t *testing.T) {
 			t.Fatal("reading changed visits or favorite")
 		}
 		t.Logf("reader favorite=%t visits=%d snapshots=403 owner=false", want, rows[0].NumberOfViews)
+	}
+}
+
+func TestVCardIdentityStructuredName(t *testing.T) {
+	ts := setupTestServer(t)
+	token, _ := ts.registerTestUser(t, "identity@example.test")
+	vault := ts.createTestVault(t, token, "Identity")
+	other := ts.createTestVault(t, token, "Separate")
+	card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Dr Rose II\r\nN:;;Rose;Dr;II\r\nEMAIL:rose@example.test\r\nTEL;VALUE=text:5550101\r\nEND:VCARD\r\n"
+	rec := ts.doMultipartUpload(t, "/api/vaults/"+vault.ID+"/contacts/import", token, "file", "names.vcf", "text/vcard", []byte(card))
+	var batch dto.VCardImportResponse
+	if rec.Code != 201 || json.Unmarshal(parseResponse(t, rec).Data, &batch) != nil || len(batch.Contacts) != 1 {
+		t.Fatalf("import %d", rec.Code)
+	}
+	c := batch.Contacts[0]
+	if c.FirstName != "" || c.LastName != "" || c.MiddleName != "Rose" {
+		t.Fatal("import changed components")
+	}
+	for _, value := range []string{"ROSE@example.test", "5550101"} {
+		for _, id := range []string{vault.ID, other.ID} {
+			rec := ts.doRequest("GET", "/api/vaults/"+id+"/contactInformation/by-identity?data="+url.QueryEscape(value), "", token)
+			var rows []struct {
+				ID     string `json:"contact_id"`
+				First  string `json:"contact_first_name"`
+				Last   string `json:"contact_last_name"`
+				Middle string `json:"contact_middle_name"`
+				Prefix string `json:"contact_prefix"`
+				Suffix string `json:"contact_suffix"`
+			}
+			if rec.Code != 200 || json.Unmarshal(parseResponse(t, rec).Data, &rows) != nil {
+				t.Fatalf("lookup %d", rec.Code)
+			}
+			if id == other.ID {
+				if len(rows) != 0 {
+					t.Fatal("cross-vault identity")
+				}
+				continue
+			}
+			if len(rows) != 1 || rows[0].ID != c.ID {
+				t.Fatal("wrong identity")
+			}
+			r := rows[0]
+			if r.First != "" || r.Last != "" || r.Middle != "Rose" || r.Prefix != "Dr" || r.Suffix != "II" {
+				t.Errorf("identity lost components: %q %q %q %q %q", r.Prefix, r.First, r.Middle, r.Last, r.Suffix)
+			}
+		}
+	}
+	rec = ts.doRequest("DELETE", "/api/vaults/"+vault.ID+"/contacts/"+c.ID, "", token)
+	if rec.Code != 204 {
+		t.Fatalf("delete %d", rec.Code)
+	}
+	rec = ts.doRequest("GET", "/api/vaults/"+vault.ID+"/contactInformation/by-identity?data=5550101", "", token)
+	var remaining []dto.ContactInformationByIdentityMatch
+	if rec.Code != 200 || json.Unmarshal(parseResponse(t, rec).Data, &remaining) != nil || len(remaining) != 0 {
+		t.Errorf("deleted contact returned by identity: %d results", len(remaining))
 	}
 }

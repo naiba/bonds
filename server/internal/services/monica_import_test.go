@@ -1835,7 +1835,7 @@ func TestMonicaImportPhotos_NoUploadDir(t *testing.T) {
 func TestMonicaImport_FeedRecords(t *testing.T) {
 	svc, vaultID, userID, _ := setupMonicaImportTest(t)
 	svc.SetFeedRecorder(NewFeedRecorder(svc.DB))
-	svc.SetSearchEngine(&search.NoopEngine{})
+	svc.SetSearchService(NewSearchService(&search.NoopEngine{}))
 
 	data := readMonicaFixture(t)
 	resp, err := svc.Import(vaultID, userID, data)
@@ -1866,7 +1866,7 @@ func TestMonicaImport_FeedRecords(t *testing.T) {
 func TestMonicaImport_SearchIndex(t *testing.T) {
 	svc, vaultID, userID, _ := setupMonicaImportTest(t)
 	svc.SetFeedRecorder(nil)
-	svc.SetSearchEngine(&search.NoopEngine{})
+	svc.SetSearchService(NewSearchService(&search.NoopEngine{}))
 
 	data := readMonicaFixture(t)
 	resp, err := svc.Import(vaultID, userID, data)
@@ -1885,9 +1885,9 @@ func TestMonicaImportMiddleNameSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer engine.Close()
-	svc.SetSearchEngine(engine)
 	raw := []byte(`{"version":"1.0-preview.1","account":{"uuid":"garden","data":[{"count":1,"type":"contacts","values":[{"uuid":"rose","properties":{"middle_name":"Rose"},"data":[]}]}]}}`)
 	index := NewSearchServiceWithDB(svc.DB, engine)
+	svc.SetSearchService(index)
 	for _, want := range []int{1, 0} {
 		resp, err := svc.Import(vault, user, raw)
 		if err != nil || resp.ImportedContacts != want {

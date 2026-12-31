@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/blevesearch/bleve/v2"
@@ -14,6 +15,7 @@ import (
 )
 
 type BleveEngine struct {
+	rebuild   sync.RWMutex
 	index     bleve.Index
 	indexPath string
 }
@@ -67,6 +69,19 @@ func NewBleveEngine(indexPath string) (*BleveEngine, error) {
 	return &BleveEngine{index: idx, indexPath: indexPath}, nil
 }
 
+// The marker belongs to this index, not the database: replacing an
+// index independently must also restore search for existing contacts.
+const structuredNameKey = "bonds:structured-contact-names:v1"
+
+func (e *BleveEngine) HasStructuredNames() (bool, error) {
+	done, err := e.index.GetInternal([]byte(structuredNameKey))
+	return len(done) != 0, err
+}
+
+func (e *BleveEngine) MarkStructuredNames() error {
+	return e.index.SetInternal([]byte(structuredNameKey), []byte{1})
+}
+
 func (e *BleveEngine) IndexContact(id, vaultID, firstName, lastName, nickname, jobPosition string) error {
 	doc := bleveDocument{
 		EntityType:  "contact",
@@ -117,6 +132,8 @@ func buildTextQuery(q string) query.Query {
 }
 
 func (e *BleveEngine) Search(vaultID, query string, limit, offset int) (*SearchResponse, error) {
+	e.rebuild.RLock()
+	defer e.rebuild.RUnlock()
 	start := time.Now()
 	// Bug #31 fix: Use both MatchQuery (exact word) and PrefixQuery (prefix/partial)
 	// so that typing "Ali" matches "Alice", matching user expectations from SQL LIKE search.
@@ -173,6 +190,8 @@ func (e *BleveEngine) Close() error {
 }
 
 func (e *BleveEngine) Rebuild() error {
+	e.rebuild.Lock()
+	defer e.rebuild.Unlock()
 	if err := e.index.Close(); err != nil {
 		return fmt.Errorf("failed to close bleve index: %w", err)
 	}

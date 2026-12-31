@@ -345,55 +345,7 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 			return err
 		}
 
-		groupTypeSubquery := tx.Model(&models.GroupType{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("group_type_id IN (?)", groupTypeSubquery).Delete(&models.GroupTypeRole{}).Error; err != nil {
-			return fmt.Errorf("delete group type roles: %w", err)
-		}
-
-		relGroupTypeSubquery := tx.Model(&models.RelationshipGroupType{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("relationship_group_type_id IN (?)", relGroupTypeSubquery).Delete(&models.RelationshipType{}).Error; err != nil {
-			return fmt.Errorf("delete relationship types: %w", err)
-		}
-
-		callReasonTypeSubquery := tx.Model(&models.CallReasonType{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("call_reason_type_id IN (?)", callReasonTypeSubquery).Delete(&models.CallReason{}).Error; err != nil {
-			return fmt.Errorf("delete call reasons: %w", err)
-		}
-
-		postTemplateSubquery := tx.Model(&models.PostTemplate{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("post_template_id IN (?)", postTemplateSubquery).Delete(&models.PostTemplateSection{}).Error; err != nil {
-			return fmt.Errorf("delete post template sections: %w", err)
-		}
-
-		accountTables := []interface{}{
-			&models.Invitation{},
-			&models.AccountMembership{},
-			&models.AccountCurrency{},
-			&models.TaskStatus{},
-			&models.ContactAction{},
-			&models.Gender{},
-			&models.Pronoun{},
-			&models.AddressType{},
-			&models.PetCategory{},
-			&models.ContactInformationType{},
-			&models.RelationshipGroupType{},
-			&models.CallReasonType{},
-			&models.Religion{},
-			&models.Emotion{},
-			&models.GiftOccasion{},
-			&models.GiftState{},
-			&models.PostTemplate{},
-			&models.GroupType{},
-			&models.SyncToken{},
-		}
-
-		for _, model := range accountTables {
-			if err := tx.Where("account_id = ?", user.AccountID).Delete(model).Error; err != nil {
-				return fmt.Errorf("delete account data for %T: %w", model, err)
-			}
-		}
-
-		if err := tx.Where("account_id = ?", user.AccountID).Delete(&models.Vault{}).Error; err != nil {
+		if err := deleteAccountSettings(tx, user.AccountID); err != nil {
 			return err
 		}
 
@@ -417,6 +369,60 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 	// Delete physical files only after the transaction commits: a rollback must
 	// not leave the account without the files it still references.
 	return s.removeFiles(fileUUIDs)
+}
+
+// Both self-service and administrative deletion must remove account
+// settings after vaults, before the account can be deleted with foreign keys.
+func deleteAccountSettings(tx *gorm.DB, accountID string) error {
+	groupTypeSubquery := tx.Model(&models.GroupType{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("group_type_id IN (?)", groupTypeSubquery).Delete(&models.GroupTypeRole{}).Error; err != nil {
+		return fmt.Errorf("delete group type roles: %w", err)
+	}
+
+	relGroupTypeSubquery := tx.Model(&models.RelationshipGroupType{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("relationship_group_type_id IN (?)", relGroupTypeSubquery).Delete(&models.RelationshipType{}).Error; err != nil {
+		return fmt.Errorf("delete relationship types: %w", err)
+	}
+
+	callReasonTypeSubquery := tx.Model(&models.CallReasonType{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("call_reason_type_id IN (?)", callReasonTypeSubquery).Delete(&models.CallReason{}).Error; err != nil {
+		return fmt.Errorf("delete call reasons: %w", err)
+	}
+
+	postTemplateSubquery := tx.Model(&models.PostTemplate{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("post_template_id IN (?)", postTemplateSubquery).Delete(&models.PostTemplateSection{}).Error; err != nil {
+		return fmt.Errorf("delete post template sections: %w", err)
+	}
+
+	accountTables := []interface{}{
+		&models.Invitation{},
+		&models.AccountMembership{},
+		&models.AccountCurrency{},
+		&models.TaskStatus{},
+		&models.ContactAction{},
+		&models.Gender{},
+		&models.Pronoun{},
+		&models.AddressType{},
+		&models.PetCategory{},
+		&models.ContactInformationType{},
+		&models.RelationshipGroupType{},
+		&models.CallReasonType{},
+		&models.Religion{},
+		&models.Emotion{},
+		&models.GiftOccasion{},
+		&models.GiftState{},
+		&models.PostTemplate{},
+		&models.GroupType{},
+		&models.SyncToken{},
+	}
+
+	for _, model := range accountTables {
+		if err := tx.Where("account_id = ?", accountID).Delete(model).Error; err != nil {
+			return fmt.Errorf("delete account data for %T: %w", model, err)
+		}
+	}
+
+	return nil
 }
 
 // deleteUserOnly removes only the user record and their personal data (notification channels,

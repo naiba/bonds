@@ -245,12 +245,12 @@ func (s *ReminderService) Update(id uint, contactID, vaultID string, req dto.Upd
 			// The query for the new audience excludes removed recipients.
 			// Of those remaining, only new recipients must wait for a future date.
 			if audienceChanged && previous.Audience == models.ReminderAudienceSelectedUsers {
-				return rescheduleEditedReminder(tx, &reminder, func(userID string) bool {
+				return rescheduleEditedReminder(tx, &reminder, &previous, func(userID string) bool {
 					_, selected := slices.BinarySearch(oldIDs, userID)
 					return selected
 				})
 			}
-			return rescheduleEditedReminder(tx, &reminder, nil)
+			return rescheduleEditedReminder(tx, &reminder, &previous, nil)
 		}
 		if audienceChanged || intervalChanged {
 			now := time.Now().UTC()

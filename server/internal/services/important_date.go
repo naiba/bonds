@@ -457,7 +457,7 @@ func syncLinkedReminderDate(db *gorm.DB, vaultID string, r *models.ContactRemind
 	if !changed {
 		return nil
 	}
-	return rescheduleEditedReminder(db, r, nil)
+	return rescheduleEditedReminder(db, r, &previous, nil)
 }
 
 func (s *ImportantDateService) removeReminder(contactID string, dateID uint) error {

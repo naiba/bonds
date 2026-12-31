@@ -828,3 +828,96 @@ func TestLegacyLunarDeliveryOnPreservedStart(t *testing.T) {
 		}
 	})
 }
+
+// A Honolulu delivery and tomorrow's Kiritimati delivery can be the
+// same instant. Changing the date must not change yesterday's history.
+func TestReminderEditBeforeDeliveryBackfill(t *testing.T) {
+	for _, mode := range []string{"direct", "linked", "backfilled", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-19 18:00", func(t *testing.T) {
+				db := ctx.db
+				checkDavPublication(t, NewPreferenceService(db).UpdateTimezone(ctx.userID, dto.UpdateTimezoneRequest{Timezone: "Pacific/Honolulu"}))
+				// The channel was seeded outside the virtual clock. It predates the delivery.
+				channel := reminderChannelForTest(t, ctx)
+				checkDavPublication(t, db.Model(&channel).UpdateColumn("updated_at", time.Now()).Error)
+				time.Sleep(time.Minute)
+				var id uint
+				var edit func(int) error
+				if mode == "linked" {
+					date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{Label: "Visit", Year: new(2026), Month: new(12), Day: new(19), RemindMe: new(true)})
+					checkDavPublication(t, err)
+					var r models.ContactReminder
+					checkDavPublication(t, db.Where("important_date_id = ?", date.ID).First(&r).Error)
+					id = r.ID
+					edit = func(day int) error {
+						_, err := ctx.svc.Update(date.ID, ctx.contactID, ctx.vaultID, dto.UpdateImportantDateRequest{Label: "Visit", Year: new(2026), Month: new(12), Day: &day, RemindMe: new(true)})
+						return err
+					}
+				} else {
+					r, err := NewReminderService(db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{Label: "Visit", Type: "one_time", Year: new(2026), Month: new(12), Day: new(19)})
+					checkDavPublication(t, err)
+					id = r.ID
+					edit = func(day int) error {
+						_, err := NewReminderService(db).Update(id, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{Label: r.Label, Type: r.Type, Year: r.Year, Month: r.Month, Day: &day})
+						return err
+					}
+				}
+				row := onlyPendingReminder(t, ctx, id)
+				if !row.ScheduledAt.Equal(time.Date(2026, 12, 19, 19, 0, 0, 0, time.UTC)) {
+					t.Fatal(row.ScheduledAt)
+				}
+				time.Sleep(time.Hour)
+				checkDavPublication(t, db.Model(&row).UpdateColumns(map[string]any{"triggered_at": row.ScheduledAt, "start_date": nil}).Error)
+				if mode == "backfilled" {
+					BackfillImportantDateReminderSchedules(db)
+				}
+				if mode == "rollback" {
+					failure := errors.New("delivery history unavailable")
+					checkDavPublication(t, db.Callback().Update().Before("gorm:update").Register("delivery:history", func(tx *gorm.DB) {
+						if tx.Statement.Table == (models.ContactReminderScheduled{}).TableName() {
+							tx.AddError(failure)
+						}
+					}))
+					err := edit(20)
+					checkDavPublication(t, db.Callback().Update().Remove("delivery:history"))
+					if !errors.Is(err, failure) {
+						t.Fatalf("history failure not returned: %v", err)
+					}
+					var before models.ContactReminder
+					checkDavPublication(t, db.First(&before, id).Error)
+					if before.Day == nil || *before.Day != 19 {
+						t.Fatal("partial date change")
+					}
+				}
+				checkDavPublication(t, edit(20))
+				pending := onlyPendingReminder(t, ctx, id)
+				if !pending.ScheduledAt.Equal(row.ScheduledAt.AddDate(0, 0, 1)) {
+					t.Fatalf("expected next day 09:00, got %v", pending.ScheduledAt)
+				}
+				var prior models.ContactReminderScheduled
+				checkDavPublication(t, db.First(&prior, row.ID).Error)
+				if ptrToStr(prior.StartDate) != "2026-12-19" {
+					t.Fatalf("old day = %q", ptrToStr(prior.StartDate))
+				}
+				checkDavPublication(t, edit(19))
+				var duplicates int64
+				checkDavPublication(t, db.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id=? AND triggered_at IS NULL AND scheduled_at<=?", id, time.Now()).Count(&duplicates).Error)
+				if duplicates != 0 {
+					t.Fatal("reactivated delivered day")
+				}
+				checkDavPublication(t, edit(20))
+				BackfillImportantDateReminderSchedules(db)
+				time.Sleep(24 * time.Hour)
+				mailer := &mockMailer{}
+				for range 2 {
+					NewReminderSchedulerService(db, mailer, &NoopSender{}).ProcessDueReminders()
+				}
+				if len(mailer.calls) != 1 {
+					t.Fatalf("got %d deliveries after restart", len(mailer.calls))
+				}
+				t.Log("prior day retained, next day 09:00 delivered once across two scans")
+			})
+		})
+	}
+}

@@ -1,10 +1,13 @@
 package services
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/search"
@@ -12,8 +15,10 @@ import (
 )
 
 type SearchService struct {
-	db     *gorm.DB
-	engine search.Engine
+	db              *gorm.DB
+	engine          search.Engine
+	publish         sync.Mutex
+	contactRevision atomic.Uint64
 }
 
 func NewSearchService(engine search.Engine) *SearchService {
@@ -21,7 +26,19 @@ func NewSearchService(engine search.Engine) *SearchService {
 }
 
 func NewSearchServiceWithDB(db *gorm.DB, engine search.Engine) *SearchService {
-	return &SearchService{db: db, engine: engine}
+	s := &SearchService{db: db, engine: engine}
+	if bleve, ok := engine.(*search.BleveEngine); ok && db != nil {
+		// Upgrade only contacts, preserving notes. Failed batches are safe
+		// to repeat by document ID on the next startup.
+		current, err := bleve.HasStructuredNames()
+		if err == nil && !current {
+			_, err = s.indexAllContacts(db)
+		}
+		if err != nil {
+			log.Print("Failed to upgrade contact search. Restart or rebuild the search index.")
+		}
+	}
+	return s
 }
 
 func (s *SearchService) Search(vaultID, query string, page, perPage int) (*search.SearchResponse, error) {
@@ -147,11 +164,30 @@ func (s *SearchService) hydrateSearchResults(resp *search.SearchResponse, vaultI
 }
 
 func (s *SearchService) IndexContact(contact *models.Contact) error {
+	return s.publishContact(contact, false)
+}
+
+func (s *SearchService) publishContact(contact *models.Contact, moved bool) error {
+	// A post-commit callback can be overtaken by an edit or move.
+	if s.db != nil {
+		return s.refreshBatch([]string{contact.ID}, moved)
+	}
+	s.publish.Lock()
+	defer s.publish.Unlock()
+	err := s.indexContact(contact)
+	if err != nil && moved {
+		// Invalidate the former vault's document before the next publisher.
+		return errors.Join(err, s.engine.DeleteDocument("contact:"+contact.ID))
+	}
+	return err
+}
+
+func (s *SearchService) indexContact(contact *models.Contact) error {
 	// Index all structured name terms. SearchForUser still formats the
 	// result from the original components using the viewer's preferences.
 	firstName := strings.TrimSpace(ptrToStr(contact.Prefix) + " " + ptrToStr(contact.FirstName) + " " + ptrToStr(contact.MiddleName))
 	lastName := strings.TrimSpace(ptrToStr(contact.LastName) + " " + ptrToStr(contact.Suffix))
-	nickname := ptrToStr(contact.Nickname)
+	nickname := strings.TrimSpace(ptrToStr(contact.Nickname) + " " + ptrToStr(contact.MaidenName))
 	jobPosition := ptrToStr(contact.JobPosition)
 	return s.engine.IndexContact(contact.ID, contact.VaultID, firstName, lastName, nickname, jobPosition)
 }
@@ -171,59 +207,142 @@ func (s *SearchService) RefreshContacts(ids ...string) {
 	}
 	for len(ids) > 0 {
 		n := min(len(ids), 100)
-		var contacts []models.Contact
-		err := s.db.Select("id", "vault_id", "prefix", "first_name", "middle_name", "last_name", "suffix", "nickname", "job_position").Where("id IN ?", ids[:n]).Find(&contacts).Error
-		if err != nil {
-			log.Print("Failed to load contacts for search after import. Rebuild the search index.")
-		} else {
-			for i := range contacts {
-				if err := s.IndexContact(&contacts[i]); err != nil {
-					log.Print("Failed to index an imported contact. Rebuild the search index.")
-				}
-			}
+		if err := s.refreshBatch(ids[:n], false); err != nil {
+			log.Print("Failed to refresh imported contacts. Rebuild the search index.")
 		}
 		ids = ids[n:]
 	}
 }
 
+func (s *SearchService) refreshBatch(ids []string, moved bool) error {
+	if _, disabled := s.engine.(*search.NoopEngine); disabled {
+		return nil
+	}
+	var contacts []models.Contact
+	load := func() error {
+		return s.db.Select("id", "vault_id", "prefix", "first_name", "middle_name", "last_name", "suffix", "nickname", "maiden_name", "job_position").Where("id IN ?", ids).Find(&contacts).Error
+	}
+	// Keep bulk reads outside the publication lock. A competing publisher
+	// invalidates the snapshot, so refresh under the lock in that case.
+	revision := s.contactRevision.Load()
+	if err := load(); err != nil {
+		return err
+	}
+	s.publish.Lock()
+	defer s.publish.Unlock()
+	defer s.contactRevision.Add(1)
+	if revision != s.contactRevision.Load() {
+		if err := load(); err != nil {
+			return err
+		}
+	}
+	var failures []error
+	live := make(map[string]bool, len(contacts))
+	for i := range contacts {
+		live[contacts[i].ID] = true
+		if err := s.indexContact(&contacts[i]); err != nil {
+			if moved {
+				err = errors.Join(err, s.engine.DeleteDocument("contact:"+contacts[i].ID))
+			}
+			failures = append(failures, err)
+		}
+	}
+	for _, id := range ids {
+		if !live[id] {
+			if err := s.engine.DeleteDocument("contact:" + id); err != nil {
+				failures = append(failures, err)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
 func (s *SearchService) IndexNote(note *models.Note) error {
-	title := ptrToStr(note.Title)
-	return s.engine.IndexNote(fmt.Sprintf("%d", note.ID), note.VaultID, note.ContactID, title, note.Body)
+	return s.publishNote(note, false)
+}
+
+// A contact is soft deleted; its notes can still exist when an old
+// import callback completes or an administrator rebuilds the index.
+func searchableNotes(db *gorm.DB) *gorm.DB {
+	return db.Model(&models.Note{}).Joins("JOIN contacts c ON c.id = notes.contact_id AND c.vault_id = notes.vault_id AND c.deleted_at IS NULL")
+}
+
+func (s *SearchService) publishNote(note *models.Note, moved bool) error {
+	s.publish.Lock()
+	defer s.publish.Unlock()
+	if s.db != nil {
+		var current models.Note
+		err := searchableNotes(s.db).First(&current, "notes.id = ?", note.ID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return s.engine.DeleteDocument(fmt.Sprintf("note:%d", note.ID))
+		}
+		if err != nil {
+			return err
+		}
+		note = &current
+	}
+	err := s.indexNote(note)
+	if err != nil && moved {
+		return errors.Join(err, s.engine.DeleteDocument(fmt.Sprintf("note:%d", note.ID)))
+	}
+	return err
+}
+
+func (s *SearchService) indexNote(note *models.Note) error {
+	return s.engine.IndexNote(fmt.Sprintf("%d", note.ID), note.VaultID, note.ContactID, ptrToStr(note.Title), note.Body)
 }
 
 func (s *SearchService) DeleteContact(id string) error {
+	s.publish.Lock()
+	defer s.publish.Unlock()
+	defer s.contactRevision.Add(1)
 	return s.engine.DeleteDocument("contact:" + id)
 }
 
 func (s *SearchService) DeleteNote(id uint) error {
+	s.publish.Lock()
+	defer s.publish.Unlock()
 	return s.engine.DeleteDocument(fmt.Sprintf("note:%d", id))
+}
+
+func (s *SearchService) indexAllContacts(db *gorm.DB) (int, error) {
+	var contacts []models.Contact
+	count := 0
+	err := db.FindInBatches(&contacts, 100, func(_ *gorm.DB, _ int) error {
+		for i := range contacts {
+			if err := s.indexContact(&contacts[i]); err != nil {
+				return fmt.Errorf("failed to index contact %s: %w", contacts[i].ID, err)
+			}
+			count++
+		}
+		return nil
+	}).Error
+	if bleve, ok := s.engine.(*search.BleveEngine); ok && err == nil {
+		err = bleve.MarkStructuredNames()
+	}
+	return count, err
 }
 
 // RebuildIndex clears the search index and re-indexes all contacts and notes.
 func (s *SearchService) RebuildIndex(db *gorm.DB) (int, int, error) {
+	s.publish.Lock()
+	defer s.publish.Unlock()
+	defer s.contactRevision.Add(1)
 	if err := s.engine.Rebuild(); err != nil {
 		return 0, 0, fmt.Errorf("failed to rebuild index: %w", err)
 	}
 
-	var contacts []models.Contact
-	if err := db.Find(&contacts).Error; err != nil {
-		return 0, 0, fmt.Errorf("failed to load contacts: %w", err)
+	contactCount, err := s.indexAllContacts(db)
+	if err != nil {
+		return contactCount, 0, fmt.Errorf("failed to rebuild contact index: %w", err)
 	}
-	contactCount := 0
-	for i := range contacts {
-		if err := s.IndexContact(&contacts[i]); err != nil {
-			return contactCount, 0, fmt.Errorf("failed to index contact %s: %w", contacts[i].ID, err)
-		}
-		contactCount++
-	}
-
 	var notes []models.Note
-	if err := db.Find(&notes).Error; err != nil {
+	if err := searchableNotes(db).Find(&notes).Error; err != nil {
 		return contactCount, 0, fmt.Errorf("failed to load notes: %w", err)
 	}
 	noteCount := 0
 	for i := range notes {
-		if err := s.IndexNote(&notes[i]); err != nil {
+		if err := s.indexNote(&notes[i]); err != nil {
 			return contactCount, noteCount, fmt.Errorf("failed to index note %d: %w", notes[i].ID, err)
 		}
 		noteCount++

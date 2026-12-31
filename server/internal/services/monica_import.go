@@ -13,7 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
-	"github.com/naiba/bonds/internal/search"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -72,8 +72,8 @@ func (s *MonicaImportService) SetFeedRecorder(fr *FeedRecorder) {
 	s.feedRecorder = fr
 }
 
-func (s *MonicaImportService) SetSearchEngine(se search.Engine) {
-	s.searchService = NewSearchServiceWithDB(s.DB, se)
+func (s *MonicaImportService) SetSearchService(index *SearchService) {
+	s.searchService = index
 }
 
 func (s *MonicaImportService) SetDavPushService(push *DavPushService) {

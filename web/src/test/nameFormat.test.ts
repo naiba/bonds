@@ -148,3 +148,23 @@ it("uses the sole middle name for the display and initials", () => {
     expect(formatContactInitials(order, name)).toBe("R");
   }
 });
+
+describe("templates without a populated name field", () => {
+  const order = "%last_name%, %first_name% {nickname? (%nickname%)}";
+
+  it("uses real components instead of leftover delimiters", () => {
+    expect(formatContactName(order, { middle_name: "Rose" })).toBe("Rose");
+    expect(formatContactName(order, { prefix: "Dr", middle_name: "Rose", suffix: "II" })).toBe("Dr Rose II");
+    expect(formatContactName(order, { prefix: "Dr" })).toBe("Dr");
+    expect(formatContactName(order, {})).toBe("Unknown");
+    expect(formatContactName("%nickname%", minimalContact)).toBe("Alice Smith");
+    expect(formatContactInitials("%nickname%", minimalContact)).toBe("AS");
+    expect(formatContactName("%first_name%", { nickname: "Leaf" })).toBe("Leaf");
+    expect(formatContactName("%first_name%", { maiden_name: "Grove" })).toBe("Grove");
+  });
+
+  it("keeps the user's populated template and literal separators", () => {
+    expect(formatContactName(order, fullContact)).toBe("Dr. Bond, James (007) III");
+    expect(formatContactName("[%middle_name%]", fullContact)).toBe("Dr. [Herbert] III");
+  });
+});

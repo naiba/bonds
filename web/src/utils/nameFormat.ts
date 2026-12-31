@@ -18,6 +18,23 @@ const CONDITIONAL_BLOCK_REGEX = /\{([a-z_]+)\?\s*(.*?)\}/g;
 const VARIABLE_REGEX = /%([a-z_]+)%/g;
 const EMPTY_PARENS = /\(\s*\)/g;
 
+function nameFields(contact: ContactNameFields): Record<string, string> {
+  return Object.assign(Object.create(null), {
+    first_name: contact.first_name ?? "",
+    last_name: contact.last_name ?? "",
+    middle_name: contact.middle_name ?? "",
+    nickname: contact.nickname ?? "",
+    maiden_name: contact.maiden_name ?? "",
+  });
+}
+
+function fallbackNameParts(fields: Record<string, string>): string[] {
+  const primary = [fields.first_name, fields.last_name].filter((part) => part.trim());
+  if (primary.length) return primary;
+  const other = [fields.middle_name, fields.nickname, fields.maiden_name].find((part) => part.trim());
+  return other ? [other] : [];
+}
+
 /**
  * Format a contact name using a Monica-style name_order template.
  * Template variables: %first_name%, %last_name%, %middle_name%, %nickname%, %maiden_name%
@@ -29,13 +46,7 @@ export function formatContactName(
   nameOrder: string,
   contact: ContactNameFields,
 ): string {
-  const fieldMap: Record<string, string> = {
-    first_name: contact.first_name ?? "",
-    last_name: contact.last_name ?? "",
-    middle_name: contact.middle_name ?? "",
-    nickname: contact.nickname ?? "",
-    maiden_name: contact.maiden_name ?? "",
-  };
+  const fieldMap = nameFields(contact);
 
   let result = nameOrder.replace(CONDITIONAL_BLOCK_REGEX, (_, conditionKey: string, innerText: string) => {
     const val = fieldMap[conditionKey] ?? "";
@@ -45,17 +56,18 @@ export function formatContactName(
     return "";
   });
 
+  let resolved = false;
   result = result.replace(VARIABLE_REGEX, (_, key: string) => {
-    return fieldMap[key] ?? "";
+    const value = fieldMap[key] ?? "";
+    if (value.trim()) resolved = true;
+    return value;
   });
 
   // Remove empty parentheses like "()" left when nickname is empty
   result = result.replace(EMPTY_PARENS, "");
 
-  // Default templates omit middle names, which may be the only name in N.
-  if (!result.trim() && !fieldMap.first_name && !fieldMap.last_name) {
-    result = fieldMap.middle_name;
-  }
+  // Literal separators alone do not identify the contact.
+  if (!resolved) result = fallbackNameParts(fieldMap).join(" ");
 
   // Prepend prefix if present
   const prefix = (contact.prefix ?? "").trim();
@@ -84,13 +96,7 @@ export function formatContactInitials(
   nameOrder: string,
   contact: ContactNameFields,
 ): string {
-  const fieldMap: Record<string, string> = {
-    first_name: contact.first_name ?? "",
-    last_name: contact.last_name ?? "",
-    middle_name: contact.middle_name ?? "",
-    nickname: contact.nickname ?? "",
-    maiden_name: contact.maiden_name ?? "",
-  };
+  const fieldMap = nameFields(contact);
 
   const initials: string[] = [];
   const resolvedTemplate = nameOrder.replace(CONDITIONAL_BLOCK_REGEX, (_, conditionKey: string, innerText: string) => {
@@ -108,8 +114,8 @@ export function formatContactInitials(
     }
   }
 
-  if (!initials.length && !fieldMap.first_name && !fieldMap.last_name) {
-    initials.push(fieldMap.middle_name.trim().charAt(0));
+  if (!initials.length) {
+    for (const value of fallbackNameParts(fieldMap)) initials.push(value.trim().charAt(0));
   }
   return initials.slice(0, 2).join("").toUpperCase() || "?";
 }

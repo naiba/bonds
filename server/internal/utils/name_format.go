@@ -40,20 +40,28 @@ func FormatContactName(nameOrder string, contact *models.Contact, fallback strin
 		return parts[2]
 	})
 
+	resolved := false
 	result = nameVariableRegex.ReplaceAllStringFunc(result, func(match string) string {
 		parts := nameVariableRegex.FindStringSubmatch(match)
 		if len(parts) != 2 {
 			return ""
 		}
-		return fields[parts[1]]
+		value := fields[parts[1]]
+		resolved = resolved || strings.TrimSpace(value) != ""
+		return value
 	})
 
 	result = emptyParenthesesRegex.ReplaceAllString(result, "")
 
-	// A structured vCard may supply only an additional name. Default
-	// templates omit it, leaving just the honorifics.
-	if strings.TrimSpace(result) == "" && fields["first_name"] == "" && fields["last_name"] == "" {
-		result = fields["middle_name"]
+	// Separators can survive even when no template variable produced a name.
+	if !resolved {
+		result = strings.TrimSpace(fields["first_name"] + " " + fields["last_name"])
+		for _, key := range []string{"middle_name", "nickname", "maiden_name"} {
+			if result != "" {
+				break
+			}
+			result = strings.TrimSpace(fields[key])
+		}
 	}
 	if prefix := strings.TrimSpace(ptrToString(contact.Prefix)); prefix != "" {
 		result = prefix + " " + result

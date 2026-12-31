@@ -111,15 +111,14 @@ func (s *ContactInformationService) FindByIdentity(vaultID, data string, typeID 
 
 	type joinedRow struct {
 		models.ContactInformation
-		FirstName string
-		LastName  string
+		FirstName, MiddleName, LastName, Prefix, Suffix, Nickname, MaidenName string
 	}
 
 	q := s.db.
 		Table("contact_information AS ci").
-		Select("ci.*, c.first_name AS first_name, c.last_name AS last_name").
+		Select("ci.*, c.first_name, c.middle_name, c.last_name, c.prefix, c.suffix, c.nickname, c.maiden_name").
 		Joins("JOIN contacts c ON c.id = ci.contact_id").
-		Where("c.vault_id = ?", vaultID).
+		Where("c.vault_id = ? AND c.deleted_at IS NULL", vaultID).
 		Where("LOWER(ci.data) = LOWER(?)", data)
 	if typeID > 0 {
 		q = q.Where("ci.type_id = ?", typeID)
@@ -136,6 +135,11 @@ func (s *ContactInformationService) FindByIdentity(vaultID, data string, typeID 
 		out[i] = dto.ContactInformationByIdentityMatch{
 			ContactID:          ci.ContactID,
 			ContactFirstName:   r.FirstName,
+			ContactMiddleName:  r.MiddleName,
+			ContactPrefix:      r.Prefix,
+			ContactSuffix:      r.Suffix,
+			ContactNickname:    r.Nickname,
+			ContactMaidenName:  r.MaidenName,
 			ContactLastName:    r.LastName,
 			ContactInformation: toContactInformationResponse(&ci),
 		}

@@ -421,7 +421,7 @@ func testConcurrentBatchDateEdit(t *testing.T, operation string) {
 		}
 		// Scheduling still starts at the second reminder, without the
 		// contact lock. The waiting batch must not hold its recipients.
-		return rescheduleEditedReminder(tx, &scheduled, nil)
+		return rescheduleEditedReminder(tx, &scheduled, &scheduled, nil)
 	})
 	if edited == nil {
 		t.Fatalf("lock setup: %v", err)

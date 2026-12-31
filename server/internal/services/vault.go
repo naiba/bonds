@@ -267,6 +267,10 @@ func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 		// --- Contact-level children (direct FK to contact_id) ---
 
 		contactChildModels := []interface{}{
+			// Existing SQLite databases create new tables without foreign
+			// keys. Follow the current contact even if it changed vaults.
+			&models.ContactProfileSubmission{},
+			&models.ContactEditOrder{},
 			&models.ContactInformation{},
 			&models.ContactImportantDate{},
 			&models.ContactReminder{},

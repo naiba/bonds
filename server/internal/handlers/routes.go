@@ -212,7 +212,7 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	contactMoveService.SetFileService(vaultFileService)
 	noteService.SetSearchService(searchService)
 	monicaImportService.SetFeedRecorder(feedRecorder)
-	monicaImportService.SetSearchEngine(searchEngine)
+	monicaImportService.SetSearchService(searchService)
 	csvImportService.SetFeedRecorder(feedRecorder)
 	csvImportService.SetSearchService(searchService)
 	csvImportService.SetDavPushService(davPushService)
