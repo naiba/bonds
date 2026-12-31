@@ -56,6 +56,8 @@ func TestDavBirthdayResourceReplacement(t *testing.T) {
 		{"duplicate_marker", "PHOTO:data:image/jpeg;base64;base64,QUJDREU=", "BDAY:"},
 		{"photo_uri", photoURI + "%3DAA%3D%3D", photoURI + "AAA%3D%3D"},
 		{"bad_padding", "PHOTO:data:image/jpeg;base64,QUJ=REU=", "PHOTO:data:image/jpeg;base64,QUJDREU="},
+		{"encoded_name", "N;ENCODING=b:QUJD", august},
+		{"encoded_title", "TITLE;ENCODING=QUOTED-PRINTABLE:Office=20East", august},
 		{"encoded_phone", "TEL;ENCODING=b:KzEyMw==", "TEL;ENCODING=8bit:+123\r\n" + august},
 		{"bare_encoding", "BDAY;ENCODING:20240815", august},
 		{"bare_photo_encoding", "PHOTO;ENCODING:QUJ", "TEL;HOME;VOICE:555"},

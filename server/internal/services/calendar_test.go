@@ -2,6 +2,8 @@ package services
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -766,5 +768,79 @@ func TestCalendarLunarAnniversaryProjection(t *testing.T) {
 	if err != nil || len(next.ImportantDates) != 1 || next.ImportantDates[0].Label != "Missing" ||
 		len(next.Reminders) != 1 || next.Reminders[0].Label != "Missing" {
 		t.Errorf("next valid occurrence: %+v, %v", next, err)
+	}
+}
+
+func TestCalendarLunarImportantDateStoredStart(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		year, month, day, lunarMonth int
+		firstYear, nextYear          []string
+	}{
+		{"earlier", 2025, 6, 1, 1, []string{"06-01"}, []string{"02-17"}},
+		{"previous_day", 2024, 2, 11, 1, []string{"02-11"}, []string{"01-29"}},
+		{"equal", 2025, 1, 29, 1, []string{"01-29"}, []string{"02-17"}},
+		{"later", 2025, 6, 1, 8, []string{"06-01", "09-22"}, []string{"09-11"}},
+		{"final_year", 9999, 6, 1, 1, []string{"06-01"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, vault, user, contact := setupCalendarTest(t)
+			d := models.ContactImportantDate{ContactID: contact, Label: "Anniversary", Year: &tc.year, Month: &tc.month, Day: &tc.day, CalendarType: "lunar", OriginalMonth: &tc.lunarMonth, OriginalDay: new(1)}
+			if err := svc.db.Create(&d).Error; err != nil {
+				t.Fatal(err)
+			}
+			check := func(scope string, res *dto.CalendarResponse, err error, want []string) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, date := range res.ImportantDates {
+					if date.ID != d.ID || date.Year == nil || *date.Year != tc.year || date.OriginalYear != nil || date.Month == nil || date.Day == nil {
+						t.Fatalf("source date changed: %+v", date)
+					}
+					got = append(got, fmt.Sprintf("%02d-%02d", *date.Month, *date.Day))
+				}
+				t.Logf("%s %s got=%v want=%v", svc.db.Dialector.Name(), scope, got, want)
+				if !slices.Equal(got, want) {
+					t.Errorf("%s got %v, want %v", scope, got, want)
+				}
+			}
+			start := tc.firstYear[:1]
+			res, err := svc.GetCalendar(vault, user, 0, tc.year, "en")
+			check("year", res, err, tc.firstYear)
+			res, err = svc.GetCalendar(vault, user, 0, tc.year-1, "en")
+			check("before", res, err, nil)
+			res, err = svc.GetCalendarMonth(vault, user, tc.year, tc.month, "en")
+			check("month", res, err, start)
+			res, err = svc.GetCalendarDay(vault, user, tc.year, tc.month, tc.day, "en")
+			check("day", res, err, start)
+			if tc.nextYear != nil {
+				res, err = svc.GetCalendar(vault, user, 0, tc.year+1, "en")
+				check("next", res, err, tc.nextYear)
+			}
+		})
+	}
+}
+
+func TestCalendarLunarReferenceYearIsNotAStart(t *testing.T) {
+	svc, vault, user, contact := setupCalendarTest(t)
+	// The old converter cached lunar New Year as 2000-02-05 even without a year.
+	for _, year := range []*int{nil, new(2000)} {
+		d := models.ContactImportantDate{ContactID: contact, Label: "New Year", Year: year, Month: new(2), Day: new(5), CalendarType: "lunar", OriginalMonth: new(1), OriginalDay: new(1)}
+		if err := svc.db.Create(&d).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for year, want := range map[int][2]int{1999: {2, 16}, 2000: {2, 5}, 2025: {1, 29}} {
+		view, err := svc.GetCalendar(vault, user, 0, year, "en")
+		if err != nil || len(view.ImportantDates) != 2 {
+			t.Fatalf("year %d: %+v %v", year, view, err)
+		}
+		for _, date := range view.ImportantDates {
+			if date.Year != nil || date.OriginalYear != nil || date.Day == nil || date.Month == nil || *date.Month != want[0] || *date.Day != want[1] {
+				t.Errorf("year %d: expected %v without a start, got %+v", year, want, date)
+			}
+		}
 	}
 }

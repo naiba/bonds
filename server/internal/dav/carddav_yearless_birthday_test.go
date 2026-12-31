@@ -489,6 +489,7 @@ func TestCalendarDeviceProtectsBirthday(t *testing.T) {
 					}
 				}
 				for _, field := range []string{"BDAY :19920412", "item.one.BDAY:19920412", ".BDAY:19920412", "BDAY;X BAD=a:19920412", "BDAY;VALUE=text:20240815", "BDAY;CALSCALE=chinese:20240815", "BDAY;CALSCALE=gregorian;CALSCALE=gregorian:19920412", "BDAY;VALUE=date;VALUE=text:19920412", "BDAY:--02-2-9", "BDAY:19920411\r\nBDAY:19920412", "BDAY;X-APPLE-OMIT-YEAR=bad:16040229", "NOTE;ENCODING=QUOTED-PRINTABLE:Back=",
+					"NICKNAME;ENCODING=b:QUJD", "TITLE;ENCODING=QUOTED-PRINTABLE:Office=20East",
 					"VERSION:" + version, "VERSION;VALUE=text:" + version, "UID:cedar\r\nitem7.uId:willow", "BDAY;ENCODING=b:20240815", "BDAY;ENCODING=BASE64:20240815", "BDAY;ENCODING=:20240815", "BDAY;ENCODING=b;ENCODING=b:20240815", "PHOTO;ENCODING=b:QUJ", "PHOTO;ENCODING=b:QUJ=\r\n REU=", "NOTE;ENCODING=QUOTED-PRINTABLE:Bad=ZZ"} {
 					rec := send("PUT", field, tag)
 					t.Logf("create=%t %s status=%d", create, field, rec.Code)

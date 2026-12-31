@@ -26,7 +26,7 @@ func (enc *Encoder) Encode(c Card) error {
 // receipts. It is only for comparing revisions, never for sending a card.
 func (enc *Encoder) EncodeRevision(c Card) error {
 	return enc.encode(c, func(key string, field *Field, version string) string {
-		return formatContentLine(key, field, version, false)
+		return formatContentLine(key, field, version, true)
 	})
 }
 
@@ -67,10 +67,11 @@ func (enc *Encoder) encode(c Card, line func(string, *Field, string) string) err
 }
 
 func formatLine(key string, field *Field, version string) string {
-	return formatContentLine(key, field, version, version == "4.0")
+	return formatContentLine(key, field, version, false)
 }
 
-func formatContentLine(key string, field *Field, version string, v4Params bool) string {
+func formatContentLine(key string, field *Field, version string, revision bool) string {
+	v4Params := !revision && version == "4.0"
 	var s string
 
 	if field.Group != "" {
@@ -109,6 +110,8 @@ func formatContentLine(key string, field *Field, version string, v4Params bool) 
 		// URI values are not TEXT: escaping the comma breaks data: PHOTO URIs.
 		// Encode line breaks/backslashes as URI octets, never as content lines.
 		s += ":" + uriValueFormatter.Replace(referenceValue(key, version, field.Value))
+	} else if revision {
+		s += ":" + revisionValueFormatter.Replace(field.Value)
 	} else {
 		s += ":" + formatValue(field.Value)
 	}
@@ -179,7 +182,11 @@ var caretFormatter = strings.NewReplacer("^", "^^", `"`, "^'", "\r\n", "^n", "\r
 // quotes are needed. Property TEXT has different escaping rules.
 var paramFormatter = strings.NewReplacer(`\`, `\\`, `"`, `\"`, ",", `\,`, "\r\n", `\n`, "\n", `\n`, "\r", `\n`)
 
-var valueFormatter = strings.NewReplacer("\\", "\\\\", "\n", "\\n", ",", "\\,")
+// Old receipts compare the original bytes, including raw carriage returns.
+var revisionValueFormatter = strings.NewReplacer("\\", "\\\\", "\n", "\\n", ",", "\\,")
+
+// A CRLF pair in stored text represents a single logical line break.
+var valueFormatter = strings.NewReplacer("\r\n", "\\n", "\r", "\\n", "\\", "\\\\", "\n", "\\n", ",", "\\,")
 
 func formatValue(v string) string {
 	return valueFormatter.Replace(v)

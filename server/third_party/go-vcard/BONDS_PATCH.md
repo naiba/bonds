@@ -34,8 +34,9 @@ stand in for a v4 URI. Older media properties can carry inline binary
 data. Their data URIs still require intact payloads. Applying TEXT
 escaping to a data URI produces `data:image/png;base64\,` and breaks vCard 4.0
 photos in clients that follow RFC 6350's URI value grammar. CR, LF and backslash
-are percent-encoded to avoid introducing content lines. Other TEXT values retain
-their original escaping.
+are percent-encoded to avoid introducing content lines. TEXT normalizes CRLF, CR and LF to one logical
+line break each. The wire encoder escapes each break as `\n`.
+EncodeRevision preserves the historical bytes for receipt comparison.
 
 The decoder reads each parameter value with its own quoting and delimiters.
 It rejects incomplete properties because skipping one can erase a birthday
@@ -52,7 +53,10 @@ text. For a literal line indistinguishable from a complete birthday,
 escaping the colon as =3A resolves the ambiguity.
 Transfer declarations must be unambiguous. Validate the whole encoded
 value, including escapes and final padding, and preserve binary data as
-base64. Later versions retain their own parameter semantics.
+base64. Decode 2.1 Base64 contact text before charset conversion and
+component parsing. Reject unsupported transfers on these text properties
+in later versions so an encoded payload cannot replace contact data.
+TEL and BDAY retain their separate validation and import policies.
 The decoder buffers physical lines for one card so VERSION can follow a
 legacy transfer. It distinguishes bare type names from incomplete reserved
 parameters. After transfer decoding it converts declared text charsets using

@@ -3,7 +3,6 @@ package services
 import (
 	"database/sql"
 	"errors"
-	"slices"
 	"strconv"
 	"time"
 
@@ -117,6 +116,21 @@ func calendarDatesQuery(tx *gorm.DB, vaultID string, month int) *gorm.DB {
 	return query
 }
 
+// Older lunar records can retain a civil start distinct from the computed
+// anniversary. Include that day once, then keep the original recurrence.
+func lunarDatesFromStart(dates []time.Time, start time.Time, year int) []time.Time {
+	if year < start.Year() {
+		return nil
+	}
+	if year > start.Year() {
+		return dates
+	}
+	for len(dates) > 0 && !dates[0].After(start) {
+		dates = dates[1:]
+	}
+	return append([]time.Time{start}, dates...)
+}
+
 func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, locale string) (*dto.CalendarResponse, error) {
 	// Year zero means definitions only. Go's time.Date also accepts years
 	// beyond 9999, so check the window before expanding any recurrence.
@@ -168,7 +182,14 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			if !ImportantDateHasCalendarDay(&d) {
 				continue
 			}
-			for _, date := range anniversariesInYear(d.CalendarType, d.Day, d.Month, d.OriginalDay, d.OriginalMonth, year) {
+			dates := anniversariesInYear(d.CalendarType, d.Day, d.Month, d.OriginalDay, d.OriginalMonth, year)
+			// The same source-year check as DTSTART excludes cached projections
+			// of yearless dates. Ordinary birthdays still allow historical views.
+			if d.CalendarType == "lunar" && d.OriginalYear == nil && d.OriginalMonth != nil && d.OriginalDay != nil && item.Year != nil {
+				start := gregorianDay(*item.Year, time.Month(*d.Month), *d.Day)
+				dates = lunarDatesFromStart(dates, start, year)
+			}
+			for _, date := range dates {
 				if month == 0 || int(date.Month()) == month {
 					item.Day, item.Month = new(date.Day()), new(int(date.Month()))
 					importantDates = append(importantDates, item)
@@ -228,11 +249,8 @@ func (s *CalendarService) GetCalendar(vaultID, userID string, month, year int, l
 			// Keep the source year even when the anniversary falls in another month.
 			if r.Day != nil && r.Month != nil || r.OriginalDay != nil && r.OriginalMonth != nil {
 				dates := anniversariesInYear(r.CalendarType, r.Day, r.Month, r.OriginalDay, r.OriginalMonth, year)
-				// A legacy lunar reminder can start on a different day from
-				// its anniversary. Both the first delivery and ICS include
-				// that civil start, even if no anniversary falls in this year.
-				if start.Year() == year && lacksLunarSourceYear(r) && ReminderSourceYear(r) != nil && !slices.Contains(dates, start) {
-					dates = append([]time.Time{start}, dates...)
+				if lacksLunarSourceYear(r) && ReminderSourceYear(r) != nil {
+					dates = lunarDatesFromStart(dates, start, year)
 				}
 				for _, date := range dates {
 					if (month == 0 || int(date.Month()) == month) && matchesAnnualInterval(r, start, date) {

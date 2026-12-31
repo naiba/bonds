@@ -411,15 +411,28 @@ func validReplacements(charset encoding.Encoding, wire, text string) bool {
 	}
 }
 
-func validateBase64(value string) error {
+func decodeBase64(value string) ([]byte, error) {
 	if value == "" {
-		return errors.New("vcard: missing base64 data")
+		return nil, errors.New("vcard: missing base64 data")
 	}
 	// A streaming decoder may accept another block after padding.
-	if _, err := base64.StdEncoding.Strict().DecodeString(value); err != nil {
-		return errors.New("vcard: invalid base64 data")
+	decoded, err := base64.StdEncoding.Strict().DecodeString(value)
+	if err != nil {
+		return nil, errors.New("vcard: invalid base64 data")
 	}
-	return nil
+	return decoded, nil
+}
+
+// A transfer declaration on contact text must never become the stored
+// value. Media and extensions can carry binary data. TEL and BDAY have
+// their own representation and import error policies.
+func contactTextProperty(key string) bool {
+	switch key {
+	case FieldFormattedName, FieldName, FieldNickname, FieldAddress, FieldEmail,
+		FieldTitle, FieldRole, FieldOrganization, FieldCategories, FieldNote, FieldUID:
+		return true
+	}
+	return false
 }
 
 // Only vCard 2.1 permits transfer encodings to continue without leading
@@ -436,13 +449,17 @@ func (dec *Decoder) decodeTransfer(key string, field *Field, legacy bool, encodi
 	// Keep unsupported declarations distinct from corrupt payloads.
 	// A file importer needs the property even when transfer decoding fails
 	// before representation validation.
-	if err := dec.decodePayload(field, legacy, binary); err != nil {
+	kind := field.Params.Get(ParamValue)
+	if contactTextProperty(key) && (!legacy || kind != "" && !strings.EqualFold(kind, "text")) {
+		return &ValueError{Property: key, Err: errors.New("vcard: unsupported text transfer encoding")}
+	}
+	if err := dec.decodePayload(key, field, legacy, binary); err != nil {
 		return &ValueError{Property: key, Err: err}
 	}
 	return nil
 }
 
-func (dec *Decoder) decodePayload(field *Field, legacy, binary bool) error {
+func (dec *Decoder) decodePayload(key string, field *Field, legacy, binary bool) error {
 	qp := !binary
 	var body strings.Builder
 	body.WriteString(field.Value)
@@ -467,8 +484,15 @@ func (dec *Decoder) decodePayload(field *Field, legacy, binary bool) error {
 	}
 	value := body.String()
 	if binary {
-		if err := validateBase64(value); err != nil {
+		decoded, err := decodeBase64(value)
+		if err != nil {
 			return err
+		}
+		if contactTextProperty(key) {
+			// Consume the transfer before charset conversion and component
+			// parsing. Only binary properties keep the Base64 wire form.
+			value = string(decoded)
+			delete(field.Params, "ENCODING")
 		}
 		field.Value = value
 		return nil
@@ -724,7 +748,7 @@ func parseParamValues(s string, typeList, v4 bool, values []string) ([]string, s
 // RFC 6868 requires a single pass. In particular, ^^n means literal ^n.
 var caretParser = strings.NewReplacer("^^", "^", "^'", `"`, "^n", "\n")
 
-var valueParser = strings.NewReplacer("\\\\", "\\", "\\n", "\n", "\\,", ",")
+var valueParser = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\\\\", "\\", "\\n", "\n", "\\,", ",")
 
 func parseValue(s string) string {
 	return valueParser.Replace(s)

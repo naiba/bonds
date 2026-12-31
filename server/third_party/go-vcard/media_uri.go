@@ -16,6 +16,9 @@ func validateRepresentation(key string, field *Field, version string) error {
 		return errors.New("vcard: ambiguous value type")
 	}
 	kind := strings.ToLower(params.Get(ParamValue))
+	if kind == "binary" && contactTextProperty(key) {
+		return errors.New("vcard: binary value on text property")
+	}
 	encoding := strings.ToLower(params.Get("ENCODING"))
 	binary := encoding == "b" || encoding == "base64"
 	value := field.Value
@@ -303,7 +306,8 @@ func validateDataURI(body string) error {
 			if more || err != nil || strings.ContainsAny(decoded, "\r\n") {
 				return errors.New("vcard: invalid base64 URI")
 			}
-			return validateBase64(decoded)
+			_, err = decodeBase64(decoded)
+			return err
 		}
 		name, value, _ := strings.Cut(param, "=")
 		if !mimeToken(name) || !mimeToken(value) {
