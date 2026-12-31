@@ -301,14 +301,18 @@ func moveAllContactRows(tx *gorm.DB, contactIDs []string, currentVaultID, target
 }
 
 func moveContactAddresses(tx *gorm.DB, contactIDs []string, currentVaultID, targetVaultID string) error {
-	var addressIDs []uint
-	if err := tx.Model(&models.ContactAddress{}).
-		Joins("JOIN addresses ON addresses.id = contact_address.address_id").
-		Where("contact_address.contact_id IN ? AND addresses.vault_id = ?", contactIDs, currentVaultID).
-		Pluck("DISTINCT contact_address.address_id", &addressIDs).Error; err != nil {
+	links, addresses, err := lockLinkedAddresses(tx, contactIDs, currentVaultID)
+	if err != nil {
 		return err
 	}
-	for _, addressID := range addressIDs {
+	// Each matched history must follow the contact. A partial rebind would
+	// leave the source vault attached to the destination's contact.
+	expected := make(map[uint]int64, len(addresses))
+	for _, link := range links {
+		expected[link.AddressID]++
+	}
+	for _, sourceAddress := range addresses {
+		addressID := sourceAddress.ID
 		var outsideCount int64
 		if err := tx.Model(&models.ContactAddress{}).
 			Where("address_id = ? AND contact_id NOT IN ?", addressID, contactIDs).
@@ -322,10 +326,6 @@ func moveContactAddresses(tx *gorm.DB, contactIDs []string, currentVaultID, targ
 			continue
 		}
 
-		var sourceAddress models.Address
-		if err := tx.First(&sourceAddress, addressID).Error; err != nil {
-			return err
-		}
 		copiedAddress := models.Address{
 			VaultID:       targetVaultID,
 			AddressTypeID: sourceAddress.AddressTypeID,
@@ -343,10 +343,14 @@ func moveContactAddresses(tx *gorm.DB, contactIDs []string, currentVaultID, targ
 		if err := tx.Create(&copiedAddress).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&models.ContactAddress{}).
+		result := tx.Model(&models.ContactAddress{}).
 			Where("address_id = ? AND contact_id IN ?", addressID, contactIDs).
-			Update("address_id", copiedAddress.ID).Error; err != nil {
-			return err
+			Update("address_id", copiedAddress.ID)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != expected[addressID] {
+			return ErrAddressNotFound
 		}
 	}
 	return nil

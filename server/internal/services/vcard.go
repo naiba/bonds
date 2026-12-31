@@ -88,8 +88,12 @@ func (s *VCardService) loadContactForVCard(contactID, vaultID string) (*models.C
 }
 
 func preloadContactVCardRelations(db *gorm.DB) *gorm.DB {
+	return preloadVCardDetails(db).Preload("Addresses")
+}
+
+// Reconciliation loads addresses separately under the association locks.
+func preloadVCardDetails(db *gorm.DB) *gorm.DB {
 	return db.Preload("ContactInformations.ContactInformationType").
-		Preload("Addresses").
 		Preload("ImportantDates.ContactImportantDateType").
 		Preload("Company").
 		Preload("ContactCompanies", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).

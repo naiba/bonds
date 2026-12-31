@@ -278,6 +278,29 @@ func projectedCardDates(tx *gorm.DB, contactID string) (davCardDates, error) {
 	return davCardDates{contactBirthdayVCardValue(dates), contactAnniversaryVCardValue(dates)}, nil
 }
 
+// Both single and mixed local edits must compare the final BDAY, even on
+// pull-only subscriptions. A partial birthday may have no wire value, and
+// a batch can replace it with an equivalent record before commit.
+func (p *DavPublication) writeLocalDates(tx *gorm.DB, contactID, vaultID string, write func() error) error {
+	before, err := projectedCardDates(tx, contactID)
+	if err != nil {
+		return err
+	}
+	if err := write(); err != nil {
+		return err
+	}
+	after, err := projectedCardDates(tx, contactID)
+	if err != nil || before == after {
+		return err
+	}
+	if before.birthday != after.birthday {
+		if err := markLocalVCardChanged(tx, contactID, vaultID); err != nil {
+			return err
+		}
+	}
+	return p.Queue(tx, contactID)
+}
+
 // WriteCalendarDate compares actual projections, including reclassification
 // without a DTSTART change. Ordinary events must not cause a remote write.
 func (p *DavPublication) WriteCalendarDate(tx *gorm.DB, contactID string, write func() error) error {

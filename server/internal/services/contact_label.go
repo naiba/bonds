@@ -3,8 +3,8 @@ package services
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -70,10 +70,12 @@ func (s *ContactLabelService) Add(contactID, vaultID string, req dto.AddContactL
 
 // The assignment can disappear or change label in place. Order by
 // contact and label, not by the lifetime of a particular pivot row.
+func labelResource(id uint) string { return fmt.Sprintf("label:%d", id) }
+
 func orderLabelAssignment(tx *gorm.DB, contactID string, row *models.ContactProfileSubmission, labels ...uint) error {
 	resources := make([]string, 0, len(labels))
 	for _, id := range labels {
-		resources = append(resources, fmt.Sprintf("label:%d", id))
+		resources = append(resources, labelResource(id))
 	}
 	return orderContactEdit(tx, contactID, row, resources)
 }
@@ -232,24 +234,54 @@ func (s *ContactLabelService) AddToContacts(vaultID string, labelID uint, contac
 		if err := tx.Model(&models.ContactLabel{}).Where("label_id = ? AND contact_id IN ?", labelID, uniqueContactIDs).Pluck("contact_id", &alreadyLabeled).Error; err != nil {
 			return err
 		}
-		for _, contactID := range uniqueContactIDs {
-			if err := orderLabelAssignment(tx, contactID, nil, labelID); err != nil {
-				return err
-			}
-			if slices.Contains(alreadyLabeled, contactID) {
-				continue
-			}
-			if err := tx.Create(&models.ContactLabel{LabelID: labelID, ContactID: contactID}).Error; err != nil {
-				return err
-			}
-			labeled++
+		// An idempotent assignment still supersedes older edits. Fence it
+		// in the same transaction without a round trip per locked contact.
+		if err := orderBulkLabelAssignment(tx, uniqueContactIDs, labelID); err != nil {
+			return err
 		}
-		return nil
+		existing := make(map[string]bool, len(alreadyLabeled))
+		for _, id := range alreadyLabeled {
+			existing[id] = true
+		}
+		var additions []models.ContactLabel
+		for _, id := range uniqueContactIDs {
+			if !existing[id] {
+				additions = append(additions, models.ContactLabel{LabelID: labelID, ContactID: id})
+			}
+		}
+		labeled = len(additions)
+		if labeled == 0 {
+			return nil
+		}
+		return tx.CreateInBatches(additions, 100).Error
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &dto.BulkLabelContactsResponse{LabeledCount: labeled}, nil
+}
+
+func orderBulkLabelAssignment(tx *gorm.DB, contactIDs []string, labelID uint) error {
+	// As in latestContactReservation, the largest sequence and longest
+	// lifetime may belong to different reservations. Select expires_at
+	// directly so the SQLite driver keeps its timestamp type.
+	ranked := tx.Model(&models.ContactProfileSubmission{}).
+		Select("contact_id, MAX(sequence) OVER (PARTITION BY contact_id) AS sequence, expires_at, "+
+			"ROW_NUMBER() OVER (PARTITION BY contact_id ORDER BY expires_at DESC) AS expiry_rank").
+		Where("contact_id IN ?", contactIDs)
+	var latest []models.ContactProfileSubmission
+	if err := tx.Table("(?) AS reservations", ranked).Select("contact_id, sequence, expires_at").Where("expiry_rank = 1").Find(&latest).Error; err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	resource := labelResource(labelID)
+	orders := make([]models.ContactEditOrder, 0, len(latest))
+	for _, r := range latest {
+		if r.ExpiresAt.After(now) {
+			orders = append(orders, models.ContactEditOrder{ContactID: r.ContactID, Resource: resource, Sequence: r.Sequence, ExpiresAt: r.ExpiresAt})
+		}
+	}
+	return saveContactEditOrders(tx, orders)
 }
 
 func (s *ContactLabelService) Update(contactID, vaultID string, pivotID uint, req dto.UpdateContactLabelRequest) (*dto.ContactLabelResponse, error) {

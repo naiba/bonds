@@ -21,7 +21,7 @@ var ErrVCardUnsafeReplacement = errors.New("vCard update would discard local dat
 // Both subscription pulls and CardDAV PUT must run this in their transaction.
 func ReplaceContactVCardFields(db *gorm.DB, card vcard.Card, contactID, vaultID, accountID string) error {
 	var current models.Contact
-	if err := preloadContactVCardRelations(db).First(&current, "id = ? AND vault_id = ?", contactID, vaultID).Error; err != nil {
+	if err := preloadVCardDetails(db).First(&current, "id = ? AND vault_id = ?", contactID, vaultID).Error; err != nil {
 		return err
 	}
 	if err := reconcileVCardOrganization(db, card, contactID, vaultID, true); err != nil {
@@ -232,12 +232,12 @@ func vcardInformationMetadata(field *vcard.Field, group string) (string, bool) {
 }
 
 func reconcileVCardAddresses(db *gorm.DB, card vcard.Card, current *models.Contact) error {
-	var pivots []models.ContactAddress
-	if err := db.Where("contact_id = ?", current.ID).Find(&pivots).Error; err != nil {
+	pivots, addresses, err := lockLinkedAddresses(db, []string{current.ID}, current.VaultID)
+	if err != nil {
 		return err
 	}
-	addressesByID := make(map[uint]models.Address, len(current.Addresses))
-	for _, address := range current.Addresses {
+	addressesByID := make(map[uint]models.Address, len(addresses))
+	for _, address := range addresses {
 		addressesByID[address.ID] = address
 	}
 	// A merge can retain multiple histories for the same shared Address row.
@@ -277,6 +277,9 @@ func reconcileVCardAddresses(db *gorm.DB, card vcard.Card, current *models.Conta
 				return err
 			}
 			address.ComponentLists = addressLists(incoming)
+			if links == 0 {
+				return ErrAddressNotFound
+			}
 			if links == 1 {
 				if err := db.Model(&address).Select("component_lists", "updated_at").Updates(&address).Error; err != nil {
 					return err
@@ -286,8 +289,13 @@ func reconcileVCardAddresses(db *gorm.DB, card vcard.Card, current *models.Conta
 				if err := db.Omit(clause.Associations).Create(&address).Error; err != nil {
 					return err
 				}
-				if err := db.Model(&pivot).Update("address_id", address.ID).Error; err != nil {
-					return err
+				// The copy must roll back with a lost or replaced association.
+				result := db.Model(&pivot).Where("contact_id = ? AND address_id = ?", current.ID, pivot.AddressID).Update("address_id", address.ID)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected != 1 {
+					return ErrAddressNotFound
 				}
 			}
 			retained[pivot.ID], found = true, true
@@ -301,17 +309,18 @@ func reconcileVCardAddresses(db *gorm.DB, card vcard.Card, current *models.Conta
 		if retained[pivot.ID] {
 			continue
 		}
-		var address models.Address
-		if err := db.First(&address, pivot.AddressID).Error; err != nil {
-			return err
-		}
+		address := addressesByID[pivot.AddressID]
 		// Reject only the removed record whose unrepresented detail would be lost.
 		// Unchanged history/shared rows do not prohibit adding or editing other ADRs.
 		if pivot.IsPastAddress || pivot.DateFrom != nil || pivot.DateTo != nil || address.AddressTypeID != nil || address.Line2 != nil {
 			return fmt.Errorf("%w: edit this address's details or history in Bonds", ErrVCardUnsafeReplacement)
 		}
-		if err := db.Delete(&pivot).Error; err != nil {
-			return err
+		result := db.Where("contact_id = ? AND address_id = ?", current.ID, pivot.AddressID).Delete(&pivot)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrAddressNotFound
 		}
 		var links int64
 		if err := db.Model(&models.ContactAddress{}).Where("address_id = ?", address.ID).Count(&links).Error; err != nil {

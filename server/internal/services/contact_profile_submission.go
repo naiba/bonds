@@ -253,6 +253,13 @@ func orderContactEdit(tx *gorm.DB, contactID string, row *models.ContactProfileS
 		seen[resource] = true
 		orders = append(orders, models.ContactEditOrder{ContactID: contactID, Resource: resource, Sequence: sequence, ExpiresAt: latest.ExpiresAt})
 	}
+	return saveContactEditOrders(tx, orders)
+}
+
+func saveContactEditOrders(tx *gorm.DB, orders []models.ContactEditOrder) error {
+	if len(orders) == 0 {
+		return nil
+	}
 	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "contact_id"}, {Name: "resource"}}, DoUpdates: clause.AssignmentColumns([]string{"sequence", "expires_at"})}).CreateInBatches(orders, 100).Error
 }
 

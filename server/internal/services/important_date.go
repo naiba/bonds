@@ -60,18 +60,13 @@ func (s *ImportantDateService) writeDate(contactID, vaultID string, write func(*
 			return err
 		}
 		// An unrelated date must not restart an exhausted address book push.
-		return publication.WriteCalendarDate(tx, contactID, func() error { return write(tx) })
+		return publication.writeLocalDates(tx, contactID, vaultID, func() error { return write(tx) })
 	})
 }
 
 func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {
 	return s.submitDate(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, 0, req, func(dates *ImportantDateService) (*dto.ImportantDateResponse, error) {
-		result, err := dates.create(contactID, vaultID, req)
-		if err != nil {
-			return nil, err
-		}
-		_, err = dates.markBirthdayChange(contactID, vaultID, req.ContactImportantDateTypeID)
-		return result, err
+		return dates.create(contactID, vaultID, req)
 	})
 }
 
@@ -272,12 +267,6 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		}
 	}
 
-	// A type change can remove BDAY even when every date field is unchanged.
-	if !sameOptionalUint(date.ContactImportantDateTypeID, previous.ContactImportantDateTypeID) || linkedReminderDateChanged(&date, &previous) {
-		if _, err := s.markBirthdayChange(contactID, vaultID, previous.ContactImportantDateTypeID, date.ContactImportantDateTypeID); err != nil {
-			return nil, err
-		}
-	}
 	resp := toImportantDateResponse(&date)
 	return &resp, nil
 }
@@ -301,8 +290,7 @@ func (s *ImportantDateService) DeleteWithSubmission(id uint, contactID, vaultID,
 			}
 			return err
 		}
-		_, err = NewImportantDateService(tx).deleteCalendarEvent(&date, vaultID, row)
-		if err != nil {
+		if err := NewImportantDateService(tx).deleteCalendarEvent(&date, vaultID, row); err != nil {
 			return err
 		}
 		return commitContactEdit(tx, row, 0)
@@ -330,28 +318,19 @@ func (s *ImportantDateService) delete(id uint, contactID, vaultID string) error 
 	return nil
 }
 
-// Only the explicit birthdate type participates in BDAY reconciliation.
-// Changing an unrelated anniversary must still allow incoming vCard updates.
-func (s *ImportantDateService) markBirthdayChange(contactID, vaultID string, types ...*uint) (bool, error) {
-	var ids []uint
-	for _, id := range types {
-		if id != nil {
-			ids = append(ids, *id)
-		}
-	}
-	if len(ids) == 0 {
+// CalDAV can change the day or delete the locked event, but cannot
+// reclassify it. Only a changed, explicit birthday affects pull conflicts.
+func (s *ImportantDateService) markCalendarBirthdayChange(date *models.ContactImportantDate, vaultID, otherValue string) (bool, error) {
+	if date.ContactImportantDateTypeID == nil || otherValue == formatImportantDateVCardValue(date) {
 		return false, nil
 	}
 	var birthdays int64
-	if err := s.db.Model(&models.ContactImportantDateType{}).
-		Where("vault_id = ? AND id IN ? AND internal_type = ?", vaultID, ids, "birthdate").
-		Count(&birthdays).Error; err != nil {
+	err := s.db.Model(&models.ContactImportantDateType{}).
+		Where("vault_id = ? AND id = ? AND internal_type = ?", vaultID, *date.ContactImportantDateTypeID, "birthdate").Count(&birthdays).Error
+	if err != nil || birthdays == 0 {
 		return false, err
 	}
-	if birthdays != 0 {
-		return true, markLocalVCardChanged(s.db, contactID, vaultID)
-	}
-	return false, nil
+	return true, markLocalVCardChanged(s.db, date.ContactID, vaultID)
 }
 
 func (s *ImportantDateService) resolveType(typeID uint, vaultID string) (*models.ContactImportantDateType, error) {
@@ -504,17 +483,17 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 // DeleteCalendarEvent cascades from the same locked row whose projection
 // and version the DAV writer just validated in this transaction.
 func (s *ImportantDateService) DeleteCalendarEvent(date *models.ContactImportantDate, vaultID string) (bool, error) {
-	return s.deleteCalendarEvent(date, vaultID, nil)
+	if err := s.deleteCalendarEvent(date, vaultID, nil); err != nil {
+		return false, err
+	}
+	return s.markCalendarBirthdayChange(date, vaultID, "")
 }
 
-func (s *ImportantDateService) deleteCalendarEvent(date *models.ContactImportantDate, vaultID string, row *models.ContactProfileSubmission) (bool, error) {
+func (s *ImportantDateService) deleteCalendarEvent(date *models.ContactImportantDate, vaultID string, row *models.ContactProfileSubmission) error {
 	if err := orderContactEdit(s.db, date.ContactID, row, []string{dateResource(date.ID)}); err != nil {
-		return false, err
+		return err
 	}
-	if err := s.delete(date.ID, date.ContactID, vaultID); err != nil {
-		return false, err
-	}
-	return s.markBirthdayChange(date.ContactID, vaultID, date.ContactImportantDateTypeID)
+	return s.delete(date.ID, date.ContactID, vaultID)
 }
 
 // UpdateCalendarFields applies an edit to the same locked date that the
@@ -552,8 +531,5 @@ func (s *ImportantDateService) UpdateCalendarFields(date *models.ContactImportan
 	}
 	// This marker protects BDAY during pulls. The caller compares both
 	// exported dates independently when deciding whether to publish.
-	if linkedReminderDateChanged(date, &previous) {
-		return s.markBirthdayChange(date.ContactID, vaultID, date.ContactImportantDateTypeID)
-	}
-	return false, nil
+	return s.markCalendarBirthdayChange(date, vaultID, formatImportantDateVCardValue(&previous))
 }

@@ -565,28 +565,8 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 				return err
 			}
 		} else if req.ImportantDateChanges != nil {
-			// A batch can add and remove a birthday in the same save.
-			// Compare the final card even on a pull-only subscription.
-			before, err := projectedCardDates(tx, contactID)
-			if err != nil {
+			if err := publication.writeLocalDates(tx, contactID, vaultID, writeDates); err != nil {
 				return err
-			}
-			if err := writeDates(); err != nil {
-				return err
-			}
-			after, err := projectedCardDates(tx, contactID)
-			if err != nil {
-				return err
-			}
-			if before.birthday != after.birthday {
-				if err := markLocalVCardChanged(tx, contactID, vaultID); err != nil {
-					return err
-				}
-			}
-			if before != after {
-				if err := publication.Queue(tx, contactID); err != nil {
-					return err
-				}
 			}
 		}
 
