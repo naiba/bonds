@@ -235,3 +235,154 @@ func TestDavRetireBirthdayPublication(t *testing.T) {
 		})
 	}
 }
+
+// Retry a failed conditional withdrawal using a fresh worker. Changing
+// the collection cancels the old operation, while returning to the same
+// collection must publish the current public identity exactly once.
+func TestDavWithdrawalDestination(t *testing.T) {
+	for _, tc := range []struct {
+		name, uri, path            string
+		changed, returns, occupied bool
+	}{
+		{"switch to root", "/books/a/", "/", true, false, false},
+		{"explicit same directory", "/books/a/", "/books/%61", false, false, false},
+		{"same root", "/", "/", false, false, false},
+		{"different query", "/books/a/?set=one", "/books/a/?set=two", true, false, false},
+		{"return", "/books/a/", "", false, true, false},
+		{"return after reassignment", "/books/a/", "", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, books, cards, src, user, account := setupDavSyncTest(t)
+			db := books.db
+			id := createPublishedBirthday(t, db, src, user)
+			dest, err := NewVaultService(db).CreateVault(account, user, dto.CreateVaultRequest{Name: "Destination"}, "en")
+			checkDavPublication(t, err)
+			book, err := books.Create(src, user, dto.CreateDavSubscriptionRequest{URI: "https://dav.example.com" + tc.uri, Username: "user", Password: "pwd", SyncWay: SyncWayPush})
+			checkDavPublication(t, err)
+			var puts, deletes int
+			var remote *carddav.AddressObject
+			client := &mockCardDAVClient{}
+			client.putAddrObjFn = func(ctx context.Context, path string, card vcard.Card) (*carddav.AddressObject, error) {
+				puts++
+				cond := ctx.Value(davConditionKey{}).(*davWriteCondition)
+				if remote != nil || cond.etag != "" || card.Value("BDAY") == "" {
+					t.Fatal("unexpected replacement or missing birthday")
+				}
+				cond.sent = true
+				remote = &carddav.AddressObject{Path: path, Card: card, ETag: "published"}
+				return remote, nil
+			}
+			client.removeAllFn = func(ctx context.Context, path string) error {
+				deletes++
+				cond := ctx.Value(davConditionKey{}).(*davWriteCondition)
+				if remote == nil || remote.Path != path || cond.etag != remote.ETag {
+					t.Fatal("unexpected withdrawal target")
+				}
+				if deletes == 1 {
+					cond.status = 503
+					return errors.New("withdrawal unavailable")
+				}
+				remote = nil
+				return nil
+			}
+			factory := &mockCardDAVClientFactory{client: client}
+			push := NewDavPushService(db, books, cards)
+			push.SetClientFactory(factory)
+			push.PushContactChange(id, src)
+			if puts != 1 || remote == nil || remote.Card.Value("UID") != id {
+				t.Fatal("missing original publication")
+			}
+			old := remote.Path
+			move := NewContactMoveService(db)
+			move.SetDavPushService(push)
+			_, err = move.Move(id, src, dest.ID, user)
+			checkDavPublication(t, err)
+			if deletes != 1 || remote == nil {
+				t.Fatal("missing failed withdrawal")
+			}
+			calendarRowCount(t, db.Where("contact_id=? AND retiring_uid=?", id, id), &models.ContactSubscriptionState{}, 1)
+			if tc.occupied {
+				checkDavPublication(t, db.Create(&models.Contact{FirstName: new("Other"), VaultID: src, DavUID: &id}).Error)
+			}
+			var current models.Contact
+			if tc.returns {
+				_, err = move.Move(id, dest.ID, src, user)
+				checkDavPublication(t, err)
+				checkDavPublication(t, db.First(&current, "id=?", id).Error)
+				if (current.AddressBookUID() != id) != tc.occupied {
+					t.Fatal("incorrect local reassignment")
+				}
+			} else {
+				_, err = books.Update(book.ID, src, dto.UpdateDavSubscriptionRequest{AddressBookPath: tc.path})
+				checkDavPublication(t, err)
+			}
+			syncer := NewDavSyncService(db, books, cards)
+			syncer.SetClientFactory(factory)
+			for range 2 {
+				result, err := syncer.SyncSubscription(t.Context(), book.ID, src)
+				if err != nil || result.Errors != 0 {
+					t.Fatalf("resume %+v err=%v", result, err)
+				}
+			}
+			t.Logf("PUT=%d DELETE=%d old card retained=%t current UID=%t", puts, deletes, remote != nil && remote.Path == old, remote != nil && remote.Card.Value("UID") == current.AddressBookUID())
+			calendarRowCount(t, db.Where("retiring_uid IS NOT NULL OR push_requested = ?", true), &models.ContactSubscriptionState{}, 0)
+			switch {
+			case tc.changed:
+				if puts != 1 || deletes != 1 || remote == nil || remote.Path != old {
+					t.Error("changed book deleted the former resource")
+				}
+			case tc.returns:
+				if puts != 2 || deletes != 2 || remote == nil || remote.Card.Value("UID") != current.AddressBookUID() || !strings.HasSuffix(remote.Path, "/"+current.AddressBookUID()+".vcf") {
+					t.Error("returned owner published with stale UID")
+				}
+			default:
+				if puts != 1 || deletes != 2 || remote != nil {
+					t.Error("equivalent target lost the pending withdrawal")
+				}
+			}
+		})
+	}
+}
+
+func TestDavDeferredCreateDestination(t *testing.T) {
+	for _, path := range []string{"/", "/contacts/"} {
+		t.Run(path, func(t *testing.T) {
+			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+			id := createPublishedBirthday(t, pull.db, vault, user)
+			book := createPushSubscription(t, books, vault, user, SyncWayPush)
+			push := NewDavPushService(pull.db, books, cards)
+			_, err := push.requestDavPushes([]string{id}, vault)
+			checkDavPublication(t, err)
+			puts := 0
+			pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
+				putAddrObjFn: func(ctx context.Context, href string, card vcard.Card) (*carddav.AddressObject, error) {
+					puts++
+					if !strings.HasSuffix(href, "/contacts/"+id+".vcf") || card.Value("UID") != id {
+						t.Error("prior write redirected to different book")
+					}
+					if puts == 1 {
+						c := ctx.Value(davConditionKey{}).(*davWriteCondition)
+						c.sent, c.status = true, 429
+						return nil, errors.New("defer this PUT")
+					}
+					return &carddav.AddressObject{Path: href, ETag: "accepted"}, nil
+				},
+			}})
+			for pass := range 3 {
+				result, err := pull.SyncSubscription(t.Context(), book.ID, vault)
+				if err != nil || (pass == 0) != (result.Errors == 1) || result.Errors > 1 {
+					t.Fatalf("sync %+v err=%v", result, err)
+				}
+				if pass == 0 {
+					_, err = books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{AddressBookPath: path})
+					checkDavPublication(t, err)
+				}
+			}
+			t.Logf("destination=%s attempts=%d", path, puts)
+			if path == "/" && puts != 1 || path != "/" && puts != 2 {
+				t.Error("wrong number of attempts after changing destination")
+			}
+			calendarRowCount(t, pull.db.Where("push_requested=?", true), &models.ContactSubscriptionState{}, 0)
+		})
+	}
+}

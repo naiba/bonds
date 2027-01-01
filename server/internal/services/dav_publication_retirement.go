@@ -153,7 +153,9 @@ func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publi
 		"distant_uri": reservation, "dav_filename_key": models.DavFilenameKey(reservation), "distant_etag": "", "rejected_etag": "", "rejected_digest": "", "card_digest": "",
 	}
 	if state.RetiringUID != nil {
-		updates["assigned_uid"] = nil
+		// Returning to this book can assign a different public UID while
+		// withdrawal is pending. The owner is locked until settlement.
+		updates["assigned_uid"] = tx.Model(&models.Contact{}).Select("dav_uid").Where("id = ?", state.ContactID)
 		updates["awaiting_uid"] = false
 		updates["uid_is_text"] = nil
 		updates["scheduled_attempts"] = 0

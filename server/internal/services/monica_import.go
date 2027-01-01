@@ -631,6 +631,15 @@ func (s *MonicaImportService) importContactSubResources(
 	s.importConversationsAsNotes(tx, mc, contactID, vaultID, userID, resp)
 }
 
+// Phase two also creates notes from conversations and reminder descriptions.
+// Publish only after the owning transaction (including scheduling) commits.
+func (s *MonicaImportService) recordImportedNote(note *models.Note, resp *dto.MonicaImportResponse) {
+	resp.ImportedNotes++
+	if s.searchService != nil {
+		s.searchService.IndexNote(note)
+	}
+}
+
 func (s *MonicaImportService) importNotes(
 	tx *gorm.DB, mc *MonicaContact, contactID, vaultID, userID string,
 	resp *dto.MonicaImportResponse,
@@ -654,7 +663,7 @@ func (s *MonicaImportService) importNotes(
 			note.UpdatedAt = t
 		}
 		if err := createMonicaContactRecord(tx, &note, contactID, vaultID, "note", resp); err == nil {
-			resp.ImportedNotes++
+			s.recordImportedNote(&note, resp)
 		}
 	}
 }
@@ -834,6 +843,7 @@ func (s *MonicaImportService) importReminders(
 		// Keep a reminder, its description and its first schedules inside the
 		// owner lock. A merge between insert and scheduling would leave a
 		// successfully imported reminder that never sends a notification.
+		var note models.Note
 		if err := CalendarWriteTransaction(tx, func(itx *gorm.DB) error {
 			if err := lockContactsBelongToVault(itx, []string{contactID}, vaultID); err != nil {
 				return err
@@ -844,7 +854,7 @@ func (s *MonicaImportService) importReminders(
 			if mr.Properties.Description != "" {
 				sourceType := "monica_reminder_description"
 				sourceUUID := mr.UUID
-				note := models.Note{
+				note = models.Note{
 					ContactID:  contactID,
 					VaultID:    vaultID,
 					AuthorID:   &userID,
@@ -871,7 +881,7 @@ func (s *MonicaImportService) importReminders(
 		}
 		resp.ImportedReminders++
 		if mr.Properties.Description != "" {
-			resp.ImportedNotes++
+			s.recordImportedNote(&note, resp)
 		}
 	}
 }
@@ -1396,7 +1406,7 @@ func (s *MonicaImportService) importConversationsAsNotes(
 			note.UpdatedAt = t
 		}
 		if err := createMonicaContactRecord(tx, &note, contactID, vaultID, "note", resp); err == nil {
-			resp.ImportedNotes++
+			s.recordImportedNote(&note, resp)
 		}
 	}
 }

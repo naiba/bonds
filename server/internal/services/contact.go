@@ -283,7 +283,7 @@ func (s *ContactService) writeProfile(contactID *string, userID, vaultID string,
 	}
 	if s.searchService != nil {
 		if err := s.searchService.IndexContact(&contact); err != nil {
-			s.refreshSearchVisibility(contact.ID)
+			log.Print("Failed to refresh contact in search")
 		}
 	}
 	return resp, nil
@@ -588,7 +588,7 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 	// follow the same visibility change, including notes saved while archived.
 	if visibilityChanged && s.searchService != nil && s.searchService.db != nil {
 		if err := s.searchService.refreshContactNotes([]string{contactID}); err != nil {
-			s.refreshSearchVisibility(contactID)
+			log.Print("Failed to refresh notes in search")
 		}
 	}
 	return &dto.UpdateContactResponse{ContactResponse: *detail, CreatedImportantDateIDs: createdIDs}, nil

@@ -191,7 +191,9 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 			log.Printf("[contact-merge] search contact: %v", err)
 		}
 		var notes []models.Note
-		if err := s.db.Where("contact_id = ? OR id IN ?", target.ID, updatedNoteIDs).Find(&notes).Error; err != nil {
+		if err := s.searchService.retryPublication(func() error {
+			return s.db.Where("contact_id = ? OR id IN ?", target.ID, updatedNoteIDs).Find(&notes).Error
+		}); err != nil {
 			log.Printf("[contact-merge] load search notes: %v", err)
 		} else {
 			for i := range notes {

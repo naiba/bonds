@@ -264,6 +264,10 @@ func (s *SearchService) RefreshContacts(ids ...string) {
 }
 
 func (s *SearchService) refreshBatch(ids []string) error {
+	return s.retryPublication(func() error { return s.publishContacts(ids) })
+}
+
+func (s *SearchService) publishContacts(ids []string) error {
 	if _, disabled := s.engine.(*search.NoopEngine); disabled {
 		return nil
 	}
@@ -303,37 +307,36 @@ func (s *SearchService) refreshBatch(ids []string) error {
 	return errors.Join(failures...)
 }
 
-// A move or visibility change commits before search publication. Retry
-// from the database, never from the original snapshot or by repeating the
-// business operation. A blind delete on error could undo a newer publisher.
+// Publication happens after commit. Retry from the current database state,
+// never by replaying the write or publishing a stale callback payload.
+// A second failure must invalidate even a previously complete Bleve index.
+func (s *SearchService) retryPublication(publish func() error) error {
+	err := publish()
+	if err == nil || s.db == nil {
+		return err
+	}
+	if err = publish(); err != nil {
+		if engine, ok := s.engine.(*search.BleveEngine); ok {
+			err = errors.Join(err, engine.RequireRefresh())
+		}
+		log.Print("Search publication failed. Restart or rebuild the search index.")
+	}
+	return err
+}
+
 func (s *SearchService) refreshOwnership(ids []string) error {
 	if _, disabled := s.engine.(*search.NoopEngine); disabled {
 		return nil
 	}
-	contactErr := s.refreshBatch(ids)
-	noteErr := s.refreshContactNotes(ids)
-	if contactErr != nil {
-		contactErr = s.refreshBatch(ids)
-	}
-	if noteErr != nil {
-		noteErr = s.refreshContactNotes(ids)
-	}
-	err := errors.Join(contactErr, noteErr)
-	if err == nil {
-		return nil
-	}
-	// The source is excluded by the query snapshot even during a persistent
-	// outage. Leave the index unconfirmed so startup repairs the destination.
-	if engine, ok := s.engine.(*search.BleveEngine); ok {
-		err = errors.Join(err, engine.RequireRefresh())
-	}
-	return err
+	return errors.Join(s.refreshBatch(ids), s.refreshContactNotes(ids))
 }
 
 // Include hidden notes: publishing them evicts their old documents.
 func (s *SearchService) refreshContactNotes(ids []string) error {
 	var notes []models.Note
-	if err := s.db.Select("id").Where("contact_id IN ?", ids).Find(&notes).Error; err != nil {
+	if err := s.retryPublication(func() error {
+		return s.db.Select("id").Where("contact_id IN ?", ids).Find(&notes).Error
+	}); err != nil {
 		return err
 	}
 	var failures []error
@@ -346,7 +349,10 @@ func (s *SearchService) refreshContactNotes(ids []string) error {
 }
 
 func (s *SearchService) IndexNote(note *models.Note) error {
-	return s.publishNote(note, false)
+	if _, disabled := s.engine.(*search.NoopEngine); disabled {
+		return nil
+	}
+	return s.retryPublication(func() error { return s.publishNote(note, false) })
 }
 
 const visibleNoteOwner = "c.id = notes.contact_id AND c.vault_id = notes.vault_id AND c.deleted_at IS NULL AND c.listed = ?"

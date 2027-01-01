@@ -276,7 +276,25 @@ func sameDavLocation(a, b string) bool {
 }
 
 func sameDavBook(a, b *models.AddressBookSubscription) bool {
-	return sameDavLocation(a.URI, b.URI) && a.Username == b.Username && sameDavLocation(a.AddressBookPath, b.AddressBookPath)
+	if a.Username != b.Username || !sameDavLocation(a.URI, b.URI) {
+		return false
+	}
+	if (a.AddressBookPath == "") == (b.AddressBookPath == "") {
+		return sameDavLocation(a.AddressBookPath, b.AddressBookPath)
+	}
+	// An omitted push directory uses the endpoint path, not necessarily
+	// the site root. For pull, discovery can still choose a different book.
+	if a.AddressBookPath != "" {
+		a, b = b, a
+	}
+	if a.SyncWay != SyncWayPush {
+		return false
+	}
+	target := b.AddressBookPath
+	if strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") {
+		target = davSubscriptionHost(b.URI) + target
+	}
+	return sameDavLocation(a.URI, target)
 }
 
 func (s *DavClientService) Delete(id, vaultID string) error {

@@ -178,7 +178,10 @@ func CreateDavPeerContact(tx *gorm.DB, contact *models.Contact) error {
 	}
 	uid := contact.ID
 	var owner models.Contact
-	if err := tx.Unscoped().Select("vault_id").Where("id = ?", uid).Take(&owner).Error; err != nil {
+	// A move checks explicit UIDs while holding the primary owner's row.
+	// Keep that owner in its vault until the alias is visible to the mover.
+	if err := tx.Unscoped().Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).
+		Select("vault_id").Where("id = ?", uid).Take(&owner).Error; err != nil {
 		return err
 	}
 	if owner.VaultID == contact.VaultID {

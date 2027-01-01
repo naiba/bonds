@@ -1185,3 +1185,89 @@ func TestCardDAVDeviceEditConflict(t *testing.T) {
 		})
 	}
 }
+
+// The pull-only subscription does not share the destination push lock
+// with MoveMany. Pause at the alternate insert, after the original ID was
+// found in the other vault but before its new public UID is visible.
+func TestCardDAVPeerPullDuringMove(t *testing.T) {
+	if os.Getenv("BONDS_TEST_POSTGRES_DSN") == "" {
+		t.Skip("requires PostgreSQL row locks")
+	}
+	remote, origin := startAddressBookPeer(t, false), startAddressBookPeer(t, false)
+	target := origin.anotherBook(t)
+	uid := remote.create(t)
+	db := target.db
+	if err := db.Create(&models.Contact{ID: uid, VaultID: origin.vault, FirstName: new("Rowan")}).Error; err != nil {
+		t.Fatal(err)
+	}
+	book := target.subscribe(t, remote, services.SyncWayPull)
+	move := services.NewContactMoveService(db)
+	move.SetDavPushService(target.push)
+	done := make(chan error, 1)
+	var started, waiting bool
+	const key = "peer:reserve_public_uid"
+	if err := db.Callback().Create().Before("gorm:create").Register(key, func(tx *gorm.DB) {
+		contact, ok := tx.Statement.Dest.(*models.Contact)
+		if !ok || contact.DavUID == nil || *contact.DavUID != uid || started {
+			return
+		}
+		started = true
+		go func() {
+			_, err := move.MoveMany([]string{uid}, origin.vault, target.vault, target.user)
+			done <- err
+		}()
+		// Release the insert as soon as the competing commit finishes or the
+		// server confirms that the move is waiting on this transaction.
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			if len(done) > 0 {
+				return
+			}
+			if err := tx.Session(&gorm.Session{NewDB: true}).Raw("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))").Scan(&waiting).Error; err != nil {
+				tx.AddError(err)
+				return
+			}
+			if waiting {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		tx.AddError(errors.New("move neither committed nor waited on the pull"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := services.NewDavSyncService(db, target.books, services.NewVCardService(db)).SyncSubscription(t.Context(), book, target.vault)
+	if started {
+		if moveErr := <-done; moveErr != nil {
+			t.Fatal(moveErr)
+		}
+	}
+	if removeErr := db.Callback().Create().Remove(key); removeErr != nil {
+		t.Fatal(removeErr)
+	}
+	if err != nil || !started || r.Errors != 0 {
+		t.Fatalf("pull=%+v err=%v insert=%t", r, err, started)
+	}
+	backend := NewCardDAVBackend(db, t.TempDir())
+	for range 2 {
+		var rows []models.Contact
+		if err := db.Where("vault_id=?", target.vault).Find(&rows).Error; err != nil || len(rows) != 2 || origin.count(t) != 0 {
+			t.Fatalf("target contacts=%d err=%v", len(rows), err)
+		}
+		t.Logf("move waited=%t distinct paths=%t", waiting, rows[0].AddressBookUID() != rows[1].AddressBookUID())
+		for _, c := range rows {
+			name := "Hazel"
+			if c.ID == uid {
+				name = "Rowan"
+			}
+			public := c.AddressBookUID()
+			obj, err := backend.GetAddressObject(WithUserID(t.Context(), target.user), target.path+public+".vcf", nil)
+			if err != nil || obj.Card.Value("UID") != public || !strings.Contains(obj.Card.Value("FN"), name) || (public == uid) != (name == "Hazel") {
+				t.Errorf("wrong public identity for %s: %v", name, err)
+			}
+		}
+		target.sync(t, book)
+	}
+	if !waiting || remote.puts.Load() != 0 || remote.deletes.Load() != 0 {
+		t.Error("pull and move did not serialize cleanly")
+	}
+}

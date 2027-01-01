@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/emersion/go-vcard"
@@ -486,5 +487,148 @@ func TestArchiveSearchAfterResponseFailure(t *testing.T) {
 			checkSearchCount(t, index, vault, user, "Clover", 1)
 			checkSearchCount(t, index, vault, user, "Juniper", 1)
 		})
+	}
+}
+
+func TestSearchPublicationRecovery(t *testing.T) {
+	for _, op := range []string{"Monica", "CSV", "contact", "create note", "update note", "import note"} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restart=%t", op, restart), func(t *testing.T) {
+				move, id, vault, other, user := setupContactMoveTest(t)
+				db := move.db
+				path := t.TempDir() + "/publication"
+				engine := openSearchIndex(t, path)
+				defer func() { engine.Close() }()
+				index := NewSearchServiceWithDB(db, engine)
+				contacts := NewContactService(db)
+				contacts.SetSearchService(index)
+				notes := NewNoteService(db)
+				notes.SetSearchService(index)
+				importer := NewMonicaImportService(db, "")
+				importer.SetSearchService(index)
+				contactPublication := op == "Monica" || op == "CSV" || op == "contact"
+				var noteID uint
+				if op == "update note" {
+					n, err := notes.Create(id, vault, user, dto.CreateNoteRequest{Body: "Cypress"})
+					checkDavPublication(t, err)
+					noteID = n.ID
+					checkSearchCount(t, index, vault, user, "Cypress", 1)
+				}
+				// Fail only the post-commit read, leaving both the business
+				// transaction and the subsequent search snapshot intact.
+				failures := 0
+				checkDavPublication(t, db.Callback().Query().After("gorm:query").Register("search:publish", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.ConnPool.(*sql.Tx); ok || failures > 0 && !restart {
+						return
+					}
+					switch tx.Statement.Dest.(type) {
+					case *[]models.Contact:
+						if !contactPublication {
+							return
+						}
+					case *models.Note:
+						if contactPublication {
+							return
+						}
+					default:
+						return
+					}
+					failures++
+					tx.AddError(errors.New("publication read unavailable"))
+				}))
+				data := []byte(`{"version":"1.0-preview.1","account":{"data":[{"type":"contacts","values":[{"uuid":"orchard","properties":{"first_name":"Magnolia"},"data":[]}]}]}}`)
+				term := "Magnolia"
+				switch op {
+				case "Monica", "import note":
+					if op == "import note" {
+						term = "Orchid"
+						data = []byte(`{"version":"1.0-preview.1","account":{"data":[{"type":"contacts","values":[{"uuid":"orchard","properties":{"first_name":"Magnolia"},"data":[
+							{"type":"notes","values":[{"uuid":"petal","properties":{"body":"Orchid"}}]},
+							{"type":"reminders","values":[{"uuid":"bloom","properties":{"title":"Plant","description":"Iris","initial_date":"2099-01-01"}}]},
+							{"type":"conversations","values":[{"uuid":"garden","properties":{"messages":[{"properties":{"content":"Peony"}}]}}]}
+						]}]}]}}`)
+					}
+					r, err := importer.Import(vault, user, data)
+					checkDavPublication(t, err)
+					if len(r.Errors) > 0 || r.ImportedContacts != 1 || op == "import note" && (r.ImportedNotes != 3 || r.ImportedReminders != 1) {
+						t.Fatalf("import %+v", r)
+					}
+				case "CSV":
+					csv := NewCSVImportService(db)
+					csv.SetSearchService(index)
+					_, err := csv.Import(vault, user, []byte("first_name\nMagnolia\n"), defaultMapping())
+					checkDavPublication(t, err)
+				case "contact":
+					_, err := contacts.CreateContact(vault, user, dto.CreateContactRequest{FirstName: term})
+					checkDavPublication(t, err)
+				case "create note":
+					_, err := notes.Create(id, vault, user, dto.CreateNoteRequest{Body: term})
+					checkDavPublication(t, err)
+				case "update note":
+					_, err := notes.Update(noteID, id, vault, dto.UpdateNoteRequest{Body: term})
+					checkDavPublication(t, err)
+				}
+				checkDavPublication(t, db.Callback().Query().Remove("search:publish"))
+				marked, err := engine.HasStructuredNames()
+				checkDavPublication(t, err)
+				t.Logf("failed reads=%d index confirmed=%t", failures, marked)
+				if failures == 0 || marked == restart {
+					t.Error("index confirmation does not reflect publication outcome")
+				}
+				if op == "Monica" {
+					r, err := importer.Import(vault, user, data)
+					checkDavPublication(t, err)
+					if r.ImportedContacts != 0 || r.SkippedCount != 1 || len(r.Errors) != 0 {
+						t.Fatalf("repeat %+v", r)
+					}
+				}
+				if contactPublication {
+					calendarRowCount(t, db.Where("vault_id=? AND first_name=?", vault, term), &models.Contact{}, 1)
+				} else {
+					calendarRowCount(t, db.Where("vault_id=? AND body=?", vault, term), &models.Note{}, 1)
+				}
+				if restart {
+					checkDavPublication(t, engine.Close())
+					engine = openSearchIndex(t, path)
+					index = NewSearchServiceWithDB(db, engine)
+					if ok, err := engine.HasStructuredNames(); err != nil || !ok {
+						t.Fatalf("index still unconfirmed: %v", err)
+					}
+				}
+				if op == "import note" {
+					for _, extra := range []string{"Iris", "Peony"} {
+						checkSearchCount(t, index, vault, user, extra, 1)
+						checkSearchCount(t, index, other, user, extra, 0)
+					}
+				}
+				checkSearchCount(t, index, vault, user, term, 1)
+				checkSearchCount(t, index, other, user, term, 0)
+				checkSearchCount(t, index, vault, user, "Cypress", 0)
+			})
+		}
+	}
+}
+
+func TestSearchMergeNoteReadRecovery(t *testing.T) {
+	f := setupContactMergeContent(t)
+	engine := &contentMergeSearchRecorder{}
+	db := f.svc.db
+	f.svc.SetSearchService(NewSearchServiceWithDB(db, engine))
+	request := reviewedContactMerge(t, f.svc, f.vault, f.user, f.target, f.source)
+	failed := false
+	checkDavPublication(t, db.Callback().Query().After("gorm:query").Register("merge:note_publication", func(tx *gorm.DB) {
+		if _, inTx := tx.Statement.ConnPool.(*sql.Tx); inTx || failed {
+			return
+		}
+		if _, ok := tx.Statement.Dest.(*[]models.Note); ok {
+			failed = true
+			tx.AddError(errors.New("index note list unavailable"))
+		}
+	}))
+	_, err := f.svc.MergeContacts(f.vault, f.user, request)
+	checkDavPublication(t, err)
+	checkDavPublication(t, db.Callback().Query().Remove("merge:note_publication"))
+	if !failed || len(engine.notes) != 1 || engine.notes[0].ContactID != f.owner || engine.notes[0].Body != strings.ReplaceAll(f.body, f.source, f.target) {
+		t.Errorf("merge read interrupted=%t updated notes=%d", failed, len(engine.notes))
 	}
 }
