@@ -5270,3 +5270,96 @@ for (const target of [true, false]) {
     await expect(button).toHaveText(target ? "Unfavorite" : "Favorite");
   });
 }
+
+for (const commitFirst of [true, false]) {
+  test(`favorite recovery preserves catch-up dates, favorite committed first=${commitFirst}`, async ({
+    page,
+  }, info) => {
+    const { api, contacts } = await setupEditor(page);
+    const { id } = await api(contacts, {
+      first_name: "Willow",
+      last_talked_to: "2001-04-12T12:00:00Z",
+      stay_in_touch_frequency_days: 7,
+    });
+    const path = contacts + "/" + id;
+    const detail = "/api" + path;
+    const favorite = detail + "/favorite";
+    await page.goto(path);
+    const button = page.getByRole("button", { name: /star (un)?favorite/i });
+    await expect(button).toHaveText("Favorite");
+    const summary = page.getByText(/Last talked .*Next due/);
+    await expect(summary).toContainText("Last talked Apr 12, 2001");
+    await page.waitForLoadState("networkidle");
+
+    const started = Promise.withResolvers<void>();
+    const captured = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let writes = 0;
+    let reads = 0;
+    let visits = 0;
+    let marks = 0;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === detail + "/catchUp") marks++;
+    });
+    await page.route((url) => url.pathname === favorite, async (route) => {
+      if (route.request().method() !== "PUT") {
+        reads++;
+        return route.continue();
+      }
+      writes++;
+      if (!commitFirst) {
+        started.resolve();
+        await captured.promise;
+      }
+      const response = await route.fetch();
+      expect((await response.json()).data.is_favorite).toBe(true);
+      started.resolve();
+      await captured.promise;
+      await route.fulfill({ status: 503, json: { success: false } });
+    });
+    await page.route((url) => url.pathname === detail, async (route) => {
+      visits++;
+      const response = await route.fetch();
+      const data = (await response.json()).data;
+      expect(data.is_favorite).toBe(commitFirst);
+      expect(data.last_talked_to).not.toContain("2001");
+      captured.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    });
+
+    const lost = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === favorite && r.status() === 503,
+    );
+    await button.click();
+    await started.promise;
+    await page.getByRole("button", { name: /mark caught up/i }).click();
+    await (await lost).finished();
+    const current = await api(path + "/edit-snapshot");
+    release.resolve();
+    expect(current.is_favorite).toBe(true);
+    const last = Date.parse(current.last_talked_to);
+    const next = last + 7 * 86400000;
+    expect(Date.parse(current.stay_in_touch_trigger_date)).toBe(next);
+    const date = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+    await expect(button).toHaveText("Unfavorite");
+    await expect(summary).toContainText("Last talked " + date.format(last));
+    await expect(summary).toContainText("Next due " + date.format(next));
+    expect({ writes, reads, marks, visits }).toEqual({
+      writes: 1,
+      reads: 1,
+      marks: 1,
+      visits: 1,
+    });
+    expect(await page.pageErrors()).toEqual([]);
+    await page.screenshot({
+      path: info.outputPath("favorite-catch-up.png"),
+      animations: "disabled",
+    });
+  });
+}

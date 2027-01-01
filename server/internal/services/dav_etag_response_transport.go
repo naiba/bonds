@@ -17,7 +17,8 @@ import (
 )
 
 type davETagCompatibilityTransport struct {
-	base http.RoundTripper
+	base   http.RoundTripper
+	origin string
 }
 
 func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -57,6 +58,28 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		wire.URL.Path, wire.URL.RawPath = target.url.Path, target.url.RawPath
 		wire.URL.RawQuery, wire.URL.ForceQuery = target.url.RawQuery, target.url.ForceQuery
 	}
+	if paths, ok := request.Context().Value(davMultiGetPaths{}).([]string); ok && request.Method == "REPORT" {
+		body, err := io.ReadAll(request.Body)
+		request.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		body, err = normalizeDAVXML(body, func(_ string) (string, error) {
+			if len(paths) == 0 {
+				return "", errDavRevisionIncomplete
+			}
+			path := paths[0]
+			paths = paths[1:]
+			return path, nil
+		})
+		if err != nil || len(paths) != 0 {
+			return nil, errDavRevisionIncomplete
+		}
+		wire = wire.Clone(request.Context())
+		wire.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		wire.Body, _ = wire.GetBody()
+		wire.ContentLength = int64(len(body))
+	}
 	response, err := transport.RoundTrip(wire)
 	if wire != request && response != nil {
 		// GetAddressObject reads Request.URL.Path as the resource identity.
@@ -70,6 +93,15 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	}
 
 	success := response.StatusCode >= 200 && response.StatusCode < 300
+	if loc := response.Header.Get("Location"); t.origin != "" && success && loc != "" && (request.Method == http.MethodGet || request.Method == http.MethodPut) {
+		href, err := davResponseHref(t.origin, loc, true)
+		if err != nil {
+			response.Body.Close()
+			return nil, err
+		}
+		response.Header.Set("Location", href)
+	}
+	discovery := success && request.Method == "PROPFIND" && t.origin != ""
 	get := success && request.Method == http.MethodGet && request.Header.Get("Accept") == "text/vcard"
 	report, _ := request.Context().Value(davAddressReport{}).(bool)
 	report = report && success && request.Method == "REPORT"
@@ -79,7 +111,7 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		response.Body.Close()
 		return nil, errDavRevisionIncomplete
 	}
-	if !get && !report && !(syncReport && success) && !isXMLContentType(response.Header.Get("Content-Type")) {
+	if !discovery && !get && !report && !(syncReport && success) && !isXMLContentType(response.Header.Get("Content-Type")) {
 		return response, nil
 	}
 	body, readErr := io.ReadAll(response.Body)
@@ -107,7 +139,14 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	if condition != nil && request.Method == http.MethodPut {
 		condition.cardRejected = rejectsDavCard(response.StatusCode, response.Header.Get("Content-Type"), body)
 	}
-	normalizedBody := normalizeDAVETags(body)
+	var href func(string) (string, error)
+	if t.origin != "" && (discovery || report || syncReport && success) {
+		href = func(text string) (string, error) { return davResponseHref(t.origin, text, !discovery) }
+	}
+	normalizedBody, err := normalizeDAVXML(body, href)
+	if err != nil {
+		return nil, err
+	}
 	if syncReport {
 		if response.StatusCode == http.StatusForbidden && hasDavPrecondition(response.Header.Get("Content-Type"), body, func(name xml.Name) bool {
 			return name.Space == "DAV:" && name.Local == "valid-sync-token"
@@ -278,76 +317,81 @@ func isXMLContentType(contentType string) bool {
 	return mediaType == "application/xml" || mediaType == "text/xml" || strings.HasSuffix(mediaType, "+xml")
 }
 
-func normalizeDAVETags(body []byte) []byte {
+// Only replace DAV text nodes consumed by the client. Re-encoding the full
+// XML tree can change unrelated extension properties or vCard payloads.
+func normalizeDAVXML(body []byte, href func(string) (string, error)) ([]byte, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(body))
-	var replacements []davETagTextReplacement
-	var element *davETagElement
-
+	var normalized bytes.Buffer
+	var lastEnd int64
+	var parents []xml.Name
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return body
+			if href != nil {
+				return nil, errDavRevisionIncomplete
+			}
+			return body, nil
 		}
-
-		switch token := token.(type) {
+		switch item := token.(type) {
 		case xml.StartElement:
-			if element == nil && token.Name.Space == "DAV:" && token.Name.Local == "getetag" {
-				element = &davETagElement{contentStart: decoder.InputOffset()}
-			} else if element != nil {
-				element.hasNestedContent = true
+			var parent string
+			if len(parents) > 0 {
+				parent = parents[len(parents)-1].Local
 			}
-		case xml.CharData:
-			if element != nil {
-				element.text.Write([]byte(token))
+			address := href != nil && item.Name.Local == "href" && (parent == "response" || parent == "addressbook-home-set" || parent == "current-user-principal" || parent == "addressbook-multiget")
+			if item.Name.Space != "DAV:" || (!address && item.Name.Local != "getetag") {
+				parents = append(parents, item.Name)
+				continue
 			}
-		case xml.EndElement:
-			if element != nil && token.Name.Space == "DAV:" && token.Name.Local == "getetag" {
-				contentEnd := bytes.LastIndex(body[:decoder.InputOffset()], []byte("</"))
-				text := element.text.String()
-				if int64(contentEnd) >= element.contentStart && !element.hasNestedContent {
-					rawText := body[element.contentStart:int64(contentEnd)]
-					if string(rawText) == text && isBareDAVETag(text) {
-						// Some DAV servers omit ETag quotes, but go-webdav passes this exact text to strconv.Unquote.
-						replacements = append(replacements, davETagTextReplacement{
-							start: element.contentStart,
-							end:   int64(contentEnd),
-							value: []byte(`"` + string(rawText) + `"`),
-						})
-					}
+			start := decoder.InputOffset()
+			var value davPropertyText
+			if decoder.DecodeElement(&value, &item) != nil {
+				if href != nil {
+					return nil, errDavRevisionIncomplete
 				}
-				element = nil
+				return body, nil
 			}
+			end := int64(bytes.LastIndex(body[:decoder.InputOffset()], []byte("</")))
+			if end < start || len(value.Children) != 0 {
+				if address {
+					return nil, errDavRevisionIncomplete
+				}
+				continue
+			}
+			text := value.Text
+			if address {
+				changed, err := href(text)
+				if err != nil {
+					return nil, err
+				}
+				if changed == text {
+					continue
+				}
+				normalized.Write(body[lastEnd:start])
+				if err := xml.EscapeText(&normalized, []byte(changed)); err != nil {
+					return nil, err
+				}
+			} else {
+				if string(body[start:end]) != text || !isBareDAVETag(text) {
+					continue
+				}
+				// go-webdav passes this exact text to strconv.Unquote.
+				normalized.Write(body[lastEnd:start])
+				normalized.WriteString(`"` + text + `"`)
+			}
+			lastEnd = end
+		case xml.EndElement:
+			parents = parents[:len(parents)-1]
 		}
 	}
-
-	if len(replacements) == 0 {
-		return body
-	}
-
-	var normalized bytes.Buffer
-	lastEnd := int64(0)
-	for _, replacement := range replacements {
-		normalized.Write(body[lastEnd:replacement.start])
-		normalized.Write(replacement.value)
-		lastEnd = replacement.end
+	if lastEnd == 0 {
+		return body, nil
 	}
 	normalized.Write(body[lastEnd:])
-	return normalized.Bytes()
-}
-
-type davETagElement struct {
-	contentStart     int64
-	text             strings.Builder
-	hasNestedContent bool
-}
-
-type davETagTextReplacement struct {
-	start int64
-	end   int64
-	value []byte
+	return normalized.Bytes(), nil
 }
 
 func isBareDAVETag(value string) bool {

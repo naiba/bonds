@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -73,6 +74,7 @@ func (f *DefaultCardDAVClientFactory) NewClient(uri, username, password string, 
 	httpClient := &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &davETagCompatibilityTransport{
+			origin: davSubscriptionHost(uri),
 			base: &fallbackAuthTransport{
 				username: username,
 				password: password,
@@ -84,7 +86,11 @@ func (f *DefaultCardDAVClientFactory) NewClient(uri, username, password string, 
 	if err != nil {
 		return nil, err
 	}
-	return davResourceClient{Client: client, origin: davSubscriptionHost(uri)}, nil
+	endpoint, err := url.Parse(uri)
+	if err != nil {
+		return nil, err
+	}
+	return davResourceClient{Client: client, origin: davSubscriptionHost(uri), endpoint: endpoint}, nil
 }
 
 type fallbackAuthTransport struct {

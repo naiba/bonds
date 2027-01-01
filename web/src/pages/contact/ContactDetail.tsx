@@ -1197,9 +1197,19 @@ export default function ContactDetail() {
   ) {
     const { vaultId, contactId } = source;
     const queryKey = ["vaults", vaultId, "contacts", contactId];
-    // The normal detail request records a visit. Stop any older read and
-    // leave the detail stale if the non-viewing snapshot is unavailable.
-    void queryClient.cancelQueries({ queryKey, exact: true });
+    if (kind === "favorite") {
+      // A catch-up may already be refreshing the dates. Let it publish first,
+      // even if its read predates the favorite write. Starting another detail
+      // request here would count an extra visit.
+      const detail = queryClient.getQueryCache().find({ queryKey, exact: true });
+      if (detail?.state.fetchStatus === "fetching") {
+        await detail.promise?.catch(() => undefined);
+        if (!writer.current()) return;
+      }
+    } else {
+      // The edit snapshot replaces the full profile, including older reads.
+      void queryClient.cancelQueries({ queryKey, exact: true });
+    }
     void queryClient.invalidateQueries({
       queryKey,
       exact: true,

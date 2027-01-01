@@ -23,15 +23,17 @@ var errDavObjectChanged = errors.New("CardDAV object ownership changed")
 // Only expand the two spellings within this subscription's own origin.
 func davObjectURIs(sub *models.AddressBookSubscription, path string) []string {
 	uris := []string{path}
+	origin := davSubscriptionHost(sub.URI)
+	if strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "//") {
+		start := strings.LastIndexByte(path, '/') + 1
+		name := (&url.URL{Path: path[start:]}).EscapedPath()
+		return append(uris, origin+path[:start]+name)
+	}
 	u, err := url.Parse(path)
-	if err != nil || !strings.HasPrefix(u.Path, "/") {
-		return uris
-	}
-	if u.Host == "" {
-		return append(uris, davSubscriptionHost(sub.URI)+path)
-	}
-	if davSubscriptionHost(path) == davSubscriptionHost(sub.URI) {
-		return append(uris, u.RequestURI())
+	if err == nil && u.Host != "" && davSubscriptionHost(path) == origin {
+		if local, ok := davObjectPath(u); ok {
+			return append(uris, local)
+		}
 	}
 	return uris
 }

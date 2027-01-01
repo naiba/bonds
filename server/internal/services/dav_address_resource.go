@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/emersion/go-vcard"
@@ -15,7 +17,8 @@ import (
 
 type davResourceClient struct {
 	*carddav.Client
-	origin string
+	origin   string
+	endpoint *url.URL
 }
 
 type davRequestTargetKey struct{}
@@ -25,11 +28,80 @@ type davRequestTarget struct {
 	url  *url.URL
 }
 
+// A relative path in a stored mapping has a decoded last component.
+// If it contains an embedded slash the only lossless spelling is absolute.
+func davObjectPath(u *url.URL) (string, bool) {
+	path := u.EscapedPath()
+	start := strings.LastIndexByte(path, '/') + 1
+	name, _ := url.PathUnescape(path[start:])
+	if strings.Contains(name, "/") || u.RawQuery != "" || u.ForceQuery {
+		return "", false
+	}
+	return path[:start] + name, true
+}
+
+// go-webdav exposes URL.Path only. Preserve the escaped collection before
+// that conversion erases the distinction between %2F, %252F and a slash.
+func davResponseHref(origin, href string, object bool) (string, error) {
+	u, err := url.Parse(href)
+	if err != nil || u.Path == "" {
+		return "", errDavRevisionIncomplete
+	}
+	if (u.IsAbs() || u.Host != "") && (u.User != nil || davSubscriptionHost(href) != origin) {
+		return "", errDavObjectChanged
+	}
+	path := u.RequestURI()
+	if object {
+		if local, ok := davObjectPath(u); ok {
+			path = local
+		} else {
+			path = origin + path
+		}
+	}
+	if path == u.Path {
+		return href, nil
+	}
+	// The library decodes this string once, both in XML and in Location.
+	return strings.ReplaceAll(url.PathEscape(path), ":", "%3A"), nil
+}
+
+// Empty PROPFIND targets are resolved with path.Join on the decoded
+// endpoint by go-webdav, before the principal or home set is known.
+func (c davResourceClient) discoveryContext(ctx context.Context) context.Context {
+	if c.endpoint.RawPath != "" || c.endpoint.RawQuery != "" || strings.Contains(c.endpoint.Path, "%") {
+		return context.WithValue(ctx, davRequestTargetKey{}, davRequestTarget{path.Clean(c.endpoint.Path), c.endpoint})
+	}
+	return ctx
+}
+
+func (c davResourceClient) FindCurrentUserPrincipal(ctx context.Context) (string, error) {
+	return c.Client.FindCurrentUserPrincipal(c.discoveryContext(ctx))
+}
+
+func (c davResourceClient) FindAddressBookHomeSet(ctx context.Context, principal string) (string, error) {
+	if principal == "" {
+		ctx = c.discoveryContext(ctx)
+	}
+	ctx, path, err := c.requestPath(ctx, principal, false)
+	if err != nil {
+		return "", err
+	}
+	return c.Client.FindAddressBookHomeSet(ctx, path)
+}
+
+func (c davResourceClient) FindAddressBooks(ctx context.Context, home string) ([]carddav.AddressBook, error) {
+	ctx, path, err := c.requestPath(ctx, home, false)
+	if err != nil {
+		return nil, err
+	}
+	return c.Client.FindAddressBooks(ctx, path)
+}
+
 // A push-only book can use the endpoint itself as the collection. go-webdav
 // joins anything without a leading slash to that endpoint, including a full
 // URL. Resolve same-origin hrefs before both the write and its recovery.
 func (c davResourceClient) requestPath(ctx context.Context, href string, object bool) (context.Context, string, error) {
-	if !strings.Contains(href, "://") && !strings.HasPrefix(href, "//") && !strings.Contains(href, "%") {
+	if !strings.Contains(href, "://") && !strings.HasPrefix(href, "//") && !strings.ContainsAny(href, "%?") {
 		return ctx, href, nil
 	}
 	// REPORT returns decoded object names. A literal '%' in a filename
@@ -43,6 +115,12 @@ func (c davResourceClient) requestPath(ctx context.Context, href string, object 
 		}
 	}
 	u, err := url.Parse(href)
+	// Older discovery results can already contain an unescaped percent sign.
+	// Treat such a local path as decoded, never repair an absolute authority.
+	var invalidEscape url.EscapeError
+	if errors.As(err, &invalidEscape) && strings.HasPrefix(href, "/") && !strings.HasPrefix(href, "//") {
+		u, err = &url.URL{Path: href}, nil
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -60,7 +138,7 @@ func (c davResourceClient) requestPath(ctx context.Context, href string, object 
 	path := u.RequestURI() + name
 	if path != u.Path+name {
 		if name != "" {
-			u.RawPath = u.EscapedPath() + url.PathEscape(name)
+			u.RawPath = u.EscapedPath() + (&url.URL{Path: name}).EscapedPath()
 			u.Path += name
 		}
 		// The library accepts only URL.Path. Preserve escaped separators
@@ -70,12 +148,24 @@ func (c davResourceClient) requestPath(ctx context.Context, href string, object 
 	return ctx, path, nil
 }
 
+// When Location is omitted, the library echoes the path argument. Keep
+// the original URI if converting to a relative mapping would change its name.
+func preserveDavObjectURI(href, path string, obj *carddav.AddressObject) {
+	if obj != nil && obj.Path == path && href != path {
+		if u, err := url.Parse(href); err == nil && u.IsAbs() {
+			obj.Path = href
+		}
+	}
+}
+
 func (c davResourceClient) PutAddressObject(ctx context.Context, href string, card vcard.Card) (*carddav.AddressObject, error) {
 	ctx, path, err := c.requestPath(ctx, href, true)
 	if err != nil {
 		return nil, err
 	}
-	return c.Client.PutAddressObject(ctx, path, card)
+	obj, err := c.Client.PutAddressObject(ctx, path, card)
+	preserveDavObjectURI(href, path, obj)
+	return obj, err
 }
 
 func (c davResourceClient) GetAddressObject(ctx context.Context, href string) (*carddav.AddressObject, error) {
@@ -83,7 +173,9 @@ func (c davResourceClient) GetAddressObject(ctx context.Context, href string) (*
 	if err != nil {
 		return nil, err
 	}
-	return c.Client.GetAddressObject(ctx, path)
+	obj, err := c.Client.GetAddressObject(ctx, path)
+	preserveDavObjectURI(href, path, obj)
+	return obj, err
 }
 
 func (c davResourceClient) RemoveAll(ctx context.Context, href string) error {
@@ -97,6 +189,7 @@ func (c davResourceClient) RemoveAll(ctx context.Context, href string) error {
 // Only query and multiget REPORTs carry complete cards. SyncCollection
 // returns paths and versions and must not be treated as an empty book.
 type davAddressReport struct{}
+type davMultiGetPaths struct{}
 type davSyncReport struct{}
 
 func (c davResourceClient) SyncCollection(ctx context.Context, book string, query *carddav.SyncQuery) (*carddav.SyncResponse, error) {
@@ -199,6 +292,23 @@ func (c davResourceClient) MultiGetAddressBook(ctx context.Context, book string,
 	ctx, book, err := c.requestPath(ctx, book, false)
 	if err != nil {
 		return nil, err
+	}
+	// MultiGet marshals each href as a decoded Path. Restore the actual
+	// wire URI in the request body just as for individual requests.
+	targets := make([]string, 0, len(query.Paths))
+	for _, href := range query.Paths {
+		target, path, err := c.requestPath(ctx, href, true)
+		if err != nil {
+			return nil, err
+		}
+		if wire, ok := target.Value(davRequestTargetKey{}).(davRequestTarget); ok && wire.href == path {
+			targets = append(targets, wire.url.RequestURI())
+		} else {
+			targets = append(targets, (&url.URL{Path: path}).EscapedPath())
+		}
+	}
+	if len(targets) > 0 {
+		ctx = context.WithValue(ctx, davMultiGetPaths{}, targets)
 	}
 	return c.Client.MultiGetAddressBook(context.WithValue(ctx, davAddressReport{}, true), book, query)
 }
