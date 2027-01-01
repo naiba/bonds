@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/emersion/go-vcard"
 	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -126,29 +127,46 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 			if err != nil || contactID == "" {
 				return err
 			}
-			importFields := func(db *gorm.DB, prior models.Contact) {
-				s.importAddresses(db, &mc, contactID, vaultID, accountID, prior.Addresses, &result)
-				s.importContactFields(db, &mc, contactID, vaultID, accountID, fieldTypeByUUID, prior.ContactInformations, &result)
+			importFields := func(db *gorm.DB, prior models.Contact, added vcard.Card) bool {
+				addressAdded := s.importAddresses(db, &mc, contactID, vaultID, accountID, prior.Addresses, &result)
+				s.importContactFields(db, &mc, contactID, vaultID, accountID, fieldTypeByUUID, prior.ContactInformations, added, &result)
+				return addressAdded
 			}
-			if !imported {
-				// A partial import can leave some fields missing. Match each
-				// stored occurrence at most once, under the same owner lock
-				// as the retry. Replaying a complete card adds nothing.
-				return CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
-					if err := lockContactsBelongToVault(inner, []string{contactID}, vaultID); err != nil {
+			if imported {
+				importFields(tx, models.Contact{}, nil)
+				return publication.queueChangedDates(tx, contactID, davCardDates{})
+			}
+
+			// A partial import can leave some fields missing. Match each
+			// stored occurrence at most once under the same owner lock.
+			return CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
+				// A retry without a birthday has no outer publication lock.
+				if publication.push == nil {
+					if err := publication.LockBooks(inner, s.davPushService, vaultID); err != nil {
 						return err
 					}
-					var prior models.Contact
-					if err := inner.Preload("Addresses").Preload("ContactInformations").
-						First(&prior, "id = ? AND vault_id = ?", contactID, vaultID).Error; err != nil {
-						return err
-					}
-					importFields(inner, prior)
+				}
+				if err := lockContactsBelongToVault(inner, []string{contactID}, vaultID); err != nil {
+					return err
+				}
+				var prior models.Contact
+				if err := inner.Preload("Addresses").Preload("ContactInformations").
+					First(&prior, "id = ? AND vault_id = ?", contactID, vaultID).Error; err != nil {
+					return err
+				}
+				// The first partial card may already be confirmed. A sync can
+				// only recover additions recorded with the local write.
+				added := vcard.Card{}
+				addressAdded := importFields(inner, prior, added)
+				if !addressAdded && len(added) == 0 {
 					return nil
-				})
-			}
-			importFields(tx, models.Contact{})
-			return publication.queueChangedDates(tx, contactID, davCardDates{})
+				}
+				properties := contactInformationProperties(added)
+				if addressAdded {
+					properties |= davAddress
+				}
+				return publication.queueLocalDetail(inner, contactID, vaultID, properties)
+			})
 		}
 		if s.davPushService != nil && mc.Properties.Birthdate != nil {
 			err = CalendarWriteTransaction(s.DB, func(tx *gorm.DB) error {
@@ -171,9 +189,9 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 			continue
 		}
 		contactUUIDMap[mc.UUID] = contactID
+		requests = append(requests, publication.requests...)
 		if imported {
 			resp.ImportedContacts++
-			requests = append(requests, publication.requests...)
 			s.searchService.RefreshContacts(contactID)
 		}
 	}
@@ -861,7 +879,8 @@ func (s *MonicaImportService) importReminders(
 func (s *MonicaImportService) importAddresses(
 	tx *gorm.DB, mc *MonicaContact, contactID, vaultID, accountID string,
 	prior []models.Address, resp *dto.MonicaImportResponse,
-) {
+) bool {
+	added := false
 	for _, raw := range getCollectionByType(mc.Data, "addresses") {
 		var ma MonicaAddress
 		if err := json.Unmarshal(raw, &ma); err != nil {
@@ -908,14 +927,16 @@ func (s *MonicaImportService) importAddresses(
 			resp.Errors = append(resp.Errors, "address: could not import contact record")
 		} else {
 			resp.ImportedAddresses++
+			added = true
 		}
 	}
+	return added
 }
 
 func (s *MonicaImportService) importContactFields(
 	tx *gorm.DB, mc *MonicaContact, contactID, vaultID, accountID string,
 	fieldTypeByUUID map[string]MonicaContactFieldTypeRef,
-	prior []models.ContactInformation, resp *dto.MonicaImportResponse,
+	prior []models.ContactInformation, added vcard.Card, resp *dto.MonicaImportResponse,
 ) {
 	for _, raw := range getCollectionByType(mc.Data, "contact_fields") {
 		var mcf MonicaContactField
@@ -954,7 +975,10 @@ func (s *MonicaImportService) importContactFields(
 			TypeID:    ciType.ID,
 			Data:      mcf.Properties.Data,
 		}
-		createMonicaContactRecord(tx, &ci, contactID, vaultID, "contact information", resp)
+		if err := createMonicaContactRecord(tx, &ci, contactID, vaultID, "contact information", resp); err == nil && added != nil {
+			ci.ContactInformationType = ciType
+			addContactInformation(added, &ci)
+		}
 	}
 }
 

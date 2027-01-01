@@ -327,3 +327,36 @@ func TestAvatarFileDeletionPushesToDavSubscription(t *testing.T) {
 	}
 	f.expectNoPush(t, "delete non-avatar photo")
 }
+
+func TestMonicaReimportSocialPublication(t *testing.T) {
+	f := setupContactDetailPush(t)
+	db := f.push.db
+	if err := db.Model(&models.Contact{}).Where("id=?", f.contactID).Update("distant_uuid", "garden").Error; err != nil {
+		t.Fatal(err)
+	}
+	f.push.PushContactChange(f.contactID, f.vaultID)
+	f.expectPush(t, "initial contact")
+	importer := NewMonicaImportService(db, "")
+	importer.SetDavPushService(f.push)
+	// A social profile can change the exported card without changing TEL
+	// or EMAIL. Whitespace-only profiles are stored but never exported.
+	load := func(data string, count int64) {
+		t.Helper()
+		input := fmt.Sprintf(`{"version":"1.0-preview.1","account":{"instance":{"contact_field_types":[{"uuid":"profile","properties":{"type":"social"}}]},"data":[{"type":"contacts","values":[{"uuid":"garden","data":[{"type":"contact_fields","values":[{"properties":{"type":"profile","data":%q}}]}]}]}]}}`, data)
+		if r, err := importer.Import(f.vaultID, f.userID, []byte(input)); err != nil || len(r.Errors) != 0 || r.SkippedCount != 1 || r.ImportedContacts != 0 {
+			t.Fatalf("reimport %+v %v", r, err)
+		}
+		var n int64
+		if err := db.Model(&models.ContactInformation{}).Where("contact_id=?", f.contactID).Count(&n).Error; err != nil || n != count {
+			t.Fatalf("contact information rows=%d err=%v", n, err)
+		}
+	}
+	load(" ", 1)
+	f.expectNoPush(t, "empty profile")
+	load("elm", 2)
+	if got := cardFieldValues(f.expectPush(t, "restored profile"), vcardFieldSocialProfile); len(got) != 1 || got[0] != "elm" {
+		t.Fatalf("profiles %v", got)
+	}
+	load("elm", 2)
+	f.expectNoPush(t, "replayed profile")
+}

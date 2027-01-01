@@ -158,16 +158,21 @@ func (s *ContactInformationService) writeInformation(contactID, vaultID string, 
 		if reflect.DeepEqual(before, after) {
 			return nil
 		}
-		var properties uint8
 		// A type change can delete one property and insert another.
-		if before.Get(vcard.FieldTelephone) != nil || after.Get(vcard.FieldTelephone) != nil {
-			properties |= davTelephone
-		}
-		if before.Get(vcard.FieldEmail) != nil || after.Get(vcard.FieldEmail) != nil {
-			properties |= davEmail
-		}
+		properties := contactInformationProperties(before) | contactInformationProperties(after)
 		return pub.queueLocalDetail(tx, contactID, vaultID, properties)
 	})
+}
+
+func contactInformationProperties(card vcard.Card) uint8 {
+	var properties uint8
+	if card.Get(vcard.FieldTelephone) != nil {
+		properties |= davTelephone
+	}
+	if card.Get(vcard.FieldEmail) != nil {
+		properties |= davEmail
+	}
+	return properties
 }
 
 // FindByIdentity locates contact_information rows in a vault whose data
