@@ -22,7 +22,7 @@ import (
 
 // PostgresDSNEnv, when set, runs the suite against PostgreSQL instead of
 // SQLite so dialect-specific behaviour is exercised on both databases the
-// project supports. Each test gets its own schema, dropped on cleanup, so
+// project supports. Each test gets a private schema or database, dropped on cleanup, so
 // tests stay independent and can run in parallel.
 const PostgresDSNEnv = "BONDS_TEST_POSTGRES_DSN"
 
@@ -59,10 +59,12 @@ func SetupTestDB(t *testing.T) *gorm.DB {
 	return setupSQLiteTestDB(t, true)
 }
 
-// setupPostgresTestDB gives each test an isolated schema on one server, which
-// is far quicker than creating a database per test and leaves nothing behind.
+// Without a database template, isolate tests using schemas on the supplied database.
 func setupPostgresTestDB(t *testing.T, dsn string) *gorm.DB {
 	t.Helper()
+	if fixtureTemplate != nil && fixtureTemplate.dsn == dsn {
+		return fixtureTemplate.clone(t)
+	}
 	schema := fmt.Sprintf("bonds_test_%d_%d", os.Getpid(), pgSchemaSeq.Add(1))
 	admin, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
@@ -89,7 +91,10 @@ func setupPostgresTestDB(t *testing.T, dsn string) *gorm.DB {
 			sqlDB.Close()
 		}
 	})
-	if err := database.AutoMigrate(db); err != nil {
+	// Committing each table and index separately exhausts the PostgreSQL
+	// suite's time budget. Commit all migrations together, then give tests
+	// the pool so their own transactions and concurrent connections stay real.
+	if err := db.Transaction(database.AutoMigrate); err != nil {
 		t.Fatalf("Failed to migrate PostgreSQL test database: %v", err)
 	}
 	return db
@@ -159,6 +164,17 @@ type sqliteFixture struct {
 
 var withConstraints, withoutConstraints sqliteFixture
 
+// Copying an empty database bypasses AutoMigrate on this pool. Parse the
+// models now so GORM completion channels are not bound to a synctest clock.
+func parseFixtureModels(db *gorm.DB) error {
+	for _, model := range database.AllModels() {
+		if err := (&gorm.Statement{DB: db}).Parse(model); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func initializeSQLiteFixture(db *gorm.DB, pool *sql.DB, disableFK bool) error {
 	fixture := &withConstraints
 	if disableFK {
@@ -171,13 +187,8 @@ func initializeSQLiteFixture(db *gorm.DB, pool *sql.DB, disableFK bool) error {
 			return err
 		}
 	} else {
-		// AutoMigrate also initializes GORM's model metadata. Lazy parsing
-		// inside one synctest clock would bind its completion channels to
-		// that clock and break a second clock using the same fixture.
-		for _, model := range database.AllModels() {
-			if err := (&gorm.Statement{DB: db}).Parse(model); err != nil {
-				return err
-			}
+		if err := parseFixtureModels(db); err != nil {
+			return err
 		}
 	}
 	conn, err := pool.Conn(context.Background())

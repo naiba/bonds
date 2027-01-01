@@ -1388,6 +1388,31 @@ async function submitCalendarEdit(dialog: Locator, profile = false) {
   await submit.click();
 }
 
+// These January birthdays recur yearly. Newly registered users receive
+// notifications at 09:00 UTC on the server, independently of page.clock.
+function nextJanuaryReminder(day: number, now = new Date()) {
+  const due = new Date(Date.UTC(now.getUTCFullYear(), 0, day, 9));
+  if (due < now) due.setUTCFullYear(due.getUTCFullYear() + 1);
+  return due.toISOString().slice(0, 10);
+}
+
+test("January reminder rolls over only after the UTC notification time", () => {
+  for (const [instant, day, expected] of [
+    ["2026-12-31T23:59:59Z", 1, "2027-01-01"],
+    ["2027-01-01T08:59:59Z", 1, "2027-01-01"],
+    ["2027-01-01T09:00:00Z", 1, "2027-01-01"],
+    ["2027-01-01T09:00:00.001Z", 1, "2028-01-01"],
+    ["2027-01-01T14:30:00Z", 2, "2027-01-02"],
+    ["2028-01-03T14:30:00Z", 3, "2029-01-03"],
+  ] as const) {
+    expect(nextJanuaryReminder(day, new Date(instant))).toBe(expected);
+  }
+});
+
+function januaryEditorState(reminderOnly: boolean, day: number) {
+  return [reminderOnly ? 1 : day, day, nextJanuaryReminder(day), 1, 1];
+}
+
 async function waitForCalendarSpinner(dialog: Locator) {
   await expect(
     dialog.locator(".ant-btn-loading .ant-btn-loading-icon"),
@@ -1475,15 +1500,17 @@ for (const entry of ["profile", "dates", "reminders"]) {
             vault + "/reminders",
           ]) {
             const rows = await api(p);
+            // The year can roll over between reads without changing the edit.
+            if (p === vault + "/reminders")
+              expect(rows).toMatchObject([
+                { next_occurrence: nextJanuaryReminder(3) },
+              ]);
             result.push(
-              rows.map(
-                (d: {
-                  id: number;
-                  month: number;
-                  day: number;
-                  next_occurrence: string;
-                }) => [d.id, d.day, d.next_occurrence],
-              ),
+              rows.map((d: { id: number; month: number; day: number }) => [
+                d.id,
+                d.day,
+                d.month,
+              ]),
             );
           }
           return result;
@@ -1517,7 +1544,6 @@ for (const entry of ["profile", "dates", "reminders"]) {
         expect(after.map((rows) => rows.length)).toEqual([1, 1, 1]);
         expect(late.status()).toBe(409);
         expect(after[0][0][1]).toBe(rem ? 1 : 3);
-        expect(after[2][0][2]).toContain("2027-01-03");
       },
     );
 }
@@ -1667,7 +1693,7 @@ for (const item of ["dates", "reminders"]) {
           const before = await state();
           console.log(item, "after gateway", JSON.stringify(before));
           const day = delivered ? 2 : 1;
-          expect(before).toEqual([rem ? 1 : day, day, "2027-01-0" + day, 1, 1]);
+          expect(before).toEqual(januaryEditorState(rem, day));
           await dialog.getByRole("button", { name: /cancel/i }).click();
           await expect(dialog).toBeHidden();
           await expect(card).toContainText("Jan " + day + ", 2025");
@@ -1689,7 +1715,7 @@ for (const item of ["dates", "reminders"]) {
             path: info.outputPath("list-closed.png"),
             animations: "disabled",
           });
-          expect(await state()).toEqual(before);
+          expect(await state()).toEqual(januaryEditorState(rem, day));
           if (!rem)
             await expect(
               page.getByTestId("contact-summary-card"),
@@ -1716,7 +1742,7 @@ for (const item of ["dates", "reminders"]) {
           const after = await state();
           console.log(item, "after label-only edit", JSON.stringify(after));
           expect.soft(shown).toBe(String(day));
-          expect(after).toEqual(before);
+          expect(after).toEqual(januaryEditorState(rem, day));
         },
       );
   }
@@ -1847,7 +1873,7 @@ for (const item of ["dates", "reminders"]) {
     expect(await submit()).toBe(200);
     await expect(dialog).toBeHidden();
     const before = await state();
-    expect(before).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+    expect(before).toEqual(januaryEditorState(rem, 3));
     const r = await page.request.fetch(late);
     await page.reload();
     const after = await state();
@@ -1861,7 +1887,7 @@ for (const item of ["dates", "reminders"]) {
       JSON.stringify(after),
     );
     await page.screenshot({ path: info.outputPath("after-late-delete.png") });
-    expect(after).toEqual(before);
+    expect(after).toEqual(januaryEditorState(rem, 3));
     expect(r.status()).toBe(409);
     await section.click();
     await card.locator('[aria-label="delete"]').click();
@@ -1915,7 +1941,7 @@ for (const item of ["dates", "reminders"]) {
     expect((await page.request.fetch(await sent)).status()).toBe(200);
     expect(await submit()).toBe(200);
     await expect(dialog).toBeHidden();
-    expect(await state()).toEqual([rem ? 1 : 2, 2, "2027-01-02", 1, 1]);
+    expect(await state()).toEqual(januaryEditorState(rem, 2));
   });
 
   test("only a fresh read opens " + item, async ({ page }) => {
@@ -1987,7 +2013,7 @@ for (const item of ["dates", "reminders"]) {
       await page.waitForLoadState("networkidle");
       await expect(dialog).toBeHidden();
       await expect(card).toContainText("Jan 2, 2025");
-      expect(await state()).toEqual([rem ? 1 : 2, 2, "2027-01-02", 1, 1]);
+      expect(await state()).toEqual(januaryEditorState(rem, 2));
       expect(await page.pageErrors()).toEqual([]);
     },
   );
@@ -2044,7 +2070,7 @@ for (const item of ["dates", "reminders"]) {
       await done.promise;
       await page.waitForLoadState("networkidle");
       await expect(card).toContainText("Jan 2, 2025");
-      expect(await state()).toEqual([rem ? 1 : 2, 2, "2027-01-02", 1, 1]);
+      expect(await state()).toEqual(januaryEditorState(rem, 2));
     },
   );
 
@@ -2885,7 +2911,7 @@ for (const item of ["dates", "reminders"]) {
             data: confirmed,
           });
           expect(edit.status()).toBe(200);
-          expect(await state()).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+          expect(await state()).toEqual(januaryEditorState(rem, 3));
           await route.continue();
         },
         { times: 1 },
@@ -2905,7 +2931,7 @@ for (const item of ["dates", "reminders"]) {
       expect(oldKey).toBeTruthy();
       await expect(page.locator(".ant-message-error")).toBeVisible();
       await expect(card).toContainText("Jan 3");
-      expect(await state()).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+      expect(await state()).toEqual(januaryEditorState(rem, 3));
       const accepted = await confirm();
       expect(accepted.status()).toBe(204);
       const newKey = accepted.request().headers()["idempotency-key"];
@@ -2932,7 +2958,7 @@ for (const item of ["dates", "reminders"]) {
       expect(
         (await (await page.request.get(list, { headers })).json()).data,
       ).toMatchObject([{ id, day: 3 }]);
-      expect(await state()).toEqual([rem ? 1 : 3, 3, "2027-01-03", 1, 1]);
+      expect(await state()).toEqual(januaryEditorState(rem, 3));
       console.log(
         item,
         "conflict",
@@ -4923,14 +4949,14 @@ for (const item of ["dates", "reminders"]) {
     expect(await submit()).toBe(503);
     await expect(dialog.locator(".ant-btn-loading")).toHaveCount(0);
     const before = await state();
-    expect(before.slice(0, 2)).toEqual([rem ? 1 : 3, 3]);
+    expect(before).toEqual(januaryEditorState(rem, 3));
     await dialog.locator("input.ant-input").first().fill("Revised");
     const status = await submit();
     const after = await state();
     console.log(item, "lost conflict retry", status, after);
     expect(status).toBe(409);
     await expect(dialog).toBeHidden();
-    expect(after).toEqual(before);
+    expect(after).toEqual(januaryEditorState(rem, 3));
     expect(await reopen()).toBe("3");
   });
 }
