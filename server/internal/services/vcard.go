@@ -455,25 +455,7 @@ func BuildContactVCard(contact *models.Contact) vcard.Card {
 	}
 
 	for _, info := range contact.ContactInformations {
-		typeName := ptrToStr(info.ContactInformationType.Type)
-		switch typeName {
-		case "phone":
-			params := contactInformationParams(&info, phoneKindToVCardTypes)
-			if !paramHasType(params) {
-				params.Add(vcard.ParamType, vcard.TypeVoice)
-			}
-			card.Add(vcard.FieldTelephone, &vcard.Field{
-				Value:  info.Data,
-				Params: params,
-			})
-		case "email":
-			card.Add(vcard.FieldEmail, &vcard.Field{
-				Value:  info.Data,
-				Params: contactInformationParams(&info, emailKindToVCardTypes),
-			})
-		case "social":
-			addSocialVCardFields(card, &info)
-		}
+		addContactInformation(card, &info)
 	}
 
 	for _, addr := range contact.Addresses {
@@ -491,6 +473,28 @@ func BuildContactVCard(contact *models.Contact) vcard.Card {
 	}
 
 	return card
+}
+
+func addContactInformation(card vcard.Card, info *models.ContactInformation) {
+	typeName := ptrToStr(info.ContactInformationType.Type)
+	switch typeName {
+	case "phone":
+		params := contactInformationParams(info, phoneKindToVCardTypes)
+		if !paramHasType(params) {
+			params.Add(vcard.ParamType, vcard.TypeVoice)
+		}
+		card.Add(vcard.FieldTelephone, &vcard.Field{
+			Value:  info.Data,
+			Params: params,
+		})
+	case "email":
+		card.Add(vcard.FieldEmail, &vcard.Field{
+			Value:  info.Data,
+			Params: contactInformationParams(info, emailKindToVCardTypes),
+		})
+	case "social":
+		addSocialVCardFields(card, info)
+	}
 }
 
 // Bonds projects street through country. Never attach list boundaries

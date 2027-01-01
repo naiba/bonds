@@ -329,7 +329,7 @@ func finishDavPush(db *gorm.DB, state models.ContactSubscriptionState, outcome d
 			if !owned {
 				return errDavObjectChanged
 			}
-			if err := receipt.save(tx, state); err != nil {
+			if err := receipt.save(tx, state, localDavEdit(&owner, exported)); err != nil {
 				return err
 			}
 		}
@@ -535,7 +535,7 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 
 // A response can race with a pull of the exact same revision, an unlink,
 // or a change to the subscription. Only the first case is idempotent.
-func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionState) error {
+func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionState, editedDuringPut bool) error {
 	sub, path, etag := r.book, r.path, r.etag
 	if taken, err := davPathOccupied(tx, sub, path, before.ContactID); err != nil {
 		return err
@@ -554,6 +554,13 @@ func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionStat
 	updates := map[string]any{
 		"distant_uri": path, "distant_etag": etag, "pending_create": false,
 		"card_digest": digest,
+	}
+	// The new ETag is valid for the next conditional write, but a late
+	// receipt cannot confirm another edit committed during this PUT.
+	if editedDuringPut {
+		updates["updated_at"] = before.UpdatedAt
+	} else {
+		updates["unpublished_properties"] = 0
 	}
 	if before.PendingCreate && etag != "" && !r.recovered {
 		updates["awaiting_uid"] = true

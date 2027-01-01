@@ -24,6 +24,18 @@ func lockPushSubscriptions(tx *gorm.DB, vaultID string) ([]models.AddressBookSub
 // current PUT's receipt says nothing about earlier or not-yet-visited books.
 // Do not select a filename or publish a digest until the worker claims it.
 func queueDavPushes(tx *gorm.DB, contact *models.Contact, books []models.AddressBookSubscription) (map[string]uint, error) {
+	return queueDavProperties(tx, contact, books, 0)
+}
+
+// These bits are stored per subscription. A receipt from one address book
+// must never acknowledge the same edit in another.
+const (
+	davTelephone uint8 = 1 << iota
+	davEmail
+	davAddress
+)
+
+func queueDavProperties(tx *gorm.DB, contact *models.Contact, books []models.AddressBookSubscription, properties uint8) (map[string]uint, error) {
 	requests := make(map[string]uint, len(books))
 	for i := range books {
 		book := &books[i]
@@ -53,15 +65,17 @@ func queueDavPushes(tx *gorm.DB, contact *models.Contact, books []models.Address
 			}
 			continue
 		}
+		edited := state.UnpublishedProperties | properties
 		if state.ID == 0 {
+			state.UnpublishedProperties = edited
 			state.PendingCreate = state.ContactID == ""
 			state.ContactID, state.AddressBookSubscriptionID = contact.ID, book.ID
 			state.PushRequested = true
 			if err := tx.Create(&state).Error; err != nil {
 				return nil, err
 			}
-		} else if !state.PushRequested || state.ScheduledAttempts != 0 {
-			if err := tx.Model(&state).UpdateColumns(map[string]any{"push_requested": true, "scheduled_attempts": 0}).Error; err != nil {
+		} else if !state.PushRequested || state.ScheduledAttempts != 0 || edited != state.UnpublishedProperties {
+			if err := tx.Model(&state).UpdateColumns(map[string]any{"push_requested": true, "scheduled_attempts": 0, "unpublished_properties": edited}).Error; err != nil {
 				return nil, err
 			}
 		}
@@ -241,7 +255,7 @@ func (p *DavPublication) QueueFromPeer(tx *gorm.DB, contact *models.Contact, sou
 		// transaction. Its timestamp must advance along with the digest.
 		if err := tx.Model(&previous).Updates(map[string]any{
 			"card_digest": mapping.CardDigest, "uid_is_text": mapping.UIDIsText, "awaiting_uid": false,
-			"distant_etag": "", "rejected_etag": "", "rejected_digest": "",
+			"distant_etag": "", "rejected_etag": "", "rejected_digest": "", "unpublished_properties": 0,
 		}).Error; err != nil {
 			return err
 		}
@@ -252,6 +266,10 @@ func (p *DavPublication) QueueFromPeer(tx *gorm.DB, contact *models.Contact, sou
 
 // Queue uses the live owner, including any URI assigned by this write.
 func (p *DavPublication) Queue(tx *gorm.DB, contactID string) error {
+	return p.queueProperties(tx, contactID, 0)
+}
+
+func (p *DavPublication) queueProperties(tx *gorm.DB, contactID string, properties uint8) error {
 	if len(p.books) == 0 {
 		return nil
 	}
@@ -259,7 +277,7 @@ func (p *DavPublication) Queue(tx *gorm.DB, contactID string) error {
 	if err := tx.Take(&contact, "id = ? AND vault_id = ?", contactID, p.vault).Error; err != nil {
 		return err
 	}
-	mappings, err := queueDavPushes(tx, &contact, p.books)
+	mappings, err := queueDavProperties(tx, &contact, p.books, properties)
 	if err != nil {
 		return err
 	}
@@ -267,6 +285,15 @@ func (p *DavPublication) Queue(tx *gorm.DB, contactID string) error {
 		p.requests = append(p.requests, davPublicationRequest{contactID, mappings})
 	}
 	return nil
+}
+
+// An unsuccessful conditional PUT consumes its request but never confirms
+// the local edit. Commit the conflict marker and request with the detail.
+func (p *DavPublication) queueLocalDetail(tx *gorm.DB, contactID, vaultID string, properties uint8) error {
+	if err := markLocalVCardChanged(tx, contactID, vaultID); err != nil {
+		return err
+	}
+	return p.queueProperties(tx, contactID, properties)
 }
 
 // Read just the date fields of the exported card under the contact lock.

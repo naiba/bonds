@@ -447,7 +447,13 @@ func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBoo
 			return state, err
 		}
 		if origin.ContactID == contact.ID {
+			// Materializing a legacy mapping does not confirm the edit
+			// that queued it. Retain the book's previous sync boundary.
 			state = origin
+			state.UpdatedAt = sub.CreatedAt
+			if sub.LastSynchronizedAt != nil {
+				state.UpdatedAt = *sub.LastSynchronizedAt
+			}
 		}
 	}
 	// A first publication to another book can inherit the source type

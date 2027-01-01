@@ -48,9 +48,17 @@ func markLocalVCardChanged(tx *gorm.DB, contactID, vaultID string) error {
 	return updateContactProfile(tx, &contact, vaultID, "last_updated_at")
 }
 
+func changeContactProfile(db *gorm.DB, contactID, vaultID, userID string, change func(*gorm.DB, *models.Contact) error, columns ...string) (*dto.ContactResponse, error) {
+	contact, err := commitContactProfileChange(db, contactID, vaultID, change, columns...)
+	if err != nil {
+		return nil, err
+	}
+	return contactProfileResponse(db, contact, vaultID, userID)
+}
+
 // Dedicated profile actions compete with delayed mixed profile/date edits.
 // Read and register the actual change while holding the same parent lock.
-func changeContactProfile(db *gorm.DB, contactID, vaultID, userID string, change func(*gorm.DB, *models.Contact) error, columns ...string) (*dto.ContactResponse, error) {
+func commitContactProfileChange(db *gorm.DB, contactID, vaultID string, change func(*gorm.DB, *models.Contact) error, columns ...string) (*models.Contact, error) {
 	var contact models.Contact
 	if err := CalendarWriteTransaction(db, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ? AND vault_id = ?", contactID, vaultID).First(&contact).Error; err != nil {
@@ -70,14 +78,18 @@ func changeContactProfile(db *gorm.DB, contactID, vaultID, userID string, change
 	}); err != nil {
 		return nil, err
 	}
-	if err := reloadContactWithSameVaultFirstMetThrough(db, &contact, vaultID); err != nil {
+	return &contact, nil
+}
+
+func contactProfileResponse(db *gorm.DB, contact *models.Contact, vaultID, userID string) (*dto.ContactResponse, error) {
+	if err := reloadContactWithSameVaultFirstMetThrough(db, contact, vaultID); err != nil {
 		return nil, err
 	}
 	formatter, err := newContactNameFormatter(db, userID)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := toContactResponse(&contact, false, formatter)
+	resp, err := toContactResponse(contact, false, formatter)
 	if err != nil {
 		return nil, err
 	}

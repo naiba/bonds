@@ -22,6 +22,9 @@ type ContactSubscriptionState struct {
 	UIDIsText *bool `json:"-"`
 	// PendingCreate reserves a first PUT before its remote revision is known.
 	PendingCreate bool `json:"-" gorm:"not null;default:false"`
+	// A refused PUT is no longer queued. Retain which replaceable properties
+	// still contain local edits, including deletions with no surviving row.
+	UnpublishedProperties uint8 `json:"-" gorm:"not null;default:0"`
 	// CardDigest binds an unconfirmed PUT or a tagless pull to its content.
 	// Mixed explicit/default email types also bind their v3 representation.
 	CardDigest string `json:"-" gorm:"size:129;not null;default:''"`

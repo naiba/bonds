@@ -652,6 +652,58 @@ func (s *DavSyncService) applyPullChange(sub *models.AddressBookSubscription, ch
 	return err
 }
 
+// A new ETag can describe a second rename with the same stale phone.
+// Check only the unacknowledged properties. Once those agree, an independent
+// update (including a change to another property) can be imported normally.
+func davPropertyConflict(tx *gorm.DB, owner models.Contact, properties uint8, incoming vcard.Card) (bool, error) {
+	query := tx
+	if properties&(davTelephone|davEmail) != 0 {
+		query = query.Preload("ContactInformations.ContactInformationType")
+	}
+	if properties&davAddress != 0 {
+		query = query.Preload("Addresses")
+	}
+	if err := query.Take(&owner, "id = ? AND vault_id = ?", owner.ID, owner.VaultID).Error; err != nil {
+		return false, err
+	}
+	projection := func(card vcard.Card) vcard.Card {
+		selected := vcard.Card{}
+		if properties&davTelephone != 0 {
+			selected[vcard.FieldTelephone] = card[vcard.FieldTelephone]
+		}
+		if properties&davEmail != 0 {
+			selected[vcard.FieldEmail] = card[vcard.FieldEmail]
+		}
+		if properties&davAddress != 0 {
+			selected[vcard.FieldAddress] = card[vcard.FieldAddress]
+		}
+		return selected
+	}
+	exact, projected, _ := strings.Cut(davExportDigest(projection(BuildContactVCard(&owner))), ":")
+	return !matchesDavProjection(projection(incoming), davCardVersion(incoming), exact, projected), nil
+}
+
+// A book checkpoint can advance without seeing this card. Compare local
+// edits against the accepted resource, including a later successful PUT.
+func davConflictBaseline(state models.ContactSubscriptionState, checkpoint *time.Time) *time.Time {
+	if state.UpdatedAt.IsZero() || !strongDavRevision(state.DistantEtag) {
+		return checkpoint
+	}
+	if checkpoint != nil {
+		// Until the first matching readback confirms the server-assigned
+		// identity, a PUT alone cannot supersede a prior pull baseline.
+		if state.AwaitingUID && state.UpdatedAt.After(*checkpoint) {
+			return checkpoint
+		}
+		// Rejected content is fenced separately by tag and digest. A
+		// different revision can follow that pull or a newer correction.
+		if (state.RejectedEtag != "" || state.RejectedDigest != "") && checkpoint.After(state.UpdatedAt) {
+			return checkpoint
+		}
+	}
+	return &state.UpdatedAt
+}
+
 // A local edit made during the first pull has no prior checkpoint. If we
 // forget the rejected revision, replaying it can restore the old card on
 // the next sync. Never run import, rename or ownership cleanup here.
@@ -691,11 +743,17 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 			state.CardDigest != "" && (state.PushLeaseUntil == nil && !state.PushRequested || matchesDavCard(state.CardDigest, obj.Card)) {
 			return nil
 		}
+		// This REPORT predates the competing publication. Its snapshot
+		// cannot acknowledge a subsequent PUT, even a successful one.
+		baseline := davConflictBaseline(state, sub.LastSynchronizedAt)
+		if baseline.After(*sub.LastSynchronizedAt) {
+			baseline = sub.LastSynchronizedAt
+		}
 		var owner models.Contact
 		found := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthShare}).
 			Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Limit(1).Find(&owner)
 		if found.Error != nil || found.RowsAffected == 0 || davMappingUID(state, &owner) != uid ||
-			owner.LastUpdatedAt == nil || !owner.LastUpdatedAt.After(*sub.LastSynchronizedAt) {
+			owner.LastUpdatedAt == nil || !owner.LastUpdatedAt.After(*baseline) {
 			return found.Error
 		}
 		// The book lock excludes a new publication, but a failed PUT
@@ -845,6 +903,7 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 				updates["push_requested"] = changed
 				if !changed {
 					updates["updated_at"] = tx.NowFunc()
+					updates["unpublished_properties"] = 0
 				}
 			}
 			// A readback of an accepted peer PUT confirms only that
@@ -892,11 +951,17 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 			return err
 		}
 	}
+	if !conflict && state.UnpublishedProperties != 0 && owner.ID != "" {
+		conflict, err = davPropertyConflict(tx, owner, state.UnpublishedProperties, obj.Card)
+		if err != nil {
+			return err
+		}
+	}
 	if conflict {
 		outcome.contactID, outcome.action = owner.ID, "conflict_local_wins"
 	} else {
 		outcome.contactID, outcome.action, err = s.vcardService.applyVCard(
-			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
+			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, davConflictBaseline(state, sub.LastSynchronizedAt),
 		)
 		if err != nil {
 			return err
@@ -1031,7 +1096,7 @@ func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, d
 	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "rejected_etag", "rejected_digest", "pending_create", "card_digest", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "rejected_etag", "rejected_digest", "pending_create", "card_digest", "unpublished_properties", "updated_at"}),
 	}).Create(&state).Error
 }
 

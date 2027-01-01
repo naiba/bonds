@@ -598,17 +598,20 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 }
 
 func (s *ContactService) ToggleArchive(contactID, vaultID, userID string) (*dto.ContactResponse, error) {
-	resp, err := changeContactProfile(s.db, contactID, vaultID, userID, func(_ *gorm.DB, c *models.Contact) error {
+	contact, err := commitContactProfileChange(s.db, contactID, vaultID, func(_ *gorm.DB, c *models.Contact) error {
 		if !c.CanBeDeleted {
 			return ErrContactCannotBeDeleted
 		}
 		c.Listed = !c.Listed
 		return nil
 	}, "listed")
-	if err == nil {
-		s.refreshSearchVisibility(contactID)
+	if err != nil {
+		return nil, err
 	}
-	return resp, err
+	// Visibility committed even if the introducer or name preference
+	// cannot be read for the response. Refresh both documents first.
+	s.refreshSearchVisibility(contactID)
+	return contactProfileResponse(s.db, contact, vaultID, userID)
 }
 
 func (s *ContactService) refreshSearchVisibility(id string) {

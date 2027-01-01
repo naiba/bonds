@@ -415,3 +415,76 @@ func TestSearchVisibleNoteBatches(t *testing.T) {
 		checkDavPublication(t, e.Close())
 	}
 }
+
+func TestArchiveSearchAfterResponseFailure(t *testing.T) {
+	for _, table := range []string{"contacts", "users"} {
+		t.Run(table, func(t *testing.T) {
+			move, id, vault, other, user := setupContactMoveTest(t)
+			db := move.db
+			check := func(err error) { t.Helper(); checkDavPublication(t, err) }
+			contacts := NewContactService(db)
+			introducer, err := contacts.CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Willow"})
+			check(err)
+			check(db.Model(&models.Contact{}).Where("id = ?", id).Updates(map[string]any{"first_name": "Clover", "first_met_through_contact_id": introducer.ID}).Error)
+			note := models.Note{VaultID: vault, ContactID: id, Body: "Clover"}
+			check(db.Create(&note).Error)
+			path := t.TempDir() + "/archive"
+			engine := openSearchIndex(t, path)
+			defer func() { check(engine.Close()) }()
+			index := NewSearchServiceWithDB(db, engine)
+			contacts.SetSearchService(index)
+			checkSearchCount(t, index, vault, user, "Clover", 2)
+			for _, listed := range []bool{false, true} {
+				if listed {
+					// Start the restore with an actually unindexed contact, as after
+					// a successful archive. Stale hits must not mask a missed refresh.
+					_, _, err := index.RebuildIndex(db)
+					check(err)
+					checkSearchCount(t, index, vault, user, "Clover", 0)
+				}
+				fault := errors.New("archive response read failed")
+				fired := 0
+				check(db.Callback().Query().Before("gorm:query").Register("archive:response", func(tx *gorm.DB) {
+					if tx.Statement.Table == table && (table == "users" || tx.Statement.Preloads["FirstMetThrough"] != nil) {
+						fired++
+						tx.AddError(fault)
+					}
+				}))
+				_, err := contacts.ToggleArchive(id, vault, user)
+				check(db.Callback().Query().Remove("archive:response"))
+				if !errors.Is(err, fault) || fired != 1 {
+					t.Fatalf("response error=%v injections=%d", err, fired)
+				}
+				var stored models.Contact
+				check(db.First(&stored, "id=?", id).Error)
+				if stored.Listed != listed {
+					t.Fatal("toggle did not commit")
+				}
+				want := 0
+				if listed {
+					want = 2
+				}
+				for _, stage := range []string{"committed", "reopened"} {
+					if stage == "reopened" {
+						check(engine.Close())
+						engine = openSearchIndex(t, path)
+						index = NewSearchServiceWithDB(db, engine)
+						contacts.SetSearchService(index)
+					}
+					checkSearchCount(t, index, vault, user, "Clover", want)
+					checkSearchCount(t, index, other, user, "Clover", 0)
+					hits, err := index.SearchForUser(vault, user, "Clover", 1, 10)
+					check(err)
+					t.Logf("%s listed=%t contacts=%d notes=%d", stage, stored.Listed, len(hits.Contacts), len(hits.Notes))
+					if listed && (len(hits.Contacts) != 1 || hits.Contacts[0].ID != id || len(hits.Notes) != 1 || hits.Notes[0].ID != fmt.Sprint(note.ID)) {
+						t.Error("restored documents missing or duplicated")
+					}
+				}
+			}
+			_, err = contacts.UpdateContact(id, vault, user, dto.UpdateContactRequest{FirstName: "Juniper", ChangedFields: &[]string{"first_name"}})
+			check(err)
+			checkSearchCount(t, index, vault, user, "Clover", 1)
+			checkSearchCount(t, index, vault, user, "Juniper", 1)
+		})
+	}
+}
