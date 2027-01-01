@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -981,7 +982,9 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 	}
 	// A peer may hide either property independently of the other.
 	var anniversary string
+	fields := obj.Card
 	if paths.peer.stableID {
+		fields = ContactFieldsWithoutDisplayFallback(obj.Card)
 		anniversary, err = peerAnniversaryValue(obj.Card)
 		if err != nil {
 			return err
@@ -1000,6 +1003,26 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 			!reconcileAnniversary && contactAnniversaryImportantDate(owner.ImportantDates) != nil {
 			outcome.contactID, outcome.action = owner.ID, "skipped"
 			return nil
+		}
+		// A hidden field (including an omission from an older peer) is not
+		// evidence of a deletion. Keep the accepted revision until we can
+		// distinguish a real deletion from an incomplete view.
+		var local vcard.Card
+		for _, key := range DavReplaceableProperties {
+			if len(obj.Card[key]) > 0 || slices.Contains(paths.peer.visible, key) {
+				continue
+			}
+			if local == nil {
+				var contact models.Contact
+				if err := preloadContactVCardRelations(tx).First(&contact, "id = ? AND vault_id = ?", owner.ID, vaultID).Error; err != nil {
+					return err
+				}
+				local = BuildContactVCard(&contact)
+			}
+			if len(local[key]) > 0 {
+				outcome.contactID, outcome.action = owner.ID, "skipped"
+				return nil
+			}
 		}
 		if reconcileAnniversary {
 			conflict, err = peerAnniversaryConflict(tx, &owner, state, anniversary)
@@ -1025,7 +1048,7 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 		outcome.contactID, outcome.action = owner.ID, "conflict_local_wins"
 	} else {
 		outcome.contactID, outcome.action, err = s.vcardService.applyVCard(
-			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, davConflictBaseline(state, sub.LastSynchronizedAt),
+			tx, fields, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, davConflictBaseline(state, sub.LastSynchronizedAt),
 		)
 		if err != nil {
 			return err
@@ -1170,7 +1193,7 @@ func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, d
 	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "anniversary_id", "rejected_etag", "rejected_digest", "rejected_local_at", "rejected_birthday_digest", "pending_create", "card_digest", "unpublished_properties", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "dav_filename_key", "distant_etag", "uid_is_text", "awaiting_uid", "anniversary_id", "rejected_etag", "rejected_digest", "rejected_local_at", "rejected_birthday_digest", "pending_create", "card_digest", "unpublished_properties", "updated_at"}),
 	}).Create(&state).Error
 }
 

@@ -13,7 +13,7 @@ var ErrContactTemplateOutsideVault = errors.New("contact template must belong to
 
 type Contact struct {
 	ID      string `json:"id" gorm:"primaryKey;type:text"`
-	VaultID string `json:"vault_id" gorm:"type:text;not null;index:idx_contact_vault;uniqueIndex:idx_book_uid,where:dav_uid IS NOT NULL"`
+	VaultID string `json:"vault_id" gorm:"type:text;not null;index:idx_contact_vault;index:idx_contact_distant_uuid,priority:2,where:distant_uuid IS NOT NULL;index:idx_contact_filename,priority:1,where:distant_uri IS NOT NULL;uniqueIndex:idx_book_uid,where:dav_uid IS NOT NULL"`
 	// A peer may publish the same UID into two vaults. Only the second
 	// book needs a public UID distinct from the global contact key.
 	DavUID     *string `json:"-" gorm:"type:text;uniqueIndex:idx_book_uid,where:dav_uid IS NOT NULL"`
@@ -53,8 +53,9 @@ type Contact struct {
 	Listed                   bool           `json:"listed" gorm:"default:true"`
 	NeedsVerification        bool           `json:"needs_verification" gorm:"default:false;index"`
 	Vcard                    *string        `json:"vcard" gorm:"type:text"`
-	DistantUUID              *string        `json:"distant_uuid" gorm:"size:256"`
+	DistantUUID              *string        `json:"distant_uuid" gorm:"size:256;index:idx_contact_distant_uuid,priority:1,where:distant_uuid IS NOT NULL"`
 	DistantEtag              *string        `json:"distant_etag" gorm:"size:256"`
+	DavFilenameKey           int64          `json:"-" gorm:"not null;default:0;index:idx_contact_filename,priority:2,where:distant_uri IS NOT NULL"`
 	DistantURI               *string        `json:"distant_uri" gorm:"size:2096"`
 	LastUpdatedAt            *time.Time     `json:"last_updated_at"`
 	DeletedAt                gorm.DeletedAt `json:"deleted_at" gorm:"index"`
@@ -102,6 +103,11 @@ func (c *Contact) BeforeCreate(tx *gorm.DB) error {
 }
 
 func (c *Contact) BeforeSave(tx *gorm.DB) error {
+	if c.DistantURI != nil {
+		c.DavFilenameKey = DavFilenameKey(*c.DistantURI)
+	} else {
+		c.DavFilenameKey = 0
+	}
 	if c.TemplateID == nil || c.VaultID == "" || !tx.Migrator().HasTable(&VaultContactTemplate{}) {
 		return nil
 	}

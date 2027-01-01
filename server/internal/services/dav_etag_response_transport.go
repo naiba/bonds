@@ -168,6 +168,7 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		}
 		if peer, ok := request.Context().Value(davPeerReportKey{}).(*davPeerReport); ok {
 			*peer = davPeerReport{stableID: response.Header.Get(DavPublicationHeader) == DavStableContactID}
+			peer.visible = strings.Split(response.Header.Get(DavVisiblePropertiesHeader), ",")
 			for _, key := range strings.Split(response.Header.Get(DavVisibleDatesHeader), ",") {
 				switch strings.TrimSpace(key) {
 				case "BDAY":

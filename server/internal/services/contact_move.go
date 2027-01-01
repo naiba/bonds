@@ -269,7 +269,7 @@ func moveAllContactRows(tx *gorm.DB, contactIDs []string, currentVaultID, target
 		"dav_uid":      nil,
 		"distant_uuid": nil,
 		"distant_etag": nil,
-		"distant_uri":  nil,
+		"distant_uri":  nil, "dav_filename_key": 0,
 	}).Error; err != nil {
 		return err
 	}

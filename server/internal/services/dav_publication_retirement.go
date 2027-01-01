@@ -110,7 +110,9 @@ func retiringDavEcho(tx *gorm.DB, sub *models.AddressBookSubscription, obj cardd
 			return false, err
 		}
 	} else {
-		query = query.Where("retiring_uid = ?", uid)
+		// Probe the same bounded prefix as the withdrawal index before
+		// comparing the complete UID. This check runs for every pulled card.
+		query = query.Where("substr(retiring_uid,1,128) = substr(?,1,128) AND retiring_uid = ?", uid, uid)
 	}
 	var pending []models.ContactSubscriptionState
 	if err := query.Find(&pending).Error; err != nil {
@@ -148,7 +150,7 @@ func endDavPublication(tx *gorm.DB, state models.ContactSubscriptionState, publi
 	updates := map[string]any{
 		"retiring_uid": nil, "push_lease_until": nil, "push_attempt_id": "", "push_requested": true, "pending_create": true,
 		"anniversary_id": nil, "rejected_local_at": nil, "rejected_birthday_digest": "",
-		"distant_uri": reservation, "distant_etag": "", "rejected_etag": "", "rejected_digest": "", "card_digest": "",
+		"distant_uri": reservation, "dav_filename_key": models.DavFilenameKey(reservation), "distant_etag": "", "rejected_etag": "", "rejected_digest": "", "card_digest": "",
 	}
 	if state.RetiringUID != nil {
 		updates["assigned_uid"] = nil

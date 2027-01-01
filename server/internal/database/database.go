@@ -87,6 +87,9 @@ func runPostAutoMigrateBackfills(db *gorm.DB) error {
 	if err := RecordReminderUpgradeStart(db, time.Now().UTC()); err != nil {
 		return fmt.Errorf("record reminder upgrade start: %w", err)
 	}
+	if err := backfillDavFilenames(db); err != nil {
+		return fmt.Errorf("index CardDAV filenames: %w", err)
+	}
 	if err := migrateLegacyCalendarRecords(db); err != nil {
 		return fmt.Errorf("migrate calendar records: %w", err)
 	}

@@ -8,12 +8,13 @@ import "time"
 type ContactSubscriptionState struct {
 	ID                        uint   `json:"id" gorm:"primaryKey;autoIncrement"`
 	ContactID                 string `json:"contact_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub"`
-	AddressBookSubscriptionID string `json:"address_book_subscription_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub;index:idx_subscription_uri,priority:1;index:idx_dav_retirements,where:retiring_uid IS NOT NULL"`
+	AddressBookSubscriptionID string `json:"address_book_subscription_id" gorm:"type:text;not null;uniqueIndex:idx_contact_sub;index:idx_subscription_uri,priority:1;index:idx_subscription_filename,priority:1;index:idx_dav_retirements,priority:1,where:retiring_uid IS NOT NULL"`
 	DistantURI                string `json:"distant_uri" gorm:"size:2096;not null;index:idx_subscription_uri,priority:2"`
+	DavFilenameKey            int64  `json:"-" gorm:"not null;default:0;index:idx_subscription_filename,priority:2"`
 	DistantEtag               string `json:"distant_etag" gorm:"size:256"`
 	// A new book can use the local ID instead of an import UID, or
 	// assign its own UID. Neither changes the identity in other books.
-	AssignedUID *string `json:"-" gorm:"type:text"`
+	AssignedUID *string `json:"-" gorm:"type:text;index:idx_assigned_uid,expression:substr(assigned_uid\\,1\\,128),where:assigned_uid IS NOT NULL"`
 	// Only a confirmed creation can still be waiting for its first
 	// readback. A version learned from a pull never grants this permission.
 	AwaitingUID bool `json:"-" gorm:"not null;default:false"`
@@ -46,7 +47,7 @@ type ContactSubscriptionState struct {
 	ScheduledAttempts uint8 `json:"-" gorm:"not null;default:0"`
 	// A move clears the contact's remote UID. Keep it on the in-flight
 	// publication until its exact revision can be withdrawn from this book.
-	RetiringUID *string `json:"-"`
+	RetiringUID *string `json:"-" gorm:"index:idx_dav_retirements,priority:2,expression:substr(retiring_uid\\,1\\,128)"`
 	// RejectedEtag remembers the last local-wins revision independently of pushes.
 	RejectedEtag string `json:"-" gorm:"size:256"`
 	// RejectedDigest suppresses repeated tagless conflicts. It never

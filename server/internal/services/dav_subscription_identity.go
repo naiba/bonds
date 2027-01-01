@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -48,28 +49,25 @@ func sameDavObjectURI(sub *models.AddressBookSubscription, oldPath, newPath stri
 	return davObjectKey(sub, oldPath) == davObjectKey(sub, newPath)
 }
 
-// Historical hrefs have no canonical column. Narrow the already scoped query
-// by the literal filename, then check actual spellings, not a case-insensitive
-// path comparison. Absolute hrefs can also encode the filename or carry a query.
-// Stop on a failed read before invoking any other GORM callbacks on the query.
+// Index probes include not-yet-backfilled paths. A direct URI hit alone
+// cannot rule out another owner with a differently escaped equivalent href.
 func matchingDavObject(query *gorm.DB, sub *models.AddressBookSubscription, href string) (*gorm.DB, error) {
+	return matchingDavPaths(query.Where("dav_filename_key IN (0, ?)", models.DavFilenameKey(href)), sub, href)
+}
+
+// Logs are already restricted by action and contact and have no ownership index.
+func matchingDavPaths(query *gorm.DB, sub *models.AddressBookSubscription, href string) (*gorm.DB, error) {
 	key := davObjectKey(sub, href)
-	candidates := query.Session(&gorm.Session{})
-	if strings.HasPrefix(key, "/") {
-		filename := key[strings.LastIndexByte(key, '/'):]
-		// An absolute href without escapes has the same literal suffix.
-		candidates = candidates.Where("substr(distant_uri, length(distant_uri) - length(?) + 1) = ? OR "+
-			"(distant_uri NOT LIKE '/%' AND distant_uri LIKE ? ESCAPE '!')", filename, filename, "%!%%")
-	} else {
-		candidates = candidates.Where("distant_uri NOT LIKE '/%'")
-	}
+	candidates := query.Session(&gorm.Session{}).Where("distant_uri IS NOT NULL")
 	var stored []string
-	if err := candidates.Distinct().Pluck("distant_uri", &stored).Error; err != nil {
+	if err := candidates.Pluck("distant_uri", &stored).Error; err != nil {
 		return nil, err
 	}
+	// DISTINCT on distant_uri makes SQLite scan the entire ordered URI
+	// index. Deduplicate the small indexed bucket after exact comparison.
 	matches := stored[:0]
 	for _, uri := range stored {
-		if davObjectKey(sub, uri) == key {
+		if davObjectKey(sub, uri) == key && !slices.Contains(matches, uri) {
 			matches = append(matches, uri)
 		}
 	}
@@ -232,7 +230,7 @@ func unlinkDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, state mod
 		return err
 	}
 	if err := owner.
-		UpdateColumns(map[string]any{"distant_uri": nil, "distant_etag": nil, "distant_uuid": gorm.Expr("CASE WHEN EXISTS (?) THEN distant_uuid ELSE NULL END", other)}).Error; err != nil {
+		UpdateColumns(map[string]any{"distant_uri": nil, "dav_filename_key": 0, "distant_etag": nil, "distant_uuid": gorm.Expr("CASE WHEN EXISTS (?) THEN distant_uuid ELSE NULL END", other)}).Error; err != nil {
 		return err
 	}
 	if state.ID == 0 {
@@ -290,7 +288,14 @@ type davPeerReportKey struct{}
 
 const DavVisibleDatesHeader = "X-Bonds-Visible-Dates"
 
+const DavVisiblePropertiesHeader = "X-Bonds-Visible-Properties"
+
+// Properties whose omission in a complete peer representation can clear
+// existing contact data. Date visibility has its own backwards-compatible header.
+var DavReplaceableProperties = []string{vcard.FieldNickname, vcard.FieldOrganization, vcard.FieldTitle, vcard.FieldTelephone, vcard.FieldEmail, vcard.FieldAddress}
+
 type davPeerReport struct {
+	visible     []string
 	stableID    bool
 	birthday    bool
 	anniversary bool
@@ -319,8 +324,19 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 		return match, nil
 	}
 	var candidates []models.ContactSubscriptionState
+	// COALESCE across a join alone scans the book for every new href.
+	// Probe each possible UID source, then enforce precedence and exact
+	// equality below. External UIDs are unbounded, so only index a prefix.
+	candidatesByUID := tx.Raw(`SELECT ? UNION ALL
+        SELECT id FROM contacts WHERE distant_uuid = ? AND vault_id = ? UNION ALL
+        SELECT contact_id FROM contact_subscription_states
+            WHERE assigned_uid IS NOT NULL AND substr(assigned_uid,1,128) = substr(?,1,128)
+                AND assigned_uid = ? AND address_book_subscription_id = ?`, uid, uid, sub.VaultID, uid, uid, sub.ID)
 	query := davPublicationCandidates(tx).Select("state.*").
-		Joins("JOIN contacts ON contacts.id = state.contact_id").
+		Where("state.contact_id IN (?)", candidatesByUID).
+		// Start with the candidate mappings. SQLite otherwise visits every
+		// contact in the vault before testing the UID.
+		Joins("CROSS JOIN contacts").Where("contacts.id = state.contact_id").
 		Where("state.address_book_subscription_id = ? AND contacts.vault_id = ? AND contacts.deleted_at IS NULL", sub.ID, sub.VaultID).
 		Where("COALESCE(state.assigned_uid, NULLIF(contacts.distant_uuid, ''), contacts.id) = ?", uid)
 	// Without a deletion or a second changed href, only unfinished
@@ -380,7 +396,7 @@ func recordDavPathChange(tx *gorm.DB, sub *models.AddressBookSubscription, state
 		return err
 	}
 	return owner.
-		UpdateColumns(map[string]any{"distant_uri": path, "distant_etag": nil}).Error
+		UpdateColumns(map[string]any{"distant_uri": path, "dav_filename_key": models.DavFilenameKey(path), "distant_etag": nil}).Error
 }
 
 func moveDavMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state *models.ContactSubscriptionState, path string) error {
@@ -395,7 +411,7 @@ func moveDavMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state *mod
 		return tx.Create(state).Error
 	}
 	moved := matchingDavState(tx, before).UpdateColumns(map[string]any{
-		"distant_uri": path, "distant_etag": "", "rejected_etag": "",
+		"distant_uri": path, "dav_filename_key": models.DavFilenameKey(path), "distant_etag": "", "rejected_etag": "",
 	})
 	if moved.Error != nil {
 		return moved.Error

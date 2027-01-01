@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"time"
 	"unicode"
@@ -385,6 +386,19 @@ func parseBirthdayString(bday string) (year, month, day int) {
 	return 0, 0, 0
 }
 
+const unnamedContactDisplay = "Unknown"
+
+// ContactFieldsWithoutDisplayFallback separates our required FN display fallback from the
+// persisted name on peer cards and device echoes of our empty structured N.
+// Keep the original card intact for revision comparisons.
+func ContactFieldsWithoutDisplayFallback(card vcard.Card) vcard.Card {
+	if card.Value(vcard.FieldName) == ";;;;" && card.Value(vcard.FieldFormattedName) == unnamedContactDisplay {
+		card = maps.Clone(card)
+		delete(card, vcard.FieldFormattedName)
+	}
+	return card
+}
+
 // BuildContactVCard builds the canonical vCard 4.0 representation for a contact.
 func BuildContactVCard(contact *models.Contact) vcard.Card {
 	card := make(vcard.Card)
@@ -409,7 +423,7 @@ func BuildContactVCard(contact *models.Contact) vcard.Card {
 	}
 	formattedName := buildVCardFormattedName(prefix, firstName, middleName, lastName, suffix)
 	if formattedName == "" {
-		formattedName = "Unknown"
+		formattedName = unnamedContactDisplay
 	}
 	card.SetValue(vcard.FieldFormattedName, formattedName)
 

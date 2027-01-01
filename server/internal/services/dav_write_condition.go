@@ -219,7 +219,7 @@ func claimDavPush(db *gorm.DB, sub *models.AddressBookSubscription, contact *mod
 			// under the same lock as the claim. This also repairs old books
 			// where discovery completed after the last scheduled attempt.
 			if provisionalDavReservation(sub, state) {
-				cleared := matchingDavState(tx, state).UpdateColumns(map[string]any{"distant_uri": "", "scheduled_attempts": 0})
+				cleared := matchingDavState(tx, state).UpdateColumns(map[string]any{"distant_uri": "", "dav_filename_key": models.DavFilenameKey(""), "scheduled_attempts": 0})
 				if cleared.Error != nil {
 					return cleared.Error
 				}
@@ -565,7 +565,7 @@ func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionStat
 	// ETag protects against replay only at its original resource.
 	moved := !sameDavObjectURI(sub, before.DistantURI, path)
 	updates := map[string]any{
-		"distant_uri": path, "distant_etag": etag, "pending_create": false,
+		"distant_uri": path, "dav_filename_key": models.DavFilenameKey(path), "distant_etag": etag, "pending_create": false,
 		"card_digest": digest,
 	}
 	// The new ETag is valid for the next conditional write, but a late

@@ -158,7 +158,7 @@ func (b *CardDAVBackend) GetAddressObject(ctx context.Context, path string, requ
 	if !view.matches(&contact) {
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
 	}
-	reportVisibleDates(ctx, view)
+	reportVisibleProperties(ctx, view)
 	object, err := b.contactToAddressObject(&contact, view, userID, request)
 	if err != nil {
 		return nil, err
@@ -169,23 +169,27 @@ func (b *CardDAVBackend) GetAddressObject(ctx context.Context, path string, requ
 
 // A missing field only means deletion in a complete view. Use the same
 // membership snapshot that produced the data, intersecting multiget views.
-func reportVisibleDates(ctx context.Context, view cardDAVAddressBookView) {
+func reportVisibleProperties(ctx context.Context, view cardDAVAddressBookView) {
 	headers, ok := ctx.Value(cardDAVReportHeaders{}).(http.Header)
 	if !ok {
 		return
 	}
 	excluded := view.excludedProperties()
-	previous := headers.Get(services.DavVisibleDatesHeader)
-	visible := []string{}
-	for _, key := range []string{vcard.FieldBirthday, vcard.FieldAnniversary} {
-		if !slices.Contains(excluded, key) && (previous == "" || slices.Contains(strings.Split(previous, ","), key)) {
-			visible = append(visible, key)
+	report := func(header string, properties []string) {
+		previous := headers.Get(header)
+		visible := []string{}
+		for _, key := range properties {
+			if !slices.Contains(excluded, key) && (previous == "" || slices.Contains(strings.Split(previous, ","), key)) {
+				visible = append(visible, key)
+			}
 		}
+		if len(visible) == 0 {
+			visible = append(visible, "none")
+		}
+		headers.Set(header, strings.Join(visible, ","))
 	}
-	if len(visible) == 0 {
-		visible = append(visible, "none")
-	}
-	headers.Set(services.DavVisibleDatesHeader, strings.Join(visible, ","))
+	report(services.DavVisibleDatesHeader, []string{vcard.FieldBirthday, vcard.FieldAnniversary})
+	report(services.DavVisiblePropertiesHeader, services.DavReplaceableProperties)
 }
 
 func (b *CardDAVBackend) ListAddressObjects(ctx context.Context, path string, request *carddav.AddressDataRequest) ([]carddav.AddressObject, error) {
@@ -227,7 +231,7 @@ func (b *CardDAVBackend) collectAddressObjects(ctx context.Context, path string,
 		return nil, err
 	}
 
-	reportVisibleDates(ctx, view)
+	reportVisibleProperties(ctx, view)
 	objects := make([]carddav.AddressObject, 0, len(contacts))
 	for i := range contacts {
 		if !view.matches(&contacts[i]) {
@@ -353,16 +357,31 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	// tombstones. A matching ETag only proves the requested resource.
 	uid := strings.TrimSpace(card.Value(vcard.FieldUID))
 	_, peer := ctx.Value(cardDAVPublicationSource{}).(string)
-	// Never acknowledge a peer's date after filtering it out. An omitted
-	// hidden field is not a request to remove the stored date either.
 	excluded := view.excludedProperties()
 	acceptAnniversary := peer && !slices.Contains(excluded, vcard.FieldAnniversary)
-	hiddenBirthday := slices.Contains(excluded, vcard.FieldBirthday) && len(card[vcard.FieldBirthday]) > 0
-	hiddenAnniversary := !acceptAnniversary && (len(card[vcard.FieldAnniversary]) > 0 || len(card["X-ANNIVERSARY"]) > 0)
-	if peer && (hiddenBirthday || hiddenAnniversary) {
-		// This representation cannot be accepted. A generic 409 would
-		// schedule the identical request again on every manual sync.
-		return nil, webdav.NewHTTPError(http.StatusUnprocessableEntity, services.ErrVCardUnsafeReplacement)
+	// QueueFromPeer must not confirm a different set of contact details.
+	// A filtered date in the request must also be rejected, but an omitted
+	// hidden date is preserved by the existing date reconciliation rules.
+	rejectFiltered := func(c vcard.Card, incoming bool) error {
+		if peer {
+			for _, key := range excluded {
+				if len(c[key]) == 0 {
+					continue
+				}
+				date := key == vcard.FieldBirthday || key == vcard.FieldAnniversary || key == "X-ANNIVERSARY"
+				if (incoming && date) || slices.Contains(services.DavReplaceableProperties, key) {
+					// A 409 would retry the same inadmissible representation.
+					return webdav.NewHTTPError(http.StatusUnprocessableEntity, services.ErrVCardUnsafeReplacement)
+				}
+			}
+		}
+		return nil
+	}
+	if err := rejectFiltered(card, true); err != nil {
+		return nil, err
+	}
+	if peer {
+		card = services.ContactFieldsWithoutDisplayFallback(card)
 	}
 	peerCreate := peer && options != nil && options.IfNoneMatch == "*" && contactID == uid && services.ValidDavPeerID(uid)
 	var locked []models.Contact
@@ -432,7 +451,16 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		// Fields excluded from this member's address book were never sent to
 		// the client; reconcile them against their stored values so they stay
 		// untouched even when other members do synchronize them.
-		card = view.restoreExcludedProperties(card, services.BuildContactCardDAVV3(&current))
+		stored := services.BuildContactCardDAVV3(&current)
+		if err := rejectFiltered(stored, false); err != nil {
+			return nil, err
+		}
+		// Devices may echo our placeholder FN when editing an unrelated field.
+		// Only discount it if the stored card also had an empty structured name.
+		if !peer && stored.Value(vcard.FieldName) == ";;;;" {
+			card = services.ContactFieldsWithoutDisplayFallback(card)
+		}
+		card = view.restoreExcludedProperties(card, stored)
 		applyDeviceName(&contact, card)
 		contact.Nickname = strPtrOrNil(card.Value(vcard.FieldNickname))
 		contact.LastUpdatedAt = &now

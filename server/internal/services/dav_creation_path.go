@@ -35,7 +35,7 @@ func (c *davWriteCondition) checkCreationPath(ctx context.Context, db *gorm.DB, 
 			history = history.Model(&models.DavSyncLog{}).
 				Where("address_book_subscription_id = ? AND action = ?", sub.ID, "unlinked").
 				Where("contact_id IS NULL OR contact_id = ?", state.ContactID)
-			history, err := matchingDavObject(history, sub, c.path)
+			history, err := matchingDavPaths(history, sub, c.path)
 			if err != nil {
 				return err
 			}
