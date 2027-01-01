@@ -230,15 +230,82 @@ func (c davResourceClient) RemoveAll(ctx context.Context, href string) error {
 type davAddressReport struct{}
 type davMultiGetPaths struct{}
 type davSyncReport struct{}
+type davSyncError struct {
+	XMLName    xml.Name
+	Text       string            `xml:",chardata"`
+	Conditions []davPropertyText `xml:",any"`
+}
+
+func (e davSyncError) isLimit() bool {
+	if e.XMLName.Space != "DAV:" || strings.TrimSpace(e.Text) != "" || len(e.Conditions) != 1 {
+		return false
+	}
+	field := e.Conditions[0]
+	return field.XMLName == (xml.Name{Space: "DAV:", Local: "number-of-matches-within-limits"}) &&
+		len(field.Children) == 0 && strings.TrimSpace(field.Text) == ""
+}
+
+type davSyncPage struct {
+	marker int // one-based DAV:response position, zero for the final page
+}
+
+var errDavSyncContinuation = errors.New("incomplete CardDAV sync continuation")
 
 func (c davResourceClient) SyncCollection(ctx context.Context, book string, query *carddav.SyncQuery) (*carddav.SyncResponse, error) {
 	ctx, book, err := c.requestPath(ctx, book, false)
 	if err != nil {
 		return nil, err
 	}
-	// An incomplete initial listing also makes a missing path look removed.
-	ctx = context.WithValue(ctx, davSyncReport{}, true)
-	return c.Client.SyncCollection(ctx, book, query)
+	// A rename and its deletion may land on different pages. Submit only
+	// the complete listing to the existing snapshot and ownership checks.
+	next := *query
+	seen := map[string]bool{next.SyncToken: true}
+	var order []string
+	var latest map[string]carddav.AddressObject
+	for {
+		page := new(davSyncPage)
+		result, err := c.Client.SyncCollection(context.WithValue(ctx, davSyncReport{}, page), book, &next)
+		if latest == nil && page.marker == 0 {
+			return result, err
+		}
+		if err != nil || !completeDavSyncListing(result) || seen[result.SyncToken] {
+			// Even an expired *intermediate* token says nothing about
+			// the stored checkpoint. Retry from the original token.
+			return nil, errDavSyncContinuation
+		}
+		if latest == nil {
+			latest = make(map[string]carddav.AddressObject)
+		}
+		// The same href can change again between reports. Within one
+		// report duplicates remain ambiguous and are rejected below.
+		remember := func(obj carddav.AddressObject) {
+			key := davResourceKey(c.origin, obj.Path)
+			if _, ok := latest[key]; !ok {
+				order = append(order, key)
+			}
+			latest[key] = obj
+		}
+		for _, obj := range result.Updated {
+			remember(obj)
+		}
+		for _, path := range result.Deleted {
+			remember(carddav.AddressObject{Path: path})
+		}
+		if page.marker == 0 {
+			listing := &carddav.SyncResponse{SyncToken: result.SyncToken}
+			for _, key := range order {
+				obj := latest[key]
+				if obj.ETag == "" {
+					listing.Deleted = append(listing.Deleted, obj.Path)
+				} else {
+					listing.Updated = append(listing.Updated, obj)
+				}
+			}
+			return listing, nil
+		}
+		seen[result.SyncToken] = true
+		next.SyncToken = result.SyncToken
+	}
 }
 
 // go-webdav reads these elements by local name, so a namespaced extension
@@ -262,13 +329,14 @@ func validDavSyncStatus(status []davPropertyText) bool {
 
 // A truncated or ambiguous listing cannot authorize a deletion. The library
 // otherwise accepts the first XML document and the last token or status.
-func checkDavSyncReport(body []byte, origin string) error {
+func checkDavSyncReport(body []byte, origin, collection string, page *davSyncPage) error {
 	var report struct {
 		XMLName   xml.Name          `xml:"DAV: multistatus"`
 		Text      string            `xml:",chardata"`
 		Tokens    []davPropertyText `xml:"sync-token"`
 		Errors    []struct{}        `xml:"DAV: error"`
 		Responses []struct {
+			Errors []davSyncError    `xml:"error"`
 			Text   string            `xml:",chardata"`
 			Href   []davPropertyText `xml:"href"`
 			Status []davPropertyText `xml:"status"`
@@ -286,7 +354,7 @@ func checkDavSyncReport(body []byte, origin string) error {
 		return errDavRevisionIncomplete
 	}
 	seen := make(map[string]bool, len(report.Responses))
-	for _, item := range report.Responses {
+	for index, item := range report.Responses {
 		if strings.TrimSpace(item.Text) != "" || !singleDavSyncField(item.Href) ||
 			len(item.Status) > 0 && (!validDavSyncStatus(item.Status) || len(item.Props) != 0) {
 			return errDavRevisionIncomplete
@@ -295,6 +363,20 @@ func checkDavSyncReport(body []byte, origin string) error {
 		// would be applied as an update followed by a deletion.
 		if !recordDavResponsePath(seen, origin, item.Href[0].Text) {
 			return errDavRevisionIncomplete
+		}
+		// RFC 6578 section 3.6 uses a 507 for the requested collection only.
+		// A failed child, quota error or second marker is not pagination.
+		if len(item.Status) > 0 && strings.SplitN(item.Status[0].Text, " ", 3)[1] == "507" {
+			u, err := url.Parse(item.Href[0].Text)
+			if err != nil || page.marker != 0 || len(item.Errors) > 1 ||
+				strings.TrimSuffix(davResourceKey(origin, u.Path), "/") != strings.TrimSuffix(davResourceKey(origin, collection), "/") {
+				return errDavRevisionIncomplete
+			}
+			if len(item.Errors) == 1 && !item.Errors[0].isLimit() {
+				return errDavRevisionIncomplete
+			}
+			page.marker = index + 1
+			continue
 		}
 		// DecodeProp uses the first version. A second one could describe
 		// another revision, even if the first happens to match the read.
@@ -315,6 +397,37 @@ func checkDavSyncReport(body []byte, origin string) error {
 		}
 	}
 	return nil
+}
+
+// go-webdav treats every non-404 error as fatal. Remove just the validated
+// collection marker, leaving the library to decode the unmodified resources.
+func withoutDavSyncMarker(body []byte, marker int) ([]byte, error) {
+	d := xml.NewDecoder(bytes.NewReader(body))
+	root := false
+	for {
+		start := d.InputOffset()
+		token, err := d.Token()
+		if err != nil {
+			return nil, errDavRevisionIncomplete
+		}
+		elem, ok := token.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if !root {
+			root = true
+			continue
+		}
+		if d.Skip() != nil {
+			return nil, errDavRevisionIncomplete
+		}
+		if elem.Name == (xml.Name{Space: "DAV:", Local: "response"}) {
+			marker--
+			if marker == 0 {
+				return append(body[:start], body[d.InputOffset():]...), nil
+			}
+		}
+	}
 }
 
 func (c davResourceClient) QueryAddressBook(ctx context.Context, book string, query *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {

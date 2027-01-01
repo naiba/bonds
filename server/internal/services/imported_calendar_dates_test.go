@@ -84,3 +84,138 @@ func checkEditableImportedDates(t *testing.T, db *gorm.DB, vault string, yearles
 		t.Errorf("missing dates: %v", want)
 	}
 }
+
+func TestMonicaOptionalFieldsPreserveBirthday(t *testing.T) {
+	svc, vault, user, _ := setupMonicaImportTest(t)
+	db := svc.DB
+	if db.Dialector.Name() != "postgres" {
+		t.Skip("PostgreSQL rejects embedded NUL in text")
+	}
+	svc.SetDavPushService(NewDavPushService(db, NewDavClientService(db, ""), NewVCardService(db)))
+	input := []byte(`{"version":"1.0-preview.1","account":{"instance":{
+    "genders":[{"uuid":"gender","properties":{"name":"invalid\u0000","type":"F"}}],
+    "contact_field_types":[{"uuid":"phone","properties":{"protocol":"invalid\u0000","type":"phone"}}]},
+    "data":[{"type":"contacts","values":[
+    {"uuid":"tag","properties":{"first_name":"Birch","tags":["bad\u0000tag","Family"],"birthdate":"2000-02-29"}},
+    {"uuid":"lookup","properties":{"first_name":"Elm","gender":"gender","birthdate":"2000-02-29"},"data":[
+    {"type":"addresses","values":[{"properties":{"name":"invalid\u0000","street":"Lane"}}]},
+    {"type":"contact_fields","values":[{"properties":{"type":"phone","data":"123"}}]}]}]}]}}`)
+	got, err := svc.Import(vault, user, input)
+	if err != nil || got.ImportedContacts != 2 || got.ImportedAddresses != 1 || got.SkippedCount != 0 || len(got.Errors) != 1 || got.Errors[0] != `tag "bad\x00tag": could not import tag` {
+		t.Fatalf("optional failure lost valid fields or specific error: %+v err=%v", got, err)
+	}
+	replay, err := svc.Import(vault, user, input)
+	if err != nil || replay.ImportedContacts != 0 || replay.SkippedCount != 2 || len(replay.Errors) != 0 {
+		t.Fatalf("reimport: %+v err=%v", replay, err)
+	}
+	var contacts []models.Contact
+	if err := db.Find(&contacts).Error; err != nil || len(contacts) != 2 {
+		t.Fatalf("contacts=%d err=%v", len(contacts), err)
+	}
+	for _, c := range contacts {
+		var dates []models.ContactImportantDate
+		if err := db.Where("contact_id=?", c.ID).Find(&dates).Error; err != nil || len(dates) != 1 || *dates[0].Year != 2000 || *dates[0].Month != 2 || *dates[0].Day != 29 {
+			t.Fatalf("dates=%+v err=%v", dates, err)
+		}
+		var count int64
+		if *c.FirstName == "Birch" {
+			if err := db.Model(&models.ContactLabel{}).Where("contact_id=? AND label_id IN (SELECT id FROM labels WHERE name=?)", c.ID, "Family").Count(&count).Error; err != nil || count != 1 {
+				t.Fatalf("valid labels=%d err=%v", count, err)
+			}
+		} else {
+			if err := db.Model(&models.ContactInformation{}).Where("contact_id=? AND data=?", c.ID, "123").Count(&count).Error; err != nil || count == 0 || c.GenderID == nil {
+				t.Fatalf("fallback phone=%d gender=%v err=%v", count, c.GenderID, err)
+			}
+		}
+	}
+}
+
+func TestMonicaBirthdayCardReplay(t *testing.T) {
+	svc, vault, user, _ := setupMonicaImportTest(t)
+	db := svc.DB
+	svc.SetDavPushService(NewDavPushService(db, NewDavClientService(db, ""), NewVCardService(db)))
+	data := []byte(`{"version":"1.0-preview.1","account":{"instance":{"contact_field_types":[{"uuid":"phone","properties":{"type":"phone"}}]},"data":[{"type":"contacts","values":[{"uuid":"fir","properties":{"first_name":"Fir","birthdate":"2000-02-29","tags":["Family"]},"data":[{"type":"addresses","values":[{"properties":{"street":"Lane"}}]},{"type":"contact_fields","values":[{"properties":{"type":"phone","data":"123"}}]}]}]}]}}`)
+	const callback = "test:reject_monica_history"
+	if err := db.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "contact_vault_user" {
+			tx.AddError(gorm.ErrInvalidTransaction)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 3 {
+		if attempt == 1 {
+			if err := db.Callback().Create().Remove(callback); err != nil {
+				t.Fatal(err)
+			}
+		}
+		response, err := svc.Import(vault, user, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("attempt=%d result=%+v", attempt, response)
+		var want int64 = 1
+		if attempt == 0 {
+			want = 0
+		}
+		if attempt == 0 && (len(response.Errors) != 1 || response.SkippedCount != 1 || response.ImportedContacts != 0) || attempt > 0 && (len(response.Errors) != 0 || response.ImportedContacts != 2-attempt || response.SkippedCount != attempt-1 || response.ImportedAddresses != 2-attempt) {
+			t.Errorf("unexpected result for attempt %d", attempt)
+		}
+		for _, model := range []any{&models.Contact{}, &models.ContactVaultUser{}, &models.ContactLabel{}, &models.ContactImportantDate{}, &models.ContactAddress{}, &models.ContactInformation{}} {
+			var count int64
+			if err := db.Model(model).Count(&count).Error; err != nil || count != want {
+				t.Errorf("attempt %d %T rows=%d want=%d err=%v", attempt, model, count, want, err)
+			}
+		}
+	}
+}
+
+func TestMonicaBirthdayFieldRetry(t *testing.T) {
+	svc, vault, user, _ := setupMonicaImportTest(t)
+	db := svc.DB
+	svc.SetDavPushService(NewDavPushService(db, NewDavClientService(db, ""), NewVCardService(db)))
+	const hook = "test:fail_secondary_card_fields"
+	if err := db.Callback().Create().Before("gorm:create").Register(hook, func(tx *gorm.DB) {
+		switch row := tx.Statement.Dest.(type) {
+		case *models.Address:
+			if ptrToStr(row.Line1) == "Second" {
+				tx.AddError(gorm.ErrInvalidTransaction)
+			}
+		case *models.ContactInformation:
+			if row.Data == "456" {
+				tx.AddError(gorm.ErrInvalidTransaction)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	input := []byte(`{"version":"1.0-preview.1","account":{"instance":{"contact_field_types":[{"uuid":"phone","properties":{"type":"phone"}}]},"data":[{"type":"contacts","values":[{"uuid":"garden","properties":{"first_name":"Elm","birthdate":"2000-02-29"},"data":[
+	{"type":"addresses","values":[{"properties":{"street":"First"}},{"properties":{"street":"Second"}}]},
+	{"type":"contact_fields","values":[{"properties":{"type":"phone","data":"123"}},{"properties":{"type":"phone","data":"456"}}]}
+	]}]}]}}`)
+	for attempt := range 3 {
+		if attempt == 1 {
+			if err := db.Callback().Create().Remove(hook); err != nil {
+				t.Fatal(err)
+			}
+		}
+		response, err := svc.Import(vault, user, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("attempt=%d result=%+v", attempt, response)
+		if attempt == 0 && (response.ImportedContacts != 1 || len(response.Errors) != 2) || attempt != 0 && (response.SkippedCount != 1 || response.ImportedContacts != 0 || len(response.Errors) != 0) || response.ImportedAddresses != min(1, 2-attempt) {
+			t.Errorf("incorrect field retry counts")
+		}
+		calendarRowCount(t, db, &models.ContactImportantDate{}, 1)
+		for i, street := range []string{"First", "Second"} {
+			want := int64(1)
+			if i == 1 && attempt == 0 {
+				want = 0
+			}
+			calendarRowCount(t, db.Where("line1=?", street), &models.Address{}, want)
+			calendarRowCount(t, db.Where("data=?", []string{"123", "456"}[i]), &models.ContactInformation{}, want)
+		}
+		calendarRowCount(t, db, &models.ContactAddress{}, int64(min(2, attempt+1)))
+	}
+}

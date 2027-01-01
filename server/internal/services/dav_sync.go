@@ -369,7 +369,7 @@ func (s *DavSyncService) syncSubscription(ctx context.Context, subID, vaultID st
 	// A full query cannot replay deletion events. Keep both parts of the
 	// checkpoint until an incremental retry succeeds or the server explicitly
 	// rejects the token (RFC 6578, DAV:valid-sync-token).
-	if query.SyncToken != "" && syncErr != nil {
+	if syncErr != nil && (query.SyncToken != "" || errors.Is(syncErr, errDavSyncContinuation)) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

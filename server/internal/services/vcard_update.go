@@ -37,6 +37,19 @@ func ReplaceContactVCardFields(db *gorm.DB, card vcard.Card, contactID, vaultID,
 			return err
 		}
 	}
+	// A peer can update the birthday and then create or move an anniversary.
+	// Reserve publication before recipients, and lock both dates' reminders
+	// in the same order as membership changes, regardless of field order.
+	if birthday := contactBirthdayImportantDate(current.ImportantDates); birthday != nil {
+		if err := models.LockCalendarPublicationShared(db, vaultID); err != nil {
+			return err
+		}
+		if anniversary := contactAnniversaryImportantDate(current.ImportantDates); anniversary != nil {
+			if _, err := lockReminderIDs(db.Where("contact_id = ? AND important_date_id IN ?", contactID, []uint{birthday.ID, anniversary.ID})); err != nil {
+				return err
+			}
+		}
+	}
 	if err := reconcileVCardBirthday(db, card, &current); err != nil {
 		return err
 	}

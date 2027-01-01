@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 
 	"regexp"
 	"strconv"
@@ -105,8 +106,8 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 	get := success && request.Method == http.MethodGet && request.Header.Get("Accept") == "text/vcard"
 	report, _ := request.Context().Value(davAddressReport{}).(bool)
 	report = report && success && request.Method == "REPORT"
-	syncReport, _ := request.Context().Value(davSyncReport{}).(bool)
-	syncReport = syncReport && request.Method == "REPORT"
+	page, _ := request.Context().Value(davSyncReport{}).(*davSyncPage)
+	syncReport := page != nil && request.Method == "REPORT"
 	if syncReport && (response.Header.Get("Content-Range") != "" || success && response.StatusCode != http.StatusMultiStatus) {
 		response.Body.Close()
 		return nil, errDavRevisionIncomplete
@@ -154,8 +155,22 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 			return nil, errDavSyncTokenExpired
 		}
 		if success {
-			if err := checkDavSyncReport(normalizedBody, t.origin); err != nil {
+			target, err := davResponseHref(t.origin, wire.URL.RequestURI(), true)
+			if err != nil {
 				return nil, err
+			}
+			collection, err := url.Parse(target)
+			if err != nil {
+				return nil, err
+			}
+			if err := checkDavSyncReport(normalizedBody, t.origin, collection.Path, page); err != nil {
+				return nil, err
+			}
+			if page.marker != 0 {
+				normalizedBody, err = withoutDavSyncMarker(normalizedBody, page.marker)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/testutil"
 )
 
 func TestDavPullAfterDeferredPublication(t *testing.T) {
@@ -617,5 +618,129 @@ func TestDavReplacementApplicationRollback(t *testing.T) {
 				calendarRowCount(t, db.Where("id=? AND contact_id=?", note.ID, right.ID), &models.Note{}, 1)
 			}
 		})
+	}
+}
+
+func TestDavSwapDuringBulkMove(t *testing.T) {
+	pull, books, _, vault, user, account := setupDavSyncTest(t)
+	db := pull.db
+	if db.Dialector.Name() != "postgres" {
+		t.Skip("requires independent row locks")
+	}
+	target, err := NewVaultService(db).CreateVault(account, user, dto.CreateVaultRequest{Name: "Destination"}, "en")
+	checkDavPublication(t, err)
+	book := createPushSubscription(t, books, vault, user, SyncWayPull)
+	ids := []string{createPublishedBirthday(t, db, vault, user), createPublishedBirthday(t, db, vault, user)}
+	if ids[0] < ids[1] {
+		ids[0], ids[1] = ids[1], ids[0]
+	}
+	paths := []string{"/people/oak.vcf", "/people/elm.vcf"}
+	changes := davCollectionPaths{paths: make(map[string]bool)}
+	for i, id := range ids {
+		checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, paths[i], "old"))
+		incoming := ids[1-i]
+		card := makeVCard("River", "", incoming)
+		card.SetValue("BDAY", fmt.Sprintf("199204%d", 10+i))
+		changes.deferred = append(changes.deferred, davCollectionRevision{
+			AddressObject: carddav.AddressObject{Card: card, Path: paths[i], ETag: "new"}, uid: incoming,
+		})
+	}
+	var sub models.AddressBookSubscription
+	checkDavPublication(t, db.First(&sub, "id=?", book.ID).Error)
+	sub.LastSynchronizedAt = new(time.Now().UTC())
+	testutil.RunWithLockContention(t, db, "contacts", "FOR UPDATE", func() error {
+		var result dto.TriggerSyncResponse
+		pull.finishCollection(&changes, &sub, account, &result)
+		if result.Errors != 0 || result.Updated != 2 {
+			return fmt.Errorf("swap: %+v", result)
+		}
+		return nil
+	}, func() error {
+		_, err := NewContactMoveService(db).MoveMany(ids, vault, target.ID, user)
+		return err
+	})
+	var mappings int64
+	checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("address_book_subscription_id=?", book.ID).Count(&mappings).Error)
+	if mappings != 0 {
+		t.Fatalf("source retained %d mappings after move", mappings)
+	}
+	for i, id := range ids {
+		checkDavPublication(t, db.First(&models.Contact{}, "id=? AND vault_id=?", id, target.ID).Error)
+		var dates []models.ContactImportantDate
+		checkDavPublication(t, db.Find(&dates, "contact_id=?", id).Error)
+		if len(dates) != 1 || *dates[0].Day != 11-i {
+			t.Fatalf("swapped owner %d dates=%+v", i, dates)
+		}
+		var pending []models.ContactReminderScheduled
+		checkDavPublication(t, db.Where("contact_reminder_id IN (?) AND triggered_at IS NULL", db.Model(&models.ContactReminder{}).Select("id").Where("contact_id=?", id)).Find(&pending).Error)
+		if len(pending) != 1 || !strings.HasSuffix(ptrToStr(pending[0].StartDate), fmt.Sprintf("-04-%d", 11-i)) {
+			t.Fatalf("swapped owner %d schedules=%+v", i, pending)
+		}
+	}
+}
+
+// A rename and reuse can involve two cards but just one existing owner.
+// The renamed card reschedules its anniversary before the new card is created.
+func TestDavRenameAndReuseDuringMove(t *testing.T) {
+	pull, books, _, vault, user, account := setupDavSyncTest(t)
+	db := pull.db
+	if db.Dialector.Name() != "postgres" {
+		t.Skip("requires independent row locks")
+	}
+	check := func(err error) { t.Helper(); checkDavPublication(t, err) }
+	from, err := NewVaultService(db).CreateVault(account, user, dto.CreateVaultRequest{Name: "Source"}, "en")
+	check(err)
+	moving := createPublishedBirthday(t, db, from.ID, user)
+	owner, err := NewContactService(db).CreateContact(vault, user, dto.CreateContactRequest{FirstName: "Elm"})
+	check(err)
+	_, err = NewImportantDateService(db).Create(owner.ID, vault, dto.CreateImportantDateRequest{
+		Label: "Anniversary", Year: new(2000), Month: new(6), Day: new(10), DatePrecision: "full", RemindMe: new(true),
+	})
+	check(err)
+	book := createPushSubscription(t, books, vault, user, SyncWayPull)
+	const old, renamed = "/people/old.vcf", "/people/renamed.vcf"
+	check(upsertContactSubscriptionState(db, owner.ID, book.ID, old, "prior"))
+	var sub models.AddressBookSubscription
+	check(db.First(&sub, "id=?", book.ID).Error)
+	sub.LastSynchronizedAt = new(time.Now().UTC())
+	first := makeVCard("Elm", "", owner.ID)
+	first.SetValue("X-ANNIVERSARY", "2000-06-11")
+	next := makeVCard("Oak", "", "oak")
+	next.SetValue("BDAY", "2000-02-29")
+	changes := davCollectionPaths{paths: make(map[string]bool), updated: map[string]bool{old: true, renamed: true}, peer: davPeerReport{stableID: true}}
+	var result dto.TriggerSyncResponse
+	for _, obj := range []carddav.AddressObject{
+		{Path: renamed, Card: first, ETag: "changed"},
+		{Path: old, Card: next, ETag: "changed"},
+	} {
+		pull.upsertFromObject(obj, &sub, account, &result, &changes)
+	}
+	if len(changes.deferred) != 2 {
+		t.Fatalf("expected both revisions to wait, got %d: %+v", len(changes.deferred), result)
+	}
+	testutil.RunWithLockContention(t, db, "users", "FOR NO KEY UPDATE", func() error {
+		pull.finishCollection(&changes, &sub, account, &result)
+		if result.Errors != 0 || result.Created != 1 || result.Updated != 1 {
+			return fmt.Errorf("rename and reuse: %+v", result)
+		}
+		return nil
+	}, func() error {
+		_, err := NewContactMoveService(db).Move(moving, from.ID, vault, user)
+		return err
+	})
+	var link models.ContactSubscriptionState
+	check(db.First(&link, "address_book_subscription_id=? AND distant_uri=?", book.ID, old).Error)
+	if link.ContactID == owner.ID {
+		t.Fatal("new birthday retained previous owner")
+	}
+	check(db.First(&models.ContactSubscriptionState{}, "contact_id=? AND distant_uri=?", owner.ID, renamed).Error)
+	check(db.First(&models.ContactImportantDate{}, "contact_id=? AND month=2 AND day=29", link.ContactID).Error)
+	check(db.First(&models.Contact{}, "id=? AND vault_id=?", moving, vault).Error)
+	for id, day := range map[string]string{moving: "-04-09", owner.ID: "-06-11"} {
+		var pending []models.ContactReminderScheduled
+		check(db.Where("contact_reminder_id IN (?) AND triggered_at IS NULL", db.Model(&models.ContactReminder{}).Select("id").Where("contact_id=?", id)).Find(&pending).Error)
+		if len(pending) != 1 || !strings.HasSuffix(ptrToStr(pending[0].StartDate), day) {
+			t.Fatalf("expected one %s schedule, got %+v", day, pending)
+		}
 	}
 }

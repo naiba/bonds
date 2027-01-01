@@ -545,6 +545,46 @@ func (p davCollectionPaths) claimDavObject(tx *gorm.DB, sub *models.AddressBookS
 // deletion. Plan every move before changing any mapping so swaps and chains
 // preserve identities regardless of response order. The caller locks the book.
 func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.AddressBookSubscription) error {
+	// Remote order is independent of MoveMany's contact order. Discover
+	// both ends of each possible rename, then verify ownership again under
+	// the ordered locks before changing any mapping.
+	candidates := p
+	candidates.paths = maps.Clone(p.paths)
+	owners := make(map[string]bool)
+	for _, obj := range p.deferred {
+		state, err := resolveDavObject(tx, sub, obj.Path)
+		if err != nil {
+			return err
+		}
+		if state.ContactID != "" {
+			owners[state.ContactID] = true
+			candidates.paths[davObjectKey(sub, obj.Path)] = !p.full
+		}
+	}
+	for _, obj := range p.deferred {
+		source, err := candidates.renamedObject(tx, sub, obj.uid)
+		if err != nil {
+			return err
+		}
+		if source.ContactID != "" {
+			owners[source.ContactID] = true
+		}
+	}
+	ids := slices.Collect(maps.Keys(owners))
+	if err := lockContactsBelongToVault(tx, ids, sub.VaultID); err != nil {
+		return err
+	}
+	if len(p.deferred) > 1 && tx.Dialector.Name() == "postgres" {
+		// A rename and reuse can have just one existing owner.
+		// All cards commit together. A later card must not request
+		// publication or a smaller reminder after locking recipients.
+		if err := models.LockCalendarPublicationShared(tx, sub.VaultID); err != nil {
+			return err
+		}
+		if _, err := lockReminderIDs(tx.Where("contact_id IN ? AND important_date_id IS NOT NULL", ids)); err != nil {
+			return err
+		}
+	}
 	displaced := make(map[string]models.ContactSubscriptionState)
 	for _, obj := range p.deferred {
 		state, err := resolveDavObject(tx, sub, obj.Path)
@@ -554,8 +594,11 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 		if state.ContactID == "" {
 			continue
 		}
+		if !owners[state.ContactID] {
+			return errDavObjectChanged
+		}
 		var contact models.Contact
-		if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Take(&contact).Error; err != nil {
+		if err := tx.Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID).Take(&contact).Error; err != nil {
 			return err
 		}
 		uid := davMappingUID(state, &contact)
@@ -578,7 +621,7 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 		if source.ContactID == "" {
 			continue
 		}
-		if moving[source.ContactID] {
+		if !owners[source.ContactID] || moving[source.ContactID] {
 			return errDavObjectChanged
 		}
 		moving[source.ContactID] = true

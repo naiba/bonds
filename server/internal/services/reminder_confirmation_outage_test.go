@@ -528,7 +528,9 @@ func TestReminderToggleAfterDeliveryFailure(t *testing.T) {
 				pending := func(want int) {
 					t.Helper()
 					var n int64
-					if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("id IN ? AND triggered_at IS NULL AND scheduled_at <= ?", ids, time.Now()).Count(&n).Error; err != nil || n != int64(want) {
+					// Match the scheduler's UTC cutoff. SQLite compares stored wall times.
+					cutoff := ctx.db.NowFunc().UTC().Truncate(time.Minute)
+					if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("id IN ? AND triggered_at IS NULL AND scheduled_at <= ?", ids, cutoff).Count(&n).Error; err != nil || n != int64(want) {
 						t.Fatalf("due retries=%d want=%d err=%v", n, want, err)
 					}
 					t.Logf("due retries=%d", n)

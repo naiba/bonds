@@ -325,7 +325,7 @@ func TestDavManualRecoveryResult(t *testing.T) {
 // Between listing and reading, the two remote cards can trade paths. A
 // partial listing can make that same swap look like a replacement.
 func TestDavSwapSnapshot(t *testing.T) {
-	for _, mode := range []string{"delta", "first", "first_missing_version", "blank_token", "expired", "trailing", "duplicate", "fallback", "missing_version", "ambiguous_version", "last_batch"} {
+	for _, mode := range []string{"paged", "page_failure", "page_cycle", "wrong_collection", "resource_failure", "page_error", "delta", "first", "first_missing_version", "blank_token", "expired", "trailing", "duplicate", "fallback", "missing_version", "ambiguous_version", "last_batch"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, _, vault, user, _ := setupDavSyncTest(t)
 			db := pull.db
@@ -344,7 +344,7 @@ func TestDavSwapSnapshot(t *testing.T) {
 			}
 			left, right := card(a, "new-a", other.ID, "19950711"), card(b, "new-b", id, "19920410")
 			var recovered atomic.Bool
-			var empty, queries, multi atomic.Int32
+			var empty, queries, multi, continuations atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				data, err := io.ReadAll(r.Body)
 				if err != nil || r.Method != "REPORT" || r.URL.Path != "/people/" {
@@ -378,6 +378,45 @@ func TestDavSwapSnapshot(t *testing.T) {
 					}
 					writeDavAddressResults(w, results)
 				case strings.Contains(body, "sync-collection"):
+					if strings.HasPrefix(mode, "page") || mode == "wrong_collection" || mode == "resource_failure" {
+						if strings.Contains(body, "next") {
+							writeDavAddressResults(w, listing(a, tag("new-a"))+listing(b, tag("new-b"))+"<d:sync-token>next</d:sync-token>")
+							return
+						}
+						href := "/people/"
+						condition := "<d:number-of-matches-within-limits/>"
+						if !recovered.Load() {
+							switch mode {
+							case "wrong_collection":
+								href = "/other/"
+							case "resource_failure":
+								href = "/people/c.vcf"
+							case "page_error":
+								condition = "<d:quota-not-exceeded/>"
+							}
+						}
+						marker := "<d:response><d:href>" + href + "</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status><d:error>" + condition + "</d:error></d:response>"
+						if strings.Contains(body, "cursor") {
+							continuations.Add(1)
+							if !recovered.Load() && mode == "page_failure" {
+								w.WriteHeader(503)
+								return
+							}
+							if !recovered.Load() && mode == "page_cycle" {
+								writeDavAddressResults(w, marker+"<d:sync-token>start</d:sync-token>")
+								return
+							}
+							writeDavAddressResults(w, listing(b, tag("new-b"))+"<d:sync-token>next</d:sync-token>")
+							return
+						}
+						if !strings.Contains(body, "start") {
+							t.Error("lost incremental token")
+							w.WriteHeader(400)
+							return
+						}
+						writeDavAddressResults(w, listing(a, tag("new-a"))+marker+"<d:sync-token>cursor</d:sync-token>")
+						return
+					}
 					if mode == "expired" && strings.Contains(body, "start") {
 						w.WriteHeader(403)
 						fmt.Fprint(w, `<error xmlns="DAV:"><valid-sync-token/></error>`)
@@ -429,7 +468,7 @@ func TestDavSwapSnapshot(t *testing.T) {
 			checkDavPublication(t, upsertContactSubscriptionState(db, other.ID, book.ID, b, "previous"))
 			var token *string
 			switch mode {
-			case "delta", "expired", "missing_version", "ambiguous_version", "last_batch":
+			case "paged", "page_failure", "page_cycle", "wrong_collection", "resource_failure", "page_error", "delta", "expired", "missing_version", "ambiguous_version", "last_batch":
 				token = new("start")
 			}
 			checkpoint := time.Now().UTC().Truncate(time.Microsecond)
@@ -445,7 +484,16 @@ func TestDavSwapSnapshot(t *testing.T) {
 				if round == 0 && (token == nil || mode == "expired") && (empty.Load() != 1 || queries.Load() != 1 || multi.Load() != 0) {
 					t.Error("partial initial listing must use an independent query")
 				}
-				if round == 0 && mode != "fallback" && mode != "first_missing_version" {
+				if round == 0 && (strings.HasPrefix(mode, "page") || mode == "wrong_collection" || mode == "resource_failure") {
+					var want int32
+					if mode == "paged" || mode == "page_failure" || mode == "page_cycle" {
+						want = 1
+					}
+					if continuations.Load() != want || queries.Load() != 0 || mode != "paged" && multi.Load() != 0 {
+						t.Errorf("continuations=%d want %d, partial or fallback reads=%d/%d", continuations.Load(), want, multi.Load(), queries.Load())
+					}
+				}
+				if round == 0 && mode != "paged" && mode != "fallback" && mode != "first_missing_version" {
 					if res.Errors == 0 || res.Deleted+res.Created+res.Updated != 0 || got != ptrToStr(token) || !current.LastSynchronizedAt.Equal(checkpoint) {
 						t.Error("unverified snapshot changed local state or checkpoint")
 					}
@@ -461,7 +509,7 @@ func TestDavSwapSnapshot(t *testing.T) {
 					continue
 				}
 				want := "next"
-				if round == 0 {
+				if round == 0 && mode != "paged" {
 					want = ""
 				}
 				if res.Errors+res.Deleted+res.Created != 0 || got != want || round == 2 && res.Skipped != 2 {
@@ -475,5 +523,84 @@ func TestDavSwapSnapshot(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A later page can supersede a change that was visible when an earlier
+// page was produced. Only the final revision of each href is readable.
+func TestDavPagedDeletionAndRecreation(t *testing.T) {
+	pull, books, _, vault, user, _ := setupDavSyncTest(t)
+	id := createPublishedBirthday(t, pull.db, vault, user)
+	const old = "/people/old.vcf"
+	const fresh = "/people/new.vcf"
+	remove := func(path string) string {
+		return "<d:response><d:href>" + path + "</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+	}
+	update := func(path string) string { return davAddressResult(path, `"v2"`, "") }
+	const more = `<d:response><d:href>/people</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:response>`
+	var pages, reads atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		body := string(data)
+		switch {
+		case strings.Contains(body, "addressbook-multiget"):
+			if strings.Contains(body, old) || !strings.Contains(body, fresh) {
+				t.Error("read superseded revision")
+			}
+			reads.Add(1)
+			writeDavAddressResults(w, davAddressResult(fresh, `"v2"`, "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:fir\r\nFN:Fir\r\nBDAY:20000229\r\nEND:VCARD\r\n"))
+		case strings.Contains(body, "begin"):
+			pages.Add(1)
+			writeDavAddressResults(w, update(old)+remove(fresh)+more+"<d:sync-token>middle</d:sync-token>")
+		case strings.Contains(body, "middle"):
+			pages.Add(1)
+			writeDavAddressResults(w, more+remove(old)+"<d:sync-token>last</d:sync-token>")
+		case strings.Contains(body, ">last<"):
+			pages.Add(1)
+			if fail.Load() {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(403)
+				fmt.Fprint(w, `<error xmlns="DAV:"><valid-sync-token/></error>`)
+				return
+			}
+			writeDavAddressResults(w, update(fresh)+"<d:sync-token>complete</d:sync-token>")
+		case strings.Contains(body, "complete"):
+			writeDavAddressResults(w, "<d:sync-token>complete</d:sync-token>")
+		default:
+			t.Error("unexpected fallback")
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	book, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: server.URL + "/", Username: "test", Password: "test", AddressBookPath: "/people/", SyncWay: SyncWayBoth})
+	checkDavPublication(t, err)
+	checkDavPublication(t, upsertContactSubscriptionState(pull.db, id, book.ID, old, "v1"))
+	checkpoint := time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
+	checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, new("begin"), checkpoint))
+	for attempt := range 3 {
+		fail.Store(attempt == 0)
+		res, err := NewDavSyncService(pull.db, books, NewVCardService(pull.db)).SyncSubscription(t.Context(), book.ID, vault)
+		checkDavPublication(t, err)
+		var sub models.AddressBookSubscription
+		checkDavPublication(t, pull.db.First(&sub, "id=?", book.ID).Error)
+		var people []models.Contact
+		checkDavPublication(t, pull.db.Preload("ImportantDates").Find(&people).Error)
+		t.Logf("attempt=%d pages=%d reads=%d token=%q result=%+v", attempt, pages.Load(), reads.Load(), ptrToStr(sub.DistantSyncToken), res)
+		if attempt == 0 {
+			if res.Errors != 1 || res.Created+res.Updated+res.Deleted != 0 || len(people) != 1 || people[0].ID != id || !sub.LastSynchronizedAt.Equal(checkpoint) || ptrToStr(sub.DistantSyncToken) != "begin" || pages.Load() != 3 || reads.Load() != 0 {
+				t.Fatal("failed continuation did not preserve checkpoint and owner")
+			}
+			continue
+		}
+		if res.Errors+res.Updated != 0 || res.Created != 2-attempt || res.Deleted != 2-attempt || pages.Load() != 6 || reads.Load() != 1 || ptrToStr(sub.DistantSyncToken) != "complete" || len(people) != 1 || people[0].ID == id || len(people[0].ImportantDates) != 1 || *people[0].ImportantDates[0].Day != 29 {
+			t.Fatal("incorrect final revision or replay")
+		}
+		var schedules int64
+		checkDavPublication(t, pull.db.Model(&models.ContactReminderScheduled{}).Count(&schedules).Error)
+		if schedules != 0 {
+			t.Fatalf("stale pending schedules=%d", schedules)
+		}
 	}
 }
