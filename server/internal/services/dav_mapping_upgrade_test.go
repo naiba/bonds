@@ -28,8 +28,19 @@ func TestDavMappingUpgradeDeletion(t *testing.T) {
 		{"cachedPercent", "/books/100%/", "/books/100%25/", SyncWayBoth, true, false},
 		{"legacyPercent", "/books/100%/", "/books/100%25/", SyncWayBoth, true, false},
 		{"lowercase", "/books/花/", "/books/%e8%8a%b1/", SyncWayBoth, false, false},
+		{"encodedBoth", "/books/%E8%8A%B1/", "/books/%e8%8a%b1/", SyncWayBoth, false, false},
+		{"encodedPull", "/books/%E8%8A%B1/", "/books/%e8%8a%b1/", SyncWayPull, false, false},
+		{"mixedLegacy", "/books/%e8%8A%b1/", "/books/%E8%8a%B1/", SyncWayBoth, true, false},
+		{"mixedAbsolute", "/books/%e8%8A%b1/", "/books/%E8%8a%B1/", SyncWayBoth, false, false},
+		{"mixedUnlink", "/books/%e8%8A%b1/", "/books/%E8%8a%B1/", SyncWayPull, false, false},
+		{"unreserved", "/%62ooks/%74e%61m/", "/books/team/", SyncWayBoth, false, false},
+		{"encodedSlash", "/books/a%2fb/", "/books/a%2Fb/", SyncWayBoth, false, false},
+		{"literalCase", "/books/A%2fb/", "/books/a%2Fb/", SyncWayBoth, false, true},
+		{"escapeCase", "/books/a%252fb/", "/books/a%252Fb/", SyncWayBoth, false, true},
 		{"separator", "/books/a/b/", "/books/a%2Fb/", SyncWayBoth, false, true},
 		{"literalEscape", "/books/a%2Fb/", "/books/a%252Fb/", SyncWayBoth, false, true},
+		{"ambiguousSlash", "/books/Team A%2Fb/", "/books/Team%20A/b/", SyncWayBoth, false, true},
+		{"ambiguousEscape", "/books/Team A%2Fb/", "/books/Team%20A%252Fb/", SyncWayBoth, false, true},
 		{"ambiguousSpace", "/books/Team%20A/", "/books/Team%2520A/", SyncWayBoth, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,15 +75,28 @@ func TestDavMappingUpgradeDeletion(t *testing.T) {
 			checkDavPublication(t, db.Model(&models.AddressBookSubscription{}).Where("id=?", book.ID).Update("distant_sync_token", "prior").Error)
 			href := tc.stored + file
 			checkDavPublication(t, db.Model(&models.Contact{}).Where("id=?", id).Updates(map[string]any{"distant_uri": href, "distant_etag": "spring"}).Error)
+			if tc.name == "mixedAbsolute" {
+				href = server.URL + href
+			}
+			if tc.name == "mixedUnlink" {
+				href = tc.collection + file
+			}
 			if !tc.legacy {
 				checkDavPublication(t, db.Create(&models.ContactSubscriptionState{ContactID: id, AddressBookSubscriptionID: book.ID, DistantURI: href, DistantEtag: "spring"}).Error)
 			}
-			interrupt := tc.way == SyncWayBoth && !tc.distinct
+			deleting := tc.way == SyncWayBoth && !tc.distinct
+			interrupt := deleting || tc.name == "mixedUnlink"
 			interrupted := false
 			checkDavPublication(t, db.Callback().Delete().After("gorm:delete").Register("mapping:interrupt", func(tx *gorm.DB) {
-				if tx.Statement.Table == "contacts" && !interrupted && interrupt {
+				if tx.Statement.Table == "contacts" && !interrupted && deleting {
 					interrupted = true
 					tx.AddError(errors.New("interrupt upgraded contact deletion"))
+				}
+			}))
+			checkDavPublication(t, db.Callback().Create().After("gorm:create").Register("mapping:interrupt-unlink", func(tx *gorm.DB) {
+				if log, ok := tx.Statement.Dest.(*models.DavSyncLog); ok && log.Action == "unlinked" && !interrupted && tc.name == "mixedUnlink" {
+					interrupted = true
+					tx.AddError(errors.New("interrupt unlink receipt"))
 				}
 			}))
 			for attempt := range 3 {
@@ -83,17 +107,24 @@ func TestDavMappingUpgradeDeletion(t *testing.T) {
 				token := ptrToStr(saved.DistantSyncToken)
 				t.Logf("attempt=%d token=%s deleted=%d skipped=%d errors=%d", attempt, token, result.Deleted, result.Skipped, result.Errors)
 				failed := interrupt && attempt == 0
-				if failed != (token == "prior") || !failed && token != "next" || failed != (result.Errors == 1) || (interrupt && attempt == 1) != (result.Deleted == 1) || result.Errors > 1 || result.Deleted > 1 || interrupted != interrupt {
+				if failed != (token == "prior") || !failed && token != "next" || failed != (result.Errors == 1) || (deleting && attempt == 1) != (result.Deleted == 1) || result.Errors > 1 || result.Deleted > 1 || interrupted != interrupt {
 					t.Fatalf("unexpected upgrade outcome %+v", result)
 				}
 				var contacts []models.Contact
 				checkDavPublication(t, db.Where("id=?", id).Find(&contacts).Error)
-				if interrupt && !failed {
+				if deleting && !failed {
 					if len(contacts) != 0 {
 						t.Fatal("deleted contact remains")
 					}
 				} else if len(contacts) != 1 || (contacts[0].DistantURI != nil) != (tc.distinct || failed) {
 					t.Fatal("incorrect local owner")
+				}
+				if tc.way == SyncWayPull {
+					var receipts int64
+					checkDavPublication(t, db.Model(&models.DavSyncLog{}).Where("address_book_subscription_id = ? AND action = ?", book.ID, "unlinked").Count(&receipts).Error)
+					if failed && receipts != 0 || !failed && (receipts != 1 || contacts[0].DistantEtag != nil) {
+						t.Fatalf("incorrect unlink count %d or retained etag", receipts)
+					}
 				}
 				var mappings int64
 				checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("contact_id=?", id).Count(&mappings).Error)
@@ -127,5 +158,28 @@ func TestDavMappingUpgradeOwnership(t *testing.T) {
 	state.CardDigest = "staged"
 	if provisionalDavReservation(sub, state) {
 		t.Error("lost an uncertain creation")
+	}
+}
+
+func TestDavEncodedResourceIdentity(t *testing.T) {
+	const origin = "https://dav.example"
+	sub := &models.AddressBookSubscription{URI: origin + "/entry/"}
+	for _, pair := range [][2]string{
+		{"/books/%E8%8a%b1/person.vcf", "/books/%e8%8A%B1/person.vcf"},
+		{"/books/a%2Fb/%2F.vcf", origin + "/%62ooks/a%2fb/%252F.vcf"},
+		{origin + "/books/a%2Fb/x%2Fy.vcf?view=blue", origin + "/books/a%2fb/x%2fy.vcf?view=blue"},
+	} {
+		if !sameDavObjectURI(sub, pair[0], pair[1]) || !sameDavObjectURI(sub, pair[1], pair[0]) {
+			t.Errorf("lost equivalent spelling %q", pair)
+		}
+	}
+	for _, different := range []string{
+		"/books/a/b/%2F.vcf", "/books/a%252Fb/%2F.vcf", "/books/a%2Fb/%2f.vcf",
+		origin + "/books/a%2Fb/%2F.vcf", origin + "/books/a%2Fb/%252F.vcf?view=blue",
+		"https://other.invalid/books/a%2Fb/%252F.vcf",
+	} {
+		if sameDavObjectURI(sub, "/books/a%2fb/%2F.vcf", different) {
+			t.Errorf("claimed distinct resource %q", different)
+		}
 	}
 }

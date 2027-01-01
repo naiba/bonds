@@ -87,6 +87,17 @@ export function formatContactName(
   return result || "Unknown";
 }
 
+// A visible initial can span a surrogate pair and several combining marks.
+const graphemes = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : undefined;
+
+export function nameInitial(value = ""): string {
+  if (graphemes) return graphemes.segment(value).containing(0)?.segment ?? "";
+  // Older browsers can still preserve the complete first code point.
+  return value[Symbol.iterator]().next().value ?? "";
+}
+
 /**
  * Extract initials from the name template.
  * Takes the first character of each resolved %variable% in the template,
@@ -110,12 +121,12 @@ export function formatContactInitials(
   while ((match = regex.exec(resolvedTemplate)) !== null) {
     const value = fieldMap[match[1]] ?? "";
     if (value.trim()) {
-      initials.push(value.trim().charAt(0));
+      initials.push(nameInitial(value.trim()));
     }
   }
 
   if (!initials.length) {
-    for (const value of fallbackNameParts(fieldMap)) initials.push(value.trim().charAt(0));
+    for (const value of fallbackNameParts(fieldMap)) initials.push(nameInitial(value.trim()));
   }
   return initials.slice(0, 2).join("").toUpperCase() || "?";
 }

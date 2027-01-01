@@ -478,7 +478,7 @@ func TestDavLegacyCardRevisions(t *testing.T) {
 }
 
 func TestDavPushOccupiedFilename(t *testing.T) {
-	for _, mode := range []string{"mapped", "legacy"} {
+	for _, mode := range []string{"mapped", "legacy", "encodedMapped", "encodedLegacy"} {
 		t.Run(mode, func(t *testing.T) {
 			push, subs, _, _, vault, user, _ := setupDavPushTest(t)
 			book := createPushSubscription(t, subs, vault, user, SyncWayBoth)
@@ -487,12 +487,16 @@ func TestDavPushOccupiedFilename(t *testing.T) {
 				t.Fatal(err)
 			}
 			occupied := "/contacts/" + local.ID + ".vcf"
-			other := models.Contact{VaultID: vault, FirstName: new("Maple"), DistantUUID: new("maple-uid"), DistantURI: &occupied, DistantEtag: new("existing")}
+			stored := occupied
+			if strings.HasPrefix(mode, "encoded") {
+				stored = "/%63ontacts/" + local.ID + ".vcf"
+			}
+			other := models.Contact{VaultID: vault, FirstName: new("Maple"), DistantUUID: new("maple-uid"), DistantURI: &stored, DistantEtag: new("existing")}
 			if err := push.db.Create(&other).Error; err != nil {
 				t.Fatal(err)
 			}
-			if mode == "mapped" {
-				if err := upsertContactSubscriptionState(push.db, other.ID, book.ID, occupied, "existing"); err != nil {
+			if mode == "mapped" || mode == "encodedMapped" {
+				if err := upsertContactSubscriptionState(push.db, other.ID, book.ID, stored, "existing"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -517,5 +521,31 @@ func TestDavPushOccupiedFilename(t *testing.T) {
 				t.Fatalf("PUT paths=%v, mapping=%+v", paths, state)
 			}
 		})
+	}
+}
+
+func TestDavEncodedMappingCollision(t *testing.T) {
+	pull, books, _, vault, user, _ := setupDavSyncTest(t)
+	book := createPushSubscription(t, books, vault, user, SyncWayBoth)
+	var sub models.AddressBookSubscription
+	checkDavPublication(t, pull.db.First(&sub, "id=?", book.ID).Error)
+	for _, prefix := range []string{"/contacts/", "/%63ontacts/"} {
+		id := createPublishedBirthday(t, pull.db, vault, user)
+		checkDavPublication(t, upsertContactSubscriptionState(pull.db, id, book.ID, prefix+"birthday.vcf", "same"))
+	}
+	pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
+		syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+			return &carddav.SyncResponse{Deleted: []string{"/contacts/birthday.vcf"}, SyncToken: "next"}, nil
+		},
+	}})
+	checkDavPublication(t, pull.db.Model(&sub).Update("distant_sync_token", "prior").Error)
+	result, err := pull.SyncSubscription(t.Context(), book.ID, vault)
+	checkDavPublication(t, err)
+	checkDavPublication(t, pull.db.First(&sub, "id=?", book.ID).Error)
+	var contacts, mappings int64
+	checkDavPublication(t, pull.db.Model(&models.Contact{}).Where("vault_id=?", vault).Count(&contacts).Error)
+	checkDavPublication(t, pull.db.Model(&models.ContactSubscriptionState{}).Where("address_book_subscription_id=?", book.ID).Count(&mappings).Error)
+	if result.Errors != 1 || result.Deleted != 0 || ptrToStr(sub.DistantSyncToken) != "prior" || contacts != 2 || mappings != 2 {
+		t.Fatalf("ambiguous deletion: result=%+v token=%q contacts=%d mappings=%d", result, ptrToStr(sub.DistantSyncToken), contacts, mappings)
 	}
 }

@@ -445,15 +445,15 @@ func (s *DavSyncService) processCollectionUpdates(
 	changes := davCollectionPaths{full: full, paths: make(map[string]bool), updated: make(map[string]bool, len(syncResp.Updated))}
 	if !full {
 		for _, path := range syncResp.Deleted {
-			changes.paths[path] = true
+			changes.paths[davObjectKey(sub, path)] = true
 		}
 	}
 	paths := make([]string, len(syncResp.Updated))
 	for i, obj := range syncResp.Updated {
 		paths[i] = obj.Path
-		changes.updated[obj.Path] = true
+		changes.updated[davObjectKey(sub, obj.Path)] = true
 		if full {
-			changes.paths[obj.Path] = true
+			changes.paths[davObjectKey(sub, obj.Path)] = true
 		}
 	}
 
@@ -499,17 +499,16 @@ func (s *DavSyncService) processCollectionUpdates(
 		}
 		byPath := make(map[string]carddav.AddressObject, len(objects))
 		for _, obj := range objects {
-			for _, path := range davObjectURIs(sub, obj.Path) {
-				if _, duplicate := byPath[path]; duplicate {
-					s.logSyncAction(sub.ID, nil, path, "", "error", "MultiGet returned a duplicate path")
-					result.Errors++
-					return
-				}
-				byPath[path] = obj
+			key := davObjectKey(sub, obj.Path)
+			if _, duplicate := byPath[key]; duplicate {
+				s.logSyncAction(sub.ID, nil, obj.Path, "", "error", "MultiGet returned a duplicate path")
+				result.Errors++
+				return
 			}
+			byPath[key] = obj
 		}
 		for offset, path := range batch {
-			obj, found := byPath[path]
+			obj, found := byPath[davObjectKey(sub, path)]
 			expected := syncResp.Updated[i+offset].ETag
 			if !found || obj.Card == nil || obj.ETag != expected {
 				s.logSyncAction(sub.ID, nil, path, "", "error", "MultiGet did not return the listed revision")
@@ -574,7 +573,7 @@ func (s *DavSyncService) queryFullAddressBook(
 
 	changes.paths = make(map[string]bool, len(objects))
 	for _, obj := range objects {
-		changes.paths[obj.Path] = true
+		changes.paths[davObjectKey(sub, obj.Path)] = true
 	}
 	changes.updated = changes.paths
 	for _, obj := range objects {
@@ -676,9 +675,12 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 			return locked.Error
 		}
 		var states []models.ContactSubscriptionState
-		if err := davPublicationCandidates(tx).
-			Where("state.address_book_subscription_id = ? AND state.distant_uri IN ?", sub.ID, davObjectURIs(sub, obj.Path)).
-			Limit(2).Find(&states).Error; err != nil || len(states) != 1 {
+		query := davPublicationCandidates(tx).Where("state.address_book_subscription_id = ?", sub.ID)
+		query, err := matchingDavObject(query, sub, obj.Path)
+		if err != nil {
+			return err
+		}
+		if err := query.Limit(2).Find(&states).Error; err != nil || len(states) != 1 {
 			return err
 		}
 		state := states[0]

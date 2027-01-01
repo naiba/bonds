@@ -417,11 +417,13 @@ func (s *DavPushService) pushContactRevision(parent context.Context, contactID, 
 }
 
 func davPathOccupied(db *gorm.DB, sub *models.AddressBookSubscription, path, contactID string) (bool, error) {
-	uris := davObjectURIs(sub, path)
 	var owners []string
-	if err := db.Model(&models.ContactSubscriptionState{}).
-		Where("address_book_subscription_id = ? AND distant_uri IN ? AND retiring_uid IS NULL", sub.ID, uris).
-		Limit(2).Pluck("contact_id", &owners).Error; err != nil {
+	query := db.Model(&models.ContactSubscriptionState{}).Where("address_book_subscription_id = ? AND retiring_uid IS NULL", sub.ID)
+	query, err := matchingDavObject(query, sub, path)
+	if err != nil {
+		return false, err
+	}
+	if err := query.Limit(2).Pluck("contact_id", &owners).Error; err != nil {
 		return false, err
 	}
 	if len(owners) != 0 {
@@ -429,7 +431,7 @@ func davPathOccupied(db *gorm.DB, sub *models.AddressBookSubscription, path, con
 	}
 	// Before the first pull after an upgrade a different card can own this
 	// filename without a state row. Protect it on both PUT and queued DELETE.
-	legacy, err := resolveLegacyDavObject(db, sub, uris)
+	legacy, err := resolveLegacyDavObject(db, sub, path)
 	return legacy.ContactID != "" && legacy.ContactID != contactID, err
 }
 
@@ -440,7 +442,7 @@ func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBoo
 		return state, err
 	}
 	if state.ID == 0 && contact.DistantURI != nil && matchesDavBook(*contact.DistantURI, sub) {
-		origin, err := resolveLegacyDavObject(db, sub, davObjectURIs(sub, *contact.DistantURI))
+		origin, err := resolveLegacyDavObject(db, sub, *contact.DistantURI)
 		if err != nil {
 			return state, err
 		}

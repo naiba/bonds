@@ -104,7 +104,11 @@ func retiringDavEcho(tx *gorm.DB, sub *models.AddressBookSubscription, obj cardd
 	if uid == "" {
 		// Legacy cards can lack a UID. Their strong revision is scoped
 		// to the original href, never to another object in this book.
-		query = query.Where("distant_uri IN ?", davObjectURIs(sub, obj.Path))
+		var err error
+		query, err = matchingDavObject(query.Model(&models.ContactSubscriptionState{}), sub, obj.Path)
+		if err != nil {
+			return false, err
+		}
 	} else {
 		query = query.Where("retiring_uid = ?", uid)
 	}

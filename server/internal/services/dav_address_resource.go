@@ -40,6 +40,45 @@ func davObjectPath(u *url.URL) (string, bool) {
 	return path[:start] + name, true
 }
 
+// Compare both sides, including previously stored mixed-case escapes. A local
+// mapping already holds a decoded filename, so only normalize its collection.
+// Leave the original href intact for requests and conditional database writes.
+func davResourceKey(origin, href string) string {
+	local := href
+	if !strings.HasPrefix(href, "/") || strings.HasPrefix(href, "//") {
+		u, err := url.Parse(href)
+		if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || davSubscriptionHost(href) != origin {
+			return href
+		}
+		var ok bool
+		local, ok = davObjectPath(u)
+		if !ok {
+			u.RawPath = davEscapedPath(u)
+			return origin + u.RequestURI()
+		}
+		if !strings.HasPrefix(local, "/") || strings.HasPrefix(local, "//") {
+			return href
+		}
+	}
+	start := strings.LastIndexByte(local, '/') + 1
+	return davCollectionPrefix(local[:start]) + local[start:]
+}
+
+// The transport has already rewritten hrefs for the client's one decoding
+// step. Distinct wire spellings can now identify the same update or deletion.
+func recordDavResponsePath(seen map[string]bool, origin, href string) bool {
+	u, err := url.Parse(href)
+	if err != nil || u.Path == "" {
+		return false
+	}
+	key := davResourceKey(origin, u.Path)
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	return true
+}
+
 // go-webdav exposes URL.Path only. Preserve the escaped collection before
 // that conversion erases the distinction between %2F, %252F and a slash.
 func davResponseHref(origin, href string, object bool) (string, error) {
@@ -223,7 +262,7 @@ func validDavSyncStatus(status []davPropertyText) bool {
 
 // A truncated or ambiguous listing cannot authorize a deletion. The library
 // otherwise accepts the first XML document and the last token or status.
-func checkDavSyncReport(body []byte) error {
+func checkDavSyncReport(body []byte, origin string) error {
 	var report struct {
 		XMLName   xml.Name          `xml:"DAV: multistatus"`
 		Text      string            `xml:",chardata"`
@@ -254,11 +293,9 @@ func checkDavSyncReport(body []byte) error {
 		}
 		// The client reduces hrefs to their path. Conflicting entries
 		// would be applied as an update followed by a deletion.
-		href, err := url.Parse(item.Href[0].Text)
-		if err != nil || href.Path == "" || seen[href.Path] {
+		if !recordDavResponsePath(seen, origin, item.Href[0].Text) {
 			return errDavRevisionIncomplete
 		}
-		seen[href.Path] = true
 		// DecodeProp uses the first version. A second one could describe
 		// another revision, even if the first happens to match the read.
 		var tags []davPropertyText
@@ -355,7 +392,7 @@ func singleDavText(values []davPropertyText) bool {
 
 // Validate the association before go-webdav selects the first matching
 // property. Never combine the version of one response with another card.
-func checkDavAddressReport(body []byte) error {
+func checkDavAddressReport(body []byte, origin string) error {
 	var report struct {
 		Text      string     `xml:",chardata"`
 		Errors    []struct{} `xml:"DAV: error"`
@@ -381,11 +418,9 @@ func checkDavAddressReport(body []byte) error {
 		if !singleDavText(r.Href) || len(r.Status) > 0 {
 			return errDavRevisionIncomplete
 		}
-		href, err := url.Parse(r.Href[0].Text)
-		if err != nil || href.Path == "" || seen[href.Path] {
+		if !recordDavResponsePath(seen, origin, r.Href[0].Text) {
 			return errDavRevisionIncomplete
 		}
-		seen[href.Path] = true
 		var tags, cards []davPropertyText
 		for _, prop := range r.Props {
 			if len(prop.Values) != 1 || len(prop.Status) != 1 {

@@ -103,6 +103,22 @@ describe("formatContactName", () => {
 });
 
 describe("formatContactInitials", () => {
+  it("keeps the first grapheme of a nickname absent from the name template", () => {
+    for (const initial of ["𠮷", "👩🏽‍🚀", "E\u0301"]) {
+      expect(formatContactInitials("%last_name%, %first_name%", {
+        nickname: `  ${initial}garden`,
+      })).toBe(initial);
+    }
+  });
+
+  it("keeps graphemes in template order and takes only two populated fields", () => {
+    expect(formatContactInitials("%last_name% {nickname? %nickname%} %first_name%", {
+      last_name: "𠮷田", nickname: "👩🏽‍🚀 pilot", first_name: "Alice",
+    })).toBe("𠮷👩🏽‍🚀");
+    expect(formatContactInitials("%nickname%", { first_name: "e\u0301lan", last_name: "brook" })).toBe("E\u0301B");
+    expect(formatContactInitials("%nickname%", { nickname: "  " })).toBe("?");
+  });
+
   it("extracts initials from first_name last_name", () => {
     expect(formatContactInitials("%first_name% %last_name%", fullContact)).toBe("JB");
   });

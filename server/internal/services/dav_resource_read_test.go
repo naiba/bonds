@@ -34,7 +34,7 @@ func writeDavAddressResults(w http.ResponseWriter, results string) {
 
 func TestDavAddressResourceReadback(t *testing.T) {
 	const path = "/people/cedar.vcf"
-	for _, scenario := range []string{"single", "birthday-in-note", "bad-quote", "invalid-name", "bad-encoding", "unfinished-photo", "truncated-property", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "separate"} {
+	for _, scenario := range []string{"single", "birthday-in-note", "bad-quote", "invalid-name", "bad-encoding", "unfinished-photo", "truncated-property", "multiple", "truncated", "trailing", "grouped-end", "alien-response", "weak", "partial", "duplicate-version", "duplicate-data", "duplicate-href", "equivalent-href", "separate"} {
 		t.Run(scenario, func(t *testing.T) {
 			data, tag := cedarResource, `"current"`
 			single := scenario == "single" || scenario == "birthday-in-note"
@@ -74,6 +74,9 @@ func TestDavAddressResourceReadback(t *testing.T) {
 				reply = strings.Replace(reply, "</c:address-data>", "</c:address-data><c:address-data>"+willowResource+"</c:address-data>", 1)
 			case "duplicate-href":
 				reply += davAddressResult(path, `"other"`, willowResource)
+			case "equivalent-href":
+				reply = davAddressResult("/%e8%8A%b1/cedar.vcf", tag, data) +
+					davAddressResult("/%E8%8a%B1/cedar.vcf", `"other"`, willowResource)
 			case "separate":
 				reply += davAddressResult("/people/willow.vcf", `"other"`, willowResource)
 			case "partial":
@@ -100,7 +103,7 @@ func TestDavAddressResourceReadback(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := context.Background()
-			if scenario != "separate" && scenario != "duplicate-data" && scenario != "duplicate-href" && scenario != "alien-response" {
+			if scenario != "separate" && scenario != "duplicate-data" && scenario != "duplicate-href" && scenario != "equivalent-href" && scenario != "alien-response" {
 				if scenario == "birthday-in-note" {
 					obj, err := client.GetAddressObject(ctx, path)
 					if err != nil || obj == nil || obj.ETag != "current" || obj.Card.Value("NOTE") != "ContactBDAY:19920411Tomorrow!" || obj.Card.Value("BDAY") != "19920411" {

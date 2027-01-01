@@ -135,11 +135,14 @@ func TestDavDiscoveryPreservesReservations(t *testing.T) {
 }
 
 func TestDavDeletionCheckpoint(t *testing.T) {
-	for _, mode := range []string{"unavailable", "expired", "nested", "truncated", "missing_token", "range", "partial", "duplicate_href", "conflicting_status", "invalid_text", "malformed_status", "foreign_status", "foreign_token"} {
+	for _, mode := range []string{"unavailable", "expired", "nested", "truncated", "missing_token", "range", "partial", "duplicate_href", "equivalent_href", "conflicting_status", "invalid_text", "malformed_status", "foreign_status", "foreign_token"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, _, vault, user, _ := setupDavSyncTest(t)
 			id := createPublishedBirthday(t, pull.db, vault, user)
-			const path = "/people/birthday.vcf"
+			path := "/people/birthday.vcf"
+			if mode == "equivalent_href" {
+				path = "/%70eople/birthday.vcf"
+			}
 			var recovered atomic.Bool
 			var incremental, full atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -170,7 +173,7 @@ func TestDavDeletionCheckpoint(t *testing.T) {
 						return
 					case "range":
 						w.Header().Set("Content-Range", "bytes 0-7/500")
-					case "missing_token", "partial", "duplicate_href", "conflicting_status", "invalid_text", "malformed_status", "foreign_status", "foreign_token":
+					case "missing_token", "partial", "duplicate_href", "equivalent_href", "conflicting_status", "invalid_text", "malformed_status", "foreign_status", "foreign_token":
 					default:
 						w.WriteHeader(503)
 						return
@@ -187,6 +190,8 @@ func TestDavDeletionCheckpoint(t *testing.T) {
 						switch mode {
 						case "duplicate_href":
 							fmt.Fprint(w, deletion)
+						case "equivalent_href":
+							fmt.Fprint(w, strings.Replace(deletion, "%70", "p", 1))
 						case "conflicting_status":
 							deletion = strings.Replace(deletion, "<status>", "<status>HTTP/1.1 200 OK</status><status>", 1)
 						case "malformed_status":

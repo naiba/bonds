@@ -32,9 +32,14 @@ func (c *davWriteCondition) checkCreationPath(ctx context.Context, db *gorm.DB, 
 			if sub.CurrentLogID != nil {
 				history = history.Where("id > ?", *sub.CurrentLogID)
 			}
-			found := history.Select("distant_etag").Where("address_book_subscription_id = ? AND action = ? AND distant_uri IN ?",
-				sub.ID, "unlinked", davObjectURIs(sub, c.path)).
-				Where("contact_id IS NULL OR contact_id = ?", state.ContactID).Order("id DESC").Limit(1).Find(&previous)
+			history = history.Model(&models.DavSyncLog{}).
+				Where("address_book_subscription_id = ? AND action = ?", sub.ID, "unlinked").
+				Where("contact_id IS NULL OR contact_id = ?", state.ContactID)
+			history, err := matchingDavObject(history, sub, c.path)
+			if err != nil {
+				return err
+			}
+			found := history.Select("distant_etag").Order("id DESC").Limit(1).Find(&previous)
 			if found.Error != nil || found.RowsAffected == 0 {
 				return found.Error
 			}

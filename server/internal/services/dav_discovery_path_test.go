@@ -28,6 +28,7 @@ func TestDavDiscoveryCollectionPath(t *testing.T) {
 		{"escapedSeparator", "/books/a%2Fb/Team%20A/", "literal%252F.vcf", false, false},
 		{"escapedFilename", "/books/people/", "a%2Fb.vcf", false, false},
 		{"discoveryChain", "/books/100%25/", "card.vcf", true, false},
+		{"mixedEncoding", "/books/%E8%8A%B1/", "card.vcf", false, false},
 		{"plain", "/books/people/", "card.vcf", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,11 +95,19 @@ func TestDavDiscoveryCollectionPath(t *testing.T) {
 							reply("", "", "next")
 							return
 						}
-						reply(path, tag, "initial")
+						listed := path
+						if tc.name == "mixedEncoding" {
+							listed = "/books/%e8%8A%b1/card.vcf"
+						}
+						reply(listed, tag, "initial")
 						return
 					case strings.Contains(string(body), "addressbook-multiget"):
 						reads++
-						if !strings.Contains(string(body), ">"+path+"<") {
+						requested := path
+						if tc.name == "mixedEncoding" {
+							requested = "/books/%e8%8A%b1/card.vcf"
+						}
+						if !strings.Contains(string(body), ">"+requested+"<") {
 							t.Errorf("multiget changed %s: %s", path, body)
 						}
 					case strings.Contains(string(body), "addressbook-query"):

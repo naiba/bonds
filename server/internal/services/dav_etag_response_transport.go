@@ -154,7 +154,7 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 			return nil, errDavSyncTokenExpired
 		}
 		if success {
-			if err := checkDavSyncReport(normalizedBody); err != nil {
+			if err := checkDavSyncReport(normalizedBody, t.origin); err != nil {
 				return nil, err
 			}
 		}
@@ -163,7 +163,7 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		if response.StatusCode != http.StatusMultiStatus || response.Header.Get("Content-Range") != "" {
 			return nil, errDavRevisionIncomplete
 		}
-		if err := checkDavAddressReport(normalizedBody); err != nil {
+		if err := checkDavAddressReport(normalizedBody, t.origin); err != nil {
 			return nil, err
 		}
 		if peer, ok := request.Context().Value(davPeerReportKey{}).(*bool); ok {

@@ -5,7 +5,6 @@ import (
 	"maps"
 	"net/url"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 
@@ -19,75 +18,62 @@ import (
 
 var errDavObjectChanged = errors.New("CardDAV object ownership changed")
 
-// The old client saved URL.Path for the whole href. New mappings keep the
-// collection escaped and the filename decoded. Accept the old spelling only
-// when re-encoding it preserves every separator and reserved character.
-func davCollectionPrefixes(prefix string) (wire, alias string) {
-	decoded, err := url.PathUnescape(prefix)
-	if err != nil {
-		decoded = prefix
-	} // old discovery could store a bare percent
-	if strings.ContainsAny(decoded, "?#") {
-		return prefix, ""
+// Older clients stored decoded collections, including bare percent signs.
+// Interpret valid escapes once. In particular, %252F is not %2F or a slash.
+func davCollectionPrefix(prefix string) string {
+	if strings.ContainsAny(prefix, "?#") {
+		return prefix
 	}
-	// A decoded %XX could name another collection under the new convention.
-	for i := 0; i+2 < len(decoded); i++ {
-		if decoded[i] == '%' {
-			if _, err := url.PathUnescape(decoded[i : i+3]); err == nil {
-				return prefix, ""
+	u, err := url.Parse(prefix)
+	if err == nil && u.EscapedPath() == prefix {
+		return davEscapedPath(u)
+	}
+	// A decoded legacy path may contain both spaces and literal %XX.
+	// Rebuilding RawPath from Path would turn an ambiguous %2F into a slash.
+	for i := 0; i+2 < len(prefix); i++ {
+		if prefix[i] == '%' {
+			if _, err := url.PathUnescape(prefix[i : i+3]); err == nil {
+				return prefix
 			}
 		}
 	}
-	plain := &url.URL{Path: decoded}
-	if decoded == prefix {
-		if escaped := plain.EscapedPath(); escaped != prefix {
-			return escaped, escaped
-		}
-		return prefix, ""
-	}
-	parsed, err := url.Parse(prefix)
-	if err != nil || davEscapedPath(parsed) != davEscapedPath(plain) {
-		return prefix, ""
-	}
-	return prefix, decoded
+	return (&url.URL{Path: prefix}).EscapedPath()
 }
 
-// PUT can return an absolute href for a path later seen in REPORT.
-// Only expand spellings within the subscription's own origin.
-func davObjectURIs(sub *models.AddressBookSubscription, path string) []string {
-	uris := []string{path}
-	origin := davSubscriptionHost(sub.URI)
-	local := path
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
-		u, err := url.Parse(path)
-		if err != nil || u.Host == "" || u.User != nil || davSubscriptionHost(path) != origin {
-			return uris
-		}
-		var ok bool
-		local, ok = davObjectPath(u)
-		if !ok || !strings.HasPrefix(local, "/") || strings.HasPrefix(local, "//") {
-			return uris
-		}
-		uris = append(uris, local)
-	}
-	start := strings.LastIndexByte(local, '/') + 1
-	prefix, alias := davCollectionPrefixes(local[:start])
-	name := local[start:]
-	if local == path {
-		escapedName := (&url.URL{Path: name}).EscapedPath()
-		uris = append(uris, origin+prefix+escapedName)
-		if prefix != local[:start] {
-			uris = append(uris, origin+local[:start]+escapedName)
-		}
-	}
-	if alias != "" {
-		uris = append(uris, alias+name)
-	}
-	return uris
+func davObjectKey(sub *models.AddressBookSubscription, href string) string {
+	return davResourceKey(davSubscriptionHost(sub.URI), href)
 }
 
 func sameDavObjectURI(sub *models.AddressBookSubscription, oldPath, newPath string) bool {
-	return slices.Contains(davObjectURIs(sub, oldPath), newPath)
+	return davObjectKey(sub, oldPath) == davObjectKey(sub, newPath)
+}
+
+// Historical hrefs have no canonical column. Narrow the already scoped query
+// by the literal filename, then check actual spellings, not a case-insensitive
+// path comparison. Absolute hrefs can also encode the filename or carry a query.
+// Stop on a failed read before invoking any other GORM callbacks on the query.
+func matchingDavObject(query *gorm.DB, sub *models.AddressBookSubscription, href string) (*gorm.DB, error) {
+	key := davObjectKey(sub, href)
+	candidates := query.Session(&gorm.Session{})
+	if strings.HasPrefix(key, "/") {
+		filename := key[strings.LastIndexByte(key, '/'):]
+		// An absolute href without escapes has the same literal suffix.
+		candidates = candidates.Where("substr(distant_uri, length(distant_uri) - length(?) + 1) = ? OR "+
+			"(distant_uri NOT LIKE '/%' AND distant_uri LIKE ? ESCAPE '!')", filename, filename, "%!%%")
+	} else {
+		candidates = candidates.Where("distant_uri NOT LIKE '/%'")
+	}
+	var stored []string
+	if err := candidates.Distinct().Pluck("distant_uri", &stored).Error; err != nil {
+		return nil, err
+	}
+	matches := stored[:0]
+	for _, uri := range stored {
+		if davObjectKey(sub, uri) == key {
+			matches = append(matches, uri)
+		}
+	}
+	return query.Where("distant_uri IN ?", matches), nil
 }
 
 func matchesDavBook(path string, sub *models.AddressBookSubscription) bool {
@@ -95,7 +81,7 @@ func matchesDavBook(path string, sub *models.AddressBookSubscription) bool {
 	// collection itself. Check ownership using its unambiguous URI spelling.
 	if strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "//") {
 		start := strings.LastIndexByte(path, '/') + 1
-		prefix, _ := davCollectionPrefixes(path[:start])
+		prefix := davCollectionPrefix(path[:start])
 		path = prefix + (&url.URL{Path: path[start:]}).EscapedPath()
 	}
 	u, err := url.Parse(path)
@@ -104,7 +90,7 @@ func matchesDavBook(path string, sub *models.AddressBookSubscription) bool {
 	}
 	book := sub.AddressBookPath
 	if strings.HasPrefix(book, "/") && !strings.HasPrefix(book, "//") {
-		book, _ = davCollectionPrefixes(book)
+		book = davCollectionPrefix(book)
 	}
 	if davURIHasBase(path, book) {
 		return true
@@ -171,9 +157,13 @@ func unsentDavCreate(state models.ContactSubscriptionState) bool {
 // denotes a new object. Never pick an arbitrary owner for a duplicate mapping.
 func resolveDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path string) (models.ContactSubscriptionState, error) {
 	var match models.ContactSubscriptionState
-	uris := davObjectURIs(sub, path)
 	var states []models.ContactSubscriptionState
-	if err := davPublicationCandidates(tx).Where("state.address_book_subscription_id = ? AND state.distant_uri IN ?", sub.ID, uris).Find(&states).Error; err != nil {
+	query := davPublicationCandidates(tx).Where("state.address_book_subscription_id = ?", sub.ID)
+	query, err := matchingDavObject(query, sub, path)
+	if err != nil {
+		return match, err
+	}
+	if err := query.Find(&states).Error; err != nil {
 		return match, err
 	}
 	for _, state := range states {
@@ -195,11 +185,15 @@ func resolveDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path str
 	if match.ID != 0 {
 		return match, nil
 	}
-	return resolveLegacyDavObject(tx, sub, uris)
+	return resolveLegacyDavObject(tx, sub, path)
 }
 
-func resolveLegacyDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, uris []string) (models.ContactSubscriptionState, error) {
-	return legacyDavOwner(tx, sub, legacyDavContacts(tx, sub).Where("distant_uri IN ?", uris))
+func resolveLegacyDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, path string) (models.ContactSubscriptionState, error) {
+	query, err := matchingDavObject(legacyDavContacts(tx, sub), sub, path)
+	if err != nil {
+		return models.ContactSubscriptionState{}, err
+	}
+	return legacyDavOwner(tx, sub, query)
 }
 
 func legacyDavOwner(tx *gorm.DB, sub *models.AddressBookSubscription, query *gorm.DB) (models.ContactSubscriptionState, error) {
@@ -224,11 +218,20 @@ func legacyDavOwner(tx *gorm.DB, sub *models.AddressBookSubscription, query *gor
 	return match, nil
 }
 
+func davContactAtMapping(tx *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) (*gorm.DB, error) {
+	owner := tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ?", state.ContactID, sub.VaultID)
+	return matchingDavObject(owner, sub, state.DistantURI)
+}
+
 func unlinkDavObject(tx *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState) error {
 	// Take the contact before its mapping, as in move and deletion. Only
 	// clear the UID when no other book still publishes the same card.
 	other := tx.Model(&models.ContactSubscriptionState{}).Select("1").Where("contact_id = ? AND id <> ?", state.ContactID, state.ID)
-	if err := tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ? AND distant_uri IN ?", state.ContactID, sub.VaultID, davObjectURIs(sub, state.DistantURI)).
+	owner, err := davContactAtMapping(tx, sub, state)
+	if err != nil {
+		return err
+	}
+	if err := owner.
 		UpdateColumns(map[string]any{"distant_uri": nil, "distant_etag": nil, "distant_uuid": gorm.Expr("CASE WHEN EXISTS (?) THEN distant_uuid ELSE NULL END", other)}).Error; err != nil {
 		return err
 	}
@@ -299,12 +302,7 @@ func (p davCollectionPaths) removed(sub *models.AddressBookSubscription, path st
 	if p.paths == nil {
 		return false
 	}
-	for _, spelling := range davObjectURIs(sub, path) {
-		if p.paths[spelling] {
-			return !p.full
-		}
-	}
-	return p.full
+	return p.paths[davObjectKey(sub, path)] != p.full
 }
 
 func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSubscription, uid string) (models.ContactSubscriptionState, error) {
@@ -341,10 +339,8 @@ func (p davCollectionPaths) renamedObject(tx *gorm.DB, sub *models.AddressBookSu
 		}
 		candidates = append(candidates, legacy)
 	}
-	for _, path := range davObjectURIs(sub, candidates[0].DistantURI) {
-		if p.updated[path] {
-			return match, errAwaitDavCollection
-		}
+	if p.updated[davObjectKey(sub, candidates[0].DistantURI)] {
+		return match, errAwaitDavCollection
 	}
 	source := candidates[0]
 	if source.PendingCreate || p.removed(sub, source.DistantURI) {
@@ -371,7 +367,11 @@ func recordDavPathChange(tx *gorm.DB, sub *models.AddressBookSubscription, state
 		}
 	}
 
-	return tx.Model(&models.Contact{}).Where("id = ? AND vault_id = ? AND distant_uri IN ?", state.ContactID, sub.VaultID, davObjectURIs(sub, state.DistantURI)).
+	owner, err := davContactAtMapping(tx, sub, *state)
+	if err != nil {
+		return err
+	}
+	return owner.
 		UpdateColumns(map[string]any{"distant_uri": path, "distant_etag": nil}).Error
 }
 
@@ -539,13 +539,7 @@ func (p davCollectionPaths) reconcileReplacements(tx *gorm.DB, sub *models.Addre
 			continue
 		}
 		displaced[obj.Path] = state
-		for _, path := range davObjectURIs(sub, obj.Path) {
-			if p.full {
-				delete(p.paths, path)
-			} else {
-				p.paths[path] = true
-			}
-		}
+		p.paths[davObjectKey(sub, obj.Path)] = !p.full
 	}
 	if len(displaced) == 0 {
 		return nil
