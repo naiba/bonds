@@ -122,9 +122,11 @@ func TestJobChangesRejectDelayedSubscriptionPull(t *testing.T) {
 					}
 					expectedState := stateBefore
 					expectedState.RejectedEtag = "delayed-remote-revision"
-					// Only the rejected revision may change after the confirmed push.
+					// The rejection records the local edit it observed. The
+					// accepted revision and publication receipt must stay intact.
+					expectedState.RejectedLocalAt = contactBefore.LastUpdatedAt
 					expectedState.RejectedDigest = davCardDigest(stale)
-					if expectedState.RejectedDigest == "" || !reflect.DeepEqual(expectedState, stateAfter) {
+					if expectedState.RejectedLocalAt == nil || expectedState.RejectedDigest == "" || !reflect.DeepEqual(expectedState, stateAfter) {
 						t.Fatalf("conflicting pull replaced successful push state: before=%+v after=%+v", stateBefore, stateAfter)
 					}
 					card, err := f.push.vcardService.ExportContactToVCard(id, f.vaultID)

@@ -298,6 +298,35 @@ func (p *DavPublication) queueLocalDetail(tx *gorm.DB, contactID, vaultID string
 	return p.queueProperties(tx, contactID, properties)
 }
 
+// QueueDeviceEdit compares stored projections, not the incoming card: a
+// device can omit hidden fields or reorder them without editing them.
+// Keep this outside the reconciliation shared with subscription pulls.
+func (p *DavPublication) QueueDeviceEdit(tx *gorm.DB, before, after *models.Contact) error {
+	if before.ID == "" {
+		return p.Queue(tx, after.ID)
+	}
+	var changed uint8
+	if contactBirthdayVCardValue(before.ImportantDates) != contactBirthdayVCardValue(after.ImportantDates) {
+		// The device already updated LastUpdatedAt under the contact lock.
+		if err := recordUnpublishedBirthday(tx, after.ID); err != nil {
+			return err
+		}
+		changed |= davBirthday
+	}
+	if len(p.books) == 0 {
+		return nil
+	}
+	previous, current := BuildContactVCard(before), BuildContactVCard(after)
+	for key, bit := range map[string]uint8{
+		vcard.FieldTelephone: davTelephone, vcard.FieldEmail: davEmail, vcard.FieldAddress: davAddress,
+	} {
+		if davPropertyDigest(vcard.Card{key: previous[key]}, false) != davPropertyDigest(vcard.Card{key: current[key]}, false) {
+			changed |= bit
+		}
+	}
+	return p.queueProperties(tx, after.ID, changed)
+}
+
 // Read just the date fields of the exported card under the contact lock.
 // A label edit can add or remove ANNIVERSARY, and deleting the first
 // anniversary can reveal another. Neither is a local BDAY conflict.
@@ -319,6 +348,10 @@ func markLocalBirthdayChanged(tx *gorm.DB, contactID, vaultID string) error {
 	if err := markLocalVCardChanged(tx, contactID, vaultID); err != nil {
 		return err
 	}
+	return recordUnpublishedBirthday(tx, contactID)
+}
+
+func recordUnpublishedBirthday(tx *gorm.DB, contactID string) error {
 	return tx.Model(&models.ContactSubscriptionState{}).
 		Where("contact_id = ? AND retiring_uid IS NULL", contactID).
 		UpdateColumn("unpublished_properties", gorm.Expr("unpublished_properties | ?", davBirthday)).Error
@@ -327,7 +360,7 @@ func markLocalBirthdayChanged(tx *gorm.DB, contactID, vaultID string) error {
 // Both single and mixed local edits must compare the final BDAY, even on
 // pull-only subscriptions. A partial birthday may have no wire value, and
 // a batch can replace it with an equivalent record before commit.
-func (p *DavPublication) writeLocalDates(tx *gorm.DB, contactID, vaultID string, write func() error) error {
+func (p *DavPublication) writeLocalDates(tx *gorm.DB, contactID, vaultID string, nameChanged bool, write func() error) error {
 	before, err := projectedCardDates(tx, contactID)
 	if err != nil {
 		return err
@@ -336,7 +369,7 @@ func (p *DavPublication) writeLocalDates(tx *gorm.DB, contactID, vaultID string,
 		return err
 	}
 	after, err := projectedCardDates(tx, contactID)
-	if err != nil || before == after {
+	if err != nil || (!nameChanged && before == after) {
 		return err
 	}
 	if before.birthday != after.birthday {

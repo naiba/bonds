@@ -60,7 +60,7 @@ func (s *ImportantDateService) writeDate(contactID, vaultID string, write func(*
 			return err
 		}
 		// An unrelated date must not restart an exhausted address book push.
-		return publication.writeLocalDates(tx, contactID, vaultID, func() error { return write(tx) })
+		return publication.writeLocalDates(tx, contactID, vaultID, false, func() error { return write(tx) })
 	})
 }
 

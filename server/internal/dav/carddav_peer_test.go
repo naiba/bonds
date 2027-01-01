@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -982,6 +983,204 @@ func TestCardDAVPeerAnniversaryIdentity(t *testing.T) {
 				if a.puts.Load() != 1 {
 					t.Error("expected one reverse name change")
 				}
+			}
+		})
+	}
+}
+
+// Ordinary clients omit the peer header. Save through the DAV route and let
+// the real subscription worker encounter a stale conditional write.
+func TestCardDAVDeviceEditConflict(t *testing.T) {
+	type fields struct{ birthday, phone, email, city string }
+	original := fields{"1992-04-09", "+15550101", "old@example.test", "Graz"}
+	modes := []string{"birthday", "phone", "email", "address", "combined", "remove", "pull-only"}
+	// SQLite serializes writers before they can read the address book.
+	if os.Getenv(testutil.PostgresDSNEnv) != "" {
+		modes = append(modes, "pull-before-lock")
+	}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			a, b := startAddressBookPeerWithLimit(t, false, 5), startAddressBookPeer(t, false)
+			id := a.create(t)
+			send := func(p *addressBookPeer, name string, f fields) int {
+				t.Helper()
+				lines := []string{"BEGIN:VCARD", "VERSION:3.0", "UID:" + id, "FN:" + name, "N:;" + name + ";;;"}
+				if f.birthday != "" {
+					lines = append(lines, "BDAY:"+f.birthday)
+				}
+				if f.phone != "" {
+					lines = append(lines, "TEL;TYPE=VOICE:"+f.phone)
+				}
+				if f.email != "" {
+					lines = append(lines, "EMAIL:"+f.email)
+				}
+				if f.city != "" {
+					lines = append(lines, "ADR:;;;"+f.city+";;;")
+				}
+				body := strings.Join(append(lines, "END:VCARD", ""), "\r\n")
+				req, err := http.NewRequest("PUT", p.server.URL+p.path+id+".vcf", strings.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.SetBasicAuth(p.email, p.password)
+				req.Header.Set("Content-Type", "text/vcard; charset=utf-8")
+				res, err := p.server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+				return res.StatusCode
+			}
+			put := func(p *addressBookPeer, name string, f fields) {
+				t.Helper()
+				if status := send(p, name, f); status/100 != 2 {
+					t.Fatalf("device PUT %d", status)
+				}
+				waitForPeerPublications(t, p)
+			}
+			put(a, "Hazel", original)
+			way := uint8(services.SyncWayBoth)
+			wantSourcePuts := int32(2) // seed, then one refused PUT
+			if mode == "pull-only" || mode == "pull-before-lock" {
+				way = services.SyncWayPull
+				wantSourcePuts = 1
+			}
+			book := b.subscribe(t, a, way)
+			b.sync(t, book)
+			var d models.ContactImportantDate
+			if err := b.db.First(&d, "contact_id=?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			_, err := services.NewImportantDateService(b.db).Update(d.ID, id, b.vault, dto.UpdateImportantDateRequest{
+				Label: d.Label, ContactImportantDateTypeID: d.ContactImportantDateTypeID, DatePrecision: "full",
+				CalendarType: "gregorian", Year: d.Year, Month: d.Month, Day: d.Day, RemindMe: new(true),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertFields := func(want fields, name string) {
+				t.Helper()
+				card, err := services.NewVCardService(b.db).ExportContactToVCard(id, b.vault)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := fields{birthday: card.Value("BDAY"), phone: card.Value("TEL"), email: card.Value("EMAIL")}
+				if addresses := card.Addresses(); len(addresses) > 0 {
+					got.city = addresses[0].Locality
+				}
+				t.Logf("stored=%+v name=%s PUT to source=%d", got, card.Value("FN"), a.puts.Load())
+				if got != want || name != "" && card.Value("FN") != name {
+					t.Fatalf("want %+v name=%s", want, name)
+				}
+				var pending []models.ContactReminderScheduled
+				if err := b.db.Where("triggered_at IS NULL").Find(&pending).Error; err != nil {
+					t.Fatal(err)
+				}
+				if want.birthday == "" {
+					b.assertPeerDate(t, id, 0, "", 0, false)
+					if len(pending) != 0 {
+						t.Fatal("removed birthday still scheduled")
+					}
+				} else {
+					day, err := time.Parse("2006-01-02", want.birthday)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b.assertPeerDate(t, id, d.ID, "", day.Day(), true)
+					if len(pending) != 1 || pending[0].StartDate == nil || !strings.HasSuffix(*pending[0].StartDate, want.birthday[4:]) {
+						t.Fatal("wrong birthday schedule")
+					}
+				}
+			}
+			assertFields(original, "Hazel")
+			local := original
+			switch mode {
+			case "birthday", "pull-only", "pull-before-lock":
+				local.birthday = "1992-04-10"
+			case "phone":
+				local.phone = "+15550102"
+			case "email":
+				local.email = "new@example.test"
+			case "address":
+				local.city = "Linz"
+			case "combined":
+				local = fields{"1992-04-10", "+15550102", "new@example.test", "Linz"}
+			case "remove":
+				local = fields{}
+			}
+			a.rename(t, id, "Ash")
+			wantDevicePuts := int32(1)
+			if mode == "combined" {
+				wantDevicePuts++
+				err := b.db.Callback().Update().After("gorm:update").Register("device:publication", func(tx *gorm.DB) {
+					if values, ok := tx.Statement.Dest.(map[string]any); ok && tx.Statement.Table == "contact_subscription_states" && values["push_requested"] == true {
+						tx.AddError(errors.New("interrupted device publication request"))
+					}
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				status := send(b, "Interrupted", local)
+				if err := b.db.Callback().Update().Remove("device:publication"); err != nil {
+					t.Fatal(err)
+				}
+				var state models.ContactSubscriptionState
+				if err := b.db.First(&state, "contact_id=?", id).Error; err != nil {
+					t.Fatal(err)
+				}
+				if status != http.StatusInternalServerError || state.PushRequested || state.UnpublishedProperties != 0 || a.puts.Load() != 1 {
+					t.Fatalf("device rollback: status=%d pending=%t properties=%d PUT=%d", status, state.PushRequested, state.UnpublishedProperties, a.puts.Load())
+				}
+				assertFields(original, "Hazel")
+				t.Log("device request interrupted, no publication, retrying")
+			}
+			var interleaved atomic.Bool
+			if mode == "pull-before-lock" {
+				// On a pull-only book, an incoming revision can commit after
+				// the device opens its transaction but before it locks the owner.
+				if err := b.db.Callback().Query().Before("gorm:query").Register("device:earlier_pull", func(tx *gorm.DB) {
+					if tx.Statement.Unscoped && tx.Statement.Table == "contacts" && interleaved.CompareAndSwap(false, true) {
+						result, err := services.NewDavSyncService(b.db, b.books, services.NewVCardService(b.db)).SyncSubscription(t.Context(), book, b.vault)
+						if err != nil {
+							tx.AddError(err)
+						} else if result.Updated != 1 || result.Errors != 0 {
+							tx.AddError(errors.New("expected one earlier rename"))
+						}
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put(b, "Hazel", local)
+			if mode == "pull-before-lock" {
+				if err := b.db.Callback().Query().Remove("device:earlier_pull"); err != nil {
+					t.Fatal(err)
+				}
+				if !interleaved.Load() {
+					t.Fatal("device did not wait for the earlier pull")
+				}
+				a.rename(t, id, "Rowan")
+			}
+			assertFields(local, "Hazel")
+			b.sync(t, book)
+			assertFields(local, "")
+			a.rename(t, id, "Birch")
+			b.sync(t, book)
+			assertFields(local, "")
+			if a.puts.Load() != wantSourcePuts {
+				t.Fatalf("want %d source PUTs, got %d", wantSourcePuts, a.puts.Load())
+			}
+			// A matching edit unblocks a remote name change, including an
+			// independent change to a birthday the device left untouched.
+			if local.birthday == original.birthday {
+				local.birthday = "1992-04-11"
+			}
+			put(a, "Cedar", local)
+			b.sync(t, book)
+			b.sync(t, book)
+			assertFields(local, "Cedar")
+			if a.puts.Load() != wantSourcePuts+1 || b.puts.Load() != wantDevicePuts {
+				t.Fatal("unexpected publication on readback")
 			}
 		})
 	}

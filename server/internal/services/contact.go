@@ -552,22 +552,19 @@ func (s *ContactService) UpdateContact(contactID, vaultID, userID string, req dt
 				return err
 			}
 		}
-		// A mixed edit needs one publication even when only the name
-		// changes on the card. A date-only batch can be entirely local.
-		writeDates := func() error {
-			var dateErr error
-			createdIDs, dateErr = applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges)
-			return dateErr
-		}
-		if nameChanged {
-			if err := writeDates(); err != nil {
+		// A rename must not bypass birthday conflict tracking. Compare the
+		// final dates and queue the entire profile exactly once.
+		if req.ImportantDateChanges != nil {
+			err := publication.writeLocalDates(tx, contactID, vaultID, nameChanged, func() error {
+				var dateErr error
+				createdIDs, dateErr = applyContactImportantDateChanges(tx, contactID, vaultID, req.ImportantDateChanges)
+				return dateErr
+			})
+			if err != nil {
 				return err
 			}
+		} else if nameChanged {
 			if err := publication.Queue(tx, contactID); err != nil {
-				return err
-			}
-		} else if req.ImportantDateChanges != nil {
-			if err := publication.writeLocalDates(tx, contactID, vaultID, writeDates); err != nil {
 				return err
 			}
 		}

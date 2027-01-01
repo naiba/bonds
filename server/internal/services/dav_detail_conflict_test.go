@@ -512,18 +512,21 @@ func TestDavDetailCommit(t *testing.T) {
 }
 
 func TestDavBirthdayConflictContinuity(t *testing.T) {
-	for _, mode := range []string{"rename", "empty-delta", "converged"} {
+	for _, mode := range []string{"rename", "mixed", "empty-delta", "converged"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 			db := pull.db
 			id := createPublishedBirthday(t, db, vault, user)
 			path := "/people/" + id + ".vcf"
 			var writes atomic.Int32
+			sent := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "PUT" || r.URL.Path != path || r.Header.Get("If-Match") != "\"base\"" {
 					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 				}
-				writes.Add(1)
+				if writes.Add(1) == 1 {
+					close(sent)
+				}
 				w.WriteHeader(http.StatusPreconditionFailed)
 			}))
 			defer server.Close()
@@ -533,8 +536,58 @@ func TestDavBirthdayConflictContinuity(t *testing.T) {
 			checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, new("start"), time.Now()))
 			remote := carddav.AddressObject{Path: path, ETag: "first", Card: makeVCard("Ash", "", id)}
 			remote.Card.SetValue("BDAY", "19920409")
-			editPublishedBirthday(t, db, id, vault, 10)
-			NewDavPushService(db, books, cards).PushContactChange(id, vault)
+			push := NewDavPushService(db, books, cards)
+			if mode == "mixed" {
+				var d models.ContactImportantDate
+				checkDavPublication(t, db.First(&d, "contact_id=?", id).Error)
+				contacts := NewContactService(db)
+				contacts.SetDavPushService(push)
+				req := dto.UpdateContactRequest{FirstName: "Willow", ImportantDateChanges: &dto.ImportantDateChangesRequest{
+					Update: []dto.UpdateImportantDateWithIDRequest{{ID: d.ID, ImportantDate: dto.UpdateImportantDateRequest{
+						Label: d.Label, ContactImportantDateTypeID: d.ContactImportantDateTypeID, DatePrecision: "full", CalendarType: "gregorian", Year: d.Year, Month: d.Month, Day: new(10), RemindMe: new(true),
+					}}},
+				}}
+				reservation, err := contacts.PrepareContactEdit(id, vault, user, dto.PrepareProfileSubmissionRequest{})
+				checkDavPublication(t, err)
+				req.SubmissionID = reservation.SubmissionID
+				fault := errors.New("interrupted mixed publication request")
+				checkDavPublication(t, db.Callback().Update().After("gorm:update").Register("mixed:publication", func(tx *gorm.DB) {
+					if fields, ok := tx.Statement.Dest.(map[string]any); ok && tx.Statement.Table == "contact_subscription_states" && fields["push_requested"] == true {
+						tx.AddError(fault)
+					}
+				}))
+				_, err = contacts.UpdateContact(id, vault, user, req)
+				checkDavPublication(t, db.Callback().Update().Remove("mixed:publication"))
+				if !errors.Is(err, fault) || writes.Load() != 0 {
+					t.Fatalf("interrupted mixed edit: %v PUT=%d", err, writes.Load())
+				}
+				assertPublishedBirthday(t, db, id, book.ID, path, "base")
+				initial, err := cards.ExportContactToVCard(id, vault)
+				checkDavPublication(t, err)
+				if initial.Value("FN") != "River" {
+					t.Fatal("interrupted edit committed the rename")
+				}
+				t.Log("interrupted profile request rolled back name, date and schedule, no PUT")
+				_, err = contacts.UpdateContact(id, vault, user, req)
+				checkDavPublication(t, err)
+				select {
+				case <-sent:
+					push.operationLocks.lock(id)()
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing mixed profile PUT")
+				}
+				// A lost response must not re-queue the same logical edit.
+				_, err = contacts.UpdateContact(id, vault, user, req)
+				checkDavPublication(t, err)
+				saved, err := cards.ExportContactToVCard(id, vault)
+				checkDavPublication(t, err)
+				if saved.Value("FN") != "Willow" {
+					t.Fatalf("saved name=%q", saved.Value("FN"))
+				}
+			} else {
+				editPublishedBirthday(t, db, id, vault, 10)
+				push.PushContactChange(id, vault)
+			}
 			empty := false
 			client := &mockCardDAVClient{
 				syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {

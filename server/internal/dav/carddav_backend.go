@@ -285,20 +285,19 @@ func omitUnrequestedCardDAVPhoto(object *carddav.AddressObject, request *carddav
 func (b *CardDAVBackend) PutAddressObject(ctx context.Context, path string, card vcard.Card, options *carddav.PutAddressObjectOptions) (*carddav.AddressObject, error) {
 	var result *carddav.AddressObject
 	var publication services.DavPublication
-	var owner models.Contact
+	var before, owner models.Contact
 	err := services.CalendarWriteTransaction(b.db, func(tx *gorm.DB) error {
 		backend := *b
 		backend.db = tx
 		var err error
-		result, err = backend.putAddressObject(ctx, path, card, options, &publication, &owner)
+		result, err = backend.putAddressObject(ctx, path, card, options, &publication, &before, &owner)
 		if err != nil {
 			return err
 		}
-		id := owner.ID
 		if source, ok := ctx.Value(cardDAVPublicationSource{}).(string); ok {
 			return publication.QueueFromPeer(tx, &owner, source, card)
 		}
-		return publication.Queue(tx, id)
+		return publication.QueueDeviceEdit(tx, &before, &owner)
 	})
 	if err == nil {
 		publication.PublishAsync()
@@ -307,7 +306,7 @@ func (b *CardDAVBackend) PutAddressObject(ctx context.Context, path string, card
 	return result, err
 }
 
-func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card vcard.Card, options *carddav.PutAddressObjectOptions, publication *services.DavPublication, owner *models.Contact) (*carddav.AddressObject, error) {
+func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card vcard.Card, options *carddav.PutAddressObjectOptions, publication *services.DavPublication, before, owner *models.Contact) (*carddav.AddressObject, error) {
 	// Accept the same versions we advertise, through the same permission and
 	// transactional reconciliation path; negotiation must not bypass write safety.
 	if version := card.Value(vcard.FieldVersion); version != "3.0" && version != "4.0" {
@@ -336,7 +335,6 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		return nil, err
 	}
 	contactID := extractObjectIDFromPath(path, ".vcf")
-	now := time.Now()
 
 	var vault models.Vault
 	if err := b.db.First(&vault, "id = ?", vaultID).Error; err != nil {
@@ -372,6 +370,9 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		Where("id IN ? OR (vault_id = ? AND dav_uid IN ?)", []string{contactID, uid}, vaultID, []string{contactID, uid}).Order("id").Find(&locked).Error; err != nil {
 		return nil, err
 	}
+	// A pull-only subscription can accept a revision while we wait for
+	// the owner. Dating this edit before that receipt loses the next conflict.
+	now := time.Now()
 	var contact models.Contact
 	var conflict, occupied bool
 	for _, row := range locked {
@@ -465,6 +466,7 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		if !view.matches(&contact) {
 			return nil, webdav.NewHTTPError(http.StatusConflict, fmt.Errorf("contact does not match the address book filters"))
 		}
+		*before = current
 		*owner = contact
 		return b.contactToAddressObject(&contact, view, userID, nil)
 	}
