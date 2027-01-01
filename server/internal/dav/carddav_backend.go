@@ -158,12 +158,34 @@ func (b *CardDAVBackend) GetAddressObject(ctx context.Context, path string, requ
 	if !view.matches(&contact) {
 		return nil, webdav.NewHTTPError(http.StatusNotFound, fmt.Errorf("address object not found"))
 	}
+	reportVisibleDates(ctx, view)
 	object, err := b.contactToAddressObject(&contact, view, userID, request)
 	if err != nil {
 		return nil, err
 	}
 	omitUnrequestedCardDAVPhoto(object, cardDAVReportDataRequest(ctx, request))
 	return object, nil
+}
+
+// A missing field only means deletion in a complete view. Use the same
+// membership snapshot that produced the data, intersecting multiget views.
+func reportVisibleDates(ctx context.Context, view cardDAVAddressBookView) {
+	headers, ok := ctx.Value(cardDAVReportHeaders{}).(http.Header)
+	if !ok {
+		return
+	}
+	excluded := view.excludedProperties()
+	previous := headers.Get(services.DavVisibleDatesHeader)
+	visible := []string{}
+	for _, key := range []string{vcard.FieldBirthday, vcard.FieldAnniversary} {
+		if !slices.Contains(excluded, key) && (previous == "" || slices.Contains(strings.Split(previous, ","), key)) {
+			visible = append(visible, key)
+		}
+	}
+	if len(visible) == 0 {
+		visible = append(visible, "none")
+	}
+	headers.Set(services.DavVisibleDatesHeader, strings.Join(visible, ","))
 }
 
 func (b *CardDAVBackend) ListAddressObjects(ctx context.Context, path string, request *carddav.AddressDataRequest) ([]carddav.AddressObject, error) {
@@ -205,6 +227,7 @@ func (b *CardDAVBackend) collectAddressObjects(ctx context.Context, path string,
 		return nil, err
 	}
 
+	reportVisibleDates(ctx, view)
 	objects := make([]carddav.AddressObject, 0, len(contacts))
 	for i := range contacts {
 		if !view.matches(&contacts[i]) {
@@ -334,9 +357,14 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	_, peer := ctx.Value(cardDAVPublicationSource{}).(string)
 	// Never acknowledge a peer's date after filtering it out. An omitted
 	// hidden field is not a request to remove the stored date either.
-	acceptAnniversary := peer && !slices.Contains(view.excludedProperties(), vcard.FieldAnniversary)
-	if peer && !acceptAnniversary && (len(card[vcard.FieldAnniversary]) > 0 || len(card["X-ANNIVERSARY"]) > 0) {
-		return nil, webdav.NewHTTPError(http.StatusConflict, services.ErrVCardUnsafeReplacement)
+	excluded := view.excludedProperties()
+	acceptAnniversary := peer && !slices.Contains(excluded, vcard.FieldAnniversary)
+	hiddenBirthday := slices.Contains(excluded, vcard.FieldBirthday) && len(card[vcard.FieldBirthday]) > 0
+	hiddenAnniversary := !acceptAnniversary && (len(card[vcard.FieldAnniversary]) > 0 || len(card["X-ANNIVERSARY"]) > 0)
+	if peer && (hiddenBirthday || hiddenAnniversary) {
+		// This representation cannot be accepted. A generic 409 would
+		// schedule the identical request again on every manual sync.
+		return nil, webdav.NewHTTPError(http.StatusUnprocessableEntity, services.ErrVCardUnsafeReplacement)
 	}
 	peerCreate := peer && options != nil && options.IfNoneMatch == "*" && contactID == uid && services.ValidDavPeerID(uid)
 	var locked []models.Contact

@@ -336,7 +336,7 @@ func (s *ImportantDateService) markCalendarBirthdayChange(date *models.ContactIm
 	if err != nil || birthdays == 0 {
 		return false, err
 	}
-	return true, markLocalVCardChanged(s.db, date.ContactID, vaultID)
+	return true, markLocalBirthdayChanged(s.db, date.ContactID, vaultID)
 }
 
 func (s *ImportantDateService) resolveType(typeID uint, vaultID string) (*models.ContactImportantDateType, error) {

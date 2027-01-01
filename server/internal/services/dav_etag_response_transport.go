@@ -166,8 +166,16 @@ func (t *davETagCompatibilityTransport) RoundTrip(request *http.Request) (*http.
 		if err := checkDavAddressReport(normalizedBody, t.origin); err != nil {
 			return nil, err
 		}
-		if peer, ok := request.Context().Value(davPeerReportKey{}).(*bool); ok {
-			*peer = response.Header.Get(DavPublicationHeader) == DavStableContactID
+		if peer, ok := request.Context().Value(davPeerReportKey{}).(*davPeerReport); ok {
+			*peer = davPeerReport{stableID: response.Header.Get(DavPublicationHeader) == DavStableContactID}
+			for _, key := range strings.Split(response.Header.Get(DavVisibleDatesHeader), ",") {
+				switch strings.TrimSpace(key) {
+				case "BDAY":
+					peer.birthday = true
+				case "ANNIVERSARY":
+					peer.anniversary = true
+				}
+			}
 		}
 	}
 	response.Body = io.NopCloser(bytes.NewReader(normalizedBody))

@@ -18,6 +18,7 @@ import (
 type cardDAVReportDataRequestedKey struct{}
 type cardDAVDeleteConditions struct{}
 type cardDAVPublicationSource struct{}
+type cardDAVReportHeaders struct{}
 
 // REPORT bodies contain selectors and filters, not uploaded cards. Allow a
 // base64 filter for the largest supported (10 MiB) photo plus XML overhead,
@@ -48,6 +49,7 @@ func newCardDAVHandler(backend carddav.Backend) http.Handler {
 			// Subscribers that pull before their first edit need the same
 			// identity convention as subscribers that create by PUT.
 			w.Header().Set(services.DavPublicationHeader, services.DavStableContactID)
+			r = r.WithContext(context.WithValue(r.Context(), cardDAVReportHeaders{}, w.Header()))
 			// Preserve the library's early protocol rejection: invalid media types
 			// must not cause us to consume or buffer an attacker-controlled body.
 			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))

@@ -33,6 +33,7 @@ const (
 	davTelephone uint8 = 1 << iota
 	davEmail
 	davAddress
+	davBirthday
 )
 
 func queueDavProperties(tx *gorm.DB, contact *models.Contact, books []models.AddressBookSubscription, properties uint8) (map[string]uint, error) {
@@ -224,7 +225,7 @@ func (p *DavPublication) QueueFromPeer(tx *gorm.DB, contact *models.Contact, sou
 		}
 		mapping := models.ContactSubscriptionState{
 			ContactID: id, AddressBookSubscriptionID: book.ID, DistantURI: href,
-			CardDigest: davExportDigest(card), UIDIsText: davUIDIsText(card),
+			CardDigest: davExportDigest(card), UIDIsText: davUIDIsText(card), AnniversaryID: new(davAnniversaryID(contact.ImportantDates)),
 		}
 		if mapping.CardDigest == "" {
 			continue
@@ -256,6 +257,7 @@ func (p *DavPublication) QueueFromPeer(tx *gorm.DB, contact *models.Contact, sou
 		if err := tx.Model(&previous).Updates(map[string]any{
 			"card_digest": mapping.CardDigest, "uid_is_text": mapping.UIDIsText, "awaiting_uid": false,
 			"distant_etag": "", "rejected_etag": "", "rejected_digest": "", "unpublished_properties": 0,
+			"anniversary_id": mapping.AnniversaryID, "rejected_local_at": nil, "rejected_birthday_digest": "",
 		}).Error; err != nil {
 			return err
 		}
@@ -311,6 +313,17 @@ func projectedCardDates(tx *gorm.DB, contactID string) (davCardDates, error) {
 	return davCardDates{contactBirthdayVCardValue(dates), contactAnniversaryVCardValue(dates)}, nil
 }
 
+// Pull-only books and CalDAV edits may never queue a PUT. Remember which
+// local field changed even when the birthday row itself has been removed.
+func markLocalBirthdayChanged(tx *gorm.DB, contactID, vaultID string) error {
+	if err := markLocalVCardChanged(tx, contactID, vaultID); err != nil {
+		return err
+	}
+	return tx.Model(&models.ContactSubscriptionState{}).
+		Where("contact_id = ? AND retiring_uid IS NULL", contactID).
+		UpdateColumn("unpublished_properties", gorm.Expr("unpublished_properties | ?", davBirthday)).Error
+}
+
 // Both single and mixed local edits must compare the final BDAY, even on
 // pull-only subscriptions. A partial birthday may have no wire value, and
 // a batch can replace it with an equivalent record before commit.
@@ -327,9 +340,10 @@ func (p *DavPublication) writeLocalDates(tx *gorm.DB, contactID, vaultID string,
 		return err
 	}
 	if before.birthday != after.birthday {
-		if err := markLocalVCardChanged(tx, contactID, vaultID); err != nil {
+		if err := markLocalBirthdayChanged(tx, contactID, vaultID); err != nil {
 			return err
 		}
+		return p.queueProperties(tx, contactID, davBirthday)
 	}
 	return p.Queue(tx, contactID)
 }

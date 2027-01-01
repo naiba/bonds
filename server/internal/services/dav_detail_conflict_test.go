@@ -22,7 +22,7 @@ import (
 // A failed conditional PUT cannot acknowledge a local edit. Exercise the
 // real publication worker, then pull the independent revision after restart.
 func TestDavDetailConflict(t *testing.T) {
-	for _, mode := range []string{"phone", "email", "preferred", "remove-phone", "add-email", "address", "remove-address", "add-address", "first-pull", "empty-delta", "newer-conflict", "legacy", "pull-only", "delayed-confirmation", "confirmed", "kind-alias", "coordinates"} {
+	for _, mode := range []string{"phone", "email", "preferred", "remove-phone", "add-phone", "add-email", "address", "remove-address", "add-address", "first-pull", "empty-delta", "newer-conflict", "remote-birthday", "legacy", "pull-only", "delayed-confirmation", "confirmed", "kind-alias", "coordinates"} {
 		t.Run(mode, func(t *testing.T) {
 			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
 			db := pull.db
@@ -45,6 +45,10 @@ func TestDavDetailConflict(t *testing.T) {
 			old.SetName(&vcard.Name{GivenName: "Remote"})
 			old.SetValue("FN", "Remote")
 			remote := carddav.AddressObject{Path: path, ETag: "independent", Card: old}
+			if mode == "remote-birthday" {
+				// A phone conflict cannot reserve an independent remote birthday.
+				remote.Card.SetValue("BDAY", "19920414")
+			}
 			changed := mode != "kind-alias" && mode != "coordinates"
 			conflict := changed && mode != "confirmed"
 			wantPhone, wantEmail, wantCity := "+15550100", "old@example.test", "Vienna"
@@ -57,12 +61,13 @@ func TestDavDetailConflict(t *testing.T) {
 				wantCity = "Graz"
 			case "remove-address":
 				wantCity = ""
-			case "phone", "first-pull", "empty-delta", "newer-conflict", "legacy", "pull-only", "delayed-confirmation", "confirmed":
+			case "phone", "first-pull", "empty-delta", "newer-conflict", "remote-birthday", "legacy", "pull-only", "delayed-confirmation", "confirmed":
 				wantPhone = "+15550199"
 			}
 			verify := func(stage string, card vcard.Card) {
 				t.Helper()
 				phones := cardFieldValues(card, "TEL")
+				slices.Sort(phones)
 				mailValues := cardFieldValues(card, "EMAIL")
 				slices.Sort(mailValues)
 				emails := strings.Join(mailValues, ",")
@@ -71,6 +76,10 @@ func TestDavDetailConflict(t *testing.T) {
 					cities = append(cities, a.Locality)
 				}
 				slices.Sort(cities)
+				wantNumbers := wantPhone
+				if mode == "add-phone" {
+					wantNumbers += ",+15550101"
+				}
 				wantMail, wantCities := wantEmail, wantCity
 				if mode == "add-email" {
 					wantMail = "extra@example.test," + wantMail
@@ -88,7 +97,7 @@ func TestDavDetailConflict(t *testing.T) {
 						t.Errorf("%s non-preferred email became preferred", stage)
 					}
 				}
-				if card.Value("FN") != name || strings.Join(phones, ",") != wantPhone || emails != wantMail || strings.Join(cities, ",") != wantCities || mode == "preferred" && (card.Get("TEL") == nil || card.Get("TEL").Params.Get("PREF") != "") {
+				if card.Value("FN") != name || strings.Join(phones, ",") != wantNumbers || emails != wantMail || strings.Join(cities, ",") != wantCities || mode == "preferred" && (card.Get("TEL") == nil || card.Get("TEL").Params.Get("PREF") != "") {
 					t.Errorf("%s lost a local edit or rejected an unrelated remote change", stage)
 				}
 			}
@@ -161,6 +170,8 @@ func TestDavDetailConflict(t *testing.T) {
 				_, err = infos.Update(number.ID, id, vault, dto.UpdateContactInformationRequest{TypeID: phone.ID, Data: wantPhone, Kind: "mobile", Pref: new(false)})
 			case "remove-phone":
 				err = infos.Delete(number.ID, id, vault)
+			case "add-phone":
+				_, err = infos.Create(id, vault, dto.CreateContactInformationRequest{TypeID: phone.ID, Data: "+15550101", Pref: new(false)})
 			case "add-email":
 				_, err = infos.Create(id, vault, dto.CreateContactInformationRequest{TypeID: email.ID, Data: "extra@example.test", Pref: new(false)})
 			case "remove-address":
@@ -198,7 +209,7 @@ func TestDavDetailConflict(t *testing.T) {
 				},
 			}
 			for round := range 3 {
-				if mode == "newer-conflict" && round == 1 {
+				if (mode == "newer-conflict" || mode == "remote-birthday") && round == 1 {
 					// A second remote name change still contains the old phone.
 					remote.ETag = "next"
 					remote.Card.SetName(&vcard.Name{GivenName: "Second"})
@@ -246,7 +257,43 @@ func TestDavDetailConflict(t *testing.T) {
 			if state.PushRequested || state.CardDigest != "" || state.PushLeaseUntil != nil || puts.Load() != wantPuts || state.DistantEtag != wantAccepted || state.RejectedEtag != wantRejected {
 				t.Error("incorrect conflict settlement")
 			}
-			if mode == "newer-conflict" {
+			if key := map[string]string{"add-email": "EMAIL", "add-phone": "TEL", "add-address": "ADR"}[mode]; key != "" {
+				card, err := cards.ExportContactToVCard(id, vault)
+				check(err)
+				card.SetValue("FN", "Ash")
+				card.SetName(&vcard.Name{GivenName: "Ash"})
+				slices.Reverse(card[key])
+				remote.Card = card
+				// Duplicates and parameters are meaningful, but order is not.
+				for _, stage := range []string{"duplicate", "parameter", "reversed"} {
+					remote.ETag = stage
+					fields := card[key]
+					switch stage {
+					case "duplicate":
+						card[key] = append(slices.Clone(fields), fields[0])
+					case "parameter":
+						changed := *fields[0]
+						changed.Params = cloneVCardParams(changed.Params)
+						changed.Params.Set("PREF", "2")
+						card[key] = slices.Clone(fields)
+						card[key][0] = &changed
+					}
+					result, err := pull.SyncSubscription(t.Context(), book.ID, vault)
+					check(err)
+					card[key] = fields
+					got, err := cards.ExportContactToVCard(id, vault)
+					check(err)
+					t.Logf("%s %s updates=%d name=%s", key, stage, result.Updated, got.Value("FN"))
+					want := "River"
+					if stage == "reversed" {
+						want = "Ash"
+					}
+					if result.Errors != 0 || got.Value("FN") != want || len(got[key]) != 2 || (result.Updated == 1) != (stage == "reversed") {
+						t.Fatalf("incorrect %s convergence for %s", key, stage)
+					}
+				}
+			}
+			if mode == "newer-conflict" || mode == "remote-birthday" {
 				// A matching TEL resolves only the outstanding edit. An
 				// independent EMAIL and a subsequent TEL must both be accepted.
 				for i, value := range []string{wantPhone, "+15550177"} {
@@ -257,7 +304,10 @@ func TestDavDetailConflict(t *testing.T) {
 					check(err)
 					got, err := cards.ExportContactToVCard(id, vault)
 					check(err)
-					t.Logf("resolved %s updates=%d phone=%s", remote.ETag, result.Updated, got.Value("TEL"))
+					t.Logf("resolved %s updates=%d phone=%s birthday=%s", remote.ETag, result.Updated, got.Value("TEL"), got.Value("BDAY"))
+					if mode == "remote-birthday" && strings.ReplaceAll(got.Value("BDAY"), "-", "") != "19920414" {
+						t.Fatal("phone convergence blocked independent birthday")
+					}
 					if result.Errors != 0 || result.Updated != 1 || got.Value("TEL") != value || got.Value("EMAIL") != "second@example.test" || got.Value("FN") != "Second" || puts.Load() != 1 {
 						t.Fatal("converged contact blocked an independent edit")
 					}
@@ -305,6 +355,43 @@ func TestDavDetailConflict(t *testing.T) {
 }
 
 func TestDavDetailCommit(t *testing.T) {
+	t.Run("birthday", func(t *testing.T) {
+		pull, books, _, vault, user, _ := setupDavSyncTest(t)
+		db := pull.db
+		check := func(err error) { t.Helper(); checkDavPublication(t, err) }
+		id := createPublishedBirthday(t, db, vault, user)
+		book := createPushSubscription(t, books, vault, user, SyncWayPull)
+		check(upsertContactSubscriptionState(db, id, book.ID, "/people/"+id+".vcf", "base"))
+		var d models.ContactImportantDate
+		check(db.First(&d, "contact_id=?", id).Error)
+		dates := NewImportantDateService(db)
+		fault := errors.New("birthday conflict marker interrupted")
+		check(db.Callback().Update().After("gorm:update").Register("birthday:marker", func(tx *gorm.DB) {
+			if tx.Statement.Table == "contact_subscription_states" {
+				tx.AddError(fault)
+			}
+		}))
+		err := dates.Delete(d.ID, id, vault)
+		check(db.Callback().Update().Remove("birthday:marker"))
+		if !errors.Is(err, fault) {
+			t.Fatalf("delete error=%v", err)
+		}
+		for _, remaining := range []int64{1, 0} {
+			if remaining == 0 {
+				check(dates.Delete(d.ID, id, vault))
+			}
+			var state models.ContactSubscriptionState
+			check(db.First(&state, "contact_id=?", id).Error)
+			var datesCount, reminders, pending int64
+			check(db.Model(&models.ContactImportantDate{}).Where("id=?", d.ID).Count(&datesCount).Error)
+			check(db.Model(&models.ContactReminder{}).Where("important_date_id=?", d.ID).Count(&reminders).Error)
+			check(db.Model(&models.ContactReminderScheduled{}).Where("triggered_at IS NULL").Count(&pending).Error)
+			t.Logf("dates=%d reminders=%d pending=%d properties=%d", datesCount, reminders, pending, state.UnpublishedProperties)
+			if datesCount != remaining || reminders != remaining || pending != remaining || (state.UnpublishedProperties == davBirthday) != (remaining == 0) || state.PushRequested || state.DistantEtag != "base" {
+				t.Fatal("birthday deletion must commit with its pull conflict marker")
+			}
+		}
+	})
 	t.Run("upgrade", func(t *testing.T) {
 		pull, books, _, vault, user, _ := setupDavSyncTest(t)
 		db := pull.db
@@ -312,12 +399,14 @@ func TestDavDetailCommit(t *testing.T) {
 		id := createPublishedBirthday(t, db, vault, user)
 		path := "/people/" + id + ".vcf"
 		checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, path, "accepted"))
-		checkDavPublication(t, db.Exec("ALTER TABLE contact_subscription_states DROP COLUMN unpublished_properties").Error)
+		for _, column := range []string{"unpublished_properties", "anniversary_id", "rejected_local_at", "rejected_birthday_digest"} {
+			checkDavPublication(t, db.Exec("ALTER TABLE contact_subscription_states DROP COLUMN "+column).Error)
+		}
 		for range 2 {
 			checkDavPublication(t, database.AutoMigrate(db))
 			var state models.ContactSubscriptionState
 			checkDavPublication(t, db.First(&state, "contact_id = ?", id).Error)
-			if state.UnpublishedProperties != 0 || state.AddressBookSubscriptionID != book.ID || state.DistantEtag != "accepted" || state.DistantURI != path || state.PushRequested {
+			if state.AnniversaryID != nil || state.RejectedLocalAt != nil || state.RejectedBirthdayDigest != "" || state.UnpublishedProperties != 0 || state.AddressBookSubscriptionID != book.ID || state.DistantEtag != "accepted" || state.DistantURI != path || state.PushRequested {
 				t.Fatal("upgrade lost an accepted revision or invented a pending edit")
 			}
 		}
@@ -418,6 +507,83 @@ func TestDavDetailCommit(t *testing.T) {
 			}
 			t.Logf("retry published %d unique cards", puts.Load())
 
+		})
+	}
+}
+
+func TestDavBirthdayConflictContinuity(t *testing.T) {
+	for _, mode := range []string{"rename", "empty-delta", "converged"} {
+		t.Run(mode, func(t *testing.T) {
+			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
+			db := pull.db
+			id := createPublishedBirthday(t, db, vault, user)
+			path := "/people/" + id + ".vcf"
+			var writes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "PUT" || r.URL.Path != path || r.Header.Get("If-Match") != "\"base\"" {
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+				writes.Add(1)
+				w.WriteHeader(http.StatusPreconditionFailed)
+			}))
+			defer server.Close()
+			book, err := books.Create(vault, user, dto.CreateDavSubscriptionRequest{URI: server.URL + "/", AddressBookPath: "/people/", Username: "calendar", Password: "synthetic", SyncWay: SyncWayBoth})
+			checkDavPublication(t, err)
+			checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, path, "base"))
+			checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, new("start"), time.Now()))
+			remote := carddav.AddressObject{Path: path, ETag: "first", Card: makeVCard("Ash", "", id)}
+			remote.Card.SetValue("BDAY", "19920409")
+			editPublishedBirthday(t, db, id, vault, 10)
+			NewDavPushService(db, books, cards).PushContactChange(id, vault)
+			empty := false
+			client := &mockCardDAVClient{
+				syncCollFn: func(context.Context, string, *carddav.SyncQuery) (*carddav.SyncResponse, error) {
+					if empty {
+						return &carddav.SyncResponse{SyncToken: "empty"}, nil
+					}
+					return &carddav.SyncResponse{SyncToken: remote.ETag, Updated: []carddav.AddressObject{remote}}, nil
+				},
+				multiGetFn: func(context.Context, string, *carddav.AddressBookMultiGet) ([]carddav.AddressObject, error) {
+					return []carddav.AddressObject{remote}, nil
+				},
+			}
+			syncDay := func(day int) {
+				t.Helper()
+				service := NewDavSyncService(db, books, cards)
+				service.SetClientFactory(&mockCardDAVClientFactory{client: client})
+				result, err := service.SyncSubscription(t.Context(), book.ID, vault)
+				checkDavPublication(t, err)
+				var d models.ContactImportantDate
+				var r models.ContactReminder
+				var pending []models.ContactReminderScheduled
+				checkDavPublication(t, db.First(&d, "contact_id=?", id).Error)
+				checkDavPublication(t, db.First(&r, "important_date_id=?", d.ID).Error)
+				checkDavPublication(t, db.Find(&pending, "contact_reminder_id=? AND triggered_at IS NULL", r.ID).Error)
+				t.Logf("remote=%s empty=%t updates=%d PUT=%d day=%d reminder=%d pending=%d", remote.ETag, empty, result.Updated, writes.Load(), *d.Day, *r.Day, len(pending))
+				if result.Errors != 0 || writes.Load() != 1 || *d.Day != day || *r.Day != day || len(pending) != 1 || !strings.HasSuffix(ptrToStr(pending[0].StartDate), time.Date(1992, 4, day, 0, 0, 0, 0, time.UTC).Format("-01-02")) {
+					t.Fatalf("want birthday and reminder on %d", day)
+				}
+			}
+			syncDay(10)
+			want := 10
+			if mode == "empty-delta" {
+				editPublishedBirthday(t, db, id, vault, 13)
+				empty = true
+				syncDay(13)
+				empty = false
+				remote.Card.SetValue("BDAY", "19920412")
+				want = 13
+			} else if mode == "converged" {
+				remote.Card.SetValue("BDAY", "19920410")
+			}
+			remote.ETag = "second"
+			remote.Card.SetName(&vcard.Name{GivenName: "Birch"})
+			remote.Card.SetValue("FN", "Birch")
+			syncDay(want)
+			syncDay(want)
+			remote.ETag = "independent"
+			remote.Card.SetValue("BDAY", "19920411")
+			syncDay(11)
 		})
 	}
 }

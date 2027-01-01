@@ -533,6 +533,19 @@ func stageDavWrite(tx *gorm.DB, sub *models.AddressBookSubscription, state *mode
 	return supersedeDavPull(tx, sub)
 }
 
+// Only a receipt matching the current export confirms its date identity.
+func confirmDavProperties(tx *gorm.DB, contactID string, updates map[string]any) error {
+	anniversary, err := currentDavAnniversaryID(tx, contactID)
+	if err != nil {
+		return err
+	}
+	updates["anniversary_id"] = anniversary
+	updates["unpublished_properties"] = 0
+	updates["rejected_local_at"] = nil
+	updates["rejected_birthday_digest"] = ""
+	return nil
+}
+
 // A response can race with a pull of the exact same revision, an unlink,
 // or a change to the subscription. Only the first case is idempotent.
 func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionState, editedDuringPut bool) error {
@@ -560,7 +573,9 @@ func (r *davPushReceipt) save(tx *gorm.DB, before models.ContactSubscriptionStat
 	if editedDuringPut {
 		updates["updated_at"] = before.UpdatedAt
 	} else {
-		updates["unpublished_properties"] = 0
+		if err := confirmDavProperties(tx, before.ContactID, updates); err != nil {
+			return err
+		}
 	}
 	if before.PendingCreate && etag != "" && !r.recovered {
 		updates["awaiting_uid"] = true

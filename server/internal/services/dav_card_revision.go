@@ -116,7 +116,11 @@ func davCalendarField(key string, field *vcard.Field) *vcard.Field {
 // two. Bind the projected content before sending instead of guessing subsets
 // on recovery. Never use the alternate digest to compare two v4 exports.
 func davExportDigest(card vcard.Card) string {
-	exact := davCardDigest(card)
+	return davProjectionDigest(card, davCardDigest)
+}
+
+func davProjectionDigest(card vcard.Card, digest func(vcard.Card) string) string {
+	exact := digest(card)
 	emails := card[vcard.FieldEmail]
 	var explicit int
 	for _, email := range emails {
@@ -138,7 +142,7 @@ func davExportDigest(card vcard.Card) string {
 		}
 	}
 	projected[vcard.FieldEmail] = fields
-	return exact + ":" + davCardDigest(projected)
+	return exact + ":" + digest(projected)
 }
 
 func sameDavExport(a, b string) bool {
@@ -228,9 +232,35 @@ func matchesDavCard(staged string, card vcard.Card) bool {
 
 // Reverse the lossless EMAIL and TEL conversions in BuildContactCardDAVV3.
 func matchesDavProjection(card vcard.Card, version, digest, projected string) bool {
+	return matchesDavFields(card, version, digest, projected, encodedDavDigest)
+}
+
+// Only property conflict checks ignore order. Keep full-card receipts bound
+// to their original representation, including the order sent on the wire.
+func davPropertyDigest(card vcard.Card, legacy bool) string {
+	var values []string
+	for key, fields := range card {
+		for _, field := range fields {
+			if field == nil {
+				return ""
+			}
+			// Include the property name, group and parameters in every entry.
+			d := encodedDavDigest(vcard.Card{key: {field}}, legacy)
+			if d == "" {
+				return ""
+			}
+			values = append(values, d)
+		}
+	}
+	slices.Sort(values)
+	sum := sha256.Sum256([]byte(strings.Join(values, "")))
+	return hex.EncodeToString(sum[:])
+}
+
+func matchesDavFields(card vcard.Card, version, digest, projected string, encode func(vcard.Card, bool) string) bool {
 	matches := func(c vcard.Card, alternate string) bool {
 		for _, legacy := range []bool{false, true} {
-			if got := encodedDavDigest(c, legacy); got != "" && (got == digest || got == alternate) {
+			if got := encode(c, legacy); got != "" && (got == digest || got == alternate) {
 				return true
 			}
 		}

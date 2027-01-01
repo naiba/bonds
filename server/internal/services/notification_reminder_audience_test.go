@@ -2,13 +2,22 @@ package services
 
 import (
 	"testing"
+	"time"
 
 	"github.com/naiba/bonds/internal/models"
 )
 
 func TestNotificationService_ScheduleAllContactReminders_schedulesOnlyCurrentAudienceAndDoesNotDuplicate(t *testing.T) {
-	// Given
 	ctx := setupReminderAudienceTest(t)
+	// The fixture is a yearless January 1 one-time reminder. Its occurrence
+	// must still be in the future when the owner adds a channel.
+	atReminderTime(t, "2026-12-30 12:00", func(t *testing.T) {
+		ctx.assertAudienceSchedules(t)
+	})
+}
+
+func (ctx reminderAudienceTestContext) assertAudienceSchedules(t *testing.T) {
+	t.Helper()
 	memberID := ctx.createVaultMember(t, "notification-audience-member@example.com")
 	emptyAudienceReminder, err := ctx.service.Create(ctx.contactID, ctx.vaultID, createReminderAudienceRequest(t, models.ReminderAudienceSelectedUsers, []string{}))
 	if err != nil {
@@ -61,4 +70,28 @@ func TestNotificationService_ScheduleAllContactReminders_schedulesOnlyCurrentAud
 			t.Fatalf("reminder %d schedules = %d, want 0", reminderID, count)
 		}
 	}
+
+	for _, scheduled := range schedules {
+		if !scheduled.ScheduledAt.After(time.Now()) {
+			t.Fatalf("schedule is not in the future: %v", scheduled.ScheduledAt)
+		}
+	}
+}
+
+func TestNotificationAudienceDoesNotRollMissedOneTimeReminderForward(t *testing.T) {
+	ctx := setupReminderAudienceTest(t)
+	atReminderTime(t, "2027-01-01 12:00", func(t *testing.T) {
+		reminder, err := ctx.service.Create(ctx.contactID, ctx.vaultID, createReminderAudienceRequest(t, models.ReminderAudienceAllVaultUsers, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		channel := ctx.createActiveChannel(t, ctx.ownerID)
+		if err = NewNotificationService(ctx.db).ScheduleAllContactReminders(channel.ID, ctx.ownerID); err != nil {
+			t.Fatal(err)
+		}
+		var count int64
+		if err = ctx.db.Model(&models.ContactReminderScheduled{}).Where("user_notification_channel_id=? AND contact_reminder_id=?", channel.ID, reminder.ID).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("missed one-time schedules=%d err=%v", count, err)
+		}
+	})
 }

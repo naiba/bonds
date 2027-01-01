@@ -25,6 +25,13 @@ type ContactSubscriptionState struct {
 	// A refused PUT is no longer queued. Retain which replaceable properties
 	// still contain local edits, including deletions with no surviving row.
 	UnpublishedProperties uint8 `json:"-" gorm:"not null;default:0"`
+	// AnniversaryID identifies the local row accepted for this book.
+	// Nil means unknown (older mappings), zero means no exported anniversary.
+	AnniversaryID *uint `json:"-"`
+	// Rejection observes only this contact's edit and the competing birthday.
+	// Neither a later book checkpoint nor a rename confirms the local date.
+	RejectedLocalAt        *time.Time `json:"-"`
+	RejectedBirthdayDigest string     `json:"-" gorm:"size:64;not null;default:''"`
 	// CardDigest binds an unconfirmed PUT or a tagless pull to its content.
 	// Mixed explicit/default email types also bind their v3 representation.
 	CardDigest string `json:"-" gorm:"size:129;not null;default:''"`

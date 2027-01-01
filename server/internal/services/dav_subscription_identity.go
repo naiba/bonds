@@ -288,8 +288,16 @@ var errAwaitDavPublication = errors.New("waiting for CardDAV publication verific
 
 type davPeerReportKey struct{}
 
+const DavVisibleDatesHeader = "X-Bonds-Visible-Dates"
+
+type davPeerReport struct {
+	stableID    bool
+	birthday    bool
+	anniversary bool
+}
+
 type davCollectionPaths struct {
-	peer     bool
+	peer     davPeerReport
 	full     bool
 	paths    map[string]bool
 	updated  map[string]bool

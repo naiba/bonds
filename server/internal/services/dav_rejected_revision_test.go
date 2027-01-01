@@ -164,6 +164,9 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 			t.Fatal(err)
 		}
 		expected := initialState
+		// A replay must keep the local deletion time seen at rejection,
+		// even as unrelated collection checkpoints advance.
+		expected.RejectedLocalAt = before.LastUpdatedAt
 		expected.RejectedEtag = remoteETag
 		expected.RejectedDigest = davCardDigest(stale)
 		if !reflect.DeepEqual(expected, state) {
@@ -228,7 +231,8 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 		if err := syncer.db.Where("contact_id = ?", contact.ID).First(&state).Error; err != nil {
 			t.Fatal(err)
 		}
-		if state.RejectedDigest != "" || state.RejectedEtag != "" || state.DistantEtag != remoteETag || state.DistantURI != path {
+		if state.RejectedDigest != "" || state.RejectedEtag != "" || state.RejectedLocalAt != nil || state.RejectedBirthdayDigest != "" ||
+			state.DistantEtag != remoteETag || state.DistantURI != path {
 			t.Fatal("accepted version did not finish conflict lifecycle")
 		}
 	}

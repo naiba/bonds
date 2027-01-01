@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -417,7 +418,7 @@ func completeDavSyncListing(resp *carddav.SyncResponse) bool {
 type davCollectionRevision struct {
 	carddav.AddressObject
 	uid    string
-	peer   bool
+	peer   davPeerReport
 	offset int64
 }
 
@@ -483,7 +484,7 @@ func (s *DavSyncService) processCollectionUpdates(
 		end := min(i+batchSize, len(paths))
 		batch := paths[i:end]
 
-		changes.peer = false
+		changes.peer = davPeerReport{}
 		report := context.WithValue(ctx, davPeerReportKey{}, &changes.peer)
 		objects, err := client.MultiGetAddressBook(report, sub.AddressBookPath, &carddav.AddressBookMultiGet{
 			Paths:       batch,
@@ -679,29 +680,56 @@ func davPropertyConflict(tx *gorm.DB, owner models.Contact, properties uint8, in
 		}
 		return selected
 	}
-	exact, projected, _ := strings.Cut(davExportDigest(projection(BuildContactVCard(&owner))), ":")
-	return !matchesDavProjection(projection(incoming), davCardVersion(incoming), exact, projected), nil
+	exact, projected, _ := strings.Cut(davProjectionDigest(projection(BuildContactVCard(&owner)), func(c vcard.Card) string { return davPropertyDigest(c, false) }), ":")
+	return !matchesDavFields(projection(incoming), davCardVersion(incoming), exact, projected, davPropertyDigest), nil
 }
 
 // A book checkpoint can advance without seeing this card. Compare local
 // edits against the accepted resource, including a later successful PUT.
 func davConflictBaseline(state models.ContactSubscriptionState, checkpoint *time.Time) *time.Time {
+	if state.RejectedLocalAt != nil && (state.RejectedLocalAt.After(state.UpdatedAt) || !strongDavRevision(state.DistantEtag)) {
+		return state.RejectedLocalAt
+	}
 	if state.UpdatedAt.IsZero() || !strongDavRevision(state.DistantEtag) {
 		return checkpoint
 	}
-	if checkpoint != nil {
-		// Until the first matching readback confirms the server-assigned
-		// identity, a PUT alone cannot supersede a prior pull baseline.
-		if state.AwaitingUID && state.UpdatedAt.After(*checkpoint) {
-			return checkpoint
-		}
-		// Rejected content is fenced separately by tag and digest. A
-		// different revision can follow that pull or a newer correction.
-		if (state.RejectedEtag != "" || state.RejectedDigest != "") && checkpoint.After(state.UpdatedAt) {
-			return checkpoint
-		}
+	// Until the first matching readback confirms the server-assigned
+	// identity, a PUT alone cannot supersede a prior pull baseline.
+	if checkpoint != nil && state.AwaitingUID && state.UpdatedAt.After(*checkpoint) {
+		return checkpoint
 	}
 	return &state.UpdatedAt
+}
+
+// Only the calendar day matters for a birthday conflict. Servers may
+// reformat the same date, including an omitted year, on every rename.
+func davBirthdayDigest(card vcard.Card) string {
+	year, month, day, err := parseVCardBirthday(card)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%04d%02d%02d", year, month, day))))
+}
+
+// Track a competing value only when it could actually undo a local day.
+// A name-only conflict with an identical birthday should not block a rename.
+func rejectedDavBirthday(tx *gorm.DB, state models.ContactSubscriptionState, card vcard.Card) (string, error) {
+	if state.UnpublishedProperties&davBirthday == 0 {
+		return "", nil
+	}
+	dates, err := projectedCardDates(tx, state.ContactID)
+	if err != nil {
+		return "", err
+	}
+	local := vcard.Card{}
+	if dates.birthday != "" {
+		local.SetValue(vcard.FieldBirthday, dates.birthday)
+	}
+	incoming := davBirthdayDigest(card)
+	if davBirthdayDigest(local) == incoming {
+		return "", nil
+	}
+	return incoming, nil
 }
 
 // A local edit made during the first pull has no prior checkpoint. If we
@@ -759,11 +787,15 @@ func (s *DavSyncService) rejectPublishedConflict(sub *models.AddressBookSubscrip
 		// The book lock excludes a new publication, but a failed PUT
 		// can release its lease and clear its digest during this read.
 		// Neither action invalidates a conflict on the same base revision.
+		birthday, err := rejectedDavBirthday(tx, state, obj.Card)
+		if err != nil {
+			return err
+		}
 		changed := matchingDavResource(tx, state).
 			Where("COALESCE(rejected_etag, '') = ''").
 			Where("push_lease_until IS NULL OR push_lease_until = ?", state.PushLeaseUntil).
 			Where("card_digest = '' OR card_digest = ?", state.CardDigest).
-			UpdateColumns(map[string]any{"rejected_etag": obj.ETag, "rejected_digest": davCardDigest(obj.Card)})
+			UpdateColumns(map[string]any{"rejected_etag": obj.ETag, "rejected_digest": davCardDigest(obj.Card), "rejected_local_at": owner.LastUpdatedAt, "rejected_birthday_digest": birthday})
 		if changed.RowsAffected == 1 {
 			rejected = owner.ID
 		}
@@ -777,31 +809,41 @@ type davPullOutcome struct {
 	action    string
 }
 
-// Anniversary edits deliberately do not advance the profile's birthday
-// conflict clock. Compare with this book's accepted revision under the
-// contact lock, including local deletions, before applying any remote fields.
-func peerAnniversaryConflict(tx *gorm.DB, owner *models.Contact, state models.ContactSubscriptionState, incoming string) (bool, error) {
+func davAnniversaryID(dates []models.ContactImportantDate) uint {
+	if date := contactAnniversaryImportantDate(dates); date != nil {
+		return date.ID
+	}
+	return 0
+}
+
+func currentDavAnniversaryID(tx *gorm.DB, contactID string) (*uint, error) {
 	var dates []models.ContactImportantDate
-	if err := tx.Unscoped().Preload("ContactImportantDateType").Where("contact_id = ? AND (deleted_at IS NULL OR deleted_at > ?)", owner.ID, state.UpdatedAt).Find(&dates).Error; err != nil {
-		return false, err
+	if err := tx.Preload("ContactImportantDateType").Where("contact_id = ?", contactID).Find(&dates).Error; err != nil {
+		return nil, err
 	}
-	removed := false
-	owner.ImportantDates = dates[:0]
-	for i := range dates {
-		date := &dates[i]
-		if date.DeletedAt.Valid {
-			if isAnniversaryImportantDate(date) {
-				removed = true
-			}
-			continue
-		}
-		owner.ImportantDates = append(owner.ImportantDates, *date)
-	}
+	return new(davAnniversaryID(dates)), nil
+}
+
+// A local deletion or reclassification must not hand ownership to the
+// next export candidate. Older books retain the soft-deletion safeguard.
+func peerAnniversaryConflict(tx *gorm.DB, owner *models.Contact, state models.ContactSubscriptionState, incoming string) (bool, error) {
 	date := contactAnniversaryImportantDate(owner.ImportantDates)
-	if date == nil {
-		return removed, nil
+	if state.AnniversaryID != nil {
+		if *state.AnniversaryID != 0 && *state.AnniversaryID != davAnniversaryID(owner.ImportantDates) {
+			return date != nil || incoming != "", nil
+		}
+	} else if date == nil {
+		var removed []models.ContactImportantDate
+		if err := tx.Unscoped().Preload("ContactImportantDateType").Where("contact_id=? AND deleted_at > ?", owner.ID, state.UpdatedAt).Find(&removed).Error; err != nil {
+			return false, err
+		}
+		for i := range removed {
+			if isAnniversaryImportantDate(&removed[i]) {
+				return true, nil
+			}
+		}
 	}
-	return date.UpdatedAt.After(state.UpdatedAt) && formatImportantDateVCardValue(date) != incoming, nil
+	return date != nil && date.UpdatedAt.After(state.UpdatedAt) && formatImportantDateVCardValue(date) != incoming, nil
 }
 
 func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, sub *models.AddressBookSubscription, accountID string, paths davCollectionPaths, outcome *davPullOutcome) error {
@@ -903,7 +945,9 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 				updates["push_requested"] = changed
 				if !changed {
 					updates["updated_at"] = tx.NowFunc()
-					updates["unpublished_properties"] = 0
+					if err := confirmDavProperties(tx, state.ContactID, updates); err != nil {
+						return err
+					}
 				}
 			}
 			// A readback of an accepted peer PUT confirms only that
@@ -925,7 +969,7 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 	// Only reserve a free ID. Never link an existing row, including
 	// tombstones and contacts owned by a different vault, by UID alone.
 	var createID string
-	if owner.ID == "" && paths.peer && ValidDavPeerID(incoming) &&
+	if owner.ID == "" && paths.peer.stableID && ValidDavPeerID(incoming) &&
 		sameDavObjectURI(sub, obj.Path, davCreatePath(sub, incoming)) {
 		var count int64
 		if err := tx.Unscoped().Model(&models.Contact{}).Where("vault_id = ? AND (id = ? OR dav_uid = ?)", vaultID, incoming, incoming).Count(&count).Error; err != nil {
@@ -935,23 +979,43 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 			createID = incoming
 		}
 	}
-	// A peer REPORT may precede the first PUT. An absent property can
-	// mean the member hid it, so only reconcile explicitly offered dates.
+	// A peer may hide either property independently of the other.
 	var anniversary string
-	if paths.peer {
+	if paths.peer.stableID {
 		anniversary, err = peerAnniversaryValue(obj.Card)
 		if err != nil {
 			return err
 		}
 	}
+	reconcileAnniversary := anniversary != ""
 	var conflict bool
-	if anniversary != "" && owner.ID != "" {
-		conflict, err = peerAnniversaryConflict(tx, &owner, state, anniversary)
+	if paths.peer.stableID && owner.ID != "" {
+		if err := tx.Preload("ContactImportantDateType").Where("contact_id = ?", owner.ID).Find(&owner.ImportantDates).Error; err != nil {
+			return err
+		}
+		// Do not accept a replacement ETag for an ambiguous omission. A
+		// later unrelated edit would otherwise republish the retained date.
+		reconcileAnniversary = reconcileAnniversary || paths.peer.anniversary && state.AnniversaryID != nil && *state.AnniversaryID != 0
+		if !paths.peer.birthday && len(obj.Card[vcard.FieldBirthday]) == 0 && contactBirthdayVCardValue(owner.ImportantDates) != "" ||
+			!reconcileAnniversary && contactAnniversaryImportantDate(owner.ImportantDates) != nil {
+			outcome.contactID, outcome.action = owner.ID, "skipped"
+			return nil
+		}
+		if reconcileAnniversary {
+			conflict, err = peerAnniversaryConflict(tx, &owner, state, anniversary)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if !conflict && state.RejectedBirthdayDigest != "" && state.RejectedBirthdayDigest == davBirthdayDigest(obj.Card) {
+		birthday, err := rejectedDavBirthday(tx, state, obj.Card)
 		if err != nil {
 			return err
 		}
+		conflict = birthday != ""
 	}
-	if !conflict && state.UnpublishedProperties != 0 && owner.ID != "" {
+	if !conflict && state.UnpublishedProperties&(davTelephone|davEmail|davAddress) != 0 && owner.ID != "" {
 		conflict, err = davPropertyConflict(tx, owner, state.UnpublishedProperties, obj.Card)
 		if err != nil {
 			return err
@@ -966,7 +1030,7 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 		if err != nil {
 			return err
 		}
-		if anniversary != "" && outcome.action != "conflict_local_wins" {
+		if reconcileAnniversary && outcome.action != "conflict_local_wins" {
 			owner.ID, owner.VaultID = outcome.contactID, vaultID
 			if err := reconcileAnniversaryDate(tx, &owner, anniversary); err != nil {
 				return err
@@ -983,13 +1047,18 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 		// The subscription checkpoint advances after a successful pull. Remember
 		// the rejected version separately, or the next pull can restore deleted
 		// fields. Preserve the last accepted URI and ETag across this conflict.
+		birthday, err := rejectedDavBirthday(tx, state, obj.Card)
+		if err != nil {
+			return err
+		}
 		mapping := models.ContactSubscriptionState{
+			RejectedLocalAt: owner.LastUpdatedAt, RejectedBirthdayDigest: birthday,
 			ContactID: outcome.contactID, AddressBookSubscriptionID: subID, DistantURI: obj.Path,
 			DistantEtag: state.DistantEtag, RejectedEtag: obj.ETag, RejectedDigest: digest,
 		}
 		return tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-			DoUpdates: clause.AssignmentColumns([]string{"rejected_etag", "rejected_digest", "pending_create"}),
+			DoUpdates: clause.AssignmentColumns([]string{"rejected_etag", "rejected_digest", "rejected_local_at", "rejected_birthday_digest", "pending_create"}),
 		}).Create(&mapping).Error
 	}
 
@@ -1086,7 +1155,12 @@ func upsertContactSubscriptionState(db *gorm.DB, contactID, subID, distantURI, d
 
 // An accepted pull supersedes pending publications and prior conflicts.
 func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, digest string, uidIsText *bool) error {
+	anniversary, err := currentDavAnniversaryID(db, contactID)
+	if err != nil {
+		return err
+	}
 	state := models.ContactSubscriptionState{
+		AnniversaryID:             anniversary,
 		UIDIsText:                 uidIsText,
 		CardDigest:                digest,
 		ContactID:                 contactID,
@@ -1096,7 +1170,7 @@ func acceptDavRevision(db *gorm.DB, contactID, subID, distantURI, distantEtag, d
 	}
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "contact_id"}, {Name: "address_book_subscription_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "rejected_etag", "rejected_digest", "pending_create", "card_digest", "unpublished_properties", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"distant_uri", "distant_etag", "uid_is_text", "awaiting_uid", "anniversary_id", "rejected_etag", "rejected_digest", "rejected_local_at", "rejected_birthday_digest", "pending_create", "card_digest", "unpublished_properties", "updated_at"}),
 	}).Create(&state).Error
 }
 

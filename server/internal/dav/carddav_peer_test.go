@@ -782,3 +782,207 @@ func TestCardDAVPeerAnniversaryRevision(t *testing.T) {
 		})
 	}
 }
+
+func (p *addressBookPeer) syncFields(t *testing.T, fields ...string) {
+	t.Helper()
+	if _, err := services.NewCardDAVMemberSyncService(p.db).Update(p.vault, p.user, dto.UpdateCardDAVMemberSyncRequest{Match: "all", SyncFields: fields}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *addressBookPeer) assertPeerDate(t *testing.T, id string, dateID uint, label string, day int, remind bool) {
+	t.Helper()
+	var dates []models.ContactImportantDate
+	var reminders []models.ContactReminder
+	if err := p.db.Find(&dates, "contact_id=?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := p.db.Find(&reminders, "contact_id=?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("dates=%d reminders=%d expected day=%d", len(dates), len(reminders), day)
+	if day == 0 {
+		if len(dates) != 0 || len(reminders) != 0 {
+			t.Error("unexpected retained or restored date")
+		}
+		return
+	}
+	if len(dates) != 1 || dateID != 0 && dates[0].ID != dateID || label != "" && dates[0].Label != label || dates[0].Day == nil || *dates[0].Day != day {
+		t.Error("date identity or value changed")
+	}
+	if remind && (len(reminders) != 1 || reminders[0].ImportantDateID == nil || *reminders[0].ImportantDateID != dateID || reminders[0].Day == nil || *reminders[0].Day != day) || !remind && len(reminders) != 0 {
+		t.Error("incorrect linked reminder")
+	}
+}
+
+func TestCardDAVPeerBirthdayVisibility(t *testing.T) {
+	a, b := startAddressBookPeerWithLimit(t, false, 5), startAddressBookPeer(t, false)
+	a.syncFields(t, "phone")
+	id := a.create(t)
+	book := b.subscribe(t, a, services.SyncWayBoth)
+	b.sync(t, book)
+	var initial, after models.ContactSubscriptionState
+	if err := b.db.First(&initial, "contact_id=?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	var kind models.ContactImportantDateType
+	if err := b.db.First(&kind, "vault_id=? AND internal_type=?", b.vault, "birthdate").Error; err != nil {
+		t.Fatal(err)
+	}
+	d, err := services.NewImportantDateService(b.db).Create(id, b.vault, dto.CreateImportantDateRequest{Label: "Birthday", ContactImportantDateTypeID: &kind.ID, Month: new(4), Day: new(9), DatePrecision: "month_day", RemindMe: new(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.push.PushContactChange(id, b.vault)
+	if err = b.db.First(&after, initial.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if a.puts.Load() != 1 || after.DistantEtag != initial.DistantEtag || after.CardDigest != "" || after.PushRequested {
+		t.Error("filtered birthday was acknowledged")
+	}
+	a.assertPeerDate(t, id, 0, "", 0, false)
+	a.rename(t, id, "Ash")
+	for range 2 {
+		b.sync(t, book)
+	}
+	b.assertPeerDate(t, id, d.ID, "Birthday", 9, true)
+	if a.puts.Load() != 1 {
+		t.Fatal("repeated a refused birthday")
+	}
+	// When the member opts back in, observe the competing revision first.
+	a.syncFields(t, "birthday")
+	b.sync(t, book)
+	b.assertPeerDate(t, id, d.ID, "Birthday", 9, true)
+	b.rename(t, id, "Birch")
+	a.assertPeerDate(t, id, 0, "", 9, false)
+	if a.puts.Load() != 2 {
+		t.Fatal("expected one explicit correction")
+	}
+	a.syncFields(t, "phone")
+	a.rename(t, id, "Cedar")
+	b.sync(t, book)
+	b.assertPeerDate(t, id, d.ID, "Birthday", 9, true)
+	a.syncFields(t, "birthday")
+	b.sync(t, book)
+	var accepted models.ContactImportantDate
+	if err := a.db.First(&accepted, "contact_id=?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := services.NewImportantDateService(a.db).Delete(accepted.ID, id, a.vault); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		b.sync(t, book)
+	}
+	b.assertPeerDate(t, id, 0, "", 0, false)
+}
+
+func TestCardDAVPeerAnniversaryIdentity(t *testing.T) {
+	for _, scenario := range []string{"replaced", "relabelled", "remote-delete", "rollback", "hidden", "same-record"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, b := startAddressBookPeerWithLimit(t, false, 5), startAddressBookPeer(t, false)
+			id := a.create(t)
+			source, target := services.NewImportantDateService(a.db), services.NewImportantDateService(b.db)
+			req := dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(5), Day: new(14), DatePrecision: "month_day"}
+			d, err := source.Create(id, a.vault, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			book := b.subscribe(t, a, services.SyncWayBoth)
+			b.sync(t, book)
+			var local models.ContactImportantDate
+			if err = b.db.First(&local, "contact_id=?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			want, day, label, remind := local.ID, 14, "Anniversary", false
+			switch scenario {
+			case "replaced":
+				second := req
+				second.Day, second.RemindMe = new(16), new(true)
+				other, err := target.Create(id, b.vault, second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.rename(t, id, "Before")
+				b.sync(t, book)
+				if err = target.Delete(local.ID, id, b.vault); err != nil {
+					t.Fatal(err)
+				}
+				want, day, remind = other.ID, 16, true
+				fallthrough
+			case "same-record":
+				if scenario == "same-record" {
+					day = 15
+				}
+				req.Day = new(15)
+				_, err = source.Update(d.ID, id, a.vault, dto.UpdateImportantDateRequest(req))
+			case "relabelled":
+				label = "Wedding"
+				_, err = target.Update(local.ID, id, b.vault, dto.UpdateImportantDateRequest{Label: label, ChangedFields: &[]string{"label"}})
+				a.rename(t, id, "Ash")
+			case "rollback":
+				if _, err := target.Update(local.ID, id, b.vault, dto.UpdateImportantDateRequest{RemindMe: new(true), ChangedFields: &[]string{"remind_me"}}); err != nil {
+					t.Fatal(err)
+				}
+				a.rename(t, id, "Before")
+				b.sync(t, book)
+				var before, after models.ContactSubscriptionState
+				if err := b.db.First(&before, "contact_id=?", id).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := source.Delete(d.ID, id, a.vault); err != nil {
+					t.Fatal(err)
+				}
+				// Fail the mapping acknowledgement after the date and reminder deletes.
+				var failures atomic.Int32
+				if err := b.db.Callback().Create().Before("gorm:create").Register("test:anniversary_ack", func(tx *gorm.DB) {
+					if tx.Statement.Table == "contact_subscription_states" && failures.CompareAndSwap(0, 1) {
+						tx.AddError(errors.New("acknowledgement unavailable"))
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				result, err := services.NewDavSyncService(b.db, b.books, services.NewVCardService(b.db)).SyncSubscription(t.Context(), book, b.vault)
+				if err != nil || result.Errors != 1 || failures.Load() != 1 {
+					t.Fatalf("missing failure: %+v %v", result, err)
+				}
+				if err := b.db.First(&after, before.ID).Error; err != nil || after.DistantEtag != before.DistantEtag {
+					t.Fatal("advanced failed deletion", err)
+				}
+				b.assertPeerDate(t, id, local.ID, "Anniversary", 14, true)
+				day = 0
+			case "remote-delete":
+				err = source.Delete(d.ID, id, a.vault)
+				day = 0
+			case "hidden":
+				a.syncFields(t, "phone")
+				a.rename(t, id, "Ash")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				b.sync(t, book)
+			}
+			b.assertPeerDate(t, id, want, label, day, remind)
+			if scenario == "hidden" {
+				// An omitted value while hidden may really have been deleted.
+				if err := source.Delete(d.ID, id, a.vault); err != nil {
+					t.Fatal(err)
+				}
+				b.sync(t, book)
+				b.assertPeerDate(t, id, local.ID, label, 14, false)
+				a.syncFields(t, "anniversary")
+				b.sync(t, book)
+				b.assertPeerDate(t, id, 0, "", 0, false)
+			}
+			if scenario == "remote-delete" || scenario == "rollback" {
+				b.rename(t, id, "Birch")
+				a.assertPeerDate(t, id, 0, "", 0, false)
+				if a.puts.Load() != 1 {
+					t.Error("expected one reverse name change")
+				}
+			}
+		})
+	}
+}
