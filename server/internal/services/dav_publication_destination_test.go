@@ -28,6 +28,10 @@ func TestDavPushOnlyBookChange(t *testing.T) {
 		{"escaped", "/family%2Ffriends/Team%20A/", "", true},
 		{"explicit", "/entry/", "/new/", true},
 		{"explicitEscaped", "/entry/", "/new%2Fteam/", true},
+		{"query", "/entry/", "/books/?view=team", true},
+		{"queryMissing", "/entry/", "/a%2Fb/Team%20A/?view=blue%2Fgreen&order=1", false},
+		{"endpointQuery", "/people/?view=team/blue/", "", true},
+		{"endpointMissing", "/people/?view=team", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pull, books, cards, vault, user, _ := setupDavSyncTest(t)
@@ -37,7 +41,11 @@ func TestDavPushOnlyBookChange(t *testing.T) {
 			if collection == "" {
 				collection = tc.endpoint
 			}
-			path := collection + id + ".vcf"
+			directory, query, hasQuery := strings.Cut(collection, "?")
+			path := directory + id + ".vcf"
+			if hasQuery {
+				path += "?" + query
+			}
 			var mu sync.Mutex
 			var calls []string
 			var saved []byte
@@ -132,6 +140,9 @@ func TestDavPushOnlyBookChange(t *testing.T) {
 			}
 			var confirmed models.ContactSubscriptionState
 			checkDavPublication(t, db.First(&confirmed).Error)
+			if hasQuery && (state.DistantURI != server.URL+path || confirmed.DistantURI != server.URL+path) {
+				t.Fatal("query changed while recovering the mapping")
+			}
 			if confirmed.PendingCreate || confirmed.PushRequested || confirmed.CardDigest != "" || confirmed.PushLeaseUntil != nil || confirmed.DistantEtag != "created" || confirmed.ID != state.ID {
 				t.Fatal("creation not confirmed exactly once")
 			}

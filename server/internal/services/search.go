@@ -56,24 +56,19 @@ func (s *SearchService) SearchForUser(vaultID, userID, query string, page, perPa
 	}
 	page, perPage = normalizeSearchPagination(page, perPage)
 	offset := (page - 1) * perPage
-	resp, err := s.engine.Search(vaultID, query, perPage, offset)
-	if err != nil || resp == nil {
-		return resp, err
-	}
-	// Hydrating a single page cannot repair gaps or count stale matches
-	// on other pages. Only the multi-page case needs a vault-wide ID list.
-	err = ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
-		if engine, ok := s.engine.(*search.BleveEngine); ok && resp.Total > len(resp.Contacts)+len(resp.Notes) {
-			ids, err := visibleDocumentIDs(tx, vaultID)
-			if err != nil {
-				return err
-			}
-			resp, err = engine.SearchVisible(vaultID, query, perPage, offset, ids)
-			if err != nil {
-				return err
-			}
-		}
+	var resp *search.SearchResponse
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
 		var err error
+		if engine, ok := s.engine.(*search.BleveEngine); ok {
+			resp, err = engine.SearchVisible(vaultID, query, perPage, offset, func(ids []string) (map[string]bool, error) {
+				return visibleDocumentIDs(tx, vaultID, ids)
+			})
+		} else {
+			resp, err = s.engine.Search(vaultID, query, perPage, offset)
+		}
+		if err != nil || resp == nil {
+			return err
+		}
 		resp, err = hydrateSearchResults(tx, resp, vaultID, userID)
 		return err
 	})
@@ -83,23 +78,40 @@ func (s *SearchService) SearchForUser(vaultID, userID, query string, page, perPa
 	return resp, nil
 }
 
-func visibleDocumentIDs(db *gorm.DB, vaultID string) ([]string, error) {
+func visibleDocumentIDs(db *gorm.DB, vaultID string, candidates []string) (map[string]bool, error) {
 	var contacts []string
-	if err := db.Model(&models.Contact{}).Where("vault_id = ? AND listed = ?", vaultID, true).Pluck("id", &contacts).Error; err != nil {
-		return nil, err
-	}
 	var notes []uint
-	if err := searchableNotes(db).Where("notes.vault_id = ?", vaultID).Pluck("notes.id", &notes).Error; err != nil {
-		return nil, err
+	for _, key := range candidates {
+		kind, id, _ := strings.Cut(key, ":")
+		switch kind {
+		case "contact":
+			contacts = append(contacts, id)
+		case "note":
+			if n, err := strconv.ParseUint(id, 10, strconv.IntSize); err == nil && n != 0 {
+				notes = append(notes, uint(n))
+			}
+		}
 	}
-	ids := make([]string, 0, len(contacts)+len(notes))
-	for _, id := range contacts {
-		ids = append(ids, "contact:"+id)
+	visible := make(map[string]bool, len(candidates))
+	if len(contacts) > 0 {
+		var ids []string
+		if err := db.Model(&models.Contact{}).Where("id IN ? AND vault_id = ? AND listed = ?", contacts, vaultID, true).Pluck("id", &ids).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			visible["contact:"+id] = true
+		}
 	}
-	for _, id := range notes {
-		ids = append(ids, fmt.Sprintf("note:%d", id))
+	if len(notes) > 0 {
+		var ids []uint
+		if err := searchableNotes(db).Where("notes.id IN ? AND notes.vault_id = ?", notes, vaultID).Pluck("notes.id", &ids).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			visible[fmt.Sprintf("note:%d", id)] = true
+		}
 	}
-	return ids, nil
+	return visible, nil
 }
 
 func normalizeSearchPagination(page, perPage int) (int, int) {

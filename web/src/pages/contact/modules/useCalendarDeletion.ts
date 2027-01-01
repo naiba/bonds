@@ -42,7 +42,9 @@ export function useCalendarDeletion(
   const { message } = App.useApp();
   const { t } = useTranslation();
   const { subject, current, options } = contactCalendarWriter(scope);
-  const pending = useRef(new Map<string, Reservation | "reload">());
+  const pending = useRef(
+    new Map<string, Reservation | { rejectedAt: number }>(),
+  );
   const active = useRef(new Set<string>());
   function identity({ source, id }: CalendarDeletion) {
     return JSON.stringify([
@@ -77,8 +79,8 @@ export function useCalendarDeletion(
       const target = identity(operation);
       let receipt = pending.current.get(target);
       if (
-        receipt === "reload" ||
-        (receipt && receipt.expiresAt <= Date.now())
+        receipt &&
+        ("rejectedAt" in receipt || receipt.expiresAt <= Date.now())
       ) {
         throw Object.assign(new Error(t("common.error")), { code: "CONFLICT" });
       }
@@ -129,12 +131,11 @@ export function useCalendarDeletion(
       if (error.code === "CONFLICT" || error.code === "NOT_FOUND") {
         // A rejected or expired operation cannot be promoted to a new
         // deletion until the user can see the authoritative list.
-        const target = identity(operation);
-        pending.current.set(target, "reload");
+        pending.current.set(identity(operation), {
+          rejectedAt:
+            client.getQueryState(operation.listQueryKey)?.dataUpdateCount ?? 0,
+        });
         await refresh(operation);
-        const state = client.getQueryState(operation.listQueryKey);
-        if (state?.status === "success" && !state.isInvalidated)
-          pending.current.delete(target);
       } else if (
         error.code === "FORBIDDEN" ||
         error.code === "UNAUTHORIZED" ||
@@ -154,6 +155,19 @@ export function useCalendarDeletion(
     mutate(operation: CalendarDeletion) {
       const target = identity(operation);
       if (!current() || active.current.has(target)) return;
+      // An editor can republish the list after a failed refresh. Only a
+      // confirmation made after that read may reserve a new deletion.
+      // A queued confirmation must not benefit from a later refresh.
+      const prior = pending.current.get(target);
+      if (prior && "rejectedAt" in prior) {
+        const state = client.getQueryState(operation.listQueryKey);
+        if (
+          state?.status === "success" &&
+          !state.isInvalidated &&
+          state.dataUpdateCount > prior.rejectedAt
+        )
+          pending.current.delete(target);
+      }
       active.current.add(target);
       deletion.mutate(operation);
     },

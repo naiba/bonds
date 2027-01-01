@@ -476,11 +476,26 @@ func davPushMapping(db *gorm.DB, contact *models.Contact, sub *models.AddressBoo
 }
 
 func davCreatePath(sub *models.AddressBookSubscription, name string) string {
-	base := strings.TrimRight(sub.AddressBookPath, "/")
-	if sub.AddressBookPath == "" {
-		base = strings.TrimRight(sub.URI, "/")
+	base := sub.AddressBookPath
+	if base == "" {
+		base = sub.URI
 	}
-	return base + "/" + name + ".vcf"
+	return davBookResource(sub, base, name+".vcf")
+}
+
+// Append to the escaped path, never to the query. As in davResponseHref,
+// keep a query-bearing object absolute: '?' in a relative object name is
+// literal filename data, including on readback after an interrupted PUT.
+func davBookResource(sub *models.AddressBookSubscription, base, filename string) string {
+	directory, query, hasQuery := strings.Cut(base, "?")
+	resource := strings.TrimRight(directory, "/") + "/" + filename
+	if !hasQuery {
+		return resource
+	}
+	if strings.HasPrefix(directory, "/") && !strings.HasPrefix(directory, "//") {
+		resource = davSubscriptionHost(sub.URI) + resource
+	}
+	return resource + "?" + query
 }
 
 func davPushPath(db *gorm.DB, sub *models.AddressBookSubscription, state models.ContactSubscriptionState, contactID string) (string, error) {

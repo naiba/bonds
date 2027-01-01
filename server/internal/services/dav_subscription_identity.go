@@ -19,21 +19,69 @@ import (
 
 var errDavObjectChanged = errors.New("CardDAV object ownership changed")
 
-// A server may return an absolute href for PUT and a path for REPORT.
-// Only expand the two spellings within this subscription's own origin.
+// The old client saved URL.Path for the whole href. New mappings keep the
+// collection escaped and the filename decoded. Accept the old spelling only
+// when re-encoding it preserves every separator and reserved character.
+func davCollectionPrefixes(prefix string) (wire, alias string) {
+	decoded, err := url.PathUnescape(prefix)
+	if err != nil {
+		decoded = prefix
+	} // old discovery could store a bare percent
+	if strings.ContainsAny(decoded, "?#") {
+		return prefix, ""
+	}
+	// A decoded %XX could name another collection under the new convention.
+	for i := 0; i+2 < len(decoded); i++ {
+		if decoded[i] == '%' {
+			if _, err := url.PathUnescape(decoded[i : i+3]); err == nil {
+				return prefix, ""
+			}
+		}
+	}
+	plain := &url.URL{Path: decoded}
+	if decoded == prefix {
+		if escaped := plain.EscapedPath(); escaped != prefix {
+			return escaped, escaped
+		}
+		return prefix, ""
+	}
+	parsed, err := url.Parse(prefix)
+	if err != nil || davEscapedPath(parsed) != davEscapedPath(plain) {
+		return prefix, ""
+	}
+	return prefix, decoded
+}
+
+// PUT can return an absolute href for a path later seen in REPORT.
+// Only expand spellings within the subscription's own origin.
 func davObjectURIs(sub *models.AddressBookSubscription, path string) []string {
 	uris := []string{path}
 	origin := davSubscriptionHost(sub.URI)
-	if strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "//") {
-		start := strings.LastIndexByte(path, '/') + 1
-		name := (&url.URL{Path: path[start:]}).EscapedPath()
-		return append(uris, origin+path[:start]+name)
-	}
-	u, err := url.Parse(path)
-	if err == nil && u.Host != "" && davSubscriptionHost(path) == origin {
-		if local, ok := davObjectPath(u); ok {
-			return append(uris, local)
+	local := path
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		u, err := url.Parse(path)
+		if err != nil || u.Host == "" || u.User != nil || davSubscriptionHost(path) != origin {
+			return uris
 		}
+		var ok bool
+		local, ok = davObjectPath(u)
+		if !ok || !strings.HasPrefix(local, "/") || strings.HasPrefix(local, "//") {
+			return uris
+		}
+		uris = append(uris, local)
+	}
+	start := strings.LastIndexByte(local, '/') + 1
+	prefix, alias := davCollectionPrefixes(local[:start])
+	name := local[start:]
+	if local == path {
+		escapedName := (&url.URL{Path: name}).EscapedPath()
+		uris = append(uris, origin+prefix+escapedName)
+		if prefix != local[:start] {
+			uris = append(uris, origin+local[:start]+escapedName)
+		}
+	}
+	if alias != "" {
+		uris = append(uris, alias+name)
 	}
 	return uris
 }
@@ -43,11 +91,22 @@ func sameDavObjectURI(sub *models.AddressBookSubscription, oldPath, newPath stri
 }
 
 func matchesDavBook(path string, sub *models.AddressBookSubscription) bool {
+	// A legacy relative name can contain a bare percent, including the
+	// collection itself. Check ownership using its unambiguous URI spelling.
+	if strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "//") {
+		start := strings.LastIndexByte(path, '/') + 1
+		prefix, _ := davCollectionPrefixes(path[:start])
+		path = prefix + (&url.URL{Path: path[start:]}).EscapedPath()
+	}
 	u, err := url.Parse(path)
 	if err != nil || u.Host != "" && davSubscriptionHost(path) != davSubscriptionHost(sub.URI) {
 		return false
 	}
-	if davURIHasBase(path, sub.AddressBookPath) {
+	book := sub.AddressBookPath
+	if strings.HasPrefix(book, "/") && !strings.HasPrefix(book, "//") {
+		book, _ = davCollectionPrefixes(book)
+	}
+	if davURIHasBase(path, book) {
 		return true
 	}
 	// A service root used for discovery is not evidence of ownership of

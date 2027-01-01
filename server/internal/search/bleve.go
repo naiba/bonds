@@ -1,6 +1,7 @@
 package search
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/blevesearch/bleve/v2/analysis/lang/cjk"
 	"github.com/blevesearch/bleve/v2/mapping"
 	bleveSearch "github.com/blevesearch/bleve/v2/search"
+	"github.com/blevesearch/bleve/v2/search/collector"
 	"github.com/blevesearch/bleve/v2/search/query"
 )
 
@@ -143,9 +145,56 @@ func (e *BleveEngine) Search(vaultID, query string, limit, offset int) (*SearchR
 	return e.SearchVisible(vaultID, query, limit, offset, nil)
 }
 
-// SearchVisible filters both kinds of documents before ranking and paging.
-// A nil list is unrestricted. An empty list has no eligible documents.
-func (e *BleveEngine) SearchVisible(vaultID, text string, limit, offset int, ids []string) (*SearchResponse, error) {
+// VisibilityFilter receives only matches from the requested vault.
+type VisibilityFilter func(ids []string) (map[string]bool, error)
+
+// Check visibility before TopN discards the hits beyond the page. Using
+// the same reader throughout keeps ranking and totals on one index version
+// without loading the IDs of every unrelated document in the vault.
+func visibleMatches(filter VisibilityFilter, total *int) bleveSearch.MakeDocumentMatchHandler {
+	return func(ctx *bleveSearch.SearchContext) (bleveSearch.DocumentMatchHandler, bool, error) {
+		collect, _, err := collector.MakeTopNDocumentMatchHandler(ctx)
+		if err != nil || collect == nil {
+			return nil, false, fmt.Errorf("cannot collect visible search matches: %v", err)
+		}
+		const batchSize = 100
+		batch := make([]*bleveSearch.DocumentMatch, 0, batchSize)
+		ids := make([]string, 0, batchSize)
+		return func(hit *bleveSearch.DocumentMatch) error {
+			if hit != nil {
+				batch = append(batch, hit)
+				ids = append(ids, hit.ID)
+				if len(batch) < batchSize {
+					return nil
+				}
+			}
+			if len(batch) > 0 {
+				visible, err := filter(ids)
+				if err != nil {
+					return err
+				}
+				for _, match := range batch {
+					if !visible[match.ID] {
+						ctx.DocumentMatchPool.Put(match)
+						continue
+					}
+					if err := collect(match); err != nil {
+						return err
+					}
+					*total++
+				}
+				batch, ids = batch[:0], ids[:0]
+			}
+			// Bleve signals the end of its reader with a nil match.
+			if hit == nil {
+				return collect(nil)
+			}
+			return nil
+		}, true, nil
+	}
+}
+
+func (e *BleveEngine) SearchVisible(vaultID, text string, limit, offset int, filter VisibilityFilter) (*SearchResponse, error) {
 	e.rebuild.RLock()
 	defer e.rebuild.RUnlock()
 	start := time.Now()
@@ -154,18 +203,7 @@ func (e *BleveEngine) SearchVisible(vaultID, text string, limit, offset int, ids
 	textQuery := buildTextQuery(text)
 	vaultQuery := bleve.NewTermQuery(vaultID)
 	vaultQuery.SetField("vault_id")
-	var conjunction query.Query = bleve.NewConjunctionQuery(textQuery, vaultQuery)
-	if ids != nil {
-		if len(ids) == 0 {
-			conjunction = bleve.NewMatchNoneQuery()
-		} else {
-			allowed := bleve.NewBooleanQuery()
-			allowed.AddMust(conjunction)
-			allowed.AddFilter(bleve.NewDocIDQuery(ids))
-			conjunction = allowed
-		}
-	}
-
+	conjunction := bleve.NewConjunctionQuery(textQuery, vaultQuery)
 	searchRequest := bleve.NewSearchRequestOptions(conjunction, limit, offset, false)
 	// Equal scores otherwise use segment order. An unchanged refresh or a
 	// segment merge between pages can then repeat a hit and hide another.
@@ -173,11 +211,20 @@ func (e *BleveEngine) SearchVisible(vaultID, text string, limit, offset int, ids
 	searchRequest.Highlight = bleve.NewHighlightWithStyle("html")
 	searchRequest.Fields = []string{"entity_type", "vault_id", "first_name", "last_name", "nickname", "title", "body", "contact_id"}
 
-	searchResult, err := e.index.Search(searchRequest)
+	ctx := context.Background()
+	var total int
+	if filter != nil {
+		ctx = context.WithValue(ctx, bleveSearch.MakeDocumentMatchHandlerKey, visibleMatches(filter, &total))
+	}
+	searchResult, err := e.index.SearchInContext(ctx, searchRequest)
 	if err != nil {
 		return nil, fmt.Errorf("search failed: %w", err)
 	}
 
+	// The collector's own total includes hits rejected by the handler.
+	if filter == nil {
+		total = int(searchResult.Total)
+	}
 	var contacts, notes []SearchResult
 	for _, hit := range searchResult.Hits {
 		entityType := entityTypeFromHit(hit)
@@ -207,7 +254,7 @@ func (e *BleveEngine) SearchVisible(vaultID, text string, limit, offset int, ids
 	return &SearchResponse{
 		Contacts: contacts,
 		Notes:    notes,
-		Total:    int(searchResult.Total),
+		Total:    total,
 		TookMs:   time.Since(start).Milliseconds(),
 	}, nil
 }

@@ -21,6 +21,7 @@ func TestDavDiscoveryCollectionPath(t *testing.T) {
 		name, book, file   string
 		selected, fallback bool
 	}{
+		{"query", "/books/a%2Fb/?view=team/blue", "card.vcf", false, false},
 		{"percent", "/books/100%25/", "card.vcf", false, false},
 		{"fullQuery", "/books/100%25/", "100%25.vcf", false, true},
 		{"selected", "/books/literal%252F/", "literal%252F.vcf", true, false},
@@ -34,7 +35,11 @@ func TestDavDiscoveryCollectionPath(t *testing.T) {
 			var mu sync.Mutex
 			var calls []string
 			var discoveries, lists, queries, reads, removals int
-			path := tc.book + tc.file
+			directory, query, hasQuery := strings.Cut(tc.book, "?")
+			path := directory + tc.file
+			if hasQuery {
+				path += "?" + query
+			}
 			entry, principal, home := "/entry", "/member/", "/books/"
 			if tc.name == "discoveryChain" {
 				entry, principal, home = "/entry%2Fpoint", "/member%2Fteam/", "/books%252F/"

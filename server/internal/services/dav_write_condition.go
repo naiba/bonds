@@ -154,13 +154,14 @@ func provisionalDavReservation(sub *models.AddressBookSubscription, state models
 	if sub.AddressBookPath == "" || !unsentDavCreate(state) || state.DistantEtag != "" || state.RetiringUID != nil {
 		return false
 	}
-	slash := strings.LastIndexByte(state.DistantURI, '/')
+	path, _, _ := strings.Cut(state.DistantURI, "?")
+	slash := strings.LastIndexByte(path, '/')
 	if slash < 0 {
 		return false
 	}
-	suffix := state.DistantURI[slash:]
-	return sameDavObjectURI(sub, state.DistantURI, strings.TrimRight(sub.URI, "/")+suffix) &&
-		!sameDavObjectURI(sub, state.DistantURI, strings.TrimRight(sub.AddressBookPath, "/")+suffix)
+	filename := path[slash+1:]
+	return sameDavObjectURI(sub, state.DistantURI, davBookResource(sub, sub.URI, filename)) &&
+		!sameDavObjectURI(sub, state.DistantURI, davBookResource(sub, sub.AddressBookPath, filename))
 }
 
 // A queued edit belongs to one mapping. Recheck its identity and request

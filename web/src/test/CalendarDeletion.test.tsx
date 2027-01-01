@@ -6,6 +6,7 @@ import {
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import { prepareCalendarSnapshot } from "@/pages/contact/modules/useCalendarSubmission";
 import { useCalendarDeletion } from "@/pages/contact/modules/useCalendarDeletion";
 import { advanceAuthenticationSubjectRevision } from "@/utils/authenticationSubjectRevision";
 import { queryKeyPrefixes } from "@/utils/queryInvalidation";
@@ -29,12 +30,14 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-function setup() {
+function setup(kind: "date" | "reminder" = "date") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   const source = { vaultId: "garden", contactId: "oak" };
-  const listQueryKey = queryKeyPrefixes.calendar.contact(source);
+  const listQueryKey = (
+    kind === "date" ? queryKeyPrefixes.calendar : queryKeyPrefixes.reminder
+  ).contact(source);
   const current = () => client.getQueryData(listQueryKey);
   const rows = [
     { id: 1, day: 1 },
@@ -45,7 +48,7 @@ function setup() {
     .mockResolvedValueOnce({ data: { submission_id: "first" } })
     .mockResolvedValue({ data: { submission_id: "second" } });
   const { result, rerender } = renderHook(
-    () => useCalendarDeletion("date", { ...source }),
+    () => useCalendarDeletion(kind, { ...source }),
     {
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -78,6 +81,7 @@ function setup() {
     rows,
     listQueryKey,
     rerender,
+    source,
   };
 }
 
@@ -233,3 +237,60 @@ it("keeps an unmounted list stale when its pre-delete read arrives after a lost 
   expect(current()).toEqual([rows[1]]);
   expect(keys()).toEqual(["first"]);
 });
+
+it.each(["date", "reminder"] as const)(
+  "accepts a new %s deletion after the editor recovers a failed conflict refresh",
+  async (kind) => {
+    const {
+      client,
+      listQueryKey,
+      source,
+      rows,
+      send,
+      failed,
+      current,
+      keys,
+      success,
+    } = setup(kind);
+    const load = vi.fn().mockRejectedValue(new Error("offline"));
+    const observer = new QueryObserver(client, {
+      queryKey: listQueryKey,
+      queryFn: load,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    remove.mockRejectedValueOnce({ code: "CONFLICT", message: "changed" });
+    send();
+    await failed();
+    expect(load).toHaveBeenCalledOnce();
+    expect(current()).toEqual(rows);
+
+    // A later invalidation cancels the authority of an intervening snapshot.
+    const latest = [{ id: 1, day: 3 }, rows[1]];
+    const publish = () =>
+      prepareCalendarSnapshot(client, listQueryKey, source, () => true)(latest);
+    publish();
+    await client.invalidateQueries({
+      queryKey: listQueryKey,
+      refetchType: "none",
+    });
+    send();
+    await failed(2);
+    expect(keys()).toEqual(["first"]);
+
+    // A fresh read may be structurally equal to the last cached rows.
+    publish();
+    expect(current()).toEqual(latest);
+    load.mockResolvedValue([rows[1]]);
+    send();
+    await waitFor(() =>
+      expect(
+        message.success.mock.calls.length + message.error.mock.calls.length,
+      ).toBe(3),
+    );
+    expect(keys()).toEqual(["first", "second"]);
+    await success();
+    expect(current()).toEqual([rows[1]]);
+    unsubscribe();
+  },
+);

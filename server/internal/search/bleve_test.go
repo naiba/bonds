@@ -298,7 +298,7 @@ func TestVisibleSearchUpgrade(t *testing.T) {
 	}{
 		{nil, 2}, {[]string{}, 0}, {[]string{"contact:visible", "contact:other"}, 1},
 	} {
-		page, err := engine.SearchVisible("garden", "Wil", 1, 0, tc.ids)
+		page, err := engine.SearchVisible("garden", "Wil", 1, 0, allowedDocuments(tc.ids))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -326,7 +326,7 @@ func TestSearchEqualScoresAcrossPages(t *testing.T) {
 		}
 		seen := make(map[string]bool)
 		for offset := range 3 {
-			page, err := engine.SearchVisible("garden", "Cypress", 1, offset, ids)
+			page, err := engine.SearchVisible("garden", "Cypress", 1, offset, allowedDocuments(ids))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -346,5 +346,18 @@ func TestSearchEqualScoresAcrossPages(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func allowedDocuments(ids []string) VisibilityFilter {
+	if ids == nil {
+		return nil
+	}
+	return func(_ []string) (map[string]bool, error) {
+		visible := make(map[string]bool)
+		for _, id := range ids {
+			visible[id] = true
+		}
+		return visible, nil
 	}
 }

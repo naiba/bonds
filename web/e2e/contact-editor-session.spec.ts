@@ -1721,6 +1721,87 @@ for (const item of ["dates", "reminders"]) {
       );
   }
 
+  test(
+    "reconfirm deletion after the editor refreshes " + item,
+    async ({ page }, info) => {
+      const { endpoint, token, card, dialog, reopen, state, rem } =
+        await standaloneEditor(page, item);
+      const list = "/api" + endpoint.slice(0, endpoint.lastIndexOf("/"));
+      const remove = async () => {
+        await card.locator('[aria-label="delete"]').click();
+        await page
+          .locator(".ant-popconfirm")
+          .getByRole("button", { name: /ok|yes/i })
+          .click();
+      };
+      const results: number[] = [];
+      let failures = 0;
+      await page.route("**/api" + endpoint, async (route) => {
+        if (!results.length) {
+          // Another editor commits after reservation but before DELETE.
+          const updated = await page.request.put("/api" + endpoint, {
+            headers: { Authorization: "Bearer " + token },
+            data: {
+              year: 2025,
+              month: 1,
+              day: 3,
+              label: "Birthdate",
+              date_precision: "full",
+              calendar_type: "gregorian",
+              ...(rem ? { type: "recurring_year" } : { remind_me: true }),
+            },
+          });
+          expect(updated.status()).toBe(200);
+          await page.route("**" + list, async (read) => {
+            failures++;
+            await read.fulfill({
+              status: 503,
+              json: { success: false, error: { message: "List offline" } },
+            });
+          });
+        }
+        const response = await route.fetch();
+        results.push(response.status());
+        await route.fulfill({ response });
+      });
+      await remove();
+      await expect.poll(() => results).toEqual([409]);
+      await expect.poll(() => failures).toBe(2);
+      await expect(page.locator(".ant-message-error").first()).toBeVisible();
+      await page.unroute("**" + list);
+      expect(await reopen()).toBe("3");
+      await expect(dialog).not.toHaveClass(/\bant-zoom-(appear|enter)\b/);
+      await expect(dialog).toHaveCSS("opacity", "1");
+      await expect(dialog.locator(".ant-space-compact .ant-select")).toHaveText([
+        "2025",
+        "January",
+        "3",
+      ]);
+      await dialog.screenshot({ path: info.outputPath("recovered-editor.png") });
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(card).toContainText("Jan 3, 2025");
+      await card.screenshot({
+        path: info.outputPath("recovered-list.png"),
+        animations: "disabled",
+      });
+      await remove();
+      await expect.poll(() => results).toEqual([409, 204]);
+      await expect(card.locator('[aria-label="delete"]')).toHaveCount(0);
+      const saved = await state();
+      console.log(
+        item,
+        "delete",
+        results,
+        "failed reads",
+        failures,
+        "state",
+        saved,
+      );
+      expect(saved).toEqual([rem ? 1 : undefined, undefined, undefined, 0, 0]);
+    },
+  );
+
   test("DelayedCalendarRemoval " + item, async ({ page }, info) => {
     const {
       endpoint,
