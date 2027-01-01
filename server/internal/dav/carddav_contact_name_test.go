@@ -75,6 +75,8 @@ func TestDeviceBirthdayNameComponents(t *testing.T) {
 	read(";Rose;Rose;Dr;II", "09", "Dr Rose Rose II")
 	write(";;Rose;Dr;II", "Dr Rose II", "10")
 	read(";;Rose;Dr;II", "10", "Dr Rose II")
+	write("", "Dr June Rose Grove II", "10")
+	read("Grove;June;Rose;Dr;II", "10", "Dr June Rose Grove II")
 	write(original, "June", "11")
 	read(original, "11")
 	svc := services.NewContactService(db)

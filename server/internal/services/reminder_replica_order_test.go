@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -70,17 +71,29 @@ func TestReminderReplicaFailureStreak(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(0, true)
-		createReplicaReminder(t, ctx, "Follow up")
+		// The rejected Call is still due after an automatic shutdown.
 		NewReminderSchedulerService(slow, fail, nil).ProcessDueReminders()
 		check(1, true)
+		createReplicaReminder(t, ctx, "Follow up")
 		for range 2 {
 			NewReminderSchedulerService(slow, success, nil).ProcessDueReminders()
 		}
 		check(0, true)
-		if len(fail.calls) != 12 || len(success.calls) != 3 {
+		if len(fail.calls) != 12 || len(success.calls) != 4 {
 			t.Fatalf("after restart rejects=%d accepts=%d", len(fail.calls), len(success.calls))
 		}
-		assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 15)
+		for _, label := range []string{"Call", "Follow up"} {
+			delivered := 0
+			for _, call := range success.calls[2:] {
+				if strings.Contains(call.Body, label) {
+					delivered++
+				}
+			}
+			if delivered != 1 {
+				t.Errorf("%s delivered %d times after restart", label, delivered)
+			}
+		}
+		assertRecipientCount(t, ctx.db, &models.UserNotificationSent{}, "user_notification_channel_id", ch.ID, 16)
 		assertRecipientCount(t, ctx.db, &models.ContactReminderDeliveryClaim{}, "user_notification_channel_id", ch.ID, 0)
 		if next := onlyPendingReminder(t, ctx, id); ptrToStr(next.StartDate) != "2027-12-19" {
 			t.Errorf("birthday advanced incorrectly: %v", next.ScheduledAt)

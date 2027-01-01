@@ -719,6 +719,33 @@ type davPullOutcome struct {
 	action    string
 }
 
+// Anniversary edits deliberately do not advance the profile's birthday
+// conflict clock. Compare with this book's accepted revision under the
+// contact lock, including local deletions, before applying any remote fields.
+func peerAnniversaryConflict(tx *gorm.DB, owner *models.Contact, state models.ContactSubscriptionState, incoming string) (bool, error) {
+	var dates []models.ContactImportantDate
+	if err := tx.Unscoped().Preload("ContactImportantDateType").Where("contact_id = ? AND (deleted_at IS NULL OR deleted_at > ?)", owner.ID, state.UpdatedAt).Find(&dates).Error; err != nil {
+		return false, err
+	}
+	removed := false
+	owner.ImportantDates = dates[:0]
+	for i := range dates {
+		date := &dates[i]
+		if date.DeletedAt.Valid {
+			if isAnniversaryImportantDate(date) {
+				removed = true
+			}
+			continue
+		}
+		owner.ImportantDates = append(owner.ImportantDates, *date)
+	}
+	date := contactAnniversaryImportantDate(owner.ImportantDates)
+	if date == nil {
+		return removed, nil
+	}
+	return date.UpdatedAt.After(state.UpdatedAt) && formatImportantDateVCardValue(date) != incoming, nil
+}
+
 func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, sub *models.AddressBookSubscription, accountID string, paths davCollectionPaths, outcome *davPullOutcome) error {
 	subID, vaultID := sub.ID, sub.VaultID
 	if !ValidDavCardIdentity(obj.Card) {
@@ -816,8 +843,13 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 					return err
 				}
 				updates["push_requested"] = changed
+				if !changed {
+					updates["updated_at"] = tx.NowFunc()
+				}
 			}
-			return matchingDavState(tx, state).Updates(updates).Error
+			// A readback of an accepted peer PUT confirms only that
+			// version, not a local anniversary edited after receipt.
+			return matchingDavState(tx, state).UpdateColumns(updates).Error
 		}
 		// A failed recovery GET can be followed by a successful pull.
 		// Do not replay that uncertain PUT against an independent ETag.
@@ -844,12 +876,37 @@ func (s *DavSyncService) applyDavObject(tx *gorm.DB, obj carddav.AddressObject, 
 			createID = incoming
 		}
 	}
-	var upsertErr error
-	outcome.contactID, outcome.action, upsertErr = s.vcardService.applyVCard(
-		tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
-	)
-	if upsertErr != nil {
-		return upsertErr
+	// A peer REPORT may precede the first PUT. An absent property can
+	// mean the member hid it, so only reconcile explicitly offered dates.
+	var anniversary string
+	if paths.peer {
+		anniversary, err = peerAnniversaryValue(obj.Card)
+		if err != nil {
+			return err
+		}
+	}
+	var conflict bool
+	if anniversary != "" && owner.ID != "" {
+		conflict, err = peerAnniversaryConflict(tx, &owner, state, anniversary)
+		if err != nil {
+			return err
+		}
+	}
+	if conflict {
+		outcome.contactID, outcome.action = owner.ID, "conflict_local_wins"
+	} else {
+		outcome.contactID, outcome.action, err = s.vcardService.applyVCard(
+			tx, obj.Card, vaultID, sub.CreatedByUserID, accountID, owner, createID, obj.Path, obj.ETag, sub.LastSynchronizedAt,
+		)
+		if err != nil {
+			return err
+		}
+		if anniversary != "" && outcome.action != "conflict_local_wins" {
+			owner.ID, owner.VaultID = outcome.contactID, vaultID
+			if err := reconcileAnniversaryDate(tx, &owner, anniversary); err != nil {
+				return err
+			}
+		}
 	}
 	digest := ""
 	// A strong ETag identifies an accepted revision at this href.

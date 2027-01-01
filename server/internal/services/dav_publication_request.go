@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 
 	"github.com/emersion/go-vcard"
@@ -190,7 +191,10 @@ func (p *DavPublication) QueueFromPeer(tx *gorm.DB, contact *models.Contact, sou
 	for i := range p.books {
 		book := &p.books[i]
 		href := davCreatePath(book, uid)
-		if source != davPublicationSource(path.Base(path.Dir(href)), uid) {
+		// Query values can contain slashes. Use only the collection path
+		// for the source, keeping escaped separators and the original href.
+		target, err := url.Parse(href)
+		if err != nil || source != davPublicationSource(path.Base(path.Dir(davEscapedPath(target))), uid) {
 			destinations = append(destinations, *book)
 			continue
 		}
@@ -233,7 +237,9 @@ func (p *DavPublication) QueueFromPeer(tx *gorm.DB, contact *models.Contact, sou
 			previous.RetiringUID != nil || !sameDavObjectURI(book, previous.DistantURI, href) || davMappingUID(previous, contact) != uid {
 			continue
 		}
-		if err := tx.Model(&previous).UpdateColumns(map[string]any{
+		// Receiving a new PUT accepts this book's anniversary as of this
+		// transaction. Its timestamp must advance along with the digest.
+		if err := tx.Model(&previous).Updates(map[string]any{
 			"card_digest": mapping.CardDigest, "uid_is_text": mapping.UIDIsText, "awaiting_uid": false,
 			"distant_etag": "", "rejected_etag": "", "rejected_digest": "",
 		}).Error; err != nil {

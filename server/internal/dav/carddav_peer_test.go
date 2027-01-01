@@ -1,8 +1,10 @@
 package dav
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -531,6 +533,252 @@ func TestCardDAVPeerBookIdentity(t *testing.T) {
 				t.Fatal("duplicate resource after move")
 			}
 			t.Logf("%s: exactly one independent survivor", method)
+		})
+	}
+}
+
+func TestCardDAVPeerSourceQuery(t *testing.T) {
+	for _, query := range []string{"?book=contacts/shared", "?book=contacts", "?book=contacts%2Fshared"} {
+		t.Run(query, func(t *testing.T) {
+			a, b := startAddressBookPeer(t, false), startAddressBookPeer(t, false)
+			a.path += query
+			reverse := b.subscribe(t, a, services.SyncWayPush)
+			a.subscribe(t, b, services.SyncWayPush)
+			id := a.create(t)
+			var state models.ContactSubscriptionState
+			if err := b.db.Where("address_book_subscription_id=? AND contact_id=?", reverse, id).First(&state).Error; err != nil {
+				t.Fatal(err)
+			}
+			want := a.server.URL + strings.TrimSuffix(a.path, query) + id + ".vcf" + query
+			t.Logf("reverse digest=%t requested=%t original target=%t", state.CardDigest != "", state.PushRequested, state.DistantURI == want)
+			if state.DistantURI != want || state.CardDigest == "" || state.PushRequested || a.puts.Load() != 0 {
+				t.Error("source not recognized at commit")
+			}
+			waitForPeerPublications(t, a, b)
+			if a.puts.Load() != 0 {
+				t.Errorf("echo PUTs=%d", a.puts.Load())
+			}
+			b.rename(t, id, "Birch")
+			b.sync(t, reverse)
+			var person models.Contact
+			if err := a.db.First(&person, "id=?", id).Error; err != nil || person.FirstName == nil || *person.FirstName != "Birch" || a.puts.Load() != 1 || b.puts.Load() != 1 {
+				t.Fatalf("reverse edit not delivered once: %d/%d %v", a.puts.Load(), b.puts.Load(), err)
+			}
+		})
+	}
+}
+
+func TestCardDAVPeerAnniversary(t *testing.T) {
+	a, b, c := startAddressBookPeerWithLimit(t, false, 5), startAddressBookPeerWithLimit(t, false, 5), startAddressBookPeerWithLimit(t, false, 5)
+	b.subscribe(t, c, services.SyncWayPush)
+	book := a.subscribe(t, b, services.SyncWayPush)
+	id := a.create(t)
+	waitForPeerPublications(t, b)
+	dates := services.NewImportantDateService(a.db)
+	date, err := dates.Create(id, a.vault, dto.CreateImportantDateRequest{Label: "Anniversary", Year: new(2010), Month: new(5), Day: new(14), DatePrecision: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(puts int32, want string) {
+		t.Helper()
+		a.push.PushContactChange(id, a.vault)
+		waitForPeerPublications(t, b)
+		a.sync(t, book)
+		for _, peer := range []*addressBookPeer{b, c} {
+			var contact models.Contact
+			if err := peer.db.Preload("ImportantDates").First(&contact, "id=?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			got := services.BuildContactVCard(&contact).Value("ANNIVERSARY")
+			t.Logf("PUT=%d dates=%d anniversary=%q", peer.puts.Load(), len(contact.ImportantDates), got)
+			if got != want || peer.puts.Load() != puts || len(contact.ImportantDates) > 1 || (want == "") != (len(contact.ImportantDates) == 0) {
+				t.Errorf("want PUT=%d anniversary=%q", puts, want)
+			}
+		}
+	}
+	check(2, "2010-05-14")
+	if _, err := dates.Update(date.ID, id, a.vault, dto.UpdateImportantDateRequest{Label: "Anniversary", Month: new(2), Day: new(29), DatePrecision: "month_day"}); err != nil {
+		t.Fatal(err)
+	}
+	check(3, "--0229")
+	if err := dates.Delete(date.ID, id, a.vault); err != nil {
+		t.Fatal(err)
+	}
+	check(4, "")
+}
+
+func TestCardDAVPeerAnniversaryRecovery(t *testing.T) {
+	for _, fault := range []string{"insert", "response"} {
+		t.Run(fault, func(t *testing.T) {
+			a, b := startAddressBookPeer(t, false), startAddressBookPeer(t, fault == "response")
+			id := a.create(t)
+			if _, err := services.NewImportantDateService(a.db).Create(id, a.vault, dto.CreateImportantDateRequest{Label: "Anniversary", Year: new(2010), Month: new(5), Day: new(14), DatePrecision: "full"}); err != nil {
+				t.Fatal(err)
+			}
+			book := a.subscribe(t, b, services.SyncWayPush)
+			var block atomic.Bool
+			block.Store(fault == "insert")
+			if err := b.db.Callback().Create().Before("gorm:create").Register("test:anniversary", func(tx *gorm.DB) {
+				if tx.Statement.Table == "contact_important_dates" && block.Load() {
+					tx.AddError(errors.New("anniversary storage unavailable"))
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			a.push.PushContactChange(id, a.vault)
+			block.Store(false)
+			var state models.ContactSubscriptionState
+			if err := a.db.First(&state, "contact_id=?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !state.PushRequested || state.DistantEtag != "" || (b.count(t) == 0) != (fault == "insert") {
+				t.Fatalf("wrong commit before recovery pending=%t contacts=%d", state.PushRequested, b.count(t))
+			}
+			for range 2 {
+				a.sync(t, book)
+			}
+			var rows []models.ContactImportantDate
+			want := int32(1)
+			if fault == "insert" {
+				want++
+			}
+			if err := b.db.Find(&rows, "contact_id=?", id).Error; err != nil || len(rows) != 1 || rows[0].Year == nil || *rows[0].Year != 2010 || rows[0].Month == nil || *rows[0].Month != 5 || rows[0].Day == nil || *rows[0].Day != 14 || b.count(t) != 1 || b.puts.Load() != want {
+				t.Fatalf("after replay dates=%d PUT=%d err=%v", len(rows), b.puts.Load(), err)
+			}
+			if err := a.db.First(&state, "contact_id=?", id).Error; err != nil || state.PushRequested || state.DistantEtag == "" {
+				t.Fatal("unconfirmed retry", err)
+			}
+			t.Logf("after replay dates=%d PUT=%d", len(rows), b.puts.Load())
+		})
+	}
+}
+
+func TestCardDAVPeerPulledAnniversary(t *testing.T) {
+	a, b := startAddressBookPeer(t, false), startAddressBookPeer(t, false)
+	id := a.create(t)
+	dates := services.NewImportantDateService(a.db)
+	d, err := dates.Create(id, a.vault, dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(5), Day: new(14), DatePrecision: "month_day"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	book := b.subscribe(t, a, services.SyncWayBoth)
+	for _, day := range []int{14, 15} {
+		if day == 15 {
+			if _, err := dates.Update(d.ID, id, a.vault, dto.UpdateImportantDateRequest{Label: "Anniversary", Month: new(5), Day: new(day), DatePrecision: "month_day"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.sync(t, book)
+		var rows []models.ContactImportantDate
+		if err := b.db.Find(&rows, "contact_id=?", id).Error; err != nil || len(rows) != 1 || rows[0].Year != nil || rows[0].Month == nil || *rows[0].Month != 5 || rows[0].Day == nil || *rows[0].Day != day {
+			t.Fatalf("pull day=%d dates=%d err=%v", day, len(rows), err)
+		}
+	}
+	b.rename(t, id, "Ash")
+	var kept models.ContactImportantDate
+	if err := a.db.First(&kept, d.ID).Error; err != nil || kept.Day == nil || *kept.Day != 15 || a.puts.Load() != 1 {
+		t.Fatal("reverse edit lost anniversary", err)
+	}
+}
+
+func TestCardDAVPeerIndependentAnniversary(t *testing.T) {
+	for _, kind := range []string{"edit", "delete"} {
+		t.Run(kind, func(t *testing.T) {
+			a, b := startAddressBookPeer(t, false), startAddressBookPeer(t, false)
+			id := a.create(t)
+			source := services.NewImportantDateService(a.db)
+			target := services.NewImportantDateService(b.db)
+			request := dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(5), Day: new(14), DatePrecision: "month_day"}
+			original, err := source.Create(id, a.vault, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			book := b.subscribe(t, a, services.SyncWayPull)
+			b.sync(t, book)
+			var local models.ContactImportantDate
+			if err := b.db.First(&local, "contact_id=?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			request.Day = new(15)
+			if _, err = source.Update(original.ID, id, a.vault, dto.UpdateImportantDateRequest(request)); err != nil {
+				t.Fatal(err)
+			}
+			request.Day = new(16)
+			if kind == "edit" {
+				_, err = target.Update(local.ID, id, b.vault, dto.UpdateImportantDateRequest(request))
+			} else {
+				err = target.Delete(local.ID, id, b.vault)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				b.sync(t, book)
+			}
+			var rows []models.ContactImportantDate
+			if err := b.db.Find(&rows, "contact_id=?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if kind == "edit" && (len(rows) != 1 || rows[0].ID != local.ID || rows[0].Day == nil || *rows[0].Day != 16) || kind == "delete" && len(rows) != 0 {
+				t.Fatalf("pull replaced independent %s, rows=%d", kind, len(rows))
+			}
+			var mapping models.ContactSubscriptionState
+			if err := b.db.First(&mapping, "contact_id=?", id).Error; err != nil || mapping.RejectedEtag == "" || mapping.RejectedDigest == "" {
+				t.Fatal("missing revision refusal", err)
+			}
+		})
+	}
+}
+
+func TestCardDAVPeerAnniversaryRevision(t *testing.T) {
+	for _, scenario := range []string{"next", "echo"} {
+		t.Run(scenario, func(t *testing.T) {
+			local := scenario == "echo"
+			a, b := startAddressBookPeer(t, false), startAddressBookPeer(t, false)
+			book := b.subscribe(t, a, services.SyncWayBoth)
+			a.subscribe(t, b, services.SyncWayPush)
+			id := a.create(t)
+			request := dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(5), Day: new(14), DatePrecision: "month_day"}
+			dates := services.NewImportantDateService(a.db)
+			d, err := dates.Create(id, a.vault, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.push.PushContactChange(id, a.vault)
+			var current models.ContactImportantDate
+			if err := b.db.First(&current, "contact_id=?", id).Error; err != nil || current.Day == nil || *current.Day != 14 || b.puts.Load() != 2 {
+				t.Fatal("missing second PUT", err)
+			}
+			want := 15
+			if local {
+				// Commit a local change before the first pull confirms the prior PUT.
+				// The echo does not acknowledge this later local value.
+				want = 16
+				request.Day = new(16)
+				if _, err := services.NewImportantDateService(b.db).Update(current.ID, id, b.vault, dto.UpdateImportantDateRequest(request)); err != nil {
+					t.Fatal(err)
+				}
+				b.sync(t, book)
+			}
+			request.Day = new(15)
+			if _, err := dates.Update(d.ID, id, a.vault, dto.UpdateImportantDateRequest(request)); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				b.sync(t, book)
+			}
+			var rows []models.ContactImportantDate
+			var state models.ContactSubscriptionState
+			if err := b.db.Find(&rows, "contact_id=?", id).Error; err != nil || len(rows) != 1 || rows[0].ID != current.ID || rows[0].Day == nil {
+				t.Fatal("wrong anniversary count or identity", err)
+			}
+			if err := b.db.First(&state, "contact_id=?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("local=%t day=%d want=%d rejected=%t", local, *rows[0].Day, want, state.RejectedDigest != "")
+			if *rows[0].Day != want || (state.RejectedDigest != "") != local || a.puts.Load() != 0 || b.puts.Load() != 2 {
+				t.Error("mistook publication or echo for an independent edit")
+			}
 		})
 	}
 }

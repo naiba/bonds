@@ -332,6 +332,12 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 	// tombstones. A matching ETag only proves the requested resource.
 	uid := strings.TrimSpace(card.Value(vcard.FieldUID))
 	_, peer := ctx.Value(cardDAVPublicationSource{}).(string)
+	// Never acknowledge a peer's date after filtering it out. An omitted
+	// hidden field is not a request to remove the stored date either.
+	acceptAnniversary := peer && !slices.Contains(view.excludedProperties(), vcard.FieldAnniversary)
+	if peer && !acceptAnniversary && (len(card[vcard.FieldAnniversary]) > 0 || len(card["X-ANNIVERSARY"]) > 0) {
+		return nil, webdav.NewHTTPError(http.StatusConflict, services.ErrVCardUnsafeReplacement)
+	}
 	peerCreate := peer && options != nil && options.IfNoneMatch == "*" && contactID == uid && services.ValidDavPeerID(uid)
 	var locked []models.Contact
 	if err := b.db.Unscoped().Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -407,6 +413,9 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 			}
 			// Preserve legacy employment before writing the new profile title.
 			err := services.ReplaceContactVCardFields(tx, card, contact.ID, vaultID, accountID)
+			if err == nil && acceptAnniversary {
+				err = services.ReconcilePeerAnniversary(tx, card, &current)
+			}
 			if errors.Is(err, services.ErrVCardInvalidData) {
 				return webdav.NewHTTPError(http.StatusBadRequest, err)
 			}
@@ -486,7 +495,11 @@ func (b *CardDAVBackend) putAddressObject(ctx context.Context, path string, card
 		}
 	}
 
-	if err := services.ImportContactVCardFields(b.db, card, contact.ID, vaultID, accountID); err != nil {
+	err = services.ImportContactVCardFields(b.db, card, contact.ID, vaultID, accountID)
+	if err == nil && acceptAnniversary {
+		err = services.ReconcilePeerAnniversary(b.db, card, &contact)
+	}
+	if err != nil {
 		// Invalid birthday metadata must reject creates just as it rejects updates.
 		if errors.Is(err, services.ErrVCardInvalidData) {
 			return nil, webdav.NewHTTPError(http.StatusBadRequest, err)

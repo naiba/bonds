@@ -491,3 +491,93 @@ func TestBirthdayReceiptRetryAfterHeartbeat(t *testing.T) {
 		checkBirthdayRecovery(t, ctx, id, ch, &mail.mockMailer, accepted)
 	})
 }
+
+func TestReminderToggleAfterDeliveryFailure(t *testing.T) {
+	for _, pause := range []string{"automatic", "manual"} {
+		t.Run(pause, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-12-19 08:00", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				if err := ctx.db.Model(&ch).Update("fails", maxChannelFails-1).Error; err != nil {
+					t.Fatal(err)
+				}
+				var ids []uint
+				for _, label := range []string{"Visit", "Appointment"} {
+					r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+						Label: label, Year: new(2026), Month: new(12), Day: new(19), Type: "one_time",
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					ids = append(ids, onlyPendingReminder(t, ctx, r.ID).ID)
+				}
+				notifications := NewNotificationService(ctx.db)
+				mail := &mockMailer{sendErr: errors.New("delivery failed")}
+				automatic := pause == "automatic"
+				if !automatic {
+					if _, err := notifications.Toggle(ch.ID, ctx.userID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(time.Hour)
+				NewReminderSchedulerService(ctx.db, mail, nil).ProcessDueReminders()
+				paused := reminderChannelForTest(t, ctx)
+				if paused.Active || paused.DisabledByFailures != automatic || automatic && (len(mail.calls) != 1 || paused.Fails != maxChannelFails) || !automatic && len(mail.calls) != 0 {
+					t.Fatalf("pause active=%t automatic=%t fails=%d attempts=%d", paused.Active, paused.DisabledByFailures, paused.Fails, len(mail.calls))
+				}
+				pending := func(want int) {
+					t.Helper()
+					var n int64
+					if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("id IN ? AND triggered_at IS NULL AND scheduled_at <= ?", ids, time.Now()).Count(&n).Error; err != nil || n != int64(want) {
+						t.Fatalf("due retries=%d want=%d err=%v", n, want, err)
+					}
+					t.Logf("due retries=%d", n)
+				}
+				if automatic {
+					pending(2)
+					outage := interruptReminderConfirmation(t, ctx)
+					outage.Store(true)
+					if _, err := notifications.Toggle(ch.ID, ctx.userID); err == nil {
+						t.Fatal("accepted failed activation")
+					}
+					outage.Store(false)
+					if current := reminderChannelForTest(t, ctx); current.Active || !current.DisabledByFailures || current.Fails != maxChannelFails {
+						t.Fatal("failed activation changed pause")
+					}
+					pending(2)
+				}
+				if _, err := NewNotificationService(ctx.db).Toggle(ch.ID, ctx.userID); err != nil {
+					t.Fatal(err)
+				}
+				if current := reminderChannelForTest(t, ctx); !current.Active || current.DisabledByFailures || current.Fails != 0 {
+					t.Fatal("failed to reset channel")
+				}
+				want := 0
+				if automatic {
+					want = 2
+				}
+				pending(want)
+				success := &mockMailer{}
+				for range 2 {
+					NewReminderSchedulerService(ctx.db, success, nil).ProcessDueReminders()
+				}
+				if len(success.calls) != want {
+					t.Fatalf("sent %d want %d", len(success.calls), want)
+				}
+				for _, label := range []string{"Visit", "Appointment"} {
+					count := 0
+					for _, call := range success.calls {
+						if strings.Contains(call.Body, label) && call.To == ch.Content {
+							count++
+						}
+					}
+					if count != want/2 {
+						t.Fatalf("%s sent %d", label, count)
+					}
+				}
+				t.Logf("successful deliveries after restart and replay=%d", len(success.calls))
+				pending(0)
+			})
+		})
+	}
+}

@@ -68,53 +68,119 @@ func reconcileVCardBirthday(db *gorm.DB, card vcard.Card, current *models.Contac
 		}
 		return ImportContactVCardFields(db, vcard.Card{vcard.FieldBirthday: card[vcard.FieldBirthday]}, current.ID, current.VaultID, "")
 	}
-	currentYear, currentMonth, currentDay := vCardCalendarDay(birthday)
-	// A reduced BDAY explicitly removes the year, even a stored year zero.
+	return replaceVCardDate(db, current, birthday, year, month, day)
+}
+
+// ReconcilePeerAnniversary applies the single date that Bonds publishes.
+// The caller holds the contact lock and supplies its preloaded dates. Ordinary
+// device edits may omit unsupported fields and must not erase this projection.
+func ReconcilePeerAnniversary(db *gorm.DB, card vcard.Card, current *models.Contact) error {
+	value, err := peerAnniversaryValue(card)
+	if err != nil {
+		return err
+	}
+	return reconcileAnniversaryDate(db, current, value)
+}
+
+func peerAnniversaryValue(card vcard.Card) (string, error) {
+	fields := card[vcard.FieldAnniversary]
+	if aliases := card["X-ANNIVERSARY"]; len(aliases) > 0 {
+		if len(fields) > 0 || davCardVersion(card) != "3.0" {
+			return "", ErrVCardInvalidData
+		}
+		fields = aliases
+	}
+	if len(fields) > 0 {
+		if len(fields) != 1 || fields[0] == nil || fields[0].Group != "" {
+			return "", ErrVCardInvalidData
+		}
+		// Accept exactly the Gregorian forms covered by our revision
+		// comparison. Dropping other metadata would acknowledge a lossy PUT.
+		field := davCalendarField(vcard.FieldAnniversary, fields[0])
+		if field == fields[0] || len(field.Params) != 0 {
+			return "", ErrVCardInvalidData
+		}
+		return field.Value, nil
+	}
+	return "", nil
+}
+
+func reconcileAnniversaryDate(db *gorm.DB, current *models.Contact, value string) error {
+	year, month, day := parseBirthdayString(value)
+	date := contactAnniversaryImportantDate(current.ImportantDates)
+	if date == nil {
+		if month == 0 {
+			return nil
+		}
+		date = &models.ContactImportantDate{ContactID: current.ID, Label: "Anniversary"}
+		setVCardDate(date, year, month, day)
+		return models.CreateCalendarRecord(db, current.VaultID, date)
+	}
+	// A delete must not expose a second anniversary in place of the
+	// deleted value, or let a retried PUT delete that independent date.
+	if month == 0 {
+		for i := range current.ImportantDates {
+			other := &current.ImportantDates[i]
+			if other.ID != date.ID && isAnniversaryImportantDate(other) && formatImportantDateVCardValue(other) != "" {
+				return ErrVCardUnsafeReplacement
+			}
+		}
+	}
+	return replaceVCardDate(db, current, date, year, month, day)
+}
+
+func replaceVCardDate(db *gorm.DB, current *models.Contact, date *models.ContactImportantDate, year, month, day int) error {
+	currentYear, currentMonth, currentDay := vCardCalendarDay(date)
+	// A reduced date explicitly removes the year, even a stored year zero.
 	sameYear := (currentYear == nil && year == 0) || (currentYear != nil && year != 0 && *currentYear == year)
-	if incoming != "" && sameYear && currentMonth != nil && currentDay != nil && *currentMonth == month && *currentDay == day {
+	if month != 0 && sameYear && currentMonth != nil && currentDay != nil && *currentMonth == month && *currentDay == day {
 		return nil
 	}
 	// The Gregorian projection cannot edit a lunar source or a separately synced
-	// calendar event. Only that birthday is protected, never unrelated dates.
-	if (birthday.CalendarType != "" && birthday.CalendarType != "gregorian") || birthday.IsAgeBased || birthday.DistantURI != nil || birthday.Vcalendar != nil {
-		return fmt.Errorf("%w: edit this birthday's calendar data in Bonds", ErrVCardUnsafeReplacement)
+	// calendar event. Unrelated dates remain editable.
+	if (date.CalendarType != "" && date.CalendarType != "gregorian") || date.IsAgeBased || date.DistantURI != nil || date.Vcalendar != nil {
+		return fmt.Errorf("%w: edit this date's calendar data in Bonds", ErrVCardUnsafeReplacement)
 	}
 	// Both device PUT and subscription pull can supersede an editor
 	// request still in transit. A mere echo above must not do so.
-	if err := orderContactEdit(db, current.ID, nil, []string{dateResource(birthday.ID)}); err != nil {
+	if err := orderContactEdit(db, current.ID, nil, []string{dateResource(date.ID)}); err != nil {
 		return err
 	}
-	if incoming == "" {
-		return NewImportantDateService(db).delete(birthday.ID, current.ID, current.VaultID)
+	if month == 0 {
+		return NewImportantDateService(db).delete(date.ID, current.ID, current.VaultID)
 	}
-	birthday.CalendarType = "gregorian"
-	birthday.OriginalYear, birthday.OriginalMonth, birthday.OriginalDay = nil, nil, nil
-	birthday.Year = nil
-	birthday.Month, birthday.Day = &month, &day
-	birthday.DatePrecision = importantDatePrecisionMonthDay
-	birthday.IsYearUnknown = year == 0
-	if year != 0 {
-		birthday.Year = &year
-		birthday.DatePrecision = importantDatePrecisionFull
-	}
-	if err := updateContactRecord(db, birthday, current.ID, current.VaultID, ErrImportantDateNotFound,
+	setVCardDate(date, year, month, day)
+	if err := updateContactRecord(db, date, current.ID, current.VaultID, ErrImportantDateNotFound,
 		"year", "month", "day", "date_precision",
 		"is_year_unknown", "calendar_type", "original_year", "original_month", "original_day",
 	); err != nil {
 		return err
 	}
 	// Keep reminder identities, recipients and delivery history; pending schedules
-	// must follow the edited birthday instead of continuing to notify on its old day.
-	reminders, err := linkedReminders(db, birthday)
+	// must follow the edited date instead of continuing to notify on its old day.
+	reminders, err := linkedReminders(db, date)
 	if err != nil {
 		return err
 	}
 	for i := range reminders {
-		if err := syncLinkedReminderDate(db, current.VaultID, &reminders[i], birthday); err != nil {
+		if err := syncLinkedReminderDate(db, current.VaultID, &reminders[i], date); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func setVCardDate(date *models.ContactImportantDate, year, month, day int) {
+	date.CalendarType = "gregorian"
+	date.OriginalYear, date.OriginalMonth, date.OriginalDay = nil, nil, nil
+	date.Year = nil
+	date.Month, date.Day = &month, &day
+	date.DatePrecision = importantDatePrecisionMonthDay
+	date.IsYearUnknown = year == 0
+	if year != 0 {
+		date.Year = &year
+		date.DatePrecision = importantDatePrecisionFull
+	}
 }
 
 func reconcileVCardInformation(db *gorm.DB, card vcard.Card, current *models.Contact, accountID string) error {

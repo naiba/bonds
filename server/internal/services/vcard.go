@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/dto"
@@ -652,6 +653,13 @@ func contactBirthdayImportantDate(dates []models.ContactImportantDate) *models.C
 }
 
 func contactAnniversaryVCardValue(dates []models.ContactImportantDate) string {
+	if date := contactAnniversaryImportantDate(dates); date != nil {
+		return formatImportantDateVCardValue(date)
+	}
+	return ""
+}
+
+func contactAnniversaryImportantDate(dates []models.ContactImportantDate) *models.ContactImportantDate {
 	// Preload order can change after an UPDATE. Keep the earliest
 	// eligible record consistent across export, sync and receipt checks.
 	var first *models.ContactImportantDate
@@ -661,10 +669,7 @@ func contactAnniversaryVCardValue(dates []models.ContactImportantDate) string {
 			first = date
 		}
 	}
-	if first == nil {
-		return ""
-	}
-	return formatImportantDateVCardValue(first)
+	return first
 }
 
 func formatImportantDateVCardValue(date *models.ContactImportantDate) string {
@@ -723,9 +728,32 @@ func ContactNameFromVCard(card vcard.Card, deviceContact *models.Contact) *vcard
 		given := card.Value(vcard.FieldFormattedName)
 		given = trimFormattedComponent(given, name.HonorificPrefix, true)
 		given = trimFormattedComponent(given, name.HonorificSuffix, false)
-		name.GivenName = trimFormattedComponent(given, name.AdditionalName, false)
+		name.GivenName, name.FamilyName = splitFormattedName(given, name.AdditionalName)
 	}
 	return name
+}
+
+// A partial N can have only a middle name even when FN includes a
+// family name. Split at the last whole match in display order so earlier
+// repetitions survive. With no match there is no basis for guessing a split.
+func splitFormattedName(formatted, middle string) (string, string) {
+	middle = strings.TrimSpace(middle)
+	if middle != "" {
+		for end := len(formatted); end >= len(middle); {
+			i := strings.LastIndex(formatted[:end], middle)
+			if i < 0 {
+				break
+			}
+			before, after := formatted[:i], formatted[i+len(middle):]
+			left, _ := utf8.DecodeLastRuneInString(before)
+			right, _ := utf8.DecodeRuneInString(after)
+			if (before == "" || unicode.IsSpace(left)) && (after == "" || unicode.IsSpace(right)) {
+				return strings.TrimSpace(before), strings.TrimSpace(after)
+			}
+			end = i
+		}
+	}
+	return formatted, ""
 }
 
 // Require a whole component at the edge, so Dr cannot shorten Drake.

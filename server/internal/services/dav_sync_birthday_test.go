@@ -470,15 +470,16 @@ func TestSubscriptionFormattedName(t *testing.T) {
 	}})
 	var id string
 	for _, step := range []struct {
-		tag, fn, first, export, day string
-		created, updated            int
+		tag, fn, first, family, export, day string
+		created, updated                    int
 	}{
-		{"spring", "Dr Rose II", "", "Dr Rose II", "11", 1, 0},
-		{"summer", "June", "June", "Dr June Rose II", "12", 0, 1},
-		{"autumn", "Dr Rose II", "", "Dr Rose II", "13", 0, 1},
-		{"autumn", "Dr Rose II", "", "Dr Rose II", "13", 0, 0},
-		{"winter", "Snow\\NDrop", "Snow\nDrop", "Dr Snow\nDrop Rose II", "14", 0, 1},
-		{"winter", "Snow\\NDrop", "Snow\nDrop", "Dr Snow\nDrop Rose II", "14", 0, 0},
+		{"spring", "Dr Rose II", "", "", "Dr Rose II", "11", 1, 0},
+		{"summer", "June", "June", "", "Dr June Rose II", "12", 0, 1},
+		{"autumn", "Dr Rose II", "", "", "Dr Rose II", "13", 0, 1},
+		{"autumn", "Dr Rose II", "", "", "Dr Rose II", "13", 0, 0},
+		{"harvest", "Dr June Rose Grove II", "June", "Grove", "Dr June Rose Grove II", "13", 0, 1},
+		{"winter", "Snow\\NDrop", "Snow\nDrop", "", "Dr Snow\nDrop Rose II", "14", 0, 1},
+		{"winter", "Snow\\NDrop", "Snow\nDrop", "", "Dr Snow\nDrop Rose II", "14", 0, 0},
 	} {
 		obj.ETag = step.tag
 		var err error
@@ -493,7 +494,7 @@ func TestSubscriptionFormattedName(t *testing.T) {
 		}
 		person := people[0]
 		id = person.ID
-		for _, term := range []string{"Rose", "June", "Snow"} {
+		for _, term := range []string{"Rose", "June", "Snow", "Grove"} {
 			hits, err := index.Search(vault, term, 1, 10)
 			checkDavPublication(t, err)
 			want := strings.Contains(step.export, term)
@@ -508,7 +509,7 @@ func TestSubscriptionFormattedName(t *testing.T) {
 		checkDavPublication(t, pull.db.First(&book, "id=?", sub.ID).Error)
 		card := BuildContactVCard(&person)
 		t.Logf("%s first=%q FN=%q N=%q birthday=%q result=%+v", step.tag, ptrToStr(person.FirstName), card.Value("FN"), card.Value("N"), card.Value("BDAY"), result)
-		if ptrToStr(person.FirstName) != step.first || card.Value("FN") != step.export || card.Value("N") != ";"+step.first+";Rose;Dr;II" || len(person.ImportantDates) != 1 || card.Value("BDAY") != "1992-04-"+step.day || state.DistantEtag != step.tag || ptrToStr(book.DistantSyncToken) != step.tag || state.PushRequested {
+		if ptrToStr(person.FirstName) != step.first || card.Value("FN") != step.export || card.Value("N") != step.family+";"+step.first+";Rose;Dr;II" || len(person.ImportantDates) != 1 || card.Value("BDAY") != "1992-04-"+step.day || state.DistantEtag != step.tag || ptrToStr(book.DistantSyncToken) != step.tag || state.PushRequested {
 			t.Errorf("%s invalid name, date or revision, expected %q", step.tag, step.export)
 		}
 	}

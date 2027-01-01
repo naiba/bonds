@@ -581,3 +581,38 @@ func TestImportLegacySocialReferences(t *testing.T) {
 		calendarRowCount(t, svc.db, &models.Contact{}, 3)
 	}
 }
+
+func TestVCardPartialNameRoundTrip(t *testing.T) {
+	svc, _, vault, user := setupVCardTest(t)
+	for _, tc := range []struct{ n, fn, export, parts string }{
+		{";;Middle;;", "Given Middle Family", "Given Middle Family", "Family;Given;Middle;;"},
+		{";;Middle;;", "Middle Family", "Middle Family", "Family;;Middle;;"},
+		{";;Middle;;", "Given Middle Middle Family", "Given Middle Middle Family", "Family;Given Middle;Middle;;"},
+		{";;Middle;;", "Given Middleton", "Given Middleton Middle", ";Given Middleton;Middle;;"},
+		{";;Blue Rose;Dr;II", "Dr June Blue Rose Green II", "Dr June Blue Rose Green II", "Green;June;Blue Rose;Dr;II"},
+		{"Family;Middle;Middle;;", "Middle Family", "Middle Middle Family", "Family;Middle;Middle;;"},
+	} {
+		t.Run(tc.fn+tc.n, func(t *testing.T) {
+			data := "BEGIN:VCARD\r\nVERSION:4.0\r\nN:" + tc.n + "\r\nFN:" + tc.fn + "\r\nEND:VCARD\r\n"
+			result, err := svc.ImportVCard(vault, user, strings.NewReader(data))
+			if err != nil || result.ImportedCount != 1 {
+				t.Fatal("import", err)
+			}
+			for range 2 {
+				wire, err := svc.ExportContact(result.Contacts[0].ID, vault)
+				if err != nil {
+					t.Fatal(err)
+				}
+				card := mustDecodeVCard(t, wire)
+				t.Logf("FN=%q N=%q", card.Value("FN"), card.Value("N"))
+				if card.Value("FN") != tc.export || card.Value("N") != tc.parts {
+					t.Fatalf("want FN=%q N=%q", tc.export, tc.parts)
+				}
+				result, err = svc.ImportVCard(vault, user, strings.NewReader(string(wire)))
+				if err != nil || result.ImportedCount != 1 {
+					t.Fatal("reimport", err)
+				}
+			}
+		})
+	}
+}

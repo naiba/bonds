@@ -217,12 +217,15 @@ func (s *NotificationService) Toggle(id uint, userID string) (*dto.NotificationC
 				return ErrNotificationChannelNotVerified
 			}
 		}
-		// 手动重新启用后，不能让下一次失败立刻再次停用渠道。
+		// A failure pause still maintains schedules, including due retries.
+		// Rebuilding from now would discard them. Only a voluntary pause
+		// makes the recipient newly eligible for future occurrences.
+		rebuild := !ch.DisabledByFailures
 		ch.Fails = 0
 		ch.FailureResetAt = nextFailureReset(ch.FailureResetAt, time.Now())
 		ch.DisabledByFailures = false
 		ch.Active = true
-		return saveChannel(tx, ch, true, "active", "verified_at", "fails", "failure_reset_at", "disabled_by_failures")
+		return saveChannel(tx, ch, rebuild, "active", "verified_at", "fails", "failure_reset_at", "disabled_by_failures")
 	})
 	if errors.Is(err, ErrNotificationChannelNotVerified) {
 		s.resendChannelVerification(ch, userID)

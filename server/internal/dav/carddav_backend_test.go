@@ -885,3 +885,90 @@ func TestCardDAVBirthdayBeforeDelayedEditor(t *testing.T) {
 		})
 	}
 }
+
+func TestCardDAVPeerAnniversaryProtection(t *testing.T) {
+	backend, db, ctx, vault, user := setupCardDAVTest(t)
+	peer := context.WithValue(ctx, cardDAVPublicationSource{}, "peer")
+	person := createTestContact(t, db, vault, user, "Oak", "Branch")
+	path := "/dav/addressbooks/" + user + "/" + vault + "/" + person.ID + ".vcf"
+	dates := services.NewImportantDateService(db)
+	date, err := dates.Create(person.ID, vault, dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(5), Day: new(14), Year: new(2001), DatePrecision: "full", RemindMe: new(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := backend.GetAddressObject(ctx, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := obj.Card
+	if card.Value("X-ANNIVERSARY") != "2001-05-14" {
+		t.Fatalf("expected v3 date, got %q", card.Value("X-ANNIVERSARY"))
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-02-30")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("accepted invalid date")
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-06-11")
+	card.AddValue("ANNIVERSARY", "2011-03-02")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("accepted conflicting dates")
+	}
+	delete(card, "ANNIVERSARY")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err != nil {
+		t.Fatal(err)
+	}
+	var r models.ContactReminder
+	if err := db.First(&r, "important_date_id=?", date.ID).Error; err != nil || r.Month == nil || *r.Month != 6 || r.Day == nil || *r.Day != 11 {
+		t.Fatalf("linked reminder not updated: %v", err)
+	}
+	other, err := dates.Create(person.ID, vault, dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(8), Day: new(17), Year: new(2003), DatePrecision: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(card, "X-ANNIVERSARY")
+	for range 2 {
+		if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+			t.Error("accepted ambiguous anniversary deletion")
+		}
+		var count int64
+		if err := db.Model(&models.ContactImportantDate{}).Where("id IN ?", []uint{date.ID, other.ID}).Count(&count).Error; err != nil || count != 2 {
+			t.Fatalf("ambiguous deletion left %d dates: %v", count, err)
+		}
+	}
+	if err := dates.Delete(other.ID, person.ID, vault); err != nil {
+		t.Fatal(err)
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-06-11")
+	if err := db.Model(&models.ContactImportantDate{}).Where("id=?", date.ID).Update("distant_uri", "calendar/event.ics").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err != nil {
+		t.Fatal("protected echo", err)
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-07-11")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("overwrote protected date")
+	}
+	delete(card, "X-ANNIVERSARY")
+	if _, err := backend.PutAddressObject(ctx, path, card, nil); err != nil {
+		t.Fatal("ordinary device omission", err)
+	}
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("removed protected date")
+	}
+	if _, err := services.NewCardDAVMemberSyncService(db).Update(vault, user, dto.UpdateCardDAVMemberSyncRequest{Match: "all", SyncFields: []string{"phone"}}); err != nil {
+		t.Fatal(err)
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-08-11")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("acknowledged excluded date")
+	}
+	delete(card, "X-ANNIVERSARY")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err != nil {
+		t.Fatal("excluded omission", err)
+	}
+	var kept models.ContactImportantDate
+	if err := db.First(&kept, date.ID).Error; err != nil || kept.Month == nil || *kept.Month != 6 || kept.DistantURI == nil {
+		t.Fatal("lost external anniversary", err)
+	}
+}
