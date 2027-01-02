@@ -1,4 +1,4 @@
-import { getCalendarSystem } from "@/utils/calendar";
+import { getCalendarSystem, tryConvertCalendarDate } from "@/utils/calendar";
 import type { CalendarType } from "@/utils/calendar";
 import type { ImportantDatePrecision } from "./calendarDatePickerValue";
 
@@ -25,21 +25,14 @@ export function formatCalendarDatePickerPreview({
     return "";
   }
 
-  if (calendarType === "gregorian") {
-    const lunarSystem = getCalendarSystem("lunar");
-    const lunarDate = lunarSystem.fromGregorian({
-      day: selectedDay,
-      month: selectedMonth,
-      year: selectedYear,
-    });
-    return `${lunarLabel}: ${lunarSystem.formatDate(lunarDate)}`;
-  }
-
-  const calendarSystem = getCalendarSystem(calendarType);
-  const gregorianDate = calendarSystem.toGregorian({
+  const target = calendarType === "gregorian" ? "lunar" : "gregorian";
+  const converted = tryConvertCalendarDate(calendarType, target, {
     day: selectedDay,
     month: selectedMonth,
     year: selectedYear,
   });
-  return `${gregorianLabel}: ${gregorianDate.year}-${String(gregorianDate.month).padStart(2, "0")}-${String(gregorianDate.day).padStart(2, "0")}`;
+  if (!converted) return "";
+
+  const label = target === "lunar" ? lunarLabel : gregorianLabel;
+  return `${label}: ${getCalendarSystem(target).formatDate(converted)}`;
 }

@@ -35,7 +35,7 @@ func TestJobChangesRejectDelayedSubscriptionPull(t *testing.T) {
 					t.Fatal(err)
 				}
 				if !firstSync {
-					if err := f.push.clientService.UpdateSyncStatus(f.subscriptionID, nil); err != nil {
+					if err := f.push.clientService.UpdateSyncStatus(&models.AddressBookSubscription{ID: f.subscriptionID}, nil, time.Now()); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -122,7 +122,11 @@ func TestJobChangesRejectDelayedSubscriptionPull(t *testing.T) {
 					}
 					expectedState := stateBefore
 					expectedState.RejectedEtag = "delayed-remote-revision"
-					if !reflect.DeepEqual(expectedState, stateAfter) {
+					// The rejection records the local edit it observed. The
+					// accepted revision and publication receipt must stay intact.
+					expectedState.RejectedLocalAt = contactBefore.LastUpdatedAt
+					expectedState.RejectedDigest = davCardDigest(stale)
+					if expectedState.RejectedLocalAt == nil || expectedState.RejectedDigest == "" || !reflect.DeepEqual(expectedState, stateAfter) {
 						t.Fatalf("conflicting pull replaced successful push state: before=%+v after=%+v", stateBefore, stateAfter)
 					}
 					card, err := f.push.vcardService.ExportContactToVCard(id, f.vaultID)
@@ -160,7 +164,7 @@ func TestSubscriptionPullPreservesLegacyTitleUpdates(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !firstSync {
-				if err := clients.UpdateSyncStatus(sub.ID, nil); err != nil {
+				if err := clients.UpdateSyncStatus(&models.AddressBookSubscription{ID: sub.ID}, nil, time.Now()); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -224,7 +228,7 @@ func TestJobPullChecksConflictAfterWaitingForDeletion(t *testing.T) {
 	if err := f.push.db.Model(&models.AddressBookSubscription{}).Where("id = ?", f.subscriptionID).Update("sync_way", SyncWayBoth).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := f.push.clientService.UpdateSyncStatus(f.subscriptionID, nil); err != nil {
+	if err := f.push.clientService.UpdateSyncStatus(&models.AddressBookSubscription{ID: f.subscriptionID}, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := f.push.vcardService.ExportContactToVCard(id, f.vaultID)

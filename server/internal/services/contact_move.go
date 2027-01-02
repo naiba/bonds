@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
@@ -62,22 +65,41 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 	var movedContacts []models.Contact
 	var quickFactFilesToDelete []models.File
 	var sourceDAVDeleteTargets []contactRemoteDeletionTarget
+	var destinationRequests []davPublicationRequest
 	var responses []dto.ContactResponse
 	var reindexedContacts []models.Contact
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		if currentVaultID != targetVaultID {
+			// Serialize arrivals with CalDAV creations before locking contacts.
+			if err := LockCalendarCollection(tx, targetVaultID); err != nil {
+				return err
+			}
+		}
 		if err := validateMoveVaultsAndTargetAccess(tx, currentVaultID, targetVaultID, userID); err != nil {
 			return err
+		}
+		var destinationBooks []models.AddressBookSubscription
+		if s.davPushService != nil && currentVaultID != targetVaultID {
+			var err error
+			destinationBooks, err = lockPushSubscriptions(tx, targetVaultID)
+			if err != nil {
+				return err
+			}
 		}
 		contacts, err := loadMovableContacts(tx, uniqueContactIDs, currentVaultID)
 		if err != nil {
 			return err
 		}
 		if currentVaultID != targetVaultID {
-			sourceTargets, err := captureMovedContactSourceDAVDeleteTargets(tx, uniqueContactIDs, currentVaultID)
-			if err != nil {
+			if err := lockReminderMemberships(tx, targetVaultID); err != nil {
 				return err
 			}
-			sourceDAVDeleteTargets = sourceTargets
+			if s.davPushService != nil {
+				sourceDAVDeleteTargets, err = retireDavPublications(tx, uniqueContactIDs, currentVaultID)
+				if err != nil {
+					return err
+				}
+			}
 			if err := updateBatchFirstMetThrough(tx, uniqueContactIDs, currentVaultID); err != nil {
 				return err
 			}
@@ -95,10 +117,16 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 				return err
 			}
 			quickFactFilesToDelete = filesToDelete
-			if err := rescheduleMovedContactReminders(tx, uniqueContactIDs); err != nil {
+			// Publish before locking recipients, as birthday creation does.
+			// Otherwise a creator holding the shared publication lock can
+			// wait for a user row while this move waits for the exclusive lock.
+			if err := moveFullyOwnedTasks(tx, uniqueContactIDs, targetVaultID); err != nil {
 				return err
 			}
-			if err := moveFullyOwnedTasks(tx, uniqueContactIDs, targetVaultID); err != nil {
+			if err := checkMovedCalendarIdentities(tx, uniqueContactIDs, targetVaultID); err != nil {
+				return err
+			}
+			if err := rescheduleMovedContactReminders(tx, uniqueContactIDs, currentVaultID); err != nil {
 				return err
 			}
 			if err := moveFullyOwnedLoans(tx, uniqueContactIDs, targetVaultID); err != nil {
@@ -130,6 +158,17 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 			if err != nil {
 				return err
 			}
+			// A worker can stop during source withdrawal or between target
+			// books. Commit the target requests with the new ownership.
+			if len(destinationBooks) > 0 {
+				mappings, err := queueDavPushes(tx, &contact, destinationBooks)
+				if err != nil {
+					return err
+				}
+				if len(mappings) > 0 {
+					destinationRequests = append(destinationRequests, davPublicationRequest{contact.ID, mappings})
+				}
+			}
 			responses = append(responses, resp)
 			reindexedContacts = append(reindexedContacts, contact)
 		}
@@ -150,7 +189,7 @@ func (s *ContactMoveService) MoveMany(contactIDs []string, currentVaultID, targe
 	}
 
 	if currentVaultID != targetVaultID {
-		s.runMovedContactDAVLifecycle(uniqueContactIDs, sourceDAVDeleteTargets, targetVaultID)
+		s.runMovedContactDAVLifecycle(destinationRequests, sourceDAVDeleteTargets, targetVaultID)
 		if err := s.reindexMovedSearchDocuments(uniqueContactIDs, reindexedContacts, targetVaultID); err != nil {
 			log.Printf("[contact-move] failed to reindex moved search documents for target vault %s contacts %v: %v", targetVaultID, uniqueContactIDs, err)
 		}
@@ -162,12 +201,15 @@ func (s *ContactMoveService) reindexMovedSearchDocuments(contactIDs []string, co
 	if s.searchService == nil {
 		return nil
 	}
+	if s.searchService.db != nil {
+		return s.searchService.refreshOwnership(contactIDs)
+	}
+	// An engine without a database must use the committed move snapshot.
 	errs := make([]error, 0)
 	for i := range contacts {
 		contacts[i].VaultID = targetVaultID
-		if err := s.searchService.IndexContact(&contacts[i]); err != nil {
-			deleteErr := s.searchService.DeleteContact(contacts[i].ID)
-			errs = append(errs, fmt.Errorf("failed to reindex moved contact %s: %w", contacts[i].ID, errors.Join(err, deleteErr)))
+		if err := s.searchService.publishContact(&contacts[i], true); err != nil {
+			errs = append(errs, fmt.Errorf("failed to reindex moved contact %s: %w", contacts[i].ID, err))
 		}
 	}
 	var notes []models.Note
@@ -176,9 +218,8 @@ func (s *ContactMoveService) reindexMovedSearchDocuments(contactIDs []string, co
 		return errors.Join(errs...)
 	}
 	for i := range notes {
-		if err := s.searchService.IndexNote(&notes[i]); err != nil {
-			deleteErr := s.searchService.DeleteNote(notes[i].ID)
-			errs = append(errs, fmt.Errorf("failed to reindex moved note %d: %w", notes[i].ID, errors.Join(err, deleteErr)))
+		if err := s.searchService.publishNote(&notes[i], true); err != nil {
+			errs = append(errs, fmt.Errorf("failed to reindex moved note %d: %w", notes[i].ID, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -206,9 +247,7 @@ func validateMoveVaultsAndTargetAccess(tx *gorm.DB, currentVaultID, targetVaultI
 }
 
 func updateBatchFirstMetThrough(tx *gorm.DB, contactIDs []string, currentVaultID string) error {
-	return tx.Model(&models.Contact{}).
-		Where("vault_id = ? AND id IN ? AND first_met_through_contact_id IS NOT NULL AND first_met_through_contact_id NOT IN ?", currentVaultID, contactIDs, contactIDs).
-		Update("first_met_through_contact_id", nil).Error
+	return updateIntroducers(tx, tx.Where("vault_id = ? AND id IN ? AND first_met_through_contact_id IS NOT NULL AND first_met_through_contact_id NOT IN ?", currentVaultID, contactIDs, contactIDs), nil)
 }
 
 func moveAllContactRows(tx *gorm.DB, contactIDs []string, currentVaultID, targetVaultID string) error {
@@ -218,13 +257,26 @@ func moveAllContactRows(tx *gorm.DB, contactIDs []string, currentVaultID, target
 		Pluck("id", &noteIDs).Error; err != nil {
 		return err
 	}
+	// A peer UID belongs to its old address book. The target book may
+	// already publish another copy at the incoming primary key. Keep its
+	// href (including tombstones) and allocate a fresh one for the arrival.
+	var occupied []string
+	if err := tx.Unscoped().Model(&models.Contact{}).Where("vault_id = ? AND dav_uid IN ?", targetVaultID, contactIDs).Pluck("dav_uid", &occupied).Error; err != nil {
+		return err
+	}
 	if err := tx.Model(&models.Contact{}).Where("id IN ?", contactIDs).Updates(map[string]interface{}{
 		"vault_id":     targetVaultID,
+		"dav_uid":      nil,
 		"distant_uuid": nil,
 		"distant_etag": nil,
-		"distant_uri":  nil,
+		"distant_uri":  nil, "dav_filename_key": 0,
 	}).Error; err != nil {
 		return err
+	}
+	for _, id := range occupied {
+		if err := tx.Model(&models.Contact{}).Where("id = ?", id).UpdateColumn("dav_uid", uuid.NewString()).Error; err != nil {
+			return err
+		}
 	}
 	if err := tx.Model(&models.Note{}).Where("contact_id IN ? AND vault_id = ?", contactIDs, currentVaultID).Update("vault_id", targetVaultID).Error; err != nil {
 		return err
@@ -251,14 +303,18 @@ func moveAllContactRows(tx *gorm.DB, contactIDs []string, currentVaultID, target
 }
 
 func moveContactAddresses(tx *gorm.DB, contactIDs []string, currentVaultID, targetVaultID string) error {
-	var addressIDs []uint
-	if err := tx.Model(&models.ContactAddress{}).
-		Joins("JOIN addresses ON addresses.id = contact_address.address_id").
-		Where("contact_address.contact_id IN ? AND addresses.vault_id = ?", contactIDs, currentVaultID).
-		Pluck("DISTINCT contact_address.address_id", &addressIDs).Error; err != nil {
+	links, addresses, err := lockLinkedAddresses(tx, contactIDs, currentVaultID)
+	if err != nil {
 		return err
 	}
-	for _, addressID := range addressIDs {
+	// Each matched history must follow the contact. A partial rebind would
+	// leave the source vault attached to the destination's contact.
+	expected := make(map[uint]int64, len(addresses))
+	for _, link := range links {
+		expected[link.AddressID]++
+	}
+	for _, sourceAddress := range addresses {
+		addressID := sourceAddress.ID
 		var outsideCount int64
 		if err := tx.Model(&models.ContactAddress{}).
 			Where("address_id = ? AND contact_id NOT IN ?", addressID, contactIDs).
@@ -272,29 +328,31 @@ func moveContactAddresses(tx *gorm.DB, contactIDs []string, currentVaultID, targ
 			continue
 		}
 
-		var sourceAddress models.Address
-		if err := tx.First(&sourceAddress, addressID).Error; err != nil {
-			return err
-		}
 		copiedAddress := models.Address{
 			VaultID:       targetVaultID,
 			AddressTypeID: sourceAddress.AddressTypeID,
-			Line1:         cloneStringPtr(sourceAddress.Line1),
-			Line2:         cloneStringPtr(sourceAddress.Line2),
-			City:          cloneStringPtr(sourceAddress.City),
-			Province:      cloneStringPtr(sourceAddress.Province),
-			PostalCode:    cloneStringPtr(sourceAddress.PostalCode),
-			Country:       cloneStringPtr(sourceAddress.Country),
-			Latitude:      cloneFloat64Ptr(sourceAddress.Latitude),
-			Longitude:     cloneFloat64Ptr(sourceAddress.Longitude),
+			// The same address text can encode either list or literal commas.
+			ComponentLists: maps.Clone(sourceAddress.ComponentLists),
+			Line1:          cloneStringPtr(sourceAddress.Line1),
+			Line2:          cloneStringPtr(sourceAddress.Line2),
+			City:           cloneStringPtr(sourceAddress.City),
+			Province:       cloneStringPtr(sourceAddress.Province),
+			PostalCode:     cloneStringPtr(sourceAddress.PostalCode),
+			Country:        cloneStringPtr(sourceAddress.Country),
+			Latitude:       cloneFloat64Ptr(sourceAddress.Latitude),
+			Longitude:      cloneFloat64Ptr(sourceAddress.Longitude),
 		}
 		if err := tx.Create(&copiedAddress).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&models.ContactAddress{}).
+		result := tx.Model(&models.ContactAddress{}).
 			Where("address_id = ? AND contact_id IN ?", addressID, contactIDs).
-			Update("address_id", copiedAddress.ID).Error; err != nil {
-			return err
+			Update("address_id", copiedAddress.ID)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != expected[addressID] {
+			return ErrAddressNotFound
 		}
 	}
 	return nil
@@ -430,23 +488,34 @@ func findMatchingQuickFactTemplate(tx *gorm.DB, targetVaultID string, translatio
 	return &id, nil
 }
 
-func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string) error {
+func rescheduleMovedContactReminders(tx *gorm.DB, contactIDs []string, sourceVaultID string) error {
 	var reminders []models.ContactReminder
-	if err := tx.Where("contact_id IN ?", contactIDs).Find(&reminders).Error; err != nil {
+	if err := reminderWrite(tx).Where("contact_id IN ?", contactIDs).Order("id").Find(&reminders).Error; err != nil {
 		return err
 	}
 	if len(reminders) == 0 {
 		return nil
 	}
-	reminderIDs := make([]uint, len(reminders))
-	for i := range reminders {
-		reminderIDs[i] = reminders[i].ID
-	}
-	if err := tx.Where("contact_reminder_id IN ? AND triggered_at IS NULL", reminderIDs).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
+	if err := lockRecipientsForReminders(tx, tx.Where("contact_id IN ?", contactIDs), sourceVaultID); err != nil {
 		return err
 	}
+	// A legacy row can be a continuing member's only overdue delivery.
+	// Resolve its day before clearing future projections, or roll back
+	// the move with the original schedules intact.
+	ids := tx.Model(&models.ContactReminder{}).Select("id").Where("contact_id IN ?", contactIDs)
+	schedules := tx.Model(&models.ContactReminderScheduled{}).Where("contact_reminder_id IN (?)", ids)
+	if err := reconcileLegacySchedules(tx, schedules, time.Now().UTC()); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
 	for i := range reminders {
-		if err := scheduleReminderForVaultUsers(tx, &reminders[i]); err != nil {
+		r := &reminders[i]
+		if err := deletePendingReminders(futureReminderProjections(tx, now), "contact_reminder_id = ?", r.ID); err != nil {
+			return err
+		}
+		continuing := reminderRecipients(tx).
+			Joins("JOIN user_vault old ON old.user_id = v.user_id AND old.vault_id = ?", sourceVaultID)
+		if err := reconcileReminderAudience(tx, r, continuing, now); err != nil {
 			return err
 		}
 	}
@@ -524,7 +593,7 @@ func cleanSourceScopedMovePivots(tx *gorm.DB, contactIDs []string, currentVaultI
 
 func cleanMovedContactDavState(tx *gorm.DB, contactIDs []string, currentVaultID string) error {
 	sourceSubscriptionIDs := tx.Model(&models.AddressBookSubscription{}).Select("id").Where("vault_id = ?", currentVaultID)
-	if err := tx.Where("contact_id IN ? AND address_book_subscription_id IN (?)", contactIDs, sourceSubscriptionIDs).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+	if err := removeDavMappings(tx, tx.Where("contact_id IN ? AND address_book_subscription_id IN (?)", contactIDs, sourceSubscriptionIDs).Where("retiring_uid IS NULL")); err != nil {
 		return err
 	}
 	if err := tx.Where("contact_id IN ? AND address_book_subscription_id IN (?)", contactIDs, sourceSubscriptionIDs).Delete(&models.DavSyncLog{}).Error; err != nil {

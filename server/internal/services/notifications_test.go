@@ -608,3 +608,141 @@ func TestNotificationToggle_UnprovenLoginAddressNeedsVerification(t *testing.T) 
 		t.Fatalf("channel must stay inactive and unverified: active=%v verified=%v", stored.Active, stored.VerifiedAt)
 	}
 }
+
+func TestNotificationRepeatVerificationPreservesDueReminder(t *testing.T) {
+	for _, scenario := range []string{"awaiting_scan", "retry_after_failure", "paused"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			svc := NewNotificationService(ctx.db)
+			if _, err := svc.Toggle(reminderChannelForTest(t, ctx).ID, ctx.userID); err != nil {
+				t.Fatal(err)
+			}
+			atReminderTime(t, "2026-06-01 08:00", func(t *testing.T) {
+				r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Visit", Type: "one_time", Year: new(2026), Month: new(6), Day: new(1),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ch, err := svc.Create(ctx.userID, dto.CreateNotificationChannelRequest{Type: "email", Content: "visit@example.test", PreferredTime: "09:00"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var original models.UserNotificationChannel
+				if err := ctx.db.First(&original, ch.ID).Error; err != nil || original.VerificationToken == nil || original.Active {
+					t.Fatalf("expected unverified channel: %v", err)
+				}
+				token := *original.VerificationToken
+				verify := func() {
+					t.Helper()
+					if err := svc.Verify(ch.ID, ctx.userID, token); err != nil {
+						t.Fatal(err)
+					}
+				}
+				verify()
+				verified := time.Now()
+				due := onlyPendingReminder(t, ctx, r.ID)
+				if due.UserNotificationChannelID != ch.ID || !due.ScheduledAt.Equal(verified.Add(time.Hour)) {
+					t.Fatal("first confirmation did not schedule the visit")
+				}
+				time.Sleep(61 * time.Minute)
+				failures := 0
+				if scenario == "retry_after_failure" {
+					failed := &mockMailer{sendErr: errors.New("offline")}
+					NewReminderSchedulerService(ctx.db, failed, nil).ProcessDueReminders()
+					if len(failed.calls) != 1 {
+						t.Fatal("missing failure attempt")
+					}
+					failures = 1
+				}
+				paused := scenario == "paused"
+				if paused {
+					if _, err := svc.Toggle(ch.ID, ctx.userID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := svc.Verify(ch.ID, ctx.userID, "wrong"); !errors.Is(err, ErrInvalidVerificationToken) {
+					t.Errorf("wrong token: %v", err)
+				}
+				if err := svc.Verify(ch.ID, "another-user", token); !errors.Is(err, ErrNotificationChannelNotFound) {
+					t.Errorf("other user: %v", err)
+				}
+				verify()
+				var current models.UserNotificationChannel
+				if err := ctx.db.First(&current, ch.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if current.VerifiedAt == nil || !current.VerifiedAt.Equal(verified) || current.Active == paused || current.Fails != failures {
+					t.Errorf("reverification changed verified_at=%v active=%v fails=%d", current.VerifiedAt, current.Active, current.Fails)
+				}
+				if got := onlyPendingReminder(t, ctx, r.ID); got.ID != due.ID || !got.ScheduledAt.Equal(due.ScheduledAt) {
+					t.Error("replaced pending delivery")
+				}
+				m := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, m, nil)
+				scheduler.ProcessDueReminders()
+				scheduler.ProcessDueReminders()
+				if (paused && len(m.calls) != 0) || (!paused && (len(m.calls) != 1 || m.calls[0].To != original.Content)) {
+					t.Errorf("paused=%v deliveries=%+v", paused, m.calls)
+				}
+			})
+		})
+	}
+}
+
+func TestNotificationEquivalentTimePreservesDueReminder(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		retry    bool
+	}{
+		{"", "09:00", false}, {"09:00", "", false},
+		{"", "09:00", true}, {"09:00", "", true},
+	} {
+		name := "due_"
+		if tc.retry {
+			name = "retry_"
+		}
+		t.Run(name+tc.from+"_to_"+tc.to, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			atReminderTime(t, "2026-06-01 08:00", func(t *testing.T) {
+				ch := reminderChannelForTest(t, ctx)
+				svc := NewNotificationService(ctx.db)
+				req := dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: tc.from}
+				if _, err := svc.Update(ch.ID, ctx.userID, req); err != nil {
+					t.Fatal(err)
+				}
+				r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Visit", Type: "one_time", Year: new(2026), Month: new(6), Day: new(1),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				due := onlyPendingReminder(t, ctx, r.ID)
+				time.Sleep(61 * time.Minute)
+				if tc.retry {
+					failed := &mockMailer{sendErr: errors.New("offline")}
+					NewReminderSchedulerService(ctx.db, failed, nil).ProcessDueReminders()
+					if len(failed.calls) != 1 || reminderChannelForTest(t, ctx).Fails != 1 {
+						t.Fatal("missing failed attempt")
+					}
+				}
+				req.Label, req.PreferredTime = "Primary", tc.to
+				updated, err := svc.Update(ch.ID, ctx.userID, req)
+				if err != nil || updated.Label != req.Label || updated.PreferredTime != tc.to {
+					t.Fatalf("channel update %+v %v", updated, err)
+				}
+				after := onlyPendingReminder(t, ctx, r.ID)
+				if after.ID != due.ID || !after.ScheduledAt.Equal(due.ScheduledAt) {
+					t.Errorf("replaced pending %d with %d", due.ID, after.ID)
+				}
+				m := &mockMailer{}
+				scan := NewReminderSchedulerService(ctx.db, m, nil)
+				scan.ProcessDueReminders()
+				scan.ProcessDueReminders()
+				if len(m.calls) != 1 || m.calls[0].To != ch.Content || reminderChannelForTest(t, ctx).Fails != 0 {
+					t.Errorf("unexpected delivery after edit: %+v", m.calls)
+				}
+			})
+		})
+	}
+}

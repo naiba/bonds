@@ -1,16 +1,20 @@
+import { useState } from "react";
 import { Form, Input, Select, Switch } from "antd";
-import type { FormInstance } from "antd/es/form";
+import { useTranslation } from "react-i18next";
 import CalendarDatePicker from "@/components/CalendarDatePicker";
+import { calendarDateRule } from "@/components/calendarDatePickerValue";
+import { useViewerToday } from "@/utils/dateFormat";
+import { buildDefaultImportantDatePickerValue } from "./importantDatesModuleHelpers";
 import type { ImportantDateTypeResponse } from "@/api";
 import { canScheduleImportantDateReminder } from "@/utils/importantDatePrecision";
 import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
 
 interface ImportantDatesModuleFormProps {
-  readonly form: FormInstance<ImportantDateFormValues>;
+  readonly formId: string;
+  readonly timeZone?: string;
+  readonly initialValues?: Partial<ImportantDateFormValues>;
   readonly dateTypes: readonly ImportantDateTypeResponse[];
-  readonly isLabelRequired: boolean;
   readonly altCalendar: boolean;
-  readonly canScheduleReminder: boolean;
   readonly labels: {
     readonly dateType: string;
     readonly selectType: string;
@@ -22,17 +26,36 @@ interface ImportantDatesModuleFormProps {
 }
 
 export default function ImportantDatesModuleForm({
-  form,
+  formId,
+  timeZone,
+  initialValues,
   dateTypes,
-  isLabelRequired,
   altCalendar,
-  canScheduleReminder,
   labels,
   onSubmit,
 }: ImportantDatesModuleFormProps) {
+  const { t } = useTranslation();
+  // Each keyed form owns its opening zone. A preference refresh must not
+  // change the reference day used to fill missing parts of this draft.
+  const [draftZone] = useState(timeZone);
+  const today = useViewerToday(draftZone);
+  const [form] = Form.useForm<ImportantDateFormValues>();
+  const selectedTypeId = Form.useWatch("contact_important_date_type_id", form);
+  const selectedType = dateTypes.find((dt) => dt.id === selectedTypeId);
+  const isLabelRequired = !selectedType?.internal_type;
+  const canScheduleReminder = canScheduleImportantDateReminder(
+    Form.useWatch("calendarDate", form),
+  );
   return (
     <Form
+      id={formId}
       form={form}
+      initialValues={
+        initialValues ?? {
+          calendarDate: buildDefaultImportantDatePickerValue(today),
+          remind_me: false,
+        }
+      }
       layout="vertical"
       onFinish={onSubmit}
       onValuesChange={(changedValues: Partial<ImportantDateFormValues>) => {
@@ -63,8 +86,10 @@ export default function ImportantDatesModuleForm({
               form.setFieldValue("label", matched.label);
             }
             if (
-              matched?.internal_type === "birthdate"
-              && canScheduleImportantDateReminder(form.getFieldValue("calendarDate"))
+              matched?.internal_type === "birthdate" &&
+              canScheduleImportantDateReminder(
+                form.getFieldValue("calendarDate"),
+              )
             ) {
               form.setFieldValue("remind_me", true);
             }
@@ -78,14 +103,30 @@ export default function ImportantDatesModuleForm({
       >
         <Input />
       </Form.Item>
-      <Form.Item name="calendarDate" label={labels.date} rules={[{ required: true }]}> 
+      <Form.Item
+        name="calendarDate"
+        label={labels.date}
+        rules={[
+          { required: true },
+          calendarDateRule(
+            t("calendar.year_required"),
+            t("calendar.invalid_lunar_day"),
+            t("common.required"),
+          ),
+        ]}
+      >
         <CalendarDatePicker
+          today={today}
           enableAlternativeCalendar={altCalendar}
           enableNoYear
           enableDatePrecision
         />
       </Form.Item>
-      <Form.Item name="remind_me" label={labels.remindMe} valuePropName="checked">
+      <Form.Item
+        name="remind_me"
+        label={labels.remindMe}
+        valuePropName="checked"
+      >
         <Switch disabled={!canScheduleReminder} />
       </Form.Item>
     </Form>

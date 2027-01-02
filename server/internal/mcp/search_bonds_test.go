@@ -62,7 +62,7 @@ func seedMCPAccessFixtures(t *testing.T, db *gorm.DB) {
 
 func setupMCPNameOrderTest(t *testing.T) *mcpNameOrderContext {
 	t.Helper()
-	db := testutil.SetupTestDB(t)
+	db := testutil.SetupConcurrentTestDB(t)
 	authSvc := services.NewAuthService(db, testutil.TestJWTConfig())
 	vaultSvc := services.NewVaultService(db)
 

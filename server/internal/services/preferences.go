@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/i18n"
@@ -97,19 +98,7 @@ func (s *PreferenceService) UpdateTimezone(userID string, req dto.UpdateTimezone
 	if err != nil {
 		return ErrInvalidTimezone
 	}
-	return s.db.Transaction(func(tx *gorm.DB) error {
-		timezoneChanged, err := userTimezonePreferenceChanged(tx, userID, timezone)
-		if err != nil {
-			return err
-		}
-		if err := tx.Model(&models.User{}).Where("id = ?", userID).Update("timezone", timezone).Error; err != nil {
-			return err
-		}
-		if timezoneChanged {
-			return rebuildPendingReminderSchedulesForUser(tx, userID)
-		}
-		return nil
-	})
+	return s.updatePreferences(userID, map[string]any{"timezone": timezone})
 }
 
 func (s *PreferenceService) UpdateLocale(userID string, req dto.UpdateLocaleRequest) error {
@@ -287,63 +276,50 @@ func (s *PreferenceService) UpdateAll(userID string, req dto.UpdatePreferencesRe
 	if len(updates) == 0 {
 		return s.Get(userID)
 	}
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		timezoneChanged := false
-		if timezone, ok := updates["timezone"].(string); ok {
-			changed, err := userTimezonePreferenceChanged(tx, userID, timezone)
-			if err != nil {
-				return err
-			}
-			timezoneChanged = changed
-		}
-		if err := tx.Model(&models.User{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
-			return err
-		}
-		if timezoneChanged {
-			return rebuildPendingReminderSchedulesForUser(tx, userID)
-		}
-		return nil
-	}); err != nil {
+	if err := s.updatePreferences(userID, updates); err != nil {
 		return nil, err
 	}
 	return s.Get(userID)
 }
 
-func userTimezonePreferenceChanged(db *gorm.DB, userID, timezone string) (bool, error) {
-	var user models.User
-	if err := db.Select("timezone").First(&user, "id = ?", userID).Error; err != nil {
-		return false, err
+func (s *PreferenceService) updatePreferences(userID string, updates map[string]any) error {
+	zone, changeZone := updates["timezone"].(string)
+	var repairErr error
+	if changeZone {
+		channels := channelsForReminderScheduling(s.db.Model(&models.UserNotificationChannel{})).
+			Select("id").Where("user_id = ?", userID)
+		repairErr = reconcilePendingForChannels(s.db, channels)
 	}
-	if user.Timezone == nil {
-		return true, nil
-	}
-	current, err := userTimezone.Normalize(*user.Timezone)
-	if err != nil {
-		return true, nil
-	}
-	return current != timezone, nil
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		var previous *time.Location
+		if changeZone {
+			var user models.User
+			if err := reminderWrite(tx).Select("timezone").First(&user, "id = ?", userID).Error; err != nil {
+				return err
+			}
+			previous = userLocation(&user)
+		}
+		if err := tx.Model(&models.User{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if changeZone && previous.String() != zone {
+			if repairErr != nil {
+				return repairErr
+			}
+			return rebuildPendingReminderSchedulesForUser(tx, userID, previous)
+		}
+		return nil
+	})
 }
 
-func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string) error {
-	var channelIDs []uint
-	if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ?", userID).Pluck("id", &channelIDs).Error; err != nil {
+func rebuildPendingReminderSchedulesForUser(db *gorm.DB, userID string, previous *time.Location) error {
+	var channels []models.UserNotificationChannel
+	if err := channelsForReminderScheduling(reminderWrite(db)).
+		Select("id").Where("user_id = ?", userID).Order("id").Find(&channels).Error; err != nil {
 		return err
 	}
-	if len(channelIDs) == 0 {
-		return nil
-	}
-	if err := db.Where("user_notification_channel_id IN ? AND triggered_at IS NULL", channelIDs).
-		Delete(&models.ContactReminderScheduled{}).Error; err != nil {
-		return err
-	}
-	var activeChannelIDs []uint
-	if err := db.Model(&models.UserNotificationChannel{}).
-		Where("id IN ? AND active = ?", channelIDs, true).
-		Pluck("id", &activeChannelIDs).Error; err != nil {
-		return err
-	}
-	for _, channelID := range activeChannelIDs {
-		if err := scheduleAllContactReminders(db, channelID, userID); err != nil {
+	for _, channel := range channels {
+		if err := scheduleChannelReminders(db, channel.ID, userID, true, previous); err != nil {
 			return err
 		}
 	}

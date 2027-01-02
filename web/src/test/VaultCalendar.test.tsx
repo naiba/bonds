@@ -44,11 +44,10 @@ function renderCalendar() {
 
 describe("VaultCalendar", () => {
   it("renders contact name with label for calendar dates", () => {
-    // Use current month so the date appears in the default panel view
-    // (panelDate defaults to dayjs(), so only current month dates are rendered)
+    // With no configured zone the viewer uses UTC.
     const now = new Date();
-    const currentMonth = now.getMonth() + 1;
-    const currentYear = now.getFullYear();
+    const currentMonth = now.getUTCMonth() + 1;
+    const currentYear = now.getUTCFullYear();
     mockUseQuery.mockImplementation((opts: { queryKey: unknown[] }) => {
       const key = opts.queryKey;
       if (Array.isArray(key) && key.includes("month")) {
@@ -85,7 +84,7 @@ describe("VaultCalendar", () => {
 
   it("renders yearly recurring reminders on every year, not only the stored year", () => {
     const now = new Date();
-    const currentMonth = now.getMonth() + 1;
+    const currentMonth = now.getUTCMonth() + 1;
     mockUseQuery.mockImplementation((opts: { queryKey: unknown[] }) => {
       const key = opts.queryKey;
       if (Array.isArray(key) && key.includes("month")) {
@@ -119,7 +118,7 @@ describe("VaultCalendar", () => {
 
   it("does not render one-time reminders from other years on the current panel", () => {
     const now = new Date();
-    const currentMonth = now.getMonth() + 1;
+    const currentMonth = now.getUTCMonth() + 1;
     mockUseQuery.mockImplementation((opts: { queryKey: unknown[] }) => {
       const key = opts.queryKey;
       if (Array.isArray(key) && key.includes("month")) {

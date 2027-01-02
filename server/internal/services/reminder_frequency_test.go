@@ -1,6 +1,7 @@
 package services
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -60,5 +61,97 @@ func TestReminder_StoresNonPositiveFrequencyAsDefault(t *testing.T) {
 	}
 	if updated.FrequencyNumber != nil {
 		t.Fatalf("updated frequency_number = %d, want nil (default interval)", *updated.FrequencyNumber)
+	}
+}
+
+// A successfully sent occurrence must stay consumed even if its successor
+// no longer fits the civil date stored by the scheduler.
+func TestReminderLastRepresentableOccurrence(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		interval   int
+		legacy     bool
+		next       string
+	}{
+		{"year_limit", "recurring_year", 7974, false, "9999-03-12"},
+		{"year_overflow", "recurring_year", 7975, false, ""},
+		{"legacy_year_overflow", "recurring_year", 8000, true, ""},
+		{"month_overflow", "recurring_month", 7975 * 12, false, ""},
+		{"week_overflow", "recurring_week", 420000, false, ""},
+		{"maximum_interval", "recurring_week", math.MaxInt, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			ch := reminderChannelForTest(t, ctx)
+			atReminderTime(t, "2025-03-12 08:59", func(t *testing.T) {
+				r, err := NewReminderService(ctx.db).Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+					Label: "Last visit", Type: tc.kind, Year: new(2025), Month: new(3), Day: new(12), FrequencyNumber: &tc.interval,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				row := onlyPendingReminder(t, ctx, r.ID)
+				if tc.legacy {
+					if err := ctx.db.Model(&row).UpdateColumn("start_date", nil).Error; err != nil {
+						t.Fatal(err)
+					}
+					BackfillImportantDateReminderSchedules(ctx.db)
+				}
+				mail := &mockMailer{}
+				scheduler := NewReminderSchedulerService(ctx.db, mail, nil)
+				for range 2 {
+					time.Sleep(time.Minute)
+					scheduler.ProcessDueReminders()
+				}
+				check := func() {
+					t.Helper()
+					var schedules []models.ContactReminderScheduled
+					if err := ctx.db.Where("contact_reminder_id = ?", r.ID).Order("id").Find(&schedules).Error; err != nil {
+						t.Fatal(err)
+					}
+					total := 1
+					if tc.next != "" {
+						total++
+					}
+					if len(mail.calls) != 1 || mail.calls[0].To != ch.Content || len(schedules) != total || schedules[0].TriggeredAt == nil || ptrToStr(schedules[0].StartDate) != "2025-03-12" {
+						t.Fatalf("want one recorded delivery and successor %q, sent %d, schedules %+v", tc.next, len(mail.calls), schedules)
+					}
+					if total == 2 && (schedules[1].TriggeredAt != nil || ptrToStr(schedules[1].StartDate) != tc.next || schedules[1].ScheduledAt.UTC().Format(time.DateOnly) != tc.next) {
+						t.Fatalf("wrong last successor %+v", schedules[1])
+					}
+					var saved models.ContactReminder
+					if err := ctx.db.First(&saved, r.ID).Error; err != nil || saved.NumberTimesTriggered != 1 || saved.LastTriggeredAt == nil {
+						t.Fatalf("tracking %+v, %v", saved, err)
+					}
+					var successes int64
+					if err := ctx.db.Model(&models.UserNotificationSent{}).Where("user_notification_channel_id = ? AND error IS NULL", ch.ID).Count(&successes).Error; err != nil || successes != 1 {
+						t.Fatalf("success logs %d, %v", successes, err)
+					}
+					list, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+					if err != nil || len(list) != 1 || ptrToStr(list[0].NextOccurrence) != tc.next {
+						t.Fatalf("dashboard want %q, got %+v, %v", tc.next, list, err)
+					}
+				}
+				check()
+				if _, err := NewNotificationService(ctx.db).Update(ch.ID, ctx.userID, dto.UpdateNotificationChannelRequest{Content: ch.Content, PreferredTime: "18:00"}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(9 * time.Hour)
+				scheduler.ProcessDueReminders()
+				check()
+			})
+		})
+	}
+}
+
+func TestReminderRejectsUnrepresentableYear(t *testing.T) {
+	service, contactID, vaultID := setupReminderTest(t)
+	for _, year := range []int{-1, 0, 10000} {
+		_, err := service.Create(contactID, vaultID, dto.CreateReminderRequest{
+			Label: "Visit", Type: "one_time", Year: &year, Month: new(1), Day: new(1),
+		})
+		if err != ErrReminderInvalidDate {
+			t.Errorf("year %d: expected invalid date, got %v", year, err)
+		}
 	}
 }

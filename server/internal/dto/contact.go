@@ -28,7 +28,25 @@ type CreateContactRequest struct {
 	ImportantDates    []CreateImportantDateRequest `json:"important_dates"`
 }
 
+type PrepareProfileSubmissionRequest struct {
+	Kind                 string `json:"kind,omitempty" validate:"omitempty,oneof=profile date reminder del_date del_reminder label"`
+	TargetID             uint   `json:"target_id,omitempty"`
+	PreviousSubmissionID string `json:"previous_submission_id,omitempty" validate:"omitempty,uuid"`
+}
+
+type ProfileSubmissionResponse struct {
+	TargetID                uint   `json:"target_id,omitempty"`
+	SubmissionID            string `json:"submission_id"`
+	PreviousCommitted       bool   `json:"previous_committed"`
+	CreatedImportantDateIDs []uint `json:"created_important_date_ids,omitempty"`
+}
+
 type UpdateContactRequest struct {
+	// Omitted by older clients that replace the whole profile. first_met_at
+	// selects the date and its precision together. Reject unknown keys before
+	// a partial write can commit the submission and publish a profile update.
+	ChangedFields            *[]string                    `json:"changed_fields,omitempty" validate:"omitempty,dive,oneof=first_name last_name middle_name nickname maiden_name prefix suffix gender_id pronoun_id template_id listed last_talked_to first_met_at first_met_through_contact_id stay_in_touch_frequency_days needs_verification"`
+	SubmissionID             string                       `json:"submission_id,omitempty" validate:"omitempty,uuid"`
 	FirstName                string                       `json:"first_name" validate:"max=255" example:"John"`
 	LastName                 string                       `json:"last_name" validate:"max=255" example:"Doe"`
 	MiddleName               string                       `json:"middle_name" validate:"max=255" example:"Michael"`
@@ -52,6 +70,13 @@ type UpdateContactRequest struct {
 	ImportantDateChanges     *ImportantDateChangesRequest `json:"important_date_changes,omitempty"`
 }
 
+type UpdateContactResponse struct {
+	ContactResponse
+	// IDs follow important_date_changes.create order. Contact detail can
+	// include other writers' dates and is sorted independently.
+	CreatedImportantDateIDs []uint `json:"created_important_date_ids,omitempty"`
+}
+
 type ContactResponse struct {
 	ID                       string                  `json:"id" example:"550e8400-e29b-41d4-a716-446655440000"`
 	VaultID                  string                  `json:"vault_id" example:"550e8400-e29b-41d4-a716-446655440000"`
@@ -70,6 +95,7 @@ type ContactResponse struct {
 	FileID                   *uint                   `json:"file_id" example:"1"`
 	JobPosition              string                  `json:"job_position" example:"Software Engineer"`
 	LastTalkedTo             *time.Time              `json:"last_talked_to" example:"2026-01-15T10:30:00Z"`
+	FirstMetIsInstant        *bool                   `json:"first_met_is_instant,omitempty"`
 	FirstMetAt               *time.Time              `json:"first_met_at" example:"2026-01-15T10:30:00Z"`
 	FirstMetDatePrecision    string                  `json:"first_met_date_precision,omitempty" example:"year"`
 	FirstMetYear             *int                    `json:"first_met_year,omitempty" example:"2026"`
@@ -127,7 +153,8 @@ type ContactLabelResponse struct {
 }
 
 type UpdateContactLabelRequest struct {
-	LabelID uint `json:"label_id" validate:"required" example:"1"`
+	ExpectedLabelID *uint `json:"expected_label_id,omitempty" example:"2"`
+	LabelID         uint  `json:"label_id" validate:"required" example:"1"`
 }
 
 type UpdateContactReligionRequest struct {

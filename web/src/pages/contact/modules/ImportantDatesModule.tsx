@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Card, Button, Modal, Form, theme } from "antd";
+import { useId } from "react";
+import { Card, Button, ConfigProvider, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
@@ -9,24 +9,17 @@ import type {
   ImportantDateTypeResponse,
 } from "@/api";
 import { useTranslation } from "react-i18next";
-import dayjs from "dayjs";
 import { useDateFormat } from "@/utils/dateFormat";
-import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import ImportantDatesModuleForm from "./ImportantDatesModuleForm";
-import {
-  buildImportantDateRequest,
-  canScheduleImportantDateReminder,
-} from "@/utils/importantDatePrecision";
-import type { ImportantDateFormValues } from "@/utils/importantDatePrecision";
-import {
-  buildDefaultImportantDatePickerValue,
-  buildImportantDatePickerValue,
-} from "./importantDatesModuleHelpers";
-import {
-  queryKeyPrefixes,
-  type ContactQueryScope,
-  type QueryInvalidationScopes,
+import { buildImportantDateRequest } from "@/utils/importantDatePrecision";
+import { buildImportantDatePickerValue } from "./importantDatesModuleHelpers";
+import { contactImportantDatesQuery } from "../contactImportantDatesQuery";
+import type {
+  ContactQueryScope,
+  QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
+import CalendarEditorModal from "./CalendarEditorModal";
+import { useCalendarEditor } from "./useCalendarSubmission";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ImportantDateList from "./ImportantDateList";
 import { useImportantDateMutations } from "./useImportantDateMutations";
@@ -39,9 +32,7 @@ export default function ImportantDatesModule({
   vaultId: string | number;
   contactId: string | number;
 }) {
-  const [open, setOpen] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [form] = Form.useForm<ImportantDateFormValues>();
+  const formId = useId();
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const dateFormats = useDateFormat();
@@ -49,11 +40,26 @@ export default function ImportantDatesModule({
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
+  const datesQuery = contactImportantDatesQuery(scope);
+  function formValues(d: ImportantDate) {
+    return {
+      label: d.label ?? "",
+      calendarDate: buildImportantDatePickerValue(d),
+      contact_important_date_type_id: d.contact_important_date_type_id,
+      remind_me: d.remind_me ?? false,
+    };
+  }
+  const editor = useCalendarEditor<ImportantDate>(
+    scope,
+    datesQuery.queryKey,
+    datesQuery.queryFn,
+  );
+  const { session, openEdit } = editor;
+  const editingId = session?.value?.id ?? null;
   const affectedScopes = {
     vaultIds: [scope.vaultId],
     contacts: [scope],
   } as const satisfies QueryInvalidationScopes;
-  const qk = queryKeyPrefixes.calendar.contact(scope);
 
   const { data: prefs } = useQuery({
     queryKey: ["settings", "preferences"],
@@ -62,6 +68,11 @@ export default function ImportantDatesModule({
       return res.data as UserPreferences | undefined;
     },
   });
+  // Editing a partial date can also fill in a day when precision changes.
+  // An explicit disabled={false} overrides the temporary layout's lock.
+  const { componentDisabled } = ConfigProvider.useConfig();
+  const editorDisabled =
+    componentDisabled || dateFormats.isPending || dateFormats.isLoadingError;
   const altCalendar = prefs?.enable_alternative_calendar ?? false;
 
   const { data: dateTypes = [] } = useQuery<ImportantDateTypeResponse[]>({
@@ -74,25 +85,7 @@ export default function ImportantDatesModule({
     },
   });
 
-  const selectedTypeId = Form.useWatch("contact_important_date_type_id", form);
-  const selectedType = dateTypes.find((dt) => dt.id === selectedTypeId);
-  const isLabelRequired = !selectedType?.internal_type;
-  const selectedCalendarDate = Form.useWatch<
-    CalendarDatePickerValue | undefined
-  >("calendarDate", form);
-  const canScheduleReminder =
-    canScheduleImportantDateReminder(selectedCalendarDate);
-
-  const { data: dates = [], isLoading } = useQuery<ImportantDate[]>({
-    queryKey: qk,
-    queryFn: async () => {
-      const res = await api.importantDates.contactsDatesList(
-        String(vaultId),
-        String(contactId),
-      );
-      return res.data ?? [];
-    },
-  });
+  const { data: dates = [], isLoading } = useQuery(datesQuery);
 
   const selectableDateTypes = dateTypes.filter((dateType) => {
     if (
@@ -101,7 +94,7 @@ export default function ImportantDatesModule({
     ) {
       return true;
     }
-    const editingDate = dates.find((date) => date.id === editingId);
+    const editingDate = session?.value;
     if (editingDate?.contact_important_date_type_id === dateType.id) {
       return true;
     }
@@ -110,35 +103,9 @@ export default function ImportantDatesModule({
     );
   });
 
-  function openEdit(d: ImportantDate) {
-    setEditingId(d.id ?? null);
-    const pickerVal = buildImportantDatePickerValue(d);
-    form.setFieldsValue({
-      label: d.label,
-      calendarDate: pickerVal,
-      contact_important_date_type_id: d.contact_important_date_type_id,
-      remind_me: d.remind_me ?? false,
-    });
-    setOpen(true);
-  }
-
-  function openAdd() {
-    const defaultCalendarDate = buildDefaultImportantDatePickerValue(dayjs());
-    form.setFieldsValue({
-      calendarDate: defaultCalendarDate,
-      remind_me: false,
-    });
-    setOpen(true);
-  }
-
-  function closeModal() {
-    setOpen(false);
-    setEditingId(null);
-    form.resetFields();
-  }
-
   const { saveMutation, deleteMutation } = useImportantDateMutations({
-    closeSaveForm: closeModal,
+    scope,
+    closeSaveForm: editor.closeSaved,
   });
 
   return (
@@ -156,7 +123,8 @@ export default function ImportantDatesModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
-          onClick={openAdd}
+          disabled={editorDisabled}
+          onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
           {t("modules.important_dates.add")}
@@ -169,60 +137,72 @@ export default function ImportantDatesModule({
         isLoading={isLoading}
         alternativeCalendarEnabled={altCalendar}
         dateFormats={dateFormats}
-        onEdit={openEdit}
+        onEdit={editorDisabled ? undefined : openEdit}
         onDelete={(id) => {
           deleteMutation.mutate({
             kind: "delete",
             source: scope,
-            listQueryKey: qk,
+            listQueryKey: datesQuery.queryKey,
             affectedScopes,
             id,
           });
         }}
       />
 
-      <Modal
+      <CalendarEditorModal
+        key={editor.modalKey}
         title={
           editingId
             ? t("modules.important_dates.modal_edit")
             : t("modules.important_dates.modal_add")
         }
-        open={open}
-        onCancel={closeModal}
-        onOk={() => form.submit()}
-        confirmLoading={saveMutation.isPending}
+        open={session !== undefined}
+        onCancel={editor.close}
+        okButtonProps={{ htmlType: "submit", form: formId }}
+        confirmLoading={
+          saveMutation.isPending &&
+          saveMutation.variables?.source === session?.contact
+        }
       >
-        <ImportantDatesModuleForm
-          form={form}
-          dateTypes={selectableDateTypes}
-          isLabelRequired={isLabelRequired}
-          altCalendar={altCalendar}
-          canScheduleReminder={canScheduleReminder}
-          labels={{
-            dateType: t("modules.important_dates.date_type"),
-            selectType: t("modules.important_dates.select_type"),
-            label: t("modules.important_dates.label"),
-            date: t("modules.important_dates.date"),
-            remindMe: t("modules.important_dates.remind_me"),
-          }}
-          onSubmit={(values) => {
-            const matchedType = dateTypes.find(
-              (dateType) =>
-                dateType.id === values.contact_important_date_type_id,
-            );
-            saveMutation.mutate({
-              ...createContactSaveMutationOperation(editingId, values),
-              source: scope,
-              listQueryKey: qk,
-              affectedScopes,
-              request: buildImportantDateRequest(
-                values,
-                matchedType?.label ?? "",
-              ),
-            });
-          }}
-        />
-      </Modal>
+        {session && (
+          <ImportantDatesModuleForm
+            key={session.key}
+            formId={formId}
+            timeZone={dateFormats.tz}
+            initialValues={
+              session.value ? formValues(session.value) : undefined
+            }
+            dateTypes={selectableDateTypes}
+            altCalendar={altCalendar}
+            labels={{
+              dateType: t("modules.important_dates.date_type"),
+              selectType: t("modules.important_dates.select_type"),
+              label: t("modules.important_dates.label"),
+              date: t("modules.important_dates.date"),
+              remindMe: t("modules.important_dates.remind_me"),
+            }}
+            onSubmit={(values) => {
+              if (!editor.isCurrent(session.contact)) return;
+              const matchedType = dateTypes.find(
+                (dateType) =>
+                  dateType.id === values.contact_important_date_type_id,
+              );
+              saveMutation.mutate({
+                ...createContactSaveMutationOperation(editingId, values),
+                source: session.contact,
+                baseline: session.value ? formValues(session.value) : undefined,
+                listQueryKey: datesQuery.queryKey,
+                affectedScopes,
+                request: buildImportantDateRequest(
+                  values,
+                  matchedType?.label ?? "",
+                  session.value,
+                ),
+              });
+            }}
+          />
+        )}
+      </CalendarEditorModal>
     </Card>
   );
 }

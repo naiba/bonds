@@ -1,6 +1,7 @@
 package services
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -11,25 +12,30 @@ import (
 func toReminderResponse(reminder *models.ContactReminder) dto.ReminderResponse {
 	selectedUserIDs := reminderSelectedUserIDs(reminder)
 	sort.Strings(selectedUserIDs)
+	year, month, day := ReminderResponseDate(reminder)
+	triggered := reminder.LastTriggeredAt
+	if triggered != nil {
+		triggered = new(responseTime(*triggered))
+	}
 	return dto.ReminderResponse{
 		ID:                   reminder.ID,
 		ContactID:            reminder.ContactID,
 		Label:                reminder.Label,
-		Day:                  reminder.Day,
-		Month:                reminder.Month,
-		Year:                 reminder.Year,
+		Day:                  day,
+		Month:                month,
+		Year:                 year,
 		CalendarType:         reminder.CalendarType,
 		OriginalDay:          reminder.OriginalDay,
 		OriginalMonth:        reminder.OriginalMonth,
 		OriginalYear:         reminder.OriginalYear,
 		Type:                 reminder.Type,
 		FrequencyNumber:      reminder.FrequencyNumber,
-		LastTriggeredAt:      reminder.LastTriggeredAt,
+		LastTriggeredAt:      triggered,
 		NumberTimesTriggered: reminder.NumberTimesTriggered,
 		Audience:             reminderAudienceOrDefault(reminder.Audience),
 		SelectedUserIDs:      selectedUserIDs,
-		CreatedAt:            reminder.CreatedAt,
-		UpdatedAt:            reminder.UpdatedAt,
+		CreatedAt:            responseTime(reminder.CreatedAt),
+		UpdatedAt:            responseTime(reminder.UpdatedAt),
 	}
 }
 
@@ -87,12 +93,14 @@ func validateReminderAudienceUsers(db *gorm.DB, vaultID, audience string, select
 	if audience != models.ReminderAudienceSelectedUsers || len(selectedUserIDs) == 0 {
 		return nil
 	}
-	var count int64
-	if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id IN ?", vaultID, selectedUserIDs).Count(&count).Error; err != nil {
-		return err
-	}
-	if count != int64(len(selectedUserIDs)) {
-		return ErrReminderAudienceUserNotInVault
+	for batch := range slices.Chunk(selectedUserIDs, reminderQueryBatchSize) {
+		var count int64
+		if err := db.Model(&models.UserVault{}).Where("vault_id = ? AND user_id IN ?", vaultID, batch).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != int64(len(batch)) {
+			return ErrReminderAudienceUserNotInVault
+		}
 	}
 	return nil
 }
@@ -101,37 +109,17 @@ func replaceReminderSelectedUsers(db *gorm.DB, reminderID uint, selectedUserIDs 
 	if err := db.Where("contact_reminder_id = ?", reminderID).Delete(&models.ContactReminderSelectedUser{}).Error; err != nil {
 		return err
 	}
-	if len(selectedUserIDs) == 0 {
-		return nil
-	}
-	recipients := make([]models.ContactReminderSelectedUser, len(selectedUserIDs))
-	for index := range selectedUserIDs {
-		recipients[index] = models.ContactReminderSelectedUser{ContactReminderID: reminderID, UserID: selectedUserIDs[index]}
-	}
-	return db.Create(&recipients).Error
-}
-
-func reminderAudienceUserIDs(db *gorm.DB, reminder *models.ContactReminder, vaultID string) ([]string, error) {
-	if reminderAudienceOrDefault(reminder.Audience) == models.ReminderAudienceAllVaultUsers {
-		var userVaults []models.UserVault
-		if err := db.Where("vault_id = ?", vaultID).Find(&userVaults).Error; err != nil {
-			return nil, err
+	// Each selected member binds four columns, including the timestamps.
+	for batch := range slices.Chunk(selectedUserIDs, reminderQueryBatchSize/2) {
+		recipients := make([]models.ContactReminderSelectedUser, len(batch))
+		for i, id := range batch {
+			recipients[i] = models.ContactReminderSelectedUser{ContactReminderID: reminderID, UserID: id}
 		}
-		userIDs := make([]string, len(userVaults))
-		for index := range userVaults {
-			userIDs[index] = userVaults[index].UserID
+		if err := db.Create(&recipients).Error; err != nil {
+			return err
 		}
-		return userIDs, nil
 	}
-	var recipients []models.ContactReminderSelectedUser
-	if err := db.Where("contact_reminder_id = ?", reminder.ID).Order("user_id ASC").Find(&recipients).Error; err != nil {
-		return nil, err
-	}
-	userIDs := make([]string, len(recipients))
-	for index := range recipients {
-		userIDs[index] = recipients[index].UserID
-	}
-	return userIDs, nil
+	return nil
 }
 
 func reminderAudienceOrDefault(audience string) string {

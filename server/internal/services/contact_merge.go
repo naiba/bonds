@@ -48,7 +48,7 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 		for _, contact := range contacts {
 			byID[contact.ID] = contact
 		}
-		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts)
+		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts, true)
 		if err != nil {
 			return err
 		}
@@ -133,6 +133,10 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 			target.FirstMetThroughContactID = nil
 		}
 		target.StayInTouchTriggerDate = calculateStayInTouchTriggerDate(target.LastTalkedTo, target.StayInTouchFrequencyDays)
+		before := byID[target.ID]
+		if err := OrderContactProfileChanges(tx, &before, &target); err != nil {
+			return err
+		}
 		if err := tx.Omit(clause.Associations).Save(&target).Error; err != nil {
 			return err
 		}
@@ -141,7 +145,7 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 		for _, owner := range review.referenceOwners {
 			referenceOwnerIDs = append(referenceOwnerIDs, owner.ID)
 		}
-		if err := tx.Model(&models.Contact{}).Where("id IN ? AND first_met_through_contact_id IN ? AND id NOT IN ?", referenceOwnerIDs, req.SourceContactIDs, ids).Update("first_met_through_contact_id", target.ID).Error; err != nil {
+		if err := updateIntroducers(tx, tx.Where("id IN ? AND first_met_through_contact_id IN ? AND id NOT IN ?", referenceOwnerIDs, req.SourceContactIDs, ids), &target.ID); err != nil {
 			return err
 		}
 		for _, sourceID := range req.SourceContactIDs {
@@ -187,7 +191,9 @@ func (s *ContactService) MergeContacts(vaultID, userID string, req dto.MergeCont
 			log.Printf("[contact-merge] search contact: %v", err)
 		}
 		var notes []models.Note
-		if err := s.db.Where("contact_id = ? OR id IN ?", target.ID, updatedNoteIDs).Find(&notes).Error; err != nil {
+		if err := s.searchService.retryPublication(func() error {
+			return s.db.Where("contact_id = ? OR id IN ?", target.ID, updatedNoteIDs).Find(&notes).Error
+		}); err != nil {
 			log.Printf("[contact-merge] load search notes: %v", err)
 		} else {
 			for i := range notes {

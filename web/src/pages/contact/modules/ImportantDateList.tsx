@@ -2,7 +2,7 @@ import { DeleteOutlined, EditOutlined } from "@ant-design/icons";
 import { Button, Empty, List, Popconfirm, Tag, theme } from "antd";
 import { useTranslation } from "react-i18next";
 import type { ImportantDate, ImportantDateTypeResponse } from "@/api";
-import type { DateFormatVariants } from "@/utils/dateFormat";
+import { viewerToday, type DateFormatVariants } from "@/utils/dateFormat";
 import {
   computeAgeAtImportantDate,
   computeImportantDateAge,
@@ -15,7 +15,7 @@ type ImportantDateListProps = {
   readonly isLoading: boolean;
   readonly alternativeCalendarEnabled: boolean;
   readonly dateFormats: DateFormatVariants;
-  readonly onEdit: (date: ImportantDate) => void;
+  readonly onEdit?: (date: ImportantDate) => void;
   readonly onDelete: (id: number) => void;
 };
 
@@ -60,7 +60,7 @@ export default function ImportantDateList({
         const isDeceasedItem = matchedType?.internal_type === "deceased_date";
         let age: number | null = null;
         if (isBirthday && deceasedDate === undefined) {
-          age = computeImportantDateAge(date);
+          age = computeImportantDateAge(date, viewerToday(dateFormats));
         } else if (isDeceasedItem) {
           age = computeAgeAtImportantDate(birthDate, deceasedDate);
         }
@@ -85,7 +85,8 @@ export default function ImportantDateList({
                 type="text"
                 size="small"
                 icon={<EditOutlined />}
-                onClick={() => onEdit(date)}
+                disabled={!onEdit}
+                onClick={() => onEdit?.(date)}
               />,
               <Popconfirm
                 key="delete"

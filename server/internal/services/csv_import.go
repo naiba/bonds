@@ -192,11 +192,6 @@ func (s *CSVImportService) importRow(
 		s.createContactInfo(accountID, vaultID, contact.ID, phoneVal, "seed.contact_info_types.phone", resp, rowNum)
 	}
 
-	// Birthday.
-	if bdVal := col(row, colIndex, m.Birthday); bdVal != "" {
-		s.createBirthday(vaultID, contact.ID, bdVal, resp, rowNum)
-	}
-
 	// Tags (comma-separated, already unquoted by encoding/csv).
 	if tagsVal := col(row, colIndex, m.Tags); tagsVal != "" {
 		for _, tag := range splitCSVList(tagsVal) {
@@ -274,12 +269,18 @@ func (s *CSVImportService) importRow(
 	// Address (only created if at least one field is non-empty).
 	s.createAddress(accountID, vaultID, contact.ID, row, colIndex, m, resp, rowNum)
 
-	// Side effects: feed, search index, DAV push — mirror ContactService.CreateContact.
+	// Save the birthday last so its transaction queues the complete card,
+	// including the address. Invalid optional columns still allow the other
+	// fields to be published.
+	birthdaySaved := false
+	if value := col(row, colIndex, m.Birthday); value != "" {
+		birthdaySaved = s.createBirthday(vaultID, contact.ID, value, resp, rowNum)
+	}
 
 	if s.searchService != nil {
 		s.searchService.IndexContact(&contact)
 	}
-	if s.davPushService != nil {
+	if !birthdaySaved && s.davPushService != nil {
 		s.davPushService.PushContactChangesAsync([]string{contact.ID}, vaultID)
 	}
 
@@ -310,15 +311,15 @@ func (s *CSVImportService) createContactInfo(accountID, vaultID, contactID, valu
 	}
 }
 
-func (s *CSVImportService) createBirthday(vaultID, contactID, value string, resp *dto.CSVImportResponse, rowNum int) {
+func (s *CSVImportService) createBirthday(vaultID, contactID, value string, resp *dto.CSVImportResponse, rowNum int) bool {
 	var dateType models.ContactImportantDateType
 	if err := s.db.Where("vault_id = ? AND internal_type = ?", vaultID, "birthdate").First(&dateType).Error; err != nil {
-		return
+		return false
 	}
 	t, ok := parseBirthday(value)
 	if !ok {
 		resp.Errors = append(resp.Errors, fmt.Sprintf("row %d: unrecognised birthday format: %q", rowNum, value))
-		return
+		return false
 	}
 	day, month, year := t.Day(), int(t.Month()), t.Year()
 	date := models.ContactImportantDate{
@@ -330,9 +331,15 @@ func (s *CSVImportService) createBirthday(vaultID, contactID, value string, resp
 		Year:                       &year,
 		CalendarType:               "gregorian",
 	}
-	if err := createContactRecord(s.db, &date, contactID, vaultID); err != nil {
+	dates := NewImportantDateService(s.db)
+	dates.SetDavPushService(s.davPushService)
+	if err := dates.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
+		return models.CreateCalendarRecord(tx, vaultID, &date)
+	}); err != nil {
 		resp.Errors = append(resp.Errors, fmt.Sprintf("row %d: birthday: %v", rowNum, err))
+		return false
 	}
+	return true
 }
 
 func (s *CSVImportService) createAddress(accountID, vaultID, contactID string, row []string, colIndex map[string]int, m dto.CSVColumnMapping, resp *dto.CSVImportResponse, rowNum int) {
@@ -416,7 +423,8 @@ func genderNameToTranslationKey(name string) string {
 
 func parseBirthday(s string) (time.Time, bool) {
 	for _, layout := range birthdayLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
+		// time.Parse accepts year zero, but CSV birthdays have a known year.
+		if t, err := time.Parse(layout, s); err == nil && ValidCalendarYear(t.Year()) {
 			return t, true
 		}
 	}

@@ -1704,10 +1704,16 @@
   "calendar": {
     "gregorian": "公历",
     "lunar": "农历",
+    "lunar_month": "{{monthName}}月",
+    "lunar_leap_month": "闰{{monthName}}月",
+    "lunar_month_day": "{{month}}{{dayName}}",
+    "lunar_date": "{{year}}年{{date}}",
     "year": "年",
     "month": "月",
     "day": "日",
     "today": "今天",
+    "invalid_lunar_day": "请选择有效的农历月份和日期。",
+    "year_required": "请选择年份以补全日期。",
     "no_year": "未设置",
     "date_precision": {
       "full": "完整日期",

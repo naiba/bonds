@@ -1,6 +1,9 @@
 package services
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -487,5 +490,254 @@ func TestUpdateReminderToLunar(t *testing.T) {
 	}
 	if updated.Day == nil || updated.Month == nil {
 		t.Fatal("Expected gregorian day/month to be set after lunar conversion")
+	}
+}
+
+func TestYearlessLunarReminderKeepsOriginalDateAndSchedule(t *testing.T) {
+	for _, tc := range []struct {
+		label                               string
+		month, projectedMonth, projectedDay int
+	}{
+		{"Mid-Autumn", 8, 9, 12},
+		{"Leap June", -6, 7, 16},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			ctx := setupImportantDateTest(t)
+			day, remind := 15, true
+			date, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, dto.CreateImportantDateRequest{
+				Label: tc.label, DatePrecision: "month_day", CalendarType: "lunar",
+				Month: &tc.month, Day: &day, OriginalMonth: &tc.month, OriginalDay: &day, RemindMe: &remind,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var linked models.ContactReminder
+			if err := ctx.db.First(&linked, "important_date_id = ?", date.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			pendingAt := func(id uint) time.Time {
+				t.Helper()
+				var pending []models.ContactReminderScheduled
+				if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", id).Find(&pending).Error; err != nil {
+					t.Fatal(err)
+				}
+				if len(pending) != 1 {
+					t.Fatalf("expected one pending notification, got %d", len(pending))
+				}
+				return pending[0].ScheduledAt
+			}
+			before := pendingAt(linked.ID)
+			service := NewReminderService(ctx.db)
+			updated, err := service.Update(linked.ID, ctx.contactID, ctx.vaultID, dto.UpdateReminderRequest{
+				Label: tc.label, Type: "recurring_year", CalendarType: "lunar",
+				Day: &day, Month: &tc.month, OriginalDay: &day, OriginalMonth: &tc.month,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := service.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+				Label: tc.label, Type: "recurring_year", CalendarType: "lunar",
+				Day: &day, Month: &tc.month, OriginalDay: &day, OriginalMonth: &tc.month,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, response := range []*dto.ReminderResponse{updated, created} {
+				var stored models.ContactReminder
+				if err := ctx.db.First(&stored, response.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if after := pendingAt(stored.ID); !after.Equal(before) {
+					t.Errorf("lunar notification moved from %v to %v", before, after)
+				}
+				if stored.CalendarType != "lunar" || stored.Year != nil || stored.OriginalYear != nil || response.Year != nil || response.OriginalYear != nil {
+					t.Errorf("expected a yearless lunar reminder, got %+v", response)
+				}
+				assertOptionalInt(t, "original month", stored.OriginalMonth, &tc.month)
+				assertOptionalInt(t, "original day", stored.OriginalDay, &day)
+				assertOptionalInt(t, "projected month", stored.Month, &tc.projectedMonth)
+				assertOptionalInt(t, "projected day", stored.Day, &tc.projectedDay)
+			}
+		})
+	}
+}
+
+func TestListReminders_DoesNotExposeLegacyLunarProjectionYear(t *testing.T) {
+	svc, contactID, vaultID := setupReminderTest(t)
+	expectedYears := make(map[uint]*int)
+	for _, originalYear := range []*int{nil, intPtr(2000)} {
+		reminder := models.ContactReminder{
+			ContactID: contactID, Label: "Mid-Autumn", Type: "recurring_year", CalendarType: "lunar",
+			Month: intPtr(9), Day: intPtr(12), Year: intPtr(2000),
+			OriginalMonth: intPtr(8), OriginalDay: intPtr(15), OriginalYear: originalYear,
+		}
+		if err := svc.db.Create(&reminder).Error; err != nil {
+			t.Fatal(err)
+		}
+		expectedYears[reminder.ID] = originalYear
+	}
+	items, err := svc.List(contactID, vaultID)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected both lunar dates, got %+v, err %v", items, err)
+	}
+	for _, item := range items {
+		assertOptionalInt(t, "year", item.Year, expectedYears[item.ID])
+		assertOptionalInt(t, "original year", item.OriginalYear, expectedYears[item.ID])
+	}
+}
+
+func TestDeleteReminderAfterDeliveryWithForeignKeys(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	db := ctx.db
+	schedule := &models.ContactReminderScheduled{}
+	if err := db.Migrator().CreateConstraint(schedule, "ContactReminder"); err != nil {
+		t.Fatal(err)
+	}
+	if !db.Migrator().HasConstraint(schedule, "ContactReminder") {
+		t.Fatal("missing reminder foreign key")
+	}
+	if db.Dialector.Name() == "sqlite" {
+		if err := db.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := NewReminderService(db)
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		r, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Visit", Type: "recurring_week", Month: new(6), Day: new(2),
+			Audience: models.ReminderAudienceSelectedUsers, SelectedUserIDs: []string{ctx.userID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(61 * time.Minute)
+		mail := &mockMailer{}
+		scheduler := NewReminderSchedulerService(db, mail, nil)
+		scheduler.ProcessDueReminders()
+		var rows []models.ContactReminderScheduled
+		if err := db.Where("contact_reminder_id = ?", r.ID).Order("id").Find(&rows).Error; err != nil || len(rows) != 2 || rows[0].TriggeredAt == nil || rows[1].TriggeredAt != nil || len(mail.calls) != 1 {
+			t.Fatalf("before delete: schedules=%v emails=%d err=%v", rows, len(mail.calls), err)
+		}
+		if err := svc.Delete(r.ID, ctx.contactID, ctx.vaultID); err != nil {
+			t.Fatal(err)
+		}
+		for _, model := range []any{schedule, &models.ContactReminderStart{}, &models.ContactReminderSelectedUser{}} {
+			var n int64
+			if err := db.Model(model).Where("contact_reminder_id = ?", r.ID).Count(&n).Error; err != nil || n != 0 {
+				t.Errorf("remaining %T: %d %v", model, n, err)
+			}
+		}
+		if got, err := svc.List(ctx.contactID, ctx.vaultID); err != nil || len(got) != 0 {
+			t.Fatalf("after delete: %v %v", got, err)
+		}
+		time.Sleep(7 * 24 * time.Hour)
+		scheduler.ProcessDueReminders()
+		var sent int64
+		if err := db.Model(&models.UserNotificationSent{}).Where("user_notification_channel_id = ?", rows[0].UserNotificationChannelID).Count(&sent).Error; err != nil || sent != 1 || len(mail.calls) != 1 {
+			t.Errorf("notification history=%d sends=%d err=%v", sent, len(mail.calls), err)
+		}
+	})
+}
+
+// Commit a real move precisely at the delete transaction boundary, after
+// any preflight reads. A concurrent test with sleeps can miss this window.
+type moveBeforeReminderDelete struct {
+	*sql.DB
+	move func() error
+}
+
+func (db moveBeforeReminderDelete) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	if err := db.move(); err != nil {
+		return nil, err
+	}
+	return db.DB.BeginTx(ctx, opts)
+}
+
+func TestDeleteReminderAfterContactMove(t *testing.T) {
+	move, contact, source, target, owner := setupContactMoveTest(t)
+	db := move.db
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewReminderService(db)
+	atReminderTime(t, "2028-06-02 08:00", func(t *testing.T) {
+		r, err := svc.Create(contact, source, dto.CreateReminderRequest{
+			Label: "Visit", Type: "recurring_year", Month: new(6), Day: new(2),
+			Audience: models.ReminderAudienceSelectedUsers, SelectedUserIDs: []string{owner},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour + time.Minute)
+		mail := &mockMailer{}
+		NewReminderSchedulerService(db, mail, nil).ProcessDueReminders()
+		if len(mail.calls) != 1 {
+			t.Fatalf("deliveries = %d, want one before moving", len(mail.calls))
+		}
+
+		checkState := func(vaultID string, want int) {
+			t.Helper()
+			list, err := svc.List(contact, vaultID)
+			if err != nil || len(list) != want || (want == 1 && (list[0].ID != r.ID ||
+				len(list[0].SelectedUserIDs) != 1 || list[0].SelectedUserIDs[0] != owner)) {
+				t.Errorf("reminders = %+v, want %d with original recipient, err = %v", list, want, err)
+			}
+			checkRows := func(model any, condition string, args ...any) {
+				t.Helper()
+				var count int64
+				q := db.Model(model).Where("contact_reminder_id = ?", r.ID).Where(condition, args...)
+				if err := q.Count(&count).Error; err != nil || count != int64(want) {
+					t.Errorf("%T %s = %d, want %d, err = %v", model, condition, count, want, err)
+				}
+			}
+			checkRows(&models.ContactReminderScheduled{}, "triggered_at IS NULL")
+			checkRows(&models.ContactReminderScheduled{}, "triggered_at IS NOT NULL")
+			checkRows(&models.ContactReminderStart{}, "user_id = ?", owner)
+			checkRows(&models.ContactReminderSelectedUser{}, "user_id = ?", owner)
+		}
+		checkState(source, 1)
+		stale := db.WithContext(t.Context())
+		stale.Statement.ConnPool = moveBeforeReminderDelete{pool, func() error {
+			_, err := move.Move(contact, source, target, owner)
+			return err
+		}}
+		if err := NewReminderService(stale).Delete(r.ID, contact, source); !errors.Is(err, ErrContactNotFound) {
+			t.Errorf("source vault delete = %v, want contact not found", err)
+		}
+		checkState(target, 1)
+		other, err := NewContactService(db).CreateContact(target, owner, dto.CreateContactRequest{FirstName: "Other"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Delete(r.ID, other.ID, target); !errors.Is(err, ErrReminderNotFound) {
+			t.Errorf("different contact delete = %v, want reminder not found", err)
+		}
+		checkState(target, 1)
+		if err := svc.Delete(r.ID, contact, target); err != nil {
+			t.Fatal(err)
+		}
+		checkState(target, 0)
+		if err := svc.Delete(r.ID, contact, target); !errors.Is(err, ErrReminderNotFound) {
+			t.Errorf("repeated delete = %v, want reminder not found", err)
+		}
+	})
+}
+
+func TestReminderListOnTiedCreation(t *testing.T) {
+	svc, contactID, vaultID := setupReminderTest(t)
+	stamp := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, label := range []string{"First", "Second"} {
+		row := models.ContactReminder{ContactID: contactID, Label: label, Day: new(29), Month: new(2), Type: "recurring_year", CreatedAt: stamp}
+		if err := svc.db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := svc.List(contactID, vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Label != "Second" || list[1].Label != "First" {
+		t.Fatalf("want reminders newest ID first on a tie, got %+v", list)
 	}
 }

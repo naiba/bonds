@@ -36,13 +36,28 @@ func (s *ReminderSchedulerService) ProcessDueReminders() {
 	}
 	defer s.processing.Unlock()
 
-	now := time.Now().UTC().Truncate(time.Minute)
+	// Confirmed sends are local work even after channel or reminder deletion.
+	if err := recoverReminderReceipts(s.db); err != nil {
+		log.Printf("[reminder-scheduler] Read confirmed deliveries: %v", err)
+	}
+	if err := releaseAbandonedDeliveries(s.db); err != nil {
+		log.Printf("[reminder-scheduler] Recover abandoned deliveries: %v", err)
+	}
+
+	// Recheck even future legacy rows: an old timestamp can also be too
+	// late. A failed transaction leaves start_date NULL for the next tick.
+	active := s.db.Model(&models.UserNotificationChannel{}).Select("id").Where("active = ?", true)
+	if err := reconcilePendingForChannels(s.db, active); err != nil {
+		log.Printf("[reminder-scheduler] Reconcile pending reminders: %v", err)
+	}
+	now := s.db.NowFunc().UTC().Truncate(time.Minute)
 
 	var scheduled []models.ContactReminderScheduled
-	err := s.db.
-		Where("scheduled_at <= ? AND triggered_at IS NULL", now).
-		Preload("ContactReminder.Contact").
-		Preload("UserNotificationChannel.User").
+	// loadEligibleSchedule rechecks each row and its recipients. Preloading
+	// them here would bind every due reminder ID in one query.
+	err := s.db.Select("id", "scheduled_at", "contact_reminder_id", "user_notification_channel_id").
+		Where("scheduled_at <= ? AND triggered_at IS NULL AND start_date IS NOT NULL", now).
+		Where("user_notification_channel_id IN (?)", active).
 		Find(&scheduled).Error
 	if err != nil {
 		log.Printf("[reminder-scheduler] Failed to query due reminders: %v", err)

@@ -15,6 +15,9 @@ type AddressType struct {
 }
 
 type Address struct {
+	// Comma roles for multi-valued ADR components. NULL means plain text.
+	ComponentLists map[int]string `json:"-" gorm:"serializer:json;type:text"`
+
 	ID            uint      `json:"id" gorm:"primaryKey;autoIncrement"`
 	VaultID       string    `json:"vault_id" gorm:"type:text;not null;index"`
 	AddressTypeID *uint     `json:"address_type_id" gorm:"index"`
@@ -35,10 +38,10 @@ type Address struct {
 }
 
 type ContactAddress struct {
-	ID            uint       `json:"id" gorm:"primaryKey;autoIncrement"`
-	ContactID     string     `json:"contact_id" gorm:"type:text;not null;index"`
-	AddressID     uint       `json:"address_id" gorm:"not null;index"`
-	IsPastAddress bool       `json:"is_past_address" gorm:"default:false"`
+	ID            uint   `json:"id" gorm:"primaryKey;autoIncrement"`
+	ContactID     string `json:"contact_id" gorm:"type:text;not null;index"`
+	AddressID     uint   `json:"address_id" gorm:"not null;index"`
+	IsPastAddress bool   `json:"is_past_address" gorm:"default:false"`
 	// DateFrom: when the contact moved in. Nullable — old rows have no
 	// timeline data; users can fill in over time.
 	DateFrom *time.Time `json:"date_from"`

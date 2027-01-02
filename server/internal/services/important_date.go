@@ -2,12 +2,14 @@ package services
 
 import (
 	"errors"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
 )
 
+var ErrCalendarProjectionEdit = errors.New("cannot change a projected date via CalDAV")
 var ErrImportantDateNotFound = errors.New("important date not found")
 var ErrImportantDateLabelRequired = errors.New("label is required when no type is selected")
 var ErrImportantDateTypeNotFound = errors.New("important date type not found")
@@ -32,11 +34,14 @@ func (s *ImportantDateService) SetDavPushService(push *DavPushService) {
 }
 
 func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantDateResponse, error) {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
-	}
 	var dates []models.ContactImportantDate
-	if err := s.db.Where("contact_id = ?", contactID).Order("created_at DESC").Find(&dates).Error; err != nil {
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		if err := validateContactBelongsToVault(tx, contactID, vaultID); err != nil {
+			return err
+		}
+		return tx.Where("contact_id = ?", contactID).Order(contactCalendarOrder).Find(&dates).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	result := make([]dto.ImportantDateResponse, len(dates))
@@ -46,25 +51,69 @@ func (s *ImportantDateService) List(contactID, vaultID string) ([]dto.ImportantD
 	return result, nil
 }
 
-func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {
-	var result *dto.ImportantDateResponse
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+// Commit the date, its reminder and each book's request together. Waiting
+// until an asynchronous worker acquires the process lock can lose the edit.
+// Lock the contact before any date or reminder rows, matching merge order.
+func (s *ImportantDateService) writeDate(contactID, vaultID string, write func(*gorm.DB) error) error {
+	return s.davPushService.writeContact(s.db, vaultID, func(tx *gorm.DB, publication *DavPublication) error {
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
-		var err error
-		result, err = NewImportantDateService(tx).create(contactID, vaultID, req)
-		return err
+		// An unrelated date must not restart an exhausted address book push.
+		return publication.writeLocalDates(tx, contactID, vaultID, false, func() error { return write(tx) })
 	})
-	if err == nil {
-		pushContactDetailChange(s.davPushService, vaultID, contactID)
+}
+
+func (s *ImportantDateService) Create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {
+	return s.submitDate(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, 0, req, func(dates *ImportantDateService) (*dto.ImportantDateResponse, error) {
+		return dates.create(contactID, vaultID, req)
+	})
+}
+
+func (s *ImportantDateService) submitDate(contactID, vaultID, userID, key string, id uint, req any, write func(*ImportantDateService) (*dto.ImportantDateResponse, error)) (*dto.ImportantDateResponse, error) {
+	var result *dto.ImportantDateResponse
+	err := s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
+		row, err := beginContactEdit(tx, contactID, vaultID, userID, key, "date", id, req)
+		if errors.Is(err, errProfileAlreadySaved) {
+			var current models.ContactImportantDate
+			if readErr := tx.Where("contact_id = ? AND id = ?", contactID, max(id, row.CreatedID)).Take(&current).Error; readErr != nil {
+				if errors.Is(readErr, gorm.ErrRecordNotFound) {
+					return ErrImportantDateNotFound
+				}
+				return readErr
+			}
+			result = new(toImportantDateResponse(&current))
+			return err // Skip the publication request as well as the date mutation.
+		}
+		if err != nil {
+			return err
+		}
+		if id != 0 {
+			if err := orderContactEdit(tx, contactID, row, []string{dateResource(id)}); err != nil {
+				return err
+			}
+		}
+		result, err = write(NewImportantDateService(tx))
+		if err != nil {
+			return err
+		}
+		if id == 0 {
+			return commitContactEdit(tx, row, result.ID)
+		}
+		return commitContactEdit(tx, row, 0)
+	})
+	if err != nil && !errors.Is(err, errProfileAlreadySaved) {
+		return nil, err
 	}
-	return result, err
+	return result, nil
 }
 
 func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateImportantDateRequest) (*dto.ImportantDateResponse, error) {
 	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
 		return nil, err
+	}
+	if !validCalendarSource(req.CalendarType, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
+		return nil, ErrImportantDateInvalidPrecision
 	}
 	label := req.Label
 	var dateType *models.ContactImportantDateType
@@ -97,26 +146,21 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 		Year:                       req.Year,
 		ContactImportantDateTypeID: req.ContactImportantDateTypeID,
 	}
-	applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
+	if !applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
 		&date.Day, &date.Month, &date.Year,
-		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
-	clearYearlessAlternativeCalendarProjectionYear(&date, req.DatePrecision)
+		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear) {
+		return nil, ErrImportantDateInvalidPrecision
+	}
 	if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
 		return nil, err
 	}
-	if err := validateImportantDateCalendarDay(&date); err != nil {
-		return nil, err
-	}
-	if err := s.db.Create(&date).Error; err != nil {
+	date.RemindMe = req.RemindMe != nil && *req.RemindMe && ImportantDateHasCalendarDay(&date)
+	if err := models.CreateCalendarRecord(s.db, vaultID, &date); err != nil {
 		return nil, err
 	}
 
-	if req.RemindMe != nil && *req.RemindMe && importantDateCanScheduleReminder(&date) {
-		date.RemindMe = true
-		if err := s.db.Model(&date).Update("remind_me", true).Error; err != nil {
-			return nil, err
-		}
-		if err := s.ensureReminder(contactID, &date); err != nil {
+	if date.RemindMe {
+		if err := s.ensureReminder(vaultID, &date, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -126,22 +170,12 @@ func (s *ImportantDateService) create(contactID, vaultID string, req dto.CreateI
 }
 
 func (s *ImportantDateService) Update(id uint, contactID, vaultID string, req dto.UpdateImportantDateRequest) (*dto.ImportantDateResponse, error) {
-	var result *dto.ImportantDateResponse
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		// Reminder creation takes a contact FK lock. Acquire the parent before
-		// the date row, matching merge order instead of forming a lock cycle.
-		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
-			return err
-		}
-
-		var err error
-		result, err = NewImportantDateService(tx).update(id, contactID, vaultID, req)
-		return err
-	})
-	if err == nil {
-		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	if id == 0 {
+		return nil, ErrImportantDateNotFound
 	}
-	return result, err
+	return s.submitDate(contactID, vaultID, req.SubmissionUserID, req.SubmissionID, id, req, func(dates *ImportantDateService) (*dto.ImportantDateResponse, error) {
+		return dates.update(id, contactID, vaultID, req)
+	})
 }
 
 func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dto.UpdateImportantDateRequest) (*dto.ImportantDateResponse, error) {
@@ -155,7 +189,20 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		}
 		return nil, err
 	}
-	oldRemindMe := date.RemindMe
+	previous := date
+	if !editsCalendarField(req.ChangedFields, "label") {
+		req.Label = date.Label
+	}
+	if !editsCalendarField(req.ChangedFields, "contact_important_date_type_id") {
+		req.ContactImportantDateTypeID = date.ContactImportantDateTypeID
+	}
+	if !editsCalendarField(req.ChangedFields, "remind_me") {
+		req.RemindMe = nil
+	}
+	changeDate := editsCalendarField(req.ChangedFields, "date")
+	if changeDate && !validCalendarSource(req.CalendarType, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
+		return nil, ErrImportantDateInvalidPrecision
+	}
 	label := req.Label
 	var dateType *models.ContactImportantDateType
 	if label == "" && req.ContactImportantDateTypeID != nil {
@@ -181,58 +228,47 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 		}
 	}
 	date.Label = label
-	date.DatePrecision = req.DatePrecision
-	date.Day = req.Day
-	date.Month = req.Month
-	date.Year = req.Year
 	date.ContactImportantDateTypeID = req.ContactImportantDateTypeID
-	applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
-		&date.Day, &date.Month, &date.Year,
-		req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
-	clearYearlessAlternativeCalendarProjectionYear(&date, req.DatePrecision)
-	if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
-		return nil, err
+	var stored models.ContactReminder
+	setLinkedReminderDate(&stored, &previous)
+	if changeDate && !keepsLunarProjection(&stored, req.CalendarType, req.Year, req.Month, req.Day, req.OriginalYear, req.OriginalMonth, req.OriginalDay) {
+		date.Day, date.Month, date.Year = req.Day, req.Month, req.Year
+		if !applyCalendarFields(&date.CalendarType, &date.OriginalDay, &date.OriginalMonth, &date.OriginalYear,
+			&date.Day, &date.Month, &date.Year,
+			req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear) {
+			return nil, ErrImportantDateInvalidPrecision
+		}
 	}
-	if err := validateImportantDateCalendarDay(&date); err != nil {
-		return nil, err
+	if changeDate {
+		if err := applyImportantDatePrecision(&date, req.DatePrecision); err != nil {
+			return nil, err
+		}
+	}
+	if req.RemindMe != nil {
+		date.RemindMe = *req.RemindMe
+	}
+	hasDay := ImportantDateHasCalendarDay(&date)
+	// A legacy lunar day may no longer validate, even though its linked
+	// reminders have since been given valid, independent delivery dates.
+	if changeDate {
+		date.RemindMe = date.RemindMe && hasDay
+	} else if date.RemindMe && !previous.RemindMe && !hasDay {
+		return nil, ErrImportantDateInvalidPrecision
 	}
 	if err := updateContactRecord(s.db, &date, contactID, vaultID, ErrImportantDateNotFound,
 		"label", "date_precision", "is_year_unknown", "day",
 		"month", "year", "contact_important_date_type_id", "calendar_type",
-		"original_day", "original_month", "original_year",
+		"original_day", "original_month", "original_year", "remind_me",
 	); err != nil {
 		return nil, err
 	}
 
-	if !importantDateCanScheduleReminder(&date) {
-		if date.RemindMe {
-			if err := s.db.Model(&date).Update("remind_me", false).Error; err != nil {
-				return nil, err
-			}
-			date.RemindMe = false
-		}
-		if err := s.removeReminder(contactID, date.ID); err != nil {
+	if date.RemindMe {
+		if err := s.ensureReminder(vaultID, &date, &previous); err != nil {
 			return nil, err
 		}
-	} else if req.RemindMe != nil {
-		newRemindMe := *req.RemindMe && importantDateCanScheduleReminder(&date)
-		if newRemindMe != oldRemindMe {
-			if err := s.db.Model(&date).Update("remind_me", newRemindMe).Error; err != nil {
-				return nil, err
-			}
-			date.RemindMe = newRemindMe
-		}
-		if newRemindMe {
-			if err := s.ensureReminder(contactID, &date); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := s.removeReminder(contactID, date.ID); err != nil {
-				return nil, err
-			}
-		}
-	} else if date.RemindMe {
-		if err := s.ensureReminder(contactID, &date); err != nil {
+	} else if changeDate && !hasDay || req.RemindMe != nil {
+		if err := s.removeReminder(contactID, date.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -242,16 +278,31 @@ func (s *ImportantDateService) update(id uint, contactID, vaultID string, req dt
 }
 
 func (s *ImportantDateService) Delete(id uint, contactID, vaultID string) error {
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		// Deleting reminders before their date must not race a merge that moves
-		// the date before its reminders; both operations lock the parent first.
-		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
+	return s.DeleteWithSubmission(id, contactID, vaultID, "", "")
+}
+
+// Match a committed DELETE before looking for the now absent row. Return
+// the replay sentinel through the transaction to skip all publication work.
+func (s *ImportantDateService) DeleteWithSubmission(id uint, contactID, vaultID, userID, key string) error {
+	err := s.writeDate(contactID, vaultID, func(tx *gorm.DB) error {
+		row, err := beginContactEdit(tx, contactID, vaultID, userID, key, "del_date", id, id)
+		if err != nil {
 			return err
 		}
-		return NewImportantDateService(tx).delete(id, contactID, vaultID)
+		var date models.ContactImportantDate
+		if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(&date).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrImportantDateNotFound
+			}
+			return err
+		}
+		if err := NewImportantDateService(tx).deleteCalendarEvent(&date, vaultID, row); err != nil {
+			return err
+		}
+		return commitContactEdit(tx, row, 0)
 	})
-	if err == nil {
-		pushContactDetailChange(s.davPushService, vaultID, contactID)
+	if errors.Is(err, errProfileAlreadySaved) {
+		return nil
 	}
 	return err
 }
@@ -271,6 +322,21 @@ func (s *ImportantDateService) delete(id uint, contactID, vaultID string) error 
 		return ErrImportantDateNotFound
 	}
 	return nil
+}
+
+// CalDAV can change the day or delete the locked event, but cannot
+// reclassify it. Only a changed, explicit birthday affects pull conflicts.
+func (s *ImportantDateService) markCalendarBirthdayChange(date *models.ContactImportantDate, vaultID, otherValue string) (bool, error) {
+	if date.ContactImportantDateTypeID == nil || otherValue == formatImportantDateVCardValue(date) {
+		return false, nil
+	}
+	var birthdays int64
+	err := s.db.Model(&models.ContactImportantDateType{}).
+		Where("vault_id = ? AND id = ? AND internal_type = ?", vaultID, *date.ContactImportantDateTypeID, "birthdate").Count(&birthdays).Error
+	if err != nil || birthdays == 0 {
+		return false, err
+	}
+	return true, markLocalBirthdayChanged(s.db, date.ContactID, vaultID)
 }
 
 func (s *ImportantDateService) resolveType(typeID uint, vaultID string) (*models.ContactImportantDateType, error) {
@@ -307,56 +373,96 @@ func (s *ImportantDateService) ensureSingletonAvailable(contactID string, dateTy
 	return nil
 }
 
-func (s *ImportantDateService) ensureReminder(contactID string, date *models.ContactImportantDate) error {
-	if !importantDateCanScheduleReminder(date) {
+// Calendar edits and birthday imports must lock the same set in the same order.
+func linkedReminders(db *gorm.DB, date *models.ContactImportantDate) ([]models.ContactReminder, error) {
+	var reminders []models.ContactReminder
+	err := reminderWrite(db).Where("contact_id = ? AND important_date_id = ?", date.ContactID, date.ID).Order("id").Find(&reminders).Error
+	return reminders, err
+}
+
+func (s *ImportantDateService) ensureReminder(vaultID string, date, previous *models.ContactImportantDate) error {
+	reminders, err := linkedReminders(s.db, date)
+	if err != nil {
+		return err
+	}
+	if len(reminders) == 0 {
+		// A rename cannot manufacture a schedule from an invalid source.
+		if !ImportantDateHasCalendarDay(date) {
+			return nil
+		}
+		reminder := models.ContactReminder{
+			ContactID:       date.ContactID,
+			ImportantDateID: &date.ID,
+			Label:           date.Label,
+			Type:            "recurring_year",
+		}
+		setLinkedReminderDate(&reminder, date)
+		return createScheduledReminder(s.db, vaultID, &reminder, nil)
+	}
+	move := previous == nil || !previous.RemindMe || linkedReminderDateChanged(date, previous)
+	for i := range reminders {
+		r := &reminders[i]
+		// A reminder can be renamed independently. Only inherited titles follow a rename.
+		var columns []string
+		if previous != nil && previous.Label != date.Label && r.Label == previous.Label {
+			r.Label = date.Label
+			columns = append(columns, "label")
+		}
+		if move {
+			if err := syncLinkedReminderDate(s.db, vaultID, r, date); err != nil {
+				return err
+			}
+			continue
+		}
+		// Normalize a legacy projection without moving an independently edited day.
+		if r.Year != nil && ReminderSourceYear(r) == nil {
+			r.Year = nil
+			columns = append(columns, "year")
+		}
+		if len(columns) > 0 {
+			if err := updateContactRecord(s.db, r, date.ContactID, vaultID, ErrReminderNotFound, columns...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Compare the important date before and after the edit. A linked reminder
+// can have its own delivery day, which a label edit must leave alone.
+func linkedReminderDateChanged(date, previous *models.ContactImportantDate) bool {
+	var before, after models.ContactReminder
+	setLinkedReminderDate(&before, previous)
+	setLinkedReminderDate(&after, date)
+	return reminderDateChanged(&after, &before)
+}
+
+func setLinkedReminderDate(r *models.ContactReminder, date *models.ContactImportantDate) {
+	r.Year, r.Month, r.Day = importantDateYear(date), date.Month, date.Day
+	r.CalendarType = date.CalendarType
+	r.OriginalYear, r.OriginalMonth, r.OriginalDay = date.OriginalYear, date.OriginalMonth, date.OriginalDay
+}
+
+func syncLinkedReminderDate(db *gorm.DB, vaultID string, r *models.ContactReminder, date *models.ContactImportantDate) error {
+	// An independently edited reminder can still use a lunar source. Replace
+	// the whole date before comparing it, including clearing obsolete fields.
+	previous := *r
+	setLinkedReminderDate(r, date)
+	changed := recordReminderDateChange(r, &previous)
+	if err := updateContactRecord(db, r, date.ContactID, vaultID, ErrReminderNotFound,
+		"label", "date_changed_at", "year", "month", "day", "calendar_type",
+		"original_year", "original_month", "original_day"); err != nil {
+		return err
+	}
+	if !changed {
 		return nil
 	}
-	var existing models.ContactReminder
-	err := s.db.Where("contact_id = ? AND important_date_id = ?", contactID, date.ID).First(&existing).Error
-	if err == nil {
-		existing.Label = date.Label
-		existing.Day = date.Day
-		existing.Month = date.Month
-		existing.Year = date.Year
-		existing.CalendarType = date.CalendarType
-		existing.OriginalDay = date.OriginalDay
-		existing.OriginalMonth = date.OriginalMonth
-		existing.OriginalYear = date.OriginalYear
-		if err := s.db.Model(&existing).Select("label", "day", "month", "year", "calendar_type", "original_day", "original_month", "original_year", "updated_at").Updates(&existing).Error; err != nil {
-			return err
-		}
-		return reschedulePendingReminder(s.db, &existing)
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return err
-	}
-	reminder := models.ContactReminder{
-		ContactID:       contactID,
-		ImportantDateID: &date.ID,
-		Label:           date.Label,
-		Day:             date.Day,
-		Month:           date.Month,
-		Year:            date.Year,
-		CalendarType:    date.CalendarType,
-		OriginalDay:     date.OriginalDay,
-		OriginalMonth:   date.OriginalMonth,
-		OriginalYear:    date.OriginalYear,
-		Type:            "recurring_year",
-	}
-	if err := s.db.Create(&reminder).Error; err != nil {
-		return err
-	}
-	return scheduleReminderForVaultUsers(s.db, &reminder)
+	return rescheduleEditedReminder(db, r, &previous, nil)
 }
 
 func (s *ImportantDateService) removeReminder(contactID string, dateID uint) error {
-	// Delete scheduled entries first
-	if err := s.db.Where("contact_reminder_id IN (SELECT id FROM contact_reminders WHERE contact_id = ? AND important_date_id = ?)", contactID, dateID).
-		Delete(&models.ContactReminderScheduled{}).Error; err != nil {
-		return err
-	}
-	if err := s.db.Where("contact_reminder_id IN (SELECT id FROM contact_reminders WHERE contact_id = ? AND important_date_id = ?)", contactID, dateID).
-		Delete(&models.ContactReminderSelectedUser{}).Error; err != nil {
+	reminders := s.db.Where("contact_id = ? AND important_date_id = ?", contactID, dateID)
+	if err := deleteReminderDependents(s.db, reminders); err != nil {
 		return err
 	}
 	// Delete the reminder
@@ -372,7 +478,7 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 		DatePrecision:              responseImportantDatePrecision(d),
 		Day:                        d.Day,
 		Month:                      d.Month,
-		Year:                       d.Year,
+		Year:                       importantDateYear(d),
 		CalendarType:               d.CalendarType,
 		OriginalDay:                d.OriginalDay,
 		OriginalMonth:              d.OriginalMonth,
@@ -384,51 +490,56 @@ func toImportantDateResponse(d *models.ContactImportantDate) dto.ImportantDateRe
 	}
 }
 
-func validateImportantDateCalendarDay(date *models.ContactImportantDate) error {
-	if date.Day == nil || date.Month == nil {
-		return nil
+// DeleteCalendarEvent cascades from the same locked row whose projection
+// and version the DAV writer just validated in this transaction.
+func (s *ImportantDateService) DeleteCalendarEvent(date *models.ContactImportantDate, vaultID string) (bool, error) {
+	if err := s.deleteCalendarEvent(date, vaultID, nil); err != nil {
+		return false, err
 	}
-	if !isValidReminderMonth(*date.Month) {
-		return ErrImportantDateInvalidPrecision
-	}
-	if date.Year == nil {
-		if !isValidReminderMonthDay(*date.Month, *date.Day) {
-			return ErrImportantDateInvalidPrecision
-		}
-		return nil
-	}
-	if !isValidReminderDay(*date.Year, *date.Month, *date.Day) {
-		return ErrImportantDateInvalidPrecision
-	}
-	return nil
+	return s.markCalendarBirthdayChange(date, vaultID, "")
 }
 
-// UpdateCalendarFields applies the fields writable through a calendar projection.
-// Re-read under the parent lock: saving a preloaded date after a merge would
-// restore its old ContactID and detach it from its migrated reminders.
-func (s *ImportantDateService) UpdateCalendarFields(id uint, contactID, vaultID, label string, day, month, year *int) (*models.ContactImportantDate, error) {
-	var date models.ContactImportantDate
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
-			return err
+func (s *ImportantDateService) deleteCalendarEvent(date *models.ContactImportantDate, vaultID string, row *models.ContactProfileSubmission) error {
+	if err := orderContactEdit(s.db, date.ContactID, row, []string{dateResource(date.ID)}); err != nil {
+		return err
+	}
+	return s.delete(date.ID, date.ContactID, vaultID)
+}
+
+// UpdateCalendarFields applies an edit to the same locked date that the
+// CalDAV caller just validated. Its transaction includes the linked reminder.
+func (s *ImportantDateService) UpdateCalendarFields(date *models.ContactImportantDate, vaultID, label string, dt time.Time) (bool, error) {
+	previous := *date
+	// A yearless anniversary also needs a full DTSTART. Do not copy
+	// the projection year back to the source or the linked reminder.
+	start, ok := importantDateStart(date, dt.Year())
+	if !ok {
+		return false, ErrImportantDateNotFound
+	}
+	columns := []string{"label"}
+	if dt.Year() != start.Year() || dt.Month() != start.Month() || dt.Day() != start.Day() {
+		// DTSTART cannot express a change to source precision or lunar fields.
+		if (date.CalendarType != "" && date.CalendarType != "gregorian") || responseImportantDatePrecision(date) != importantDatePrecisionFull {
+			return false, ErrCalendarProjectionEdit
 		}
-		if err := tx.Where("id = ? AND contact_id = ?", id, contactID).First(&date).Error; err != nil {
-			return err
+		date.Day, date.Month, date.Year = new(dt.Day()), new(int(dt.Month())), new(dt.Year())
+		columns = append(columns, "day", "month", "year")
+	} else if date.Label == label {
+		return false, nil
+	}
+	if err := orderContactEdit(s.db, date.ContactID, nil, []string{dateResource(date.ID)}); err != nil {
+		return false, err
+	}
+	date.Label = label
+	if err := updateContactRecord(s.db, date, date.ContactID, vaultID, ErrImportantDateNotFound, columns...); err != nil {
+		return false, err
+	}
+	if date.RemindMe {
+		if err := s.ensureReminder(vaultID, date, &previous); err != nil {
+			return false, err
 		}
-		date.Label, date.Day, date.Month, date.Year = label, day, month, year
-		if err := updateContactRecord(tx, &date, contactID, vaultID, ErrImportantDateNotFound, "label", "day", "month", "year"); err != nil {
-			return err
-		}
-		if date.RemindMe {
-			if importantDateCanScheduleReminder(&date) {
-				return NewImportantDateService(tx).ensureReminder(contactID, &date)
-			}
-			if err := tx.Model(&date).Update("remind_me", false).Error; err != nil {
-				return err
-			}
-			return NewImportantDateService(tx).removeReminder(contactID, date.ID)
-		}
-		return nil
-	})
-	return &date, err
+	}
+	// This marker protects BDAY during pulls. The caller compares both
+	// exported dates independently when deciding whether to publish.
+	return s.markCalendarBirthdayChange(date, vaultID, formatImportantDateVCardValue(&previous))
 }

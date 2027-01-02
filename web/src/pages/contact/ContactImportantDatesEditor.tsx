@@ -1,3 +1,4 @@
+import ReloadDatePreferences from "./ReloadDatePreferences";
 import { useQuery } from "@tanstack/react-query";
 import {
   Button,
@@ -13,7 +14,7 @@ import {
 } from "antd";
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { useTranslation } from "react-i18next";
-import dayjs from "dayjs";
+import { useViewerToday } from "@/utils/dateFormat";
 import { api } from "@/api";
 import type { ImportantDateTypeResponse, UserPreferences } from "@/api";
 import CalendarDatePicker from "@/components/CalendarDatePicker";
@@ -28,6 +29,7 @@ const { Text } = Typography;
 
 type ContactImportantDatesEditorProps = {
   readonly vaultId: string;
+  readonly timeZone?: string;
   readonly value?: readonly ContactImportantDateDraft[];
   readonly onChange?: (value: ContactImportantDateDraft[]) => void;
 };
@@ -41,6 +43,7 @@ function isSingletonType(type: ImportantDateTypeResponse | undefined): boolean {
 
 export default function ContactImportantDatesEditor({
   vaultId,
+  timeZone,
   value = [],
   onChange,
 }: ContactImportantDatesEditorProps) {
@@ -55,10 +58,17 @@ export default function ContactImportantDatesEditor({
       return response.data ?? [];
     },
   });
-  const { data: preferences } = useQuery<UserPreferences>({
+  const {
+    data: preferences,
+    isPending,
+    isLoadingError,
+  } = useQuery<UserPreferences>({
     queryKey: ["settings", "preferences"],
     queryFn: async () => (await api.preferences.preferencesList()).data ?? {},
   });
+  const today = useViewerToday(timeZone ?? preferences?.timezone);
+  if (!timeZone && isLoadingError) return <ReloadDatePreferences />;
+  if (isPending) return <Spin size="small" />;
   const alternativeCalendarEnabled =
     preferences?.enable_alternative_calendar ?? false;
   const birthdateType = dateTypes.find(
@@ -157,7 +167,8 @@ export default function ContactImportantDatesEditor({
         enableAlternativeCalendar={alternativeCalendarEnabled}
         enableNoYear
         enableDatePrecision
-        maxDate={dayjs()}
+        today={today}
+        maxDate={today}
       />
       {birthdateDraft && (
         <Button
@@ -262,9 +273,10 @@ export default function ContactImportantDatesEditor({
             enableAlternativeCalendar={alternativeCalendarEnabled}
             enableNoYear
             enableDatePrecision
+            today={today}
             maxDate={
               selectedType?.internal_type === "deceased_date"
-                ? dayjs()
+                ? today
                 : undefined
             }
           />

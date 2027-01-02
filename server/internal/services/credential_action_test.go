@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
@@ -41,6 +42,11 @@ func TestEmailChangeNeedsBothAddressesAndPreservesVaultMembership(t *testing.T) 
 	credentials := NewCredentialActionService(db, mailer, "http://example.test", nil)
 	admin := NewAdminService(db, t.TempDir())
 	admin.SetCredentialActions(credentials)
+	// The last reset could have been written on a faster replica.
+	previous := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	if err := db.Model(&models.UserNotificationChannel{}).Where("user_id = ? AND type = ?", registered.User.ID, "email").Updates(map[string]any{"fails": 9, "failure_reset_at": previous}).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := admin.RequestEmailChange(registered.User.ID, "new@example.test"); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +74,12 @@ func TestEmailChangeNeedsBothAddressesAndPreservesVaultMembership(t *testing.T) 
 	var channel models.UserNotificationChannel
 	if err := db.Where("user_id = ? AND type = ?", login.User.ID, "email").First(&channel).Error; err != nil {
 		t.Fatal(err)
+	}
+	if channel.FailureResetAt == nil || !channel.FailureResetAt.After(previous) {
+		t.Error("redirect reused an earlier failure period")
+	}
+	if channel.Fails != 0 {
+		t.Errorf("new account email inherited %d failures", channel.Fails)
 	}
 	if channel.Content != "new@example.test" {
 		t.Fatalf("old email notification channel still active: %s", channel.Content)

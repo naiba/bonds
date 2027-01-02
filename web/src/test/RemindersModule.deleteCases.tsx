@@ -105,6 +105,7 @@ describe("RemindersModule delete mutations", () => {
       "101",
       "202",
       1,
+      { headers: { "Idempotency-Key": "calendar-save" } },
     );
     expect(mutationMock.deleteExecution).toHaveBeenCalledWith({
       kind: "delete",

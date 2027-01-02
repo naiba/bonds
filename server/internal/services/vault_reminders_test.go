@@ -191,3 +191,47 @@ func TestListVaultRemindersUsesVaultNameOrderForContactName(t *testing.T) {
 		t.Fatalf("Expected raw contact names Alice/Zephyr, got %s/%s", reminders[0].ContactFirstName, reminders[0].ContactLastName)
 	}
 }
+
+func TestVaultReminderFifthUpcomingItemUsesScheduledDate(t *testing.T) {
+	for _, month := range []int{8, -6} {
+		ctx := setupImportantDateTest(t)
+		svc := NewReminderService(ctx.db)
+		lunar, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+			Label: "Lunar birthday", CalendarType: "lunar", Type: "recurring_year", OriginalMonth: &month, OriginalDay: intPtr(15),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Put five other reminders immediately before the lunar occurrence. Use
+		// known years so the comparison also holds when the dates cross New Year.
+		row := onlyPendingReminder(t, ctx, lunar.ID)
+		// Near the anniversary, use the next cycle so all five controls
+		// remain upcoming even when this test runs on the anniversary.
+		if row.ScheduledAt.Before(time.Now().AddDate(0, 0, 6)) {
+			NewReminderSchedulerService(ctx.db, &mockMailer{}, nil).processOne(&row)
+			row = onlyPendingReminder(t, ctx, lunar.ID)
+		}
+		occurrence := row.ScheduledAt.UTC()
+		var expected []uint
+		for offset := 5; offset >= 1; offset-- {
+			date := occurrence.AddDate(0, 0, -offset)
+			other, err := svc.Create(ctx.contactID, ctx.vaultID, dto.CreateReminderRequest{
+				Label: date.Format("2006-01-02"), Type: "one_time", Year: intPtr(date.Year()), Month: intPtr(int(date.Month())), Day: intPtr(date.Day()),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected = append(expected, other.ID)
+		}
+		expected = append(expected, lunar.ID)
+		items, err := NewVaultReminderService(ctx.db).List(ctx.vaultID, ctx.userID)
+		if err != nil || len(items) != len(expected) {
+			t.Fatalf("list: %v %v", items, err)
+		}
+		for i, id := range expected {
+			if items[i].ID != id {
+				t.Errorf("month %d, position %d: got %s, want ID %d (lunar due %s)", month, i+1, items[i].Label, id, occurrence)
+			}
+		}
+	}
+}

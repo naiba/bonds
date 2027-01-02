@@ -117,3 +117,15 @@ func TestFormatContactName(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlyAdditionalName(t *testing.T) {
+	c := &models.Contact{Prefix: strPtr("Dr"), MiddleName: strPtr("Rose"), Suffix: strPtr("II")}
+	if got := BuildContactName(c); got != "Rose" {
+		t.Errorf("short name %q", got)
+	}
+	for _, order := range []string{"%first_name% %last_name%", "%first_name% %middle_name% %last_name%"} {
+		if got := FormatContactName(order, c, "Unknown"); got != "Dr Rose II" {
+			t.Errorf("%q displays %q", order, got)
+		}
+	}
+}

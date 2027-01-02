@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
+	"maps"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/emersion/go-vcard"
 	"github.com/naiba/bonds/internal/dto"
@@ -19,7 +21,9 @@ import (
 var ErrVCardInvalidData = errors.New("invalid vcard data")
 
 type VCardService struct {
-	db *gorm.DB
+	db             *gorm.DB
+	davPushService *DavPushService
+	searchService  *SearchService
 }
 
 func NewVCardService(db *gorm.DB) *VCardService {
@@ -52,7 +56,9 @@ func (s *VCardService) ExportContact(contactID string, vaultID string) ([]byte, 
 func (s *VCardService) ExportVault(vaultID string) ([]byte, error) {
 	var contacts []models.Contact
 	// Archived contacts are intentionally omitted from a full Vault export.
-	if err := preloadContactVCardRelations(s.db).Where("vault_id = ? AND listed = ?", vaultID, true).Find(&contacts).Error; err != nil {
+	if err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		return preloadContactVCardRelations(tx).Where("vault_id = ? AND listed = ?", vaultID, true).Find(&contacts).Error
+	}); err != nil {
 		return nil, err
 	}
 
@@ -71,9 +77,11 @@ func (s *VCardService) ExportVault(vaultID string) ([]byte, error) {
 
 func (s *VCardService) loadContactForVCard(contactID, vaultID string) (*models.Contact, error) {
 	var contact models.Contact
-	if err := preloadContactVCardRelations(s.db).
-		Where("id = ? AND vault_id = ?", contactID, vaultID).
-		First(&contact).Error; err != nil {
+	if err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
+		return preloadContactVCardRelations(tx).
+			Where("id = ? AND vault_id = ?", contactID, vaultID).
+			First(&contact).Error
+	}); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrContactNotFound
 		}
@@ -83,13 +91,25 @@ func (s *VCardService) loadContactForVCard(contactID, vaultID string) (*models.C
 }
 
 func preloadContactVCardRelations(db *gorm.DB) *gorm.DB {
+	return preloadVCardDetails(db).Preload("Addresses")
+}
+
+// Reconciliation loads addresses separately under the association locks.
+func preloadVCardDetails(db *gorm.DB) *gorm.DB {
 	return db.Preload("ContactInformations.ContactInformationType").
-		Preload("Addresses").
 		Preload("ImportantDates.ContactImportantDateType").
 		Preload("Company").
 		Preload("ContactCompanies", func(db *gorm.DB) *gorm.DB { return db.Order("id ASC") }).
 		Preload("ContactCompanies.Company").
 		Preload("File")
+}
+
+func (s *VCardService) SetSearchService(index *SearchService) {
+	s.searchService = index
+}
+
+func (s *VCardService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
 }
 
 func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto.VCardImportResponse, error) {
@@ -102,26 +122,51 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 	var imported []dto.ContactResponse
 	var skippedCount int
 	var importErrors []string
+	var publication DavPublication
 
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err = CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		var vault models.Vault
 		if err := tx.First(&vault, "id = ?", vaultID).Error; err != nil {
 			return fmt.Errorf("vault not found: %w", err)
 		}
 		accountID := vault.AccountID
+		if err := publication.LockBooks(tx, s.davPushService, vaultID); err != nil {
+			return err
+		}
 
 		for {
-			card, err := dec.Decode()
+			card, err := dec.DecodeImport()
 			if err == io.EOF {
 				break
 			}
 			if err != nil {
+				// A failed input may have more cards. Roll back the staged
+				// contacts and publications instead of reporting a partial import.
+				var readErr *vcard.ReadError
+				if errors.As(err, &readErr) {
+					return err
+				}
+				// Invalid TEL and BDAY values abort the import transaction even
+				// when detected before vcardInformationValue or parseVCardBirthday.
+				var invalid *vcard.ValueError
+				if errors.As(err, &invalid) && (invalid.Property == vcard.FieldTelephone || invalid.Property == vcard.FieldBirthday) {
+					return ErrVCardInvalidData
+				}
 				skippedCount++
 				importErrors = append(importErrors, fmt.Sprintf("decode error: %v", err))
 				continue
 			}
 
-			nameComponents := extractFullNameFromCard(card)
+			if versions := card[vcard.FieldVersion]; len(versions) > 1 || len(versions) == 1 && (versions[0].Group != "" || len(versions[0].Params) != 0) {
+				skippedCount++
+				importErrors = append(importErrors, "decode error: ambiguous vCard version")
+				continue
+			}
+			// Only file import may omit a single unrepresentable optional birthday.
+			if _, _, _, err := parseVCardBirthday(card); err == errUnsupportedBirthday || err == errUnparsedBirthday {
+				delete(card, vcard.FieldBirthday)
+			}
+			nameComponents := ContactNameFromVCard(card, nil)
 			nickname := card.Value(vcard.FieldNickname)
 
 			title := card.Value(vcard.FieldTitle)
@@ -129,11 +174,12 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			now := time.Now()
 			contact := models.Contact{
 				VaultID:       vaultID,
-				FirstName:     strPtrOrNil(nameComponents.firstName),
-				LastName:      strPtrOrNil(nameComponents.lastName),
-				MiddleName:    strPtrOrNil(nameComponents.middleName),
-				Prefix:        strPtrOrNil(nameComponents.prefix),
-				Suffix:        strPtrOrNil(nameComponents.suffix),
+				NameLists:     nameComponents.Field.ListSeparators(),
+				FirstName:     strPtrOrNil(nameComponents.GivenName),
+				LastName:      strPtrOrNil(nameComponents.FamilyName),
+				MiddleName:    strPtrOrNil(nameComponents.AdditionalName),
+				Prefix:        strPtrOrNil(nameComponents.HonorificPrefix),
+				Suffix:        strPtrOrNil(nameComponents.HonorificSuffix),
 				Nickname:      strPtrOrNil(nickname),
 				JobPosition:   strPtrOrNil(title),
 				LastUpdatedAt: &now,
@@ -162,6 +208,11 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 			if err != nil {
 				return err
 			}
+			// Only local file imports originate changes. The shared field
+			// decoder is also used for incoming subscription cards.
+			if err := publication.queueChangedDates(tx, contact.ID, davCardDates{}); err != nil {
+				return err
+			}
 			imported = append(imported, resp)
 		}
 		return nil
@@ -170,12 +221,28 @@ func (s *VCardService) ImportVCard(vaultID, userID string, data io.Reader) (*dto
 		return nil, err
 	}
 
+	publication.PublishAsync()
+	if s.searchService != nil {
+		ids := make([]string, len(imported))
+		for i := range imported {
+			ids[i] = imported[i].ID
+		}
+		s.searchService.RefreshContacts(ids...)
+	}
 	return &dto.VCardImportResponse{
 		ImportedCount: len(imported),
 		SkippedCount:  skippedCount,
 		Errors:        importErrors,
 		Contacts:      imported,
 	}, nil
+}
+
+// The decoder removes ENCODING after decoding legacy quoted-printable,
+// but retains validated base64 and newer quoted-printable as wire text.
+// Neither can be used verbatim as a phone number or a birthday.
+func vcardTextDecoded(field *vcard.Field) bool {
+	enc, declared := field.Params["ENCODING"]
+	return !declared || len(enc) == 1 && (strings.EqualFold(enc[0], "7bit") || strings.EqualFold(enc[0], "8bit"))
 }
 
 // ImportContactVCardFields parses the shared ORG, TEL, EMAIL, ADR and BDAY projection.
@@ -249,12 +316,13 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 				continue
 			}
 			a := models.Address{
-				VaultID:    vaultID,
-				Line1:      strPtrOrNil(addr.StreetAddress),
-				City:       strPtrOrNil(addr.Locality),
-				Province:   strPtrOrNil(addr.Region),
-				PostalCode: strPtrOrNil(addr.PostalCode),
-				Country:    strPtrOrNil(addr.Country),
+				VaultID:        vaultID,
+				ComponentLists: addressLists(addr),
+				Line1:          strPtrOrNil(addr.StreetAddress),
+				City:           strPtrOrNil(addr.Locality),
+				Province:       strPtrOrNil(addr.Region),
+				PostalCode:     strPtrOrNil(addr.PostalCode),
+				Country:        strPtrOrNil(addr.Country),
 			}
 			if err := tx.Create(&a).Error; err != nil {
 				return err
@@ -276,23 +344,24 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 	}
 	if month > 0 && day > 0 {
 		var bdayType models.ContactImportantDateType
-		if err := tx.Where("vault_id = ? AND internal_type = ?", vaultID, "birthdate").First(&bdayType).Error; err == nil {
-			cid := models.ContactImportantDate{
-				ContactID:                  contactID,
-				ContactImportantDateTypeID: &bdayType.ID,
-				Label:                      "Birthdate",
-				Day:                        &day,
-				Month:                      &month,
-				IsYearUnknown:              year == 0,
-				DatePrecision:              importantDatePrecisionMonthDay,
-			}
-			if year > 0 {
-				cid.Year = &year
-				cid.DatePrecision = importantDatePrecisionFull
-			}
-			if err := tx.Create(&cid).Error; err != nil {
-				return err
-			}
+		if err := tx.Where("vault_id = ? AND internal_type = ?", vaultID, "birthdate").First(&bdayType).Error; err != nil {
+			return err
+		}
+		cid := models.ContactImportantDate{
+			ContactID:                  contactID,
+			ContactImportantDateTypeID: &bdayType.ID,
+			Label:                      "Birthdate",
+			Day:                        &day,
+			Month:                      &month,
+			IsYearUnknown:              year == 0,
+			DatePrecision:              importantDatePrecisionMonthDay,
+		}
+		if year > 0 {
+			cid.Year = &year
+			cid.DatePrecision = importantDatePrecisionFull
+		}
+		if err := models.CreateCalendarRecord(tx, vaultID, &cid); err != nil {
+			return err
 		}
 	}
 
@@ -303,21 +372,31 @@ func ImportContactVCardFields(tx *gorm.DB, card vcard.Card, contactID, vaultID, 
 func parseBirthdayString(bday string) (year, month, day int) {
 	bday = strings.TrimSpace(bday)
 	for _, layout := range []string{"2006-01-02", "20060102"} {
-		if date, err := time.Parse(layout, bday); err == nil {
+		if date, err := time.Parse(layout, bday); err == nil && ValidCalendarYear(date.Year()) {
 			return date.Year(), int(date.Month()), date.Day()
 		}
 	}
 	if strings.HasPrefix(bday, "--") {
-		value := strings.ReplaceAll(bday[2:], "-", "")
-		if len(value) == 4 {
-			month, monthErr := strconv.Atoi(value[:2])
-			day, dayErr := strconv.Atoi(value[2:])
-			if monthErr == nil && dayErr == nil && isValidReminderMonthDay(month, day) {
-				return 0, month, day
+		for _, layout := range []string{"20060102", "200601-02"} {
+			if date, err := time.Parse(layout, "2000"+bday[2:]); err == nil {
+				return 0, int(date.Month()), date.Day()
 			}
 		}
 	}
 	return 0, 0, 0
+}
+
+const unnamedContactDisplay = "Unknown"
+
+// ContactFieldsWithoutDisplayFallback separates our required FN display fallback from the
+// persisted name on peer cards and device echoes of our empty structured N.
+// Keep the original card intact for revision comparisons.
+func ContactFieldsWithoutDisplayFallback(card vcard.Card) vcard.Card {
+	if card.Value(vcard.FieldName) == ";;;;" && card.Value(vcard.FieldFormattedName) == unnamedContactDisplay {
+		card = maps.Clone(card)
+		delete(card, vcard.FieldFormattedName)
+	}
+	return card
 }
 
 // BuildContactVCard builds the canonical vCard 4.0 representation for a contact.
@@ -339,9 +418,12 @@ func BuildContactVCard(contact *models.Contact) vcard.Card {
 		HonorificPrefix: prefix,
 		HonorificSuffix: suffix,
 	})
+	if len(contact.NameLists) > 0 {
+		card.Get(vcard.FieldName).SetListSeparators(contact.NameLists)
+	}
 	formattedName := buildVCardFormattedName(prefix, firstName, middleName, lastName, suffix)
 	if formattedName == "" {
-		formattedName = "Unknown"
+		formattedName = unnamedContactDisplay
 	}
 	card.SetValue(vcard.FieldFormattedName, formattedName)
 
@@ -387,38 +469,61 @@ func BuildContactVCard(contact *models.Contact) vcard.Card {
 	}
 
 	for _, info := range contact.ContactInformations {
-		typeName := ptrToStr(info.ContactInformationType.Type)
-		switch typeName {
-		case "phone":
-			params := contactInformationParams(&info, phoneKindToVCardTypes)
-			if !paramHasType(params) {
-				params.Add(vcard.ParamType, vcard.TypeVoice)
-			}
-			card.Add(vcard.FieldTelephone, &vcard.Field{
-				Value:  info.Data,
-				Params: params,
-			})
-		case "email":
-			card.Add(vcard.FieldEmail, &vcard.Field{
-				Value:  info.Data,
-				Params: contactInformationParams(&info, emailKindToVCardTypes),
-			})
-		case "social":
-			addSocialVCardFields(card, &info)
-		}
+		addContactInformation(card, &info)
 	}
 
 	for _, addr := range contact.Addresses {
-		card.AddAddress(&vcard.Address{
+		address := &vcard.Address{
 			StreetAddress: ptrToStr(addr.Line1),
 			Locality:      ptrToStr(addr.City),
 			Region:        ptrToStr(addr.Province),
 			PostalCode:    ptrToStr(addr.PostalCode),
 			Country:       ptrToStr(addr.Country),
-		})
+		}
+		card.AddAddress(address)
+		if len(addr.ComponentLists) > 0 {
+			address.SetListSeparators(addr.ComponentLists)
+		}
 	}
 
 	return card
+}
+
+func addContactInformation(card vcard.Card, info *models.ContactInformation) {
+	typeName := ptrToStr(info.ContactInformationType.Type)
+	switch typeName {
+	case "phone":
+		params := contactInformationParams(info, phoneKindToVCardTypes)
+		if !paramHasType(params) {
+			params.Add(vcard.ParamType, vcard.TypeVoice)
+		}
+		card.Add(vcard.FieldTelephone, &vcard.Field{
+			Value:  info.Data,
+			Params: params,
+		})
+	case "email":
+		card.Add(vcard.FieldEmail, &vcard.Field{
+			Value:  info.Data,
+			Params: contactInformationParams(info, emailKindToVCardTypes),
+		})
+	case "social":
+		addSocialVCardFields(card, info)
+	}
+}
+
+// Bonds projects street through country. Never attach list boundaries
+// from the unrepresented PO box or extended address to another component.
+func addressLists(address *vcard.Address) map[int]string {
+	lists := address.Field.ListSeparators()
+	for i := range lists {
+		if i < 2 || i > 6 {
+			delete(lists, i)
+		}
+	}
+	if len(lists) == 0 {
+		return nil
+	}
+	return lists
 }
 
 const vcardFieldSocialProfile = "X-SOCIALPROFILE"
@@ -496,9 +601,12 @@ func addSocialVCardFields(card vcard.Card, info *models.ContactInformation) {
 	}
 
 	card.Add(vcardFieldSocialProfile, &vcard.Field{Value: info.Data, Params: params})
-	if isVCardURI(info.Data) {
-		card.Add(vcard.FieldIMPP, &vcard.Field{Value: info.Data, Params: params})
+	// A handle is free text. Derive reference properties only if they
+	// can be read back as complete URIs by another client.
+	if vcard.ValidateURI(info.Data) != nil {
+		return
 	}
+	card.Add(vcard.FieldIMPP, &vcard.Field{Value: info.Data, Params: params})
 	if isWebURL(info.Data) {
 		card.Add(vcard.FieldURL, &vcard.Field{Value: info.Data, Params: params})
 	}
@@ -528,15 +636,6 @@ func isWebURL(value string) bool {
 	return strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://")
 }
 
-func isVCardURI(value string) bool {
-	value = strings.TrimSpace(value)
-	if value == "" || strings.ContainsAny(value, " \t\r\n") {
-		return false
-	}
-	colon := strings.Index(value, ":")
-	return colon > 0
-}
-
 func contactPhotoVCardValue(file *models.File) (string, string) {
 	if file == nil || file.ID == 0 {
 		return "", ""
@@ -550,7 +649,7 @@ func contactPhotoVCardValue(file *models.File) (string, string) {
 }
 
 func contactBirthdayVCardValue(dates []models.ContactImportantDate) string {
-	if birthday := contactBirthdayImportantDate(dates); birthday != nil && birthday.Month != nil && birthday.Day != nil {
+	if birthday := contactBirthdayImportantDate(dates); birthday != nil {
 		return formatImportantDateVCardValue(birthday)
 	}
 	return ""
@@ -572,21 +671,35 @@ func contactBirthdayImportantDate(dates []models.ContactImportantDate) *models.C
 }
 
 func contactAnniversaryVCardValue(dates []models.ContactImportantDate) string {
-	for _, date := range dates {
-		if !isAnniversaryImportantDate(&date) || date.Month == nil || date.Day == nil {
-			continue
-		}
-		return formatImportantDateVCardValue(&date)
+	if date := contactAnniversaryImportantDate(dates); date != nil {
+		return formatImportantDateVCardValue(date)
 	}
 	return ""
 }
 
+func contactAnniversaryImportantDate(dates []models.ContactImportantDate) *models.ContactImportantDate {
+	// Preload order can change after an UPDATE. Keep the earliest
+	// eligible record consistent across export, sync and receipt checks.
+	var first *models.ContactImportantDate
+	for i := range dates {
+		date := &dates[i]
+		if isAnniversaryImportantDate(date) && (first == nil || date.ID < first.ID) && formatImportantDateVCardValue(date) != "" {
+			first = date
+		}
+	}
+	return first
+}
+
 func formatImportantDateVCardValue(date *models.ContactImportantDate) string {
-	if date.Year != nil {
-		return fmt.Sprintf("%04d-%02d-%02d", *date.Year, *date.Month, *date.Day)
+	year, month, day := vCardCalendarDay(date)
+	if month == nil || day == nil {
+		return ""
+	}
+	if year != nil {
+		return fmt.Sprintf("%04d-%02d-%02d", *year, *month, *day)
 	}
 	// RFC 6350 reduced dates omit the separator between month and day.
-	return fmt.Sprintf("--%02d%02d", *date.Month, *date.Day)
+	return fmt.Sprintf("--%02d%02d", *month, *day)
 }
 
 func isAnniversaryImportantDate(date *models.ContactImportantDate) bool {
@@ -607,106 +720,177 @@ func buildVCardFormattedName(prefix, firstName, middleName, lastName, suffix str
 	return strings.Join(filled, " ")
 }
 
-type vcardNameComponents struct {
-	firstName  string
-	lastName   string
-	middleName string
-	prefix     string
-	suffix     string
-}
-
-func extractFullNameFromCard(card vcard.Card) vcardNameComponents {
+// ContactNameFromVCard keeps the wire field for list roles and component
+// counts. Only a partial device PUT inherits omitted components.
+func ContactNameFromVCard(card vcard.Card, deviceContact *models.Contact) *vcard.Name {
 	name := card.Name()
-	if name != nil && (name.GivenName != "" || name.FamilyName != "") {
-		return vcardNameComponents{
-			firstName:  name.GivenName,
-			lastName:   name.FamilyName,
-			middleName: name.AdditionalName,
-			prefix:     name.HonorificPrefix,
-			suffix:     name.HonorificSuffix,
+	if name == nil {
+		name = new(vcard.Name)
+	}
+	if deviceContact != nil {
+		count := name.ComponentCount()
+		if count < 3 {
+			name.AdditionalName = ptrToStr(deviceContact.MiddleName)
+		}
+		if count < 4 {
+			name.HonorificPrefix = ptrToStr(deviceContact.Prefix)
+		}
+		if count < 5 {
+			name.HonorificSuffix = ptrToStr(deviceContact.Suffix)
 		}
 	}
-	fn := card.Value(vcard.FieldFormattedName)
-	if fn != "" {
-		return vcardNameComponents{firstName: fn}
+	if name.GivenName == "" && name.FamilyName == "" {
+		// FN may already include the retained N components. Undo only
+		// one occurrence at each position used by buildVCardFormattedName.
+		// Explicit given names and repetitions inside the name are data.
+		given := card.Value(vcard.FieldFormattedName)
+		given = trimFormattedComponent(given, name.HonorificPrefix, true)
+		given = trimFormattedComponent(given, name.HonorificSuffix, false)
+		name.GivenName, name.FamilyName = splitFormattedName(given, name.AdditionalName)
 	}
-	return vcardNameComponents{}
+	return name
 }
 
-// UpsertContactFromVCard creates or updates a contact from a vCard.
-// If existingContactID is non-empty, it identifies the contact through its per-subscription
-// DAV state. Otherwise, distantURI is used for compatibility with legacy pull records.
-// lastSyncAt is used for conflict detection: if the contact was locally modified after lastSyncAt, the local version wins.
-// Returns the contact ID and an action string: "created", "updated", "skipped", or "conflict_local_wins".
-func (s *VCardService) UpsertContactFromVCard(tx *gorm.DB, card vcard.Card, vaultID, userID, accountID, existingContactID, distantURI, distantEtag string, lastSyncAt *time.Time) (contactID string, action string, err error) {
-	// Read conflict metadata under the same parent lock as local Jobs edits.
-	// Locking only during child reconciliation lets a stale Save undo a deletion.
-	var existing models.Contact
-	var findErr error
-	if existingContactID != "" {
-		findErr = tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ? AND vault_id = ?", existingContactID, vaultID).First(&existing).Error
-	}
-	if existingContactID == "" || errors.Is(findErr, gorm.ErrRecordNotFound) {
-		if distantURI != "" {
-			findErr = tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("vault_id = ? AND distant_uri = ?", vaultID, distantURI).First(&existing).Error
-		} else {
-			findErr = gorm.ErrRecordNotFound
+// A partial N can have only a middle name even when FN includes a
+// family name. Split at the last whole match in display order so earlier
+// repetitions survive. With no match there is no basis for guessing a split.
+func splitFormattedName(formatted, middle string) (string, string) {
+	middle = strings.TrimSpace(middle)
+	if middle != "" {
+		for end := len(formatted); end >= len(middle); {
+			i := strings.LastIndex(formatted[:end], middle)
+			if i < 0 {
+				break
+			}
+			before, after := formatted[:i], formatted[i+len(middle):]
+			left, _ := utf8.DecodeLastRuneInString(before)
+			right, _ := utf8.DecodeRuneInString(after)
+			if (before == "" || unicode.IsSpace(left)) && (after == "" || unicode.IsSpace(right)) {
+				return strings.TrimSpace(before), strings.TrimSpace(after)
+			}
+			end = i
 		}
 	}
-	if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
-		return "", "", findErr
-	}
-	if findErr == nil {
-		if existing.DistantEtag != nil && *existing.DistantEtag == distantEtag {
-			return existing.ID, "skipped", nil
-		}
+	return formatted, ""
+}
 
+// Require a whole component at the edge, so Dr cannot shorten Drake.
+// Preserve the original text, including spacing, when there is no match.
+func trimFormattedComponent(formatted, part string, prefix bool) string {
+	part = strings.TrimSpace(part)
+	if part == "" {
+		return formatted
+	}
+	text := strings.TrimSpace(formatted)
+	if text == part {
+		return ""
+	}
+	if prefix {
+		if rest, ok := strings.CutPrefix(text, part); ok {
+			if given := strings.TrimLeftFunc(rest, unicode.IsSpace); given != rest {
+				return given
+			}
+		}
+	} else if rest, ok := strings.CutSuffix(text, part); ok {
+		if given := strings.TrimRightFunc(rest, unicode.IsSpace); given != rest {
+			return given
+		}
+	}
+	return formatted
+}
+
+// UpsertContactFromVCard supports direct imports without a subscription.
+// A legacy URI can identify a contact only outside subscribed books. DAV
+// callers resolve the contact and the revision within their own book first.
+func (s *VCardService) UpsertContactFromVCard(tx *gorm.DB, card vcard.Card, vaultID, userID, accountID, existingContactID, distantURI, distantEtag string, lastSyncAt *time.Time) (contactID string, action string, err error) {
+	var existing models.Contact
+	query := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("vault_id = ?", vaultID)
+	if existingContactID != "" {
+		if err := query.Where("id = ?", existingContactID).First(&existing).Error; err != nil {
+			return "", "", err
+		}
+	} else if distantURI != "" {
+		books := tx.Model(&models.AddressBookSubscription{}).Select("1").Where("vault_id = ?", vaultID)
+		var matches []models.Contact
+		if err := query.Where("distant_uri = ? AND NOT EXISTS (?)", distantURI, books).Limit(2).Find(&matches).Error; err != nil {
+			return "", "", err
+		}
+		if len(matches) == 1 {
+			existing = matches[0]
+		}
+	}
+	_, _, _, parseErr := parseVCardBirthday(card)
+	if err := validateIncomingBirthday(tx, card, vaultID, models.ContactSubscriptionState{ContactID: existing.ID}, parseErr); err != nil {
+		return "", "", err
+	}
+	if distantEtag != "" && ptrToStr(existing.DistantEtag) == distantEtag {
+		return existing.ID, "skipped", nil
+	}
+	return s.applyVCard(tx, card, vaultID, userID, accountID, existing, "", distantURI, distantEtag, lastSyncAt)
+}
+
+// The caller locks the contact before comparing its revision, so a local
+// edit cannot be overwritten between conflict detection and reconciliation.
+func (s *VCardService) applyVCard(tx *gorm.DB, card vcard.Card, vaultID, userID, accountID string, existing models.Contact, createID, distantURI, distantEtag string, lastSyncAt *time.Time) (contactID string, action string, err error) {
+	if existing.ID != "" {
 		// Conflict detection: if contact was locally modified since last sync, local wins
 		if lastSyncAt != nil && existing.LastUpdatedAt != nil && existing.LastUpdatedAt.After(*lastSyncAt) {
 			return existing.ID, "conflict_local_wins", nil
 		}
 
-		nameComponents := extractFullNameFromCard(card)
+		before := existing
+		nameComponents := ContactNameFromVCard(card, nil)
 		nickname := card.Value(vcard.FieldNickname)
-		existing.FirstName = strPtrOrNil(nameComponents.firstName)
-		existing.LastName = strPtrOrNil(nameComponents.lastName)
-		existing.MiddleName = strPtrOrNil(nameComponents.middleName)
-		existing.Prefix = strPtrOrNil(nameComponents.prefix)
-		existing.Suffix = strPtrOrNil(nameComponents.suffix)
+		existing.NameLists = nameComponents.Field.ListSeparators()
+		existing.FirstName = strPtrOrNil(nameComponents.GivenName)
+		existing.LastName = strPtrOrNil(nameComponents.FamilyName)
+		existing.MiddleName = strPtrOrNil(nameComponents.AdditionalName)
+		existing.Prefix = strPtrOrNil(nameComponents.HonorificPrefix)
+		existing.Suffix = strPtrOrNil(nameComponents.HonorificSuffix)
 		existing.Nickname = strPtrOrNil(nickname)
 		existing.DistantEtag = strPtrOrNil(distantEtag)
+		if err := OrderContactProfileChanges(tx, &before, &existing); err != nil {
+			return "", "", err
+		}
 		// Reconcile against the old profile before overwriting its legacy title.
 		if err := ReplaceContactVCardFields(tx, card, existing.ID, vaultID, accountID); err != nil {
 			return "", "", err
 		}
 		// Remote updates must neither overwrite local conflict metadata nor restore
 		// the old company selection changed by employment reconciliation.
-		if err := updateContactProfile(tx, &existing, vaultID, "first_name", "last_name", "middle_name", "prefix", "suffix", "nickname", "distant_etag"); err != nil {
+		if err := updateContactProfile(tx, &existing, vaultID, "name_lists", "first_name", "last_name", "middle_name", "prefix", "suffix", "nickname", "distant_etag"); err != nil {
 			return "", "", err
 		}
 
 		return existing.ID, "updated", nil
 	}
 
-	nameComponents := extractFullNameFromCard(card)
+	nameComponents := ContactNameFromVCard(card, nil)
 	nickname := card.Value(vcard.FieldNickname)
 	title := card.Value(vcard.FieldTitle)
 	uid := card.Value("UID")
 
 	contact := models.Contact{
+		ID:          createID,
 		VaultID:     vaultID,
-		FirstName:   strPtrOrNil(nameComponents.firstName),
-		LastName:    strPtrOrNil(nameComponents.lastName),
-		MiddleName:  strPtrOrNil(nameComponents.middleName),
-		Prefix:      strPtrOrNil(nameComponents.prefix),
-		Suffix:      strPtrOrNil(nameComponents.suffix),
+		NameLists:   nameComponents.Field.ListSeparators(),
+		FirstName:   strPtrOrNil(nameComponents.GivenName),
+		LastName:    strPtrOrNil(nameComponents.FamilyName),
+		MiddleName:  strPtrOrNil(nameComponents.AdditionalName),
+		Prefix:      strPtrOrNil(nameComponents.HonorificPrefix),
+		Suffix:      strPtrOrNil(nameComponents.HonorificSuffix),
 		Nickname:    strPtrOrNil(nickname),
 		JobPosition: strPtrOrNil(title),
 		DistantUUID: strPtrOrNil(uid),
 		DistantURI:  strPtrOrNil(distantURI),
 		DistantEtag: strPtrOrNil(distantEtag),
 	}
-	if err := tx.Create(&contact).Error; err != nil {
+	if createID != "" {
+		err = CreateDavPeerContact(tx, &contact)
+	} else {
+		err = tx.Create(&contact).Error
+	}
+	if err != nil {
 		return "", "", err
 	}
 

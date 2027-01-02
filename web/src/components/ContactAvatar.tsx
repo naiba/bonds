@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { nameInitial } from "@/utils/nameFormat";
 import { httpClient } from "@/api";
 
 type AvatarRequestIdentity = {
@@ -56,7 +57,7 @@ export default function ContactAvatar({
   } | null>(null);
 
   const initials =
-    `${(firstName ?? "").charAt(0)}${(lastName ?? "").charAt(0)}`.toUpperCase() ||
+    `${nameInitial(firstName)}${nameInitial(lastName)}`.toUpperCase() ||
     "?";
   const bgColor = getAvatarColor((firstName ?? "") + (lastName ?? ""));
 

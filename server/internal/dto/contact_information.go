@@ -11,9 +11,14 @@ type CreateContactInformationRequest struct {
 }
 
 type ContactInformationByIdentityMatch struct {
-	ContactID         string                     `json:"contact_id" example:"550e8400-e29b-41d4-a716-446655440000"`
-	ContactFirstName  string                     `json:"contact_first_name" example:"John"`
-	ContactLastName   string                     `json:"contact_last_name" example:"Doe"`
+	ContactID          string                     `json:"contact_id" example:"550e8400-e29b-41d4-a716-446655440000"`
+	ContactFirstName   string                     `json:"contact_first_name" example:"John"`
+	ContactMiddleName  string                     `json:"contact_middle_name,omitempty"`
+	ContactPrefix      string                     `json:"contact_prefix,omitempty"`
+	ContactSuffix      string                     `json:"contact_suffix,omitempty"`
+	ContactNickname    string                     `json:"contact_nickname,omitempty"`
+	ContactMaidenName  string                     `json:"contact_maiden_name,omitempty"`
+	ContactLastName    string                     `json:"contact_last_name" example:"Doe"`
 	ContactInformation ContactInformationResponse `json:"contact_information"`
 }
 

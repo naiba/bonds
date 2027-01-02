@@ -1704,10 +1704,16 @@
   "calendar": {
     "gregorian": "Gregorianisch",
     "lunar": "Chinesisch-Lunar",
+    "lunar_month": "Mondmonat {{month}}",
+    "lunar_leap_month": "Schaltmonat {{month}}",
+    "lunar_month_day": "{{month}}, Tag {{day}}",
+    "lunar_date": "{{date}}, {{year}}",
     "year": "Jahr",
     "month": "Monat",
     "day": "Tag",
     "today": "Heute",
+    "invalid_lunar_day": "Wählen Sie einen gültigen Monat und Tag im Mondkalender aus.",
+    "year_required": "Wählen Sie ein Jahr für das vollständige Datum aus.",
     "no_year": "Nicht angegeben",
     "date_precision": {
       "full": "Vollständiges Datum",

@@ -1,6 +1,7 @@
 package services
 
 import (
+	"log"
 	"sort"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -15,8 +16,24 @@ type contactDeletionWork struct {
 	remoteDeleteTargets []contactRemoteDeletionTarget
 }
 
+// Notes are independent search documents even when the contact is soft
+// deleted. Use the IDs captured by the transaction only after it commits.
+func (work contactDeletionWork) removeFromSearch(index *SearchService) {
+	if index == nil {
+		return
+	}
+	if err := index.DeleteContact(work.contactID); err != nil {
+		log.Print("Failed to remove deleted contact from search")
+	}
+	for _, id := range work.noteIDs {
+		if err := index.DeleteNote(id); err != nil {
+			log.Print("Failed to remove deleted contact note from search")
+		}
+	}
+}
+
 func (s *ContactService) DeleteContact(contactID, vaultID string) error {
-	_, err := s.deleteContacts([]string{contactID}, vaultID)
+	_, err := s.deleteContacts([]string{contactID}, vaultID, nil)
 	return err
 }
 
@@ -28,14 +45,21 @@ func (s *ContactService) DeleteContacts(contactIDs []string, vaultID string) (*d
 	if len(uniqueContactIDs) == 0 {
 		return nil, ErrContactDeleteEmpty
 	}
-	deletedCount, err := s.deleteContacts(uniqueContactIDs, vaultID)
+	deletedCount, err := s.deleteContacts(uniqueContactIDs, vaultID, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &dto.BulkDeleteContactsResponse{DeletedCount: deletedCount}, nil
 }
 
-func (s *ContactService) deleteContacts(contactIDs []string, vaultID string) (int, error) {
+// DeleteVisibleContact checks the DAV member's address-book filters under
+// the same lock as deletion, retaining post-commit publication and cleanup.
+func (s *ContactService) DeleteVisibleContact(contactID, vaultID string, check func(*gorm.DB) error) error {
+	_, err := s.deleteContacts([]string{contactID}, vaultID, check)
+	return err
+}
+
+func (s *ContactService) deleteContacts(contactIDs []string, vaultID string, check func(*gorm.DB) error) (int, error) {
 	uniqueContactIDs := dedupeContactIDs(contactIDs)
 	if len(uniqueContactIDs) == 0 {
 		return 0, ErrContactDeleteEmpty
@@ -58,6 +82,11 @@ func (s *ContactService) deleteContacts(contactIDs []string, vaultID string) (in
 		if err != nil {
 			return err
 		}
+		if check != nil {
+			if err := check(tx); err != nil {
+				return err
+			}
+		}
 		for index := range contacts {
 			work, err := s.deleteContactInTransaction(tx, &contacts[index])
 			if err != nil {
@@ -72,12 +101,7 @@ func (s *ContactService) deleteContacts(contactIDs []string, vaultID string) (in
 
 	// Search and DAV cannot move into the transaction: neither side effect can roll back with the database.
 	for _, work := range works {
-		if s.searchService != nil {
-			_ = s.searchService.DeleteContact(work.contactID)
-			for _, noteID := range work.noteIDs {
-				_ = s.searchService.DeleteNote(noteID)
-			}
-		}
+		work.removeFromSearch(s.searchService)
 	}
 	if s.davPushService != nil {
 		remoteDeleteTargets := make([]contactRemoteDeletionTarget, 0)
@@ -164,13 +188,12 @@ func (s *ContactService) deleteContactInTransaction(tx *gorm.DB, contact *models
 	if err := tx.Model(&models.Note{}).Where("contact_id = ?", contact.ID).Pluck("id", &work.noteIDs).Error; err != nil {
 		return work, err
 	}
-	var states []models.ContactSubscriptionState
-	if err := tx.Where("contact_id = ?", contact.ID).Find(&states).Error; err != nil {
-		return work, err
-	}
-	work.remoteDeleteTargets = make([]contactRemoteDeletionTarget, len(states))
-	for index := range states {
-		work.remoteDeleteTargets[index] = newContactRemoteDeletionTarget(states[index])
+	if s.davPushService != nil {
+		targets, err := retireDavPublications(tx, []string{contact.ID}, contact.VaultID)
+		if err != nil {
+			return work, err
+		}
+		work.remoteDeleteTargets = targets
 	}
 	if err := tx.Where("contact_id = ?", contact.ID).Delete(&models.ContactVaultUser{}).Error; err != nil {
 		return work, err
@@ -179,7 +202,10 @@ func (s *ContactService) deleteContactInTransaction(tx *gorm.DB, contact *models
 	if err := tx.Where("contact_reminder_id IN (?) AND triggered_at IS NULL", reminderIDs).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
 		return work, err
 	}
-	if err := tx.Where("contact_id = ?", contact.ID).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+	if err := removeDavMappings(tx, tx.Where("contact_id = ?", contact.ID).Where("retiring_uid IS NULL")); err != nil {
+		return work, err
+	}
+	if err := updateIntroducers(tx, tx.Where("first_met_through_contact_id = ?", contact.ID), nil); err != nil {
 		return work, err
 	}
 	deleteResult := tx.Delete(contact)

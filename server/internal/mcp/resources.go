@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/naiba/bonds/internal/models"
+	"github.com/naiba/bonds/internal/services"
 	"gorm.io/gorm"
 )
 
@@ -39,12 +40,20 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		return vault, nil
 	case "contact":
 		var contact models.Contact
-		if err := f.db.Preload("ContactInformations").Preload("Notes").Preload("ImportantDates").Where("listed = ?", true).First(&contact, "id = ?", parsed.id).Error; err != nil {
+		if err := services.ReadCalendarSnapshot(f.db, func(tx *gorm.DB) error {
+			return tx.Preload("ContactInformations").Preload("Notes").Preload("ImportantDates").Where("listed = ?", true).First(&contact, "id = ?", parsed.id).Error
+		}); err != nil {
 			return nil, err
 		}
 		if err := f.vaultService.CheckUserVaultAccess(userID, contact.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
+		// Resources retain the model shape, but the projection year is
+		// internal. Normalize the response after access checks, as REST does.
+		for i := range contact.ImportantDates {
+			services.NormalizeImportantDateResponse(&contact.ImportantDates[i])
+		}
+		contact.FirstMetAt = services.ContactFirstMetResponse(contact.FirstMetAt, contact.FirstMetIsInstant)
 		return contact, nil
 	case "note":
 		var note models.Note
@@ -57,6 +66,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		if err := f.vaultService.CheckUserVaultAccess(userID, note.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
+		note.Contact.FirstMetAt = services.ContactFirstMetResponse(note.Contact.FirstMetAt, note.Contact.FirstMetIsInstant)
 		return note, nil
 	case "task":
 		var task models.ContactTask
@@ -76,7 +86,7 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		return task, nil
 	case "reminder":
 		var reminder models.ContactReminder
-		if err := f.db.Preload("Contact").First(&reminder, "id = ?", parsed.id).Error; err != nil {
+		if err := f.db.InnerJoins("Contact").First(&reminder, "contact_reminders.id = ?", parsed.id).Error; err != nil {
 			return nil, err
 		}
 		if !reminder.Contact.Listed {
@@ -85,10 +95,12 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		if err := f.vaultService.CheckUserVaultAccess(userID, reminder.Contact.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
+		reminder.Year, reminder.Month, reminder.Day = services.ReminderResponseDate(&reminder)
+		reminder.Contact.FirstMetAt = services.ContactFirstMetResponse(reminder.Contact.FirstMetAt, reminder.Contact.FirstMetIsInstant)
 		return reminder, nil
 	case "important-date":
 		var date models.ContactImportantDate
-		if err := f.db.Preload("Contact").First(&date, "id = ?", parsed.id).Error; err != nil {
+		if err := f.db.InnerJoins("Contact").First(&date, "contact_important_dates.id = ?", parsed.id).Error; err != nil {
 			return nil, err
 		}
 		if !date.Contact.Listed {
@@ -97,6 +109,8 @@ func (f *ResourceFetcher) Fetch(userID string, args FetchResourceArgs) (interfac
 		if err := f.vaultService.CheckUserVaultAccess(userID, date.Contact.VaultID, models.PermissionViewer); err != nil {
 			return nil, err
 		}
+		services.NormalizeImportantDateResponse(&date)
+		date.Contact.FirstMetAt = services.ContactFirstMetResponse(date.Contact.FirstMetAt, date.Contact.FirstMetIsInstant)
 		return date, nil
 	}
 	return nil, fmt.Errorf("unsupported resource kind: %s", parsed.kind)

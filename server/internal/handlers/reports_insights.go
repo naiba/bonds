@@ -29,7 +29,7 @@ var (
 //	@Router			/vaults/{vault_id}/reports/demographics [get]
 func (h *ReportHandler) Demographics(c *echo.Context) error {
 	vaultID := c.Param("vault_id")
-	data, err := h.reportService.DemographicsReport(vaultID, middleware.GetLocale(c))
+	data, err := h.reportService.DemographicsReport(vaultID, middleware.GetUserID(c), middleware.GetLocale(c))
 	if err != nil {
 		return response.InternalError(c, "err.failed_to_get_demographics_report")
 	}

@@ -93,9 +93,9 @@ describe("calendar utils", () => {
       expect(back.year).toBe(original.year);
     });
 
-    it("formatDate returns Chinese characters", () => {
+    it("formatDate identifies a lunar day in English", () => {
       const formatted = sys.formatDate({ day: 15, month: 1, year: 2025 });
-      expect(formatted).toContain("月");
+      expect(formatted).toBe("Lunar month 1, day 15");
     });
 
     it("getMonths returns at least 12 months", () => {

@@ -82,9 +82,12 @@ export default function CalendarDatePickerControls({
         />
       )}
 
+      {/* These lists are bounded. Measuring new virtual rows during rapid
+          arrow navigation can interrupt the active option update. */}
       <Space.Compact style={{ width: "100%" }}>
         {(!usesPrecisionLayout || datePrecision !== "month_day") && (
           <Select
+            virtual={false}
             showSearch
             value={displayYear === null ? noYearValue : displayYear}
             onChange={onYearChange}
@@ -95,10 +98,16 @@ export default function CalendarDatePickerControls({
         )}
         {(!usesPrecisionLayout || datePrecision !== "year") && (
           <Select
+            virtual={false}
             value={selectedMonth}
             onChange={onMonthChange}
             options={monthOptions}
-            style={{ flex: 1, minWidth: 0 }}
+            // Translated leap months can differ only at the end of the label.
+            popupMatchSelectWidth={false}
+            styles={{
+              content: { whiteSpace: "normal", overflowWrap: "anywhere" },
+            }}
+            style={{ flex: "1 1 10%", minWidth: 0 }}
             placeholder={monthPlaceholder}
           />
         )}
@@ -106,6 +115,7 @@ export default function CalendarDatePickerControls({
           datePrecision === "full" ||
           datePrecision === "month_day") && (
           <Select
+            virtual={false}
             value={selectedDay}
             onChange={onDayChange}
             options={dayOptions}

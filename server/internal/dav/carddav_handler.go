@@ -3,15 +3,22 @@ package dav
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"io"
 	"mime"
 	"net/http"
 
+	"github.com/emersion/go-vcard"
 	"github.com/emersion/go-webdav/carddav"
+	"github.com/naiba/bonds/internal/services"
 )
 
 type cardDAVReportDataRequestedKey struct{}
+type cardDAVDeleteConditions struct{}
+type cardDAVPublicationSource struct{}
+type cardDAVReportHeaders struct{}
 
 // REPORT bodies contain selectors and filters, not uploaded cards. Allow a
 // base64 filter for the largest supported (10 MiB) photo plus XML overhead,
@@ -21,7 +28,28 @@ const maxCardDAVReportBytes = 16 << 20
 func newCardDAVHandler(backend carddav.Backend) http.Handler {
 	handler := &carddav.Handler{Backend: backend, Prefix: "/dav"}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The library drops DELETE headers. Keep every line until the
+		// current member representation is available under the contact lock.
+		if r.Method == http.MethodDelete {
+			options := &carddav.PutAddressObjectOptions{
+				IfMatch:     davHeaderCondition(r, "If-Match"),
+				IfNoneMatch: davHeaderCondition(r, "If-None-Match"),
+			}
+			r = r.WithContext(context.WithValue(r.Context(), cardDAVDeleteConditions{}, options))
+		}
+		// go-webdav calls Decode just once, even if another card follows.
+		if r.Method == http.MethodPut && r.Body != nil {
+			r.Body = vcard.SingleCardBody{ReadCloser: r.Body}
+			source := r.Header.Get(services.DavPublicationHeader)
+			if token, err := hex.DecodeString(source); err == nil && len(token) == sha256.Size {
+				r = r.WithContext(context.WithValue(r.Context(), cardDAVPublicationSource{}, source))
+			}
+		}
 		if r.Method == "REPORT" && r.Body != nil {
+			// Subscribers that pull before their first edit need the same
+			// identity convention as subscribers that create by PUT.
+			w.Header().Set(services.DavPublicationHeader, services.DavStableContactID)
+			r = r.WithContext(context.WithValue(r.Context(), cardDAVReportHeaders{}, w.Header()))
 			// Preserve the library's early protocol rejection: invalid media types
 			// must not cause us to consume or buffer an attacker-controlled body.
 			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))

@@ -13,9 +13,9 @@ vi.mock("@/api", () => ({
     },
   },
 }));
-vi.mock("@/utils/dateFormat", () => ({
-  useDateFormat: () => ({}),
-  formatDate: (value: string) => value,
+vi.mock("@/utils/dateFormat", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/utils/dateFormat")>()),
+  useDateFormat: () => ({ full: "DD/MM/YYYY", tz: "America/New_York" }),
 }));
 vi.mock("@/utils/mostConsultedProjection", () => ({
   refreshMostConsultedProjections: vi.fn().mockResolvedValue(undefined),
@@ -107,6 +107,48 @@ beforeEach(() => {
   });
 });
 describe("Contact merge review", () => {
+  it("preserves both first-met date representations in merge choices", async () => {
+    vi.mocked(api.contacts.contactsMergePreviewCreate).mockResolvedValue({
+      data: {
+        ...preview,
+        fields: [
+          {
+            key: "first_met",
+            conflict: true,
+            options: [
+              {
+                contact_id: "alice",
+                value: JSON.stringify([
+                  null,
+                  null,
+                  null,
+                  "2025-01-01T00:00:00Z",
+                  "full",
+                ]),
+              },
+              {
+                contact_id: "alicia",
+                value: JSON.stringify([2024, 2, 29, null, "full"]),
+              },
+            ],
+          },
+        ],
+      },
+    });
+    renderMerge();
+    const choices = within(
+      await screen.findByRole("radiogroup", { name: /first met/i }),
+    );
+    expect(
+      choices.getByRole("radio", { name: "01/01/2025 (Alice Chen)" }),
+    ).toBeEnabled();
+    await waitFor(() => expect(choices.getByText("01/01/2025")).toBeVisible());
+    expect(
+      choices.getByRole("radio", { name: "29/02/2024 (Alicia Chen)" }),
+    ).toBeEnabled();
+    expect(choices.getByText("29/02/2024")).toBeVisible();
+  });
+
   it("shows actual values and effects and requires conflict choices plus consent", async () => {
     const user = userEvent.setup();
     const { onMerged } = renderMerge();

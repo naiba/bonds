@@ -10,6 +10,7 @@ import (
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -154,7 +155,7 @@ func (s *VaultService) DeleteVault(vaultID string) error {
 	}
 
 	if err := companyEmploymentTransaction(s.db, func(tx *gorm.DB) error {
-		return deleteVaultCascade(tx, vaultID)
+		return deleteVaultCascade(tx, []string{vaultID}, nil)
 	}); err != nil {
 		return err
 	}
@@ -172,21 +173,74 @@ func (s *VaultService) DeleteVault(vaultID string) error {
 	return nil
 }
 
-// deleteVaultCascade deletes ALL data associated with a vault in the correct order
+func deleteAccountVaults(tx *gorm.DB, accountID string) error {
+	var vaultIDs []string
+	if err := tx.Model(&models.Vault{}).Where("account_id = ?", accountID).Order("id").Pluck("id", &vaultIDs).Error; err != nil {
+		return err
+	}
+	// Home identities can be removed or transferred even with no vaults.
+	return deleteVaultCascade(tx, vaultIDs, tx.Where("account_id = ?", accountID))
+}
+
+func deleteVaultCascade(tx *gorm.DB, vaultIDs []string, accountUsers *gorm.DB) error {
+	// Publishers take the book before the contact. Lock all affected
+	// books in the same order before acquiring any contact, including
+	// when an account owns several vaults.
+	var books []string
+	if err := tx.Model(&models.AddressBookSubscription{}).Where("vault_id IN ?", vaultIDs).
+		Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Order("id").Pluck("id", &books).Error; err != nil {
+		return err
+	}
+	for _, id := range vaultIDs {
+		if err := lockVaultCompanyOwnersForDeletion(tx, id); err != nil {
+			return fmt.Errorf("lock vault company owners: %w", err)
+		}
+	}
+
+	// Lock all reminder parents first, then their recipients and the
+	// identities being removed in one ID order. Locking per vault could
+	// acquire a later user before a member who has no reminders.
+	contacts := tx.Unscoped().Model(&models.Contact{}).Select("id").Where("vault_id IN ?", vaultIDs)
+	ids, err := lockReminderIDs(tx.Where("contact_id IN (?)", contacts))
+	if err != nil {
+		return err
+	}
+	users := accountUsers
+	if len(ids) > 0 {
+		members := tx.Model(&models.UserVault{}).Select("user_id").Where("vault_id IN ?", vaultIDs)
+		users = tx.Where("id IN (?)", members)
+		if accountUsers != nil {
+			users = users.Or(accountUsers)
+		}
+	}
+	if users != nil {
+		if err := lockReminderUsers(users); err != nil {
+			return err
+		}
+	}
+	if err := deleteLockedReminderDependents(tx, ids); err != nil {
+		return fmt.Errorf("delete reminder data: %w", err)
+	}
+	for _, id := range vaultIDs {
+		if err := deleteLockedVault(tx, id); err != nil {
+			return fmt.Errorf("delete vault %s data: %w", id, err)
+		}
+	}
+	return nil
+}
+
+// deleteLockedVault deletes the remaining data associated with a vault in the correct order
 // to respect foreign key constraints. Discussion #68.
 //
 // Deletion order rationale:
 //  1. Collect all contact IDs in the vault (including soft-deleted contacts)
-//  2. Delete deepest children first: ContactReminderScheduled, Streaks, Activities,
+//  2. Delete deepest children first: Streaks, Activities,
 //     PostMetrics, PostSections, PostTags, etc.
 //  3. Delete contact-level children: reminders, goals, notes, tasks, pivots, etc.
 //  4. Delete vault-level children: journals, activities, labels, etc.
 //  5. Delete contacts themselves
 //  6. Delete the vault
-func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
-	if err := lockVaultCompanyOwnersForDeletion(tx, vaultID); err != nil {
-		return fmt.Errorf("lock vault company owners: %w", err)
-	}
+func deleteLockedVault(tx *gorm.DB, vaultID string) error {
 	// Step 1: Collect ALL contact IDs in this vault (including soft-deleted ones,
 	// since child tables still reference them).
 	var contactIDs []string
@@ -203,17 +257,6 @@ func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
 	if len(contactIDs) > 0 {
 		// --- Grandchildren (depend on contact children) ---
 
-		// Reminder schedules and selected recipients depend on ContactReminder.
-		if err := tx.Where("contact_reminder_id IN (?)",
-			tx.Model(&models.ContactReminder{}).Select("id").Where("contact_id IN ?", contactIDs),
-		).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
-			return fmt.Errorf("delete ContactReminderScheduled: %w", err)
-		}
-		if err := tx.Where("contact_reminder_id IN (?)",
-			tx.Model(&models.ContactReminder{}).Select("id").Where("contact_id IN ?", contactIDs),
-		).Delete(&models.ContactReminderSelectedUser{}).Error; err != nil {
-			return fmt.Errorf("delete ContactReminderSelectedUser: %w", err)
-		}
 		// Streak → depends on Goal
 		if err := tx.Where("goal_id IN (?)",
 			tx.Model(&models.Goal{}).Select("id").Where("contact_id IN ?", contactIDs),
@@ -224,6 +267,10 @@ func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
 		// --- Contact-level children (direct FK to contact_id) ---
 
 		contactChildModels := []interface{}{
+			// Existing SQLite databases create new tables without foreign
+			// keys. Follow the current contact even if it changed vaults.
+			&models.ContactProfileSubmission{},
+			&models.ContactEditOrder{},
 			&models.ContactInformation{},
 			&models.ContactImportantDate{},
 			&models.ContactReminder{},
@@ -270,7 +317,6 @@ func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
 			&models.ContactCompany{},
 			&models.ContactLifeMetric{},
 			&models.ActivityParticipant{},
-			&models.ContactSubscriptionState{},
 		}
 		for _, m := range contactPivotModels {
 			if err := tx.Unscoped().Where("contact_id IN ?", contactIDs).Delete(m).Error; err != nil {
@@ -377,7 +423,9 @@ func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
 		}
 	}
 
-	// AddressBookSubscription cascade: DavSyncLog + ContactSubscriptionState → AddressBookSubscription
+	// Mappings belong to the book, not the contact. After a move the
+	// original book can still owe a withdrawal even if this vault goes away.
+	// Remove its own mappings and refusal receipts together.
 	var subIDs []string
 	if err := tx.Model(&models.AddressBookSubscription{}).Where("vault_id = ?", vaultID).Pluck("id", &subIDs).Error; err != nil {
 		return fmt.Errorf("pluck AddressBookSubscription ids: %w", err)
@@ -386,8 +434,11 @@ func deleteVaultCascade(tx *gorm.DB, vaultID string) error {
 		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.DavSyncLog{}).Error; err != nil {
 			return fmt.Errorf("delete DavSyncLog by address_book_subscription_id: %w", err)
 		}
-		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.ContactSubscriptionState{}).Error; err != nil {
+		if err := removeDavMappings(tx, tx.Where("address_book_subscription_id IN ?", subIDs)); err != nil {
 			return fmt.Errorf("delete ContactSubscriptionState by address_book_subscription_id: %w", err)
+		}
+		if err := tx.Where("address_book_subscription_id IN ?", subIDs).Delete(&models.DavDisplacedPath{}).Error; err != nil {
+			return fmt.Errorf("delete DavDisplacedPath by address_book_subscription_id: %w", err)
 		}
 		if err := tx.Where("id IN ?", subIDs).Delete(&models.AddressBookSubscription{}).Error; err != nil {
 			return fmt.Errorf("delete AddressBookSubscription: %w", err)

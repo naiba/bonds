@@ -1,12 +1,17 @@
 package testutil
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/naiba/bonds/internal/config"
 	"github.com/naiba/bonds/internal/database"
 	"gorm.io/driver/postgres"
@@ -17,11 +22,34 @@ import (
 
 // PostgresDSNEnv, when set, runs the suite against PostgreSQL instead of
 // SQLite so dialect-specific behaviour is exercised on both databases the
-// project supports. Each test gets its own schema, dropped on cleanup, so
+// project supports. Each test gets a private schema or database, dropped on cleanup, so
 // tests stay independent and can run in parallel.
 const PostgresDSNEnv = "BONDS_TEST_POSTGRES_DSN"
 
 var pgSchemaSeq atomic.Uint64
+
+// SetupConcurrentTestDB allows a writer to commit during a read snapshot.
+func SetupConcurrentTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	if os.Getenv(PostgresDSNEnv) != "" {
+		return SetupTestDB(t)
+	}
+	// The :memory: fixture has a single connection. Use production WAL so
+	// the move can commit on a second connection during a real read snapshot.
+	db, err := database.Connect(&config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "calendar.db")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	if err = database.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
 
 func SetupTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
@@ -31,10 +59,12 @@ func SetupTestDB(t *testing.T) *gorm.DB {
 	return setupSQLiteTestDB(t, true)
 }
 
-// setupPostgresTestDB gives each test an isolated schema on one server, which
-// is far quicker than creating a database per test and leaves nothing behind.
+// Without a database template, isolate tests using schemas on the supplied database.
 func setupPostgresTestDB(t *testing.T, dsn string) *gorm.DB {
 	t.Helper()
+	if fixtureTemplate != nil && fixtureTemplate.dsn == dsn {
+		return fixtureTemplate.clone(t)
+	}
 	schema := fmt.Sprintf("bonds_test_%d_%d", os.Getpid(), pgSchemaSeq.Add(1))
 	admin, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
@@ -61,7 +91,10 @@ func setupPostgresTestDB(t *testing.T, dsn string) *gorm.DB {
 			sqlDB.Close()
 		}
 	})
-	if err := database.AutoMigrate(db); err != nil {
+	// Committing each table and index separately exhausts the PostgreSQL
+	// suite's time budget. Commit all migrations together, then give tests
+	// the pool so their own transactions and concurrent connections stay real.
+	if err := db.Transaction(database.AutoMigrate); err != nil {
 		t.Fatalf("Failed to migrate PostgreSQL test database: %v", err)
 	}
 	return db
@@ -112,10 +145,90 @@ func setupSQLiteTestDB(t *testing.T, disableFKConstraintMigration bool) *gorm.DB
 		t.Fatalf("Failed to get underlying sql.DB: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := database.AutoMigrate(db); err != nil {
+	// Each idle connection retains its entire in-memory schema and data.
+	// Release it after this test and its subtests, not at package exit.
+	t.Cleanup(func() { sqlDB.Close() })
+	if err := initializeSQLiteFixture(db, sqlDB, disableFKConstraintMigration); err != nil {
 		t.Fatalf("Failed to migrate test database: %v", err)
 	}
 	return db
+}
+
+// Building every table and index for every test can exhaust the service
+// package timeout. Cache only the pristine migrated bytes, separately for
+// each foreign-key mode. No test data, connection or GORM state is shared.
+type sqliteFixture struct {
+	sync.Mutex
+	image []byte
+}
+
+var withConstraints, withoutConstraints sqliteFixture
+
+// Copying an empty database bypasses AutoMigrate on this pool. Parse the
+// models now so GORM completion channels are not bound to a synctest clock.
+func parseFixtureModels(db *gorm.DB) error {
+	for _, model := range database.AllModels() {
+		if err := (&gorm.Statement{DB: db}).Parse(model); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func initializeSQLiteFixture(db *gorm.DB, pool *sql.DB, disableFK bool) error {
+	fixture := &withConstraints
+	if disableFK {
+		fixture = &withoutConstraints
+	}
+	fixture.Lock()
+	defer fixture.Unlock()
+	if fixture.image == nil {
+		if err := database.AutoMigrate(db); err != nil {
+			return err
+		}
+	} else {
+		if err := parseFixtureModels(db); err != nil {
+			return err
+		}
+	}
+	conn, err := pool.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return conn.Raw(func(raw any) error {
+		dest := raw.(*sqlite3.SQLiteConn)
+		if fixture.image == nil {
+			// System SQLite builds without serialization keep using the
+			// freshly migrated connection and migrate again next time.
+			fixture.image, _ = dest.Serialize("main")
+			return nil
+		}
+		// Deserialize has a fixed size. Copy into the test's own growable
+		// database so inserts and schema changes are unrestricted.
+		source, err := (&sqlite3.SQLiteDriver{}).Open(":memory:")
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		src := source.(*sqlite3.SQLiteConn)
+		if err := src.Deserialize(fixture.image, "main"); err != nil {
+			return err
+		}
+		backup, err := dest.Backup("main", src, "main")
+		if err != nil {
+			return err
+		}
+		done, err := backup.Step(-1)
+		finishErr := backup.Finish()
+		if err != nil {
+			return err
+		}
+		if !done {
+			return fmt.Errorf("incomplete SQLite fixture backup")
+		}
+		return finishErr
+	})
 }
 
 func TestJWTConfig() *config.JWTConfig {

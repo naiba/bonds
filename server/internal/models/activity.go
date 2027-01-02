@@ -36,6 +36,7 @@ type ActivityType struct {
 
 type Activity struct {
 	ID              uint       `json:"id" gorm:"primaryKey;autoIncrement"`
+	UUID            *string    `json:"-" gorm:"type:text;index"` // Only set when the default subscription UID was already taken.
 	VaultID         string     `json:"vault_id" gorm:"type:text;not null;index;uniqueIndex:idx_activity_source"`
 	ParentID        *uint      `json:"parent_id" gorm:"index"`
 	ActivityTypeID  *uint      `json:"activity_type_id" gorm:"index"`

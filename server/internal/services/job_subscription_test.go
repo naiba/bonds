@@ -474,3 +474,79 @@ func TestJobSubscriptionExportsAllEmploymentsWhenCardDAVFiltered(t *testing.T) {
 	expectAll()
 	f.expectNoPush(t)
 }
+
+// Two employment commits have two observable notifications, even if the
+// publisher only sees their final projection after a busy contact unlocks.
+func TestEmploymentChangesWaitingForPublisher(t *testing.T) {
+	f := setupJobSubscription(t)
+	id := f.contact(t, "Subscriber")
+	company := f.company(t, "Branch")
+	func() {
+		release := f.push.operationLocks.lock(id)
+		defer release()
+		_, err := f.jobs.AddEmployee(company, f.vaultID, dto.AddEmployeeRequest{ContactID: id, JobPosition: "Botanist"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForContactDAVLockReferences(t, &f.push.operationLocks, id, 2)
+		if err := f.companies.Delete(company, f.vaultID); err != nil {
+			t.Fatal(err)
+		}
+		waitForContactDAVLockReferences(t, &f.push.operationLocks, id, 3)
+	}()
+	waitForContactDAVLockRemoval(t, &f.push.operationLocks, id)
+	if n := len(f.received); n != 2 {
+		t.Fatalf("got %d notifications for two independent employment commits", n)
+	}
+	assertFinalJobNotifications(t, f, id, 2, "", "")
+}
+
+type employmentPublicationBarrier struct {
+	CardDAVClientFactory
+	entered, resume chan struct{}
+}
+
+func (f *employmentPublicationBarrier) NewClient(uri, username, password string, config DavTLSConfig) (CardDAVClient, error) {
+	if f.entered != nil {
+		close(f.entered)
+		<-f.resume
+		f.entered = nil
+	}
+	return f.CardDAVClientFactory.NewClient(uri, username, password, config)
+}
+
+// Company deletion can commit after the publisher exported a job but
+// before it claimed the mapping. The old card must never reach the book.
+func TestEmploymentChangesAfterExport(t *testing.T) {
+	f := setupJobSubscription(t)
+	id := f.contact(t, "Subscriber")
+	company := f.company(t, "Branch")
+	entered, resume := make(chan struct{}), make(chan struct{})
+	f.push.SetClientFactory(&employmentPublicationBarrier{f.push.clientFactory, entered, resume})
+	func() {
+		defer close(resume)
+		_, err := f.jobs.AddEmployee(company, f.vaultID, dto.AddEmployeeRequest{ContactID: id, JobPosition: "Botanist"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("publisher did not export the job")
+		}
+		if err := f.companies.Delete(company, f.vaultID); err != nil {
+			t.Fatal(err)
+		}
+		waitForContactDAVLockReferences(t, &f.push.operationLocks, id, 2)
+	}()
+	waitForContactDAVLockRemoval(t, &f.push.operationLocks, id)
+	if n := len(f.received); n != 2 {
+		t.Fatalf("got %d notifications for two independent employment commits", n)
+	}
+	for range 2 {
+		got := <-f.received
+		if got.contactID != id || got.organization != "" || got.title != "" {
+			t.Fatalf("stale job exported: %+v", got)
+		}
+	}
+}

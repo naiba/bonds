@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"github.com/naiba/bonds/internal/testutil"
@@ -43,51 +44,21 @@ type reminderSchedulerTestContext struct {
 func setupReminderSchedulerTest(t *testing.T) *reminderSchedulerTestContext {
 	t.Helper()
 	db := testutil.SetupTestDB(t)
-	cfg := testutil.TestJWTConfig()
-	authSvc := NewAuthService(db, cfg)
+	owner := createCalendarTestOwner(t, db, "scheduler-test@example.com")
 	vaultSvc := NewVaultService(db)
-
-	resp, err := authSvc.Register(dto.RegisterRequest{
-		FirstName: "Test",
-		LastName:  "User",
-		Email:     "scheduler-test@example.com",
-		Password:  "password123",
-	}, "en")
-	if err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-
-	vault, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
+	vault, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault failed: %v", err)
 	}
 
 	contactSvc := NewContactService(db)
-	contact, err := contactSvc.CreateContact(vault.ID, resp.User.ID, dto.CreateContactRequest{FirstName: "John", LastName: "Doe"})
+	contact, err := contactSvc.CreateContact(vault.ID, owner.ID, dto.CreateContactRequest{FirstName: "John", LastName: "Doe"})
 	if err != nil {
 		t.Fatalf("CreateContact failed: %v", err)
 	}
 
-	if db.Dialector.Name() == "sqlite" {
-		// GORM many2many creates this as a 2-column pivot under SQLite; recreate
-		// it with the full scheduled-delivery schema. PostgreSQL AutoMigrate
-		// already creates the model's explicit table correctly.
-		if err := db.Exec("DROP TABLE IF EXISTS contact_reminder_scheduled").Error; err != nil {
-			t.Fatalf("drop malformed scheduled-reminder table: %v", err)
-		}
-		if err := db.Exec(`CREATE TABLE contact_reminder_scheduled (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			user_notification_channel_id INTEGER NOT NULL,
-			contact_reminder_id INTEGER NOT NULL,
-			scheduled_at DATETIME NOT NULL,
-			triggered_at DATETIME,
-			created_at DATETIME,
-			updated_at DATETIME
-		)`).Error; err != nil {
-			t.Fatalf("create scheduled-reminder table: %v", err)
-		}
-	}
-
+	// SetupTestDB migrates the scheduled-delivery model on both databases.
+	// Recreating it here with hand-written SQL loses new columns like start_date.
 	mailer := &mockMailer{}
 	svc := NewReminderSchedulerService(db, mailer, &NoopSender{})
 
@@ -95,8 +66,8 @@ func setupReminderSchedulerTest(t *testing.T) *reminderSchedulerTestContext {
 		svc:       svc,
 		db:        db,
 		mailer:    mailer,
-		userID:    resp.User.ID,
-		accountID: resp.User.AccountID,
+		userID:    owner.ID,
+		accountID: owner.AccountID,
 		vaultID:   vault.ID,
 		contactID: contact.ID,
 	}
@@ -152,13 +123,20 @@ func (ctx *reminderSchedulerTestContext) createReminder(t *testing.T, reminderTy
 	return &reminder
 }
 
-// createScheduled creates a ContactReminderScheduled entry.
+// createScheduled represents a current delivery. Upgrade tests explicitly
+// leave the local day unset when seeding pre-migration schedules.
 func (ctx *reminderSchedulerTestContext) createScheduled(t *testing.T, reminderID, channelID uint, scheduledAt time.Time, triggeredAt *time.Time) *models.ContactReminderScheduled {
 	t.Helper()
+	var user models.User
+	if err := ctx.db.Select("timezone").First(&user, "id = ?", ctx.userID).Error; err != nil {
+		t.Fatal(err)
+	}
+	// The scanner compares UTC instants. Keep StartDate in the recipient's zone.
 	s := models.ContactReminderScheduled{
+		StartDate:                 new(scheduledAt.In(userLocation(&user)).Format(time.DateOnly)),
 		UserNotificationChannelID: channelID,
 		ContactReminderID:         reminderID,
-		ScheduledAt:               scheduledAt,
+		ScheduledAt:               scheduledAt.UTC(),
 		TriggeredAt:               triggeredAt,
 	}
 	if err := ctx.db.Create(&s).Error; err != nil {
@@ -465,6 +443,36 @@ func TestRescheduleRecurringMonth(t *testing.T) {
 	}
 }
 
+func TestRescheduleRecurringMonthFromLocalDelivery(t *testing.T) {
+	ctx := setupReminderSchedulerTest(t)
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := ctx.createEmailChannelWithPreferredTime(t, "00:30")
+	if err := ctx.db.Model(&models.User{}).Where("id = ?", ctx.userID).Update("timezone", "Asia/Tokyo").Error; err != nil {
+		t.Fatal(err)
+	}
+	atReminderTime(t, "2027-12-30 15:30", func(t *testing.T) {
+		r := ctx.createReminder(t, "recurring_month", freqPtr(1))
+		ctx.createScheduled(t, r.ID, ch.ID, time.Now(), nil)
+		for i, want := range []string{"2028-01-31", "2028-02-29"} {
+			ctx.svc.ProcessDueReminders()
+			var pending []models.ContactReminderScheduled
+			if err := ctx.db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Find(&pending).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(ctx.mailer.calls) != i+1 || len(pending) != 1 {
+				t.Fatalf("want local date %s, sends=%d pending=%d", want, len(ctx.mailer.calls), len(pending))
+			}
+			if ptrToStr(pending[0].StartDate) != want || pending[0].ScheduledAt.In(tokyo).Format("2006-01-02 15:04") != want+" 00:30" {
+				t.Fatalf("got %s on %s, want %s at 00:30 Tokyo time", pending[0].ScheduledAt, ptrToStr(pending[0].StartDate), want)
+			}
+			time.Sleep(pending[0].ScheduledAt.Sub(time.Now()))
+		}
+	})
+}
+
 // --- Test 9: Recurring year → new scheduled entry 1 year later ---
 
 func TestRescheduleRecurringYear(t *testing.T) {
@@ -629,5 +637,48 @@ func TestBuildContactName(t *testing.T) {
 				t.Errorf("buildContactName() = %q, want %q", result, tt.expected)
 			}
 		})
+	}
+}
+
+// SQLite limits the number of bound parameters per statement. Exercise
+// the same boundary on a private connection with a small batch of mail.
+func TestProcessDueReminders_BoundedScan(t *testing.T) {
+	ctx := setupReminderSchedulerTest(t)
+	ch := ctx.createEmailChannel(t)
+	const limit = 64
+	due := time.Now().Add(-time.Hour)
+	for i := 0; i <= limit; i++ {
+		r := ctx.createReminder(t, "one_time", nil)
+		ctx.createScheduled(t, r.ID, ch.ID, due, nil)
+	}
+	if ctx.db.Dialector.Name() == "sqlite" {
+		// The in-memory fixture has one connection for its entire lifetime.
+		pool, err := ctx.db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := pool.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = conn.Raw(func(driver any) error {
+			driver.(*sqlite3.SQLiteConn).SetLimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+			return nil
+		})
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx.svc.ProcessDueReminders()
+	ctx.svc.ProcessDueReminders()
+	if len(ctx.mailer.calls) != limit+1 {
+		t.Errorf("sent %d messages for %d reminders", len(ctx.mailer.calls), limit+1)
+	}
+	var delivered int64
+	if err := ctx.db.Model(&models.ContactReminderScheduled{}).Where("triggered_at IS NOT NULL").Count(&delivered).Error; err != nil || delivered != limit+1 {
+		t.Errorf("delivered %d reminders: %v", delivered, err)
 	}
 }

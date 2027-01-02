@@ -1,8 +1,6 @@
 package services
 
 import (
-	"errors"
-
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
@@ -17,34 +15,13 @@ func NewContactTemplateService(db *gorm.DB) *ContactTemplateService {
 }
 
 func (s *ContactTemplateService) UpdateTemplate(contactID, vaultID, userID string, req dto.UpdateContactTemplateRequest) (*dto.ContactResponse, error) {
-	if err := validateContactTemplateBelongsToVault(s.db, req.TemplateID, vaultID); err != nil {
-		return nil, err
-	}
-	var contact models.Contact
-	if err := s.db.Where("id = ? AND vault_id = ?", contactID, vaultID).First(&contact).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrContactNotFound
+	return changeContactProfile(s.db, contactID, vaultID, userID, func(tx *gorm.DB, c *models.Contact) error {
+		if err := validateContactTemplateBelongsToVault(tx, req.TemplateID, vaultID); err != nil {
+			return err
 		}
-		return nil, err
-	}
-
-	contact.TemplateID = req.TemplateID
-	if err := updateContactProfile(s.db, &contact, vaultID, "template_id"); err != nil {
-		return nil, err
-	}
-	if err := reloadContactWithSameVaultFirstMetThrough(s.db, &contact, vaultID); err != nil {
-		return nil, err
-	}
-	formatter, err := newContactNameFormatter(s.db, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := toContactResponse(&contact, false, formatter)
-	if err != nil {
-		return nil, err
-	}
-	return &resp, nil
+		c.TemplateID = req.TemplateID
+		return nil
+	}, "template_id")
 }
 
 func validateContactTemplateBelongsToVault(db *gorm.DB, templateID *uint, vaultID string) error {

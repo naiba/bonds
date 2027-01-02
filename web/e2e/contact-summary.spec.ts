@@ -67,6 +67,223 @@ async function navigateToTab(
 }
 
 test.describe("Contact Summary Card", () => {
+  test("structured vCard name stays editable across a birthday import", async ({
+    page,
+  }, info) => {
+    await setupVault(page, "structured-name");
+    const contacts = new URL(page.url()).pathname + "/contacts";
+    const headers = {
+      Authorization:
+        "Bearer " + (await page.evaluate(() => localStorage.getItem("token"))),
+    };
+    const card = [
+      "BEGIN:VCARD",
+      "VERSION:2.1",
+      "N:;;Rose;Dr;II",
+      "FN:Dr Rose II",
+      "NOTE;ENCODING=QUOTED-PRINTABLE:Read=",
+      "BEGIN:VCARD",
+      "BDAY:19920411",
+      "END:VCARD",
+      "",
+    ].join("\r\n");
+    const response = await page.request.post("/api" + contacts + "/import", {
+      headers,
+      multipart: {
+        file: {
+          name: "structured-name.vcf",
+          mimeType: "text/vcard",
+          buffer: Buffer.from(card),
+        },
+      },
+    });
+    expect(response.status()).toBe(201);
+    const imported = (await response.json()).data;
+    expect(imported).toMatchObject({ imported_count: 1, skipped_count: 0 });
+    const labelResponse = await page.request.post(
+      "/api" + new URL(page.url()).pathname + "/settings/labels",
+      { headers, data: { name: "Gardeners" } },
+    );
+    expect(labelResponse.ok()).toBe(true);
+    const label = (await labelResponse.json()).data;
+    const path = contacts + "/" + imported.contacts[0].id;
+    await page.goto(path);
+    const title = page.getByRole("heading", { name: "Dr Rose II", exact: true, level: 2 });
+    await expect(title).toBeVisible();
+    await title.screenshot({ path: info.outputPath("structured-name.png") });
+    await page
+      .getByRole("button", { name: "edit Edit", exact: true })
+      .first()
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Edit Contact" });
+    await expect(dialog.locator("#first_name")).toHaveValue("");
+    await expect(dialog.locator("#middle_name")).toHaveValue("Rose");
+    await dialog.locator("#suffix").fill("III");
+    const saved = page.waitForResponse(
+      (r) => r.url().endsWith("/api" + path) && r.request().method() === "PUT",
+    );
+    await dialog.getByRole("button", { name: /^Save$/ }).click();
+    expect((await saved).status()).toBe(200);
+    await expect(dialog).toBeHidden();
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: "Dr Rose III", exact: true, level: 2 }),
+    ).toBeVisible();
+    const exported = await page.request.get("/api" + path + "/vcard", { headers });
+    expect(exported.status()).toBe(200);
+    const lines = (await exported.text()).split("\r\n");
+    expect(lines).toEqual(
+      expect.arrayContaining(["FN:Dr Rose III", "N:;;Rose;Dr;III", "BDAY:1992-04-11"]),
+    );
+
+    // A successful profile update can be followed by a failed label POST.
+    // Retrying that label must not require a given name or a second PUT.
+    const profileStatuses: number[] = [];
+    page.on("response", (result) => {
+      if (
+        result.url().endsWith("/api" + path) &&
+        result.request().method() === "PUT"
+      )
+        profileStatuses.push(result.status());
+    });
+    let attempts = 0;
+    await page.route("**/api" + path + "/labels", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      expect(route.request().postDataJSON()).toEqual({ label_id: label.id });
+      if (++attempts === 1)
+        return route.fulfill({
+          status: 503,
+          json: { success: false, error: { message: "Label unavailable" } },
+        });
+      return route.continue();
+    });
+    await page
+      .getByRole("button", { name: "edit Edit", exact: true })
+      .first()
+      .click();
+    await dialog.locator("#suffix").fill("IV");
+    const labels = dialog.locator(".ant-select").filter({
+      has: page.locator("#label_ids"),
+    });
+    await labels.click();
+    const menu = page.locator(".ant-select-dropdown:visible");
+    await expect(menu).toHaveCSS("transform", "none");
+    await menu.getByText("Gardeners", { exact: true }).click();
+    await expect(labels).toContainText("Gardeners");
+    await dialog.locator("#suffix").click();
+    const save = dialog.getByRole("button", { name: /^Save$/ });
+    await save.click();
+    await expect(page.getByText("Label unavailable")).toBeVisible();
+    await expect(dialog.locator("#first_name")).toHaveValue("");
+    await expect(dialog.locator("#suffix")).toHaveValue("IV");
+    await expect(save).not.toHaveClass(/ant-btn-loading/);
+    await save.click();
+    await expect(dialog).toBeHidden();
+    expect(profileStatuses).toEqual([200]);
+    expect(attempts).toBe(2);
+    await page.reload();
+    const updated = page.getByRole("heading", { name: "Dr Rose IV", level: 2 });
+    await expect(updated).toBeVisible();
+    const assigned = await page.request.get("/api" + path + "/labels", { headers });
+    expect((await assigned.json()).data).toMatchObject([{ label_id: label.id }]);
+    const savedCard = await page.request.get("/api" + path + "/vcard", { headers });
+    expect((await savedCard.text()).split("\r\n")).toEqual(
+      expect.arrayContaining(["FN:Dr Rose IV", "N:;;Rose;Dr;IV", "BDAY:1992-04-11"]),
+    );
+    await updated.screenshot({ path: info.outputPath("structured-name-retry.png") });
+    expect(await page.pageErrors()).toEqual([]);
+  });
+
+  test("vCard dial links preserve the entire telephone subscriber", async ({
+    page,
+  }, info) => {
+    await setupVault(page, "dialing");
+    const contacts = new URL(page.url()).pathname + "/contacts";
+    const headers = {
+      Authorization:
+        "Bearer " + (await page.evaluate(() => localStorage.getItem("token"))),
+    };
+    const numbers = [
+      [
+        "*#06#;phone-context=example.com",
+        "*%2306%23;phone-context=example.com",
+      ],
+      [
+        "##21#;PHONE-CONTEXT=+1-202;flag=%23",
+        "%23%2321%23;PHONE-CONTEXT=+1-202;flag=%23",
+      ],
+      [
+        "+123;isub=desk?west%2F2;label=A%20B%3Bext%3D9",
+        "+123;isub=desk%3Fwest%2F2;label=A%20B%3Bext%3D9",
+      ],
+      ["+12025550123;ext=45", "+12025550123;ext=45"],
+    ];
+    const card = [
+      "BEGIN:VCARD",
+      "VERSION:4.0",
+      "FN:Garden Desk",
+      ...numbers.map(([value]) => "TEL;VALUE=uri:tel:" + value),
+      "TEL;VALUE=text:+1 202 555 0100",
+      "TEL;VALUE=text:TeL:+12025550195",
+      "END:VCARD",
+      "",
+    ].join("\r\n");
+    const response = await page.request.post("/api" + contacts + "/import", {
+      headers,
+      multipart: {
+        file: {
+          name: "garden.vcf",
+          mimeType: "text/vcard",
+          buffer: Buffer.from(card),
+        },
+      },
+    });
+    expect(response.status()).toBe(201);
+    const imported = (await response.json()).data;
+    expect(imported).toMatchObject({ imported_count: 1, skipped_count: 0 });
+    const path = contacts + "/" + imported.contacts[0].id;
+    const stored = await page.request.get(
+      "/api" + path + "/contactInformation",
+      { headers },
+    );
+    expect(stored.ok()).toBe(true);
+    const expected = [
+      ...numbers,
+      ["+1 202 555 0100", "+12025550100"],
+      ["TeL:+12025550195", "+12025550195"],
+    ];
+    expect(
+      (await stored.json()).data
+        .map((row: { data: string }) => row.data)
+        .sort(),
+    ).toEqual(expected.map(([value]) => value).sort());
+    await page.goto(path);
+    await navigateToTab(page, "Summary", true);
+    const phones = page.getByTestId("summary-contact-info");
+    await expect(phones.locator('a[href^="tel:"]')).toHaveCount(
+      expected.length,
+    );
+    await phones.screenshot({ path: info.outputPath("phone-links.png") });
+    for (const [display, subscriber] of expected) {
+      const link = phones.getByRole("link", { name: display, exact: true });
+      await expect(link).toBeVisible();
+      // A correct-looking href can still leave the dial string in a URL fragment.
+      const parts = await link.evaluate((node: HTMLAnchorElement) => ({
+        href: node.href,
+        path: node.pathname,
+        search: node.search,
+        hash: node.hash,
+      }));
+      expect.soft(parts).toEqual({
+        href: "tel:" + subscriber,
+        path: subscriber,
+        search: "",
+        hash: "",
+      });
+    }
+    expect(await page.pageErrors()).toEqual([]);
+  });
+
   test("empty summary card should be hidden in read mode", async ({ page }) => {
     await setupVault(page, "summary-visible");
     await goToContacts(page);

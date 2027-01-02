@@ -1,5 +1,8 @@
 import { useParams, useNavigate } from "react-router-dom";
-import dayjs from "dayjs";
+import {
+  compareReminderDates,
+  formatReminderDate,
+} from "@/utils/importantDateDisplay";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
@@ -135,34 +138,9 @@ export default function VaultReminders() {
           {
             title: t("vault.reminders.date"),
             key: "date",
-            render: (_, record) => {
-              if (record.month == null || record.day == null) return "-";
-              // year is null for recurring yearly reminders → render day+month only.
-              const mm = String(record.month).padStart(2, "0");
-              const dd = String(record.day).padStart(2, "0");
-              const probe = `${record.year ?? 2000}-${mm}-${dd}`;
-              // Format the date components directly: year/month/day are
-              // timezone-free, so applyTz (user timezone preference) would
-              // shift them by a day on either side of UTC.
-              return record.year != null
-                ? dayjs(probe).format(dateFormats.full)
-                : dayjs(probe).format(dateFormats.short);
-            },
-            sorter: (a, b) => {
-              if (!a.year) return -1;
-              if (!b.year) return 1;
-              const da = new Date(
-                a.year,
-                (a.month || 1) - 1,
-                a.day || 1,
-              ).getTime();
-              const db = new Date(
-                b.year,
-                (b.month || 1) - 1,
-                b.day || 1,
-              ).getTime();
-              return da - db;
-            },
+            render: (_, record) =>
+              formatReminderDate(record, dateFormats) || "-",
+            sorter: compareReminderDates,
           },
           {
             title: t("vault.reminders.type"),

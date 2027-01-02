@@ -3,6 +3,7 @@ package services
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/i18n"
@@ -45,6 +46,25 @@ func parsePreferredNotificationTime(preferredTime *string) (int, int) {
 	return hour, minute
 }
 
+// A change of database session zone can push an otherwise valid input
+// outside four digits. Keep its instant and precision. The largest legal
+// numeric offset also covers inputs west of UTC-12 at the end of 9999.
+func responseTime(at time.Time) time.Time {
+	_, offset := at.Zone()
+	if ValidCalendarYear(at.Year()) && offset%60 == 0 && offset > -24*3600 && offset < 24*3600 {
+		return at
+	}
+	utc := at.UTC()
+	if ValidCalendarYear(utc.Year()) {
+		return utc
+	}
+	const limit = (24*60 - 1) * 60
+	if utc.Year() < 1 {
+		return at.In(time.FixedZone("", limit))
+	}
+	return at.In(time.FixedZone("", -limit))
+}
+
 func toNotificationChannelResponse(channel *models.UserNotificationChannel) dto.NotificationChannelResponse {
 	return dto.NotificationChannelResponse{
 		ID:            channel.ID,
@@ -54,7 +74,7 @@ func toNotificationChannelResponse(channel *models.UserNotificationChannel) dto.
 		PreferredTime: ptrToStr(channel.PreferredTime),
 		Active:        channel.Active,
 		VerifiedAt:    channel.VerifiedAt,
-		CreatedAt:     channel.CreatedAt,
-		UpdatedAt:     channel.UpdatedAt,
+		CreatedAt:     responseTime(channel.CreatedAt),
+		UpdatedAt:     responseTime(channel.UpdatedAt),
 	}
 }

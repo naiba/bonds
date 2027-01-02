@@ -1835,7 +1835,7 @@ func TestMonicaImportPhotos_NoUploadDir(t *testing.T) {
 func TestMonicaImport_FeedRecords(t *testing.T) {
 	svc, vaultID, userID, _ := setupMonicaImportTest(t)
 	svc.SetFeedRecorder(NewFeedRecorder(svc.DB))
-	svc.SetSearchEngine(&search.NoopEngine{})
+	svc.SetSearchService(NewSearchService(&search.NoopEngine{}))
 
 	data := readMonicaFixture(t)
 	resp, err := svc.Import(vaultID, userID, data)
@@ -1866,7 +1866,7 @@ func TestMonicaImport_FeedRecords(t *testing.T) {
 func TestMonicaImport_SearchIndex(t *testing.T) {
 	svc, vaultID, userID, _ := setupMonicaImportTest(t)
 	svc.SetFeedRecorder(nil)
-	svc.SetSearchEngine(&search.NoopEngine{})
+	svc.SetSearchService(NewSearchService(&search.NoopEngine{}))
 
 	data := readMonicaFixture(t)
 	resp, err := svc.Import(vaultID, userID, data)
@@ -1875,5 +1875,31 @@ func TestMonicaImport_SearchIndex(t *testing.T) {
 	}
 	if resp.ImportedContacts != 3 {
 		t.Errorf("expected 3 contacts, got %d", resp.ImportedContacts)
+	}
+}
+
+func TestMonicaImportMiddleNameSearch(t *testing.T) {
+	svc, vault, user, _ := setupMonicaImportTest(t)
+	engine, err := search.NewBleveEngine(t.TempDir() + "/names.bleve")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	raw := []byte(`{"version":"1.0-preview.1","account":{"uuid":"garden","data":[{"count":1,"type":"contacts","values":[{"uuid":"rose","properties":{"middle_name":"Rose"},"data":[]}]}]}}`)
+	index := NewSearchServiceWithDB(svc.DB, engine)
+	svc.SetSearchService(index)
+	for _, want := range []int{1, 0} {
+		resp, err := svc.Import(vault, user, raw)
+		if err != nil || resp.ImportedContacts != want {
+			t.Fatalf("import %+v %v", resp, err)
+		}
+		hits, err := index.SearchForUser(vault, user, "Rose", 1, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("created=%d hits=%d", want, hits.Total)
+		if hits.Total != 1 || len(hits.Contacts) != 1 || hits.Contacts[0].Name != "Rose" {
+			t.Error("middle name not indexed")
+		}
 	}
 }

@@ -12,17 +12,22 @@ import (
 var ErrContactTemplateOutsideVault = errors.New("contact template must belong to the contact vault")
 
 type Contact struct {
-	ID         string `json:"id" gorm:"primaryKey;type:text"`
-	VaultID    string `json:"vault_id" gorm:"type:text;not null;index:idx_contact_vault"`
-	GenderID   *uint  `json:"gender_id" gorm:"index"`
-	PronounID  *uint  `json:"pronoun_id" gorm:"index"`
-	TemplateID *uint  `json:"template_id" gorm:"index"`
+	ID      string `json:"id" gorm:"primaryKey;type:text"`
+	VaultID string `json:"vault_id" gorm:"type:text;not null;index:idx_contact_vault;index:idx_contact_distant_uuid,priority:2,where:distant_uuid IS NOT NULL;index:idx_contact_filename,priority:1,where:distant_uri IS NOT NULL;uniqueIndex:idx_book_uid,where:dav_uid IS NOT NULL"`
+	// A peer may publish the same UID into two vaults. Only the second
+	// book needs a public UID distinct from the global contact key.
+	DavUID     *string `json:"-" gorm:"type:text;uniqueIndex:idx_book_uid,where:dav_uid IS NOT NULL"`
+	GenderID   *uint   `json:"gender_id" gorm:"index"`
+	PronounID  *uint   `json:"pronoun_id" gorm:"index"`
+	TemplateID *uint   `json:"template_id" gorm:"index"`
 	// PreferredJobID is internal selection metadata, not a second employment record.
 	// Resolve it only among this contact's jobs; legacy rows may leave it NULL.
-	PreferredJobID           *uint          `json:"-"`
-	CompanyID                *uint          `json:"company_id" gorm:"index"`
-	FileID                   *uint          `json:"file_id" gorm:"index"`
-	ReligionID               *uint          `json:"religion_id" gorm:"index"`
+	PreferredJobID *uint `json:"-"`
+	CompanyID      *uint `json:"company_id" gorm:"index"`
+	FileID         *uint `json:"file_id" gorm:"index"`
+	ReligionID     *uint `json:"religion_id" gorm:"index"`
+	// Comma roles for multi-valued N components. NULL means plain text.
+	NameLists                map[int]string `json:"-" gorm:"serializer:json;type:text"`
 	FirstName                *string        `json:"first_name"`
 	MiddleName               *string        `json:"middle_name"`
 	LastName                 *string        `json:"last_name"`
@@ -34,6 +39,7 @@ type Contact struct {
 	Description              *string        `json:"description" gorm:"type:text"`
 	FoodPreferences          *string        `json:"food_preferences" gorm:"type:text"`
 	LastTalkedTo             *time.Time     `json:"last_talked_to"`
+	FirstMetIsInstant        *bool          `json:"first_met_is_instant,omitempty"`
 	FirstMetAt               *time.Time     `json:"first_met_at"`
 	FirstMetDatePrecision    *string        `json:"first_met_date_precision"`
 	FirstMetYear             *int           `json:"first_met_year"`
@@ -47,8 +53,9 @@ type Contact struct {
 	Listed                   bool           `json:"listed" gorm:"default:true"`
 	NeedsVerification        bool           `json:"needs_verification" gorm:"default:false;index"`
 	Vcard                    *string        `json:"vcard" gorm:"type:text"`
-	DistantUUID              *string        `json:"distant_uuid" gorm:"size:256"`
+	DistantUUID              *string        `json:"distant_uuid" gorm:"size:256;index:idx_contact_distant_uuid,priority:1,where:distant_uuid IS NOT NULL"`
 	DistantEtag              *string        `json:"distant_etag" gorm:"size:256"`
+	DavFilenameKey           int64          `json:"-" gorm:"not null;default:0;index:idx_contact_filename,priority:2,where:distant_uri IS NOT NULL"`
 	DistantURI               *string        `json:"distant_uri" gorm:"size:2096"`
 	LastUpdatedAt            *time.Time     `json:"last_updated_at"`
 	DeletedAt                gorm.DeletedAt `json:"deleted_at" gorm:"index"`
@@ -81,6 +88,13 @@ type Contact struct {
 	ContactCompanies []ContactCompany `json:"contact_companies,omitempty" gorm:"foreignKey:ContactID"`
 }
 
+func (c *Contact) AddressBookUID() string {
+	if c.DavUID != nil {
+		return *c.DavUID
+	}
+	return c.ID
+}
+
 func (c *Contact) BeforeCreate(tx *gorm.DB) error {
 	if c.ID == "" {
 		c.ID = uuid.New().String()
@@ -89,6 +103,11 @@ func (c *Contact) BeforeCreate(tx *gorm.DB) error {
 }
 
 func (c *Contact) BeforeSave(tx *gorm.DB) error {
+	if c.DistantURI != nil {
+		c.DavFilenameKey = DavFilenameKey(*c.DistantURI)
+	} else {
+		c.DavFilenameKey = 0
+	}
 	if c.TemplateID == nil || c.VaultID == "" || !tx.Migrator().HasTable(&VaultContactTemplate{}) {
 		return nil
 	}

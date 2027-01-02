@@ -1,14 +1,16 @@
-import { useState } from "react";
-import { Card, Button, Modal, Form, Input, Select, theme } from "antd";
+import { useId, useState, type ComponentProps } from "react";
+import { Card, Button, Form, Input, Select, ConfigProvider, theme } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
 import type { Reminder, UserPreferences } from "@/api";
 import { useTranslation } from "react-i18next";
 import CalendarDatePicker from "@/components/CalendarDatePicker";
+import { calendarDateRule } from "@/components/calendarDatePickerValue";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
-import type { CalendarType } from "@/utils/calendar";
-import { useDateFormat } from "@/utils/dateFormat";
+import { hasLunarMonthDay } from "@/utils/importantDatePrecision";
+import { buildImportantDatePickerValue } from "./importantDatesModuleHelpers";
+import { useDateFormat, useViewerToday } from "@/utils/dateFormat";
 import type { NormalizedFeedSource } from "@/utils/feedSourceLink";
 import {
   queryKeyPrefixes,
@@ -16,6 +18,8 @@ import {
   type QueryInvalidationScopes,
 } from "@/utils/queryInvalidation";
 import { useSourceRecordReveal } from "../contactSourceRecord";
+import CalendarEditorModal from "./CalendarEditorModal";
+import { useCalendarEditor } from "./useCalendarSubmission";
 import { createContactSaveMutationOperation } from "./contactSaveMutationOperation";
 import ReminderList from "./ReminderList";
 import {
@@ -26,6 +30,25 @@ import { CONTACT_MODULE_TITLE_KEYS } from "./contactModuleTitleKeys";
 
 const CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS = ["full", "month_day"] as const;
 
+function ReminderDatePicker({
+  timeZone,
+  ...props
+}: ComponentProps<typeof CalendarDatePicker> & { timeZone?: string }) {
+  // Keep the opening zone for this keyed draft, even if preferences refresh.
+  const [draftZone] = useState(timeZone);
+  const today = useViewerToday(draftZone);
+  return <CalendarDatePicker {...props} today={today} />;
+}
+
+// Imported reminders without an initial date must stay empty until
+// the user picks a date. January 1 would start an unintended series.
+function reminderPickerDate(r: Reminder): CalendarDatePickerValue | undefined {
+  if (!hasLunarMonthDay(r) && (r.day == null || r.month == null)) {
+    return undefined;
+  }
+  return buildImportantDatePickerValue(r);
+}
+
 export default function RemindersModule({
   vaultId,
   contactId,
@@ -35,21 +58,41 @@ export default function RemindersModule({
   contactId: string | number;
   target?: Extract<NormalizedFeedSource, { readonly module: "reminders" }>;
 }) {
-  const [open, setOpen] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [form] = Form.useForm<ReminderSaveFormValues>();
+  const formId = useId();
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const dateFormats = useDateFormat();
+  // An explicit disabled={false} overrides the temporary layout's lock.
+  const { componentDisabled } = ConfigProvider.useConfig();
+  const editorDisabled =
+    componentDisabled || dateFormats.isPending || dateFormats.isLoadingError;
   const scope = {
     vaultId: String(vaultId),
     contactId: String(contactId),
   } as const satisfies ContactQueryScope;
+  const qk = queryKeyPrefixes.reminder.contact(scope);
+  async function load(): Promise<Reminder[]> {
+    const res = await api.reminders.contactsRemindersList(
+      scope.vaultId,
+      scope.contactId,
+    );
+    return res.data ?? [];
+  }
+  function formValues(r: Reminder) {
+    return {
+      label: r.label ?? "",
+      calendarDate: reminderPickerDate(r),
+      frequency: r.type ?? "",
+    };
+  }
+  const editor = useCalendarEditor<Reminder>(scope, qk, load);
+  const editing = editor.session?.value;
+  const { session, openEdit } = editor;
+  const editingId = session?.value?.id ?? null;
   const affectedScopes = {
     vaultIds: [scope.vaultId],
     contacts: [scope],
   } as const satisfies QueryInvalidationScopes;
-  const qk = queryKeyPrefixes.reminder.contact(scope);
 
   const { data: prefs } = useQuery({
     queryKey: ["settings", "preferences"],
@@ -69,13 +112,7 @@ export default function RemindersModule({
 
   const { data: reminders = [], isLoading } = useQuery({
     queryKey: qk,
-    queryFn: async (): Promise<Reminder[]> => {
-      const res = await api.reminders.contactsRemindersList(
-        String(vaultId),
-        String(contactId),
-      );
-      return res.data ?? [];
-    },
+    queryFn: load,
   });
   const targetAvailable =
     target !== undefined &&
@@ -83,47 +120,17 @@ export default function RemindersModule({
 
   useSourceRecordReveal(target, targetAvailable);
 
-  function openEdit(r: Reminder) {
-    setEditingId(r.id ?? null);
-    const ct = (r.calendar_type || "gregorian") as CalendarType;
-    const pickerVal: CalendarDatePickerValue =
-      ct !== "gregorian" && r.original_day != null && r.original_month != null
-        ? {
-            calendarType: ct,
-            day: r.original_day,
-            month: r.original_month,
-            year: r.original_year ?? null,
-            datePrecision: r.original_year == null ? "month_day" : "full",
-          }
-        : {
-            calendarType: "gregorian",
-            day: r.day ?? 1,
-            month: r.month ?? 1,
-            year: r.year ?? null,
-            datePrecision: r.year == null ? "month_day" : "full",
-          };
-    form.setFieldsValue({
-      label: r.label,
-      calendarDate: pickerVal,
-      frequency: r.type,
-    });
-    setOpen(true);
-  }
-
-  function closeModal() {
-    setOpen(false);
-    setEditingId(null);
-    form.resetFields();
-  }
-
   const { saveMutation, deleteMutation } = useReminderMutations({
-    closeSaveForm: closeModal,
+    scope,
+    closeSaveForm: editor.closeSaved,
   });
 
   return (
     <Card
       title={
-        <span style={{ fontWeight: 500 }}>{t(CONTACT_MODULE_TITLE_KEYS.reminders)}</span>
+        <span style={{ fontWeight: 500 }}>
+          {t(CONTACT_MODULE_TITLE_KEYS.reminders)}
+        </span>
       }
       styles={{
         header: { borderBottom: `1px solid ${token.colorBorderSecondary}` },
@@ -133,7 +140,8 @@ export default function RemindersModule({
         <Button
           type="text"
           icon={<PlusOutlined />}
-          onClick={() => setOpen(true)}
+          disabled={editorDisabled}
+          onClick={() => editor.open(null)}
           style={{ color: token.colorPrimary }}
         >
           {t("modules.reminders.add")}
@@ -146,7 +154,7 @@ export default function RemindersModule({
         alternativeCalendarEnabled={altCalendar}
         dateFormats={dateFormats}
         frequencyOptions={frequencyOptions}
-        onEdit={openEdit}
+        onEdit={editorDisabled ? undefined : openEdit}
         onDelete={(id) => {
           deleteMutation.mutate({
             kind: "delete",
@@ -158,56 +166,75 @@ export default function RemindersModule({
         }}
       />
 
-      <Modal
+      <CalendarEditorModal
+        key={editor.modalKey}
         title={
           editingId
             ? t("modules.reminders.modal_edit")
             : t("modules.reminders.modal_add")
         }
-        open={open}
-        onCancel={closeModal}
-        onOk={() => form.submit()}
-        confirmLoading={saveMutation.isPending}
+        open={session !== undefined}
+        onCancel={editor.close}
+        okButtonProps={{ htmlType: "submit", form: formId }}
+        confirmLoading={
+          saveMutation.isPending &&
+          saveMutation.variables?.source === session?.contact
+        }
       >
-        <Form
-          form={form}
-          layout="vertical"
-          onFinish={(values) => {
-            saveMutation.mutate({
-              ...createContactSaveMutationOperation(editingId, values),
-              source: scope,
-              listQueryKey: qk,
-              affectedScopes,
-            });
-          }}
-        >
-          <Form.Item
-            name="label"
-            label={t("modules.reminders.label")}
-            rules={[{ required: true }]}
+        {session && (
+          <Form<ReminderSaveFormValues>
+            key={session.key}
+            id={formId}
+            initialValues={editing ? formValues(editing) : undefined}
+            layout="vertical"
+            onFinish={(values) => {
+              if (!editor.isCurrent(session.contact)) return;
+              // The interval is not editable here. Sending the original
+              // value would overwrite another client's newer interval.
+              saveMutation.mutate({
+                ...createContactSaveMutationOperation(editingId, values),
+                source: session.contact,
+                baseline: session.value ? formValues(session.value) : undefined,
+                listQueryKey: qk,
+                affectedScopes,
+              });
+            }}
           >
-            <Input />
-          </Form.Item>
-          <Form.Item
-            name="calendarDate"
-            label={t("modules.reminders.date")}
-            rules={[{ required: true }]}
-          >
-            <CalendarDatePicker
-              enableAlternativeCalendar={altCalendar}
-              enableDatePrecision
-              allowedDatePrecisions={CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS}
-            />
-          </Form.Item>
-          <Form.Item
-            name="frequency"
-            label={t("modules.reminders.frequency")}
-            rules={[{ required: true }]}
-          >
-            <Select options={frequencyOptions} />
-          </Form.Item>
-        </Form>
-      </Modal>
+            <Form.Item
+              name="label"
+              label={t("modules.reminders.label")}
+              rules={[{ required: true }]}
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item
+              name="calendarDate"
+              label={t("modules.reminders.date")}
+              rules={[
+                { required: !editing || !!reminderPickerDate(editing) },
+                calendarDateRule(
+                  t("calendar.year_required"),
+                  t("calendar.invalid_lunar_day"),
+                ),
+              ]}
+            >
+              <ReminderDatePicker
+                timeZone={dateFormats.tz}
+                enableAlternativeCalendar={altCalendar}
+                enableDatePrecision
+                allowedDatePrecisions={CONTACT_REMINDER_ALLOWED_DATE_PRECISIONS}
+              />
+            </Form.Item>
+            <Form.Item
+              name="frequency"
+              label={t("modules.reminders.frequency")}
+              rules={[{ required: true }]}
+            >
+              <Select options={frequencyOptions} />
+            </Form.Item>
+          </Form>
+        )}
+      </CalendarEditorModal>
     </Card>
   );
 }

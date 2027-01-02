@@ -7,13 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/emersion/go-vcard"
 	"github.com/google/uuid"
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
-	"github.com/naiba/bonds/internal/search"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -57,10 +59,11 @@ func getCollectionByType(collections []MonicaCollection, entityType string) []js
 }
 
 type MonicaImportService struct {
-	DB           *gorm.DB
-	UploadDir    string // Storage.UploadDir — 为空时跳过文件导入
-	feedRecorder *FeedRecorder
-	searchEngine search.Engine
+	DB             *gorm.DB
+	UploadDir      string // Storage.UploadDir — 为空时跳过文件导入
+	feedRecorder   *FeedRecorder
+	searchService  *SearchService
+	davPushService *DavPushService
 }
 
 func NewMonicaImportService(db *gorm.DB, uploadDir string) *MonicaImportService {
@@ -71,8 +74,12 @@ func (s *MonicaImportService) SetFeedRecorder(fr *FeedRecorder) {
 	s.feedRecorder = fr
 }
 
-func (s *MonicaImportService) SetSearchEngine(se search.Engine) {
-	s.searchEngine = se
+func (s *MonicaImportService) SetSearchService(index *SearchService) {
+	s.searchService = index
+}
+
+func (s *MonicaImportService) SetDavPushService(push *DavPushService) {
+	s.davPushService = push
 }
 
 func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.MonicaImportResponse, error) {
@@ -97,6 +104,7 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 
 	contactUUIDMap := make(map[string]string)
 
+	var requests []davPublicationRequest
 	contactRaws := getCollectionByType(export.Account.Data, "contacts")
 	for _, raw := range contactRaws {
 		var mc MonicaContact
@@ -106,19 +114,85 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 			continue
 		}
 
-		contactID, imported, err := s.importContact(s.DB, &mc, vaultID, accountID, userID, genderByUUID, resp)
+		// Monica tolerates individual failures. Commit each new birthday
+		// with the address and phone fields that a recovering worker will
+		// export, without holding locks across the whole file or file I/O.
+		var publication DavPublication
+		var contactID string
+		var imported bool
+		result := *resp
+		importCard := func(tx *gorm.DB) error {
+			var err error
+			contactID, imported, err = s.importContact(tx, &mc, vaultID, accountID, userID, genderByUUID, &result)
+			if err != nil || contactID == "" {
+				return err
+			}
+			importFields := func(db *gorm.DB, prior models.Contact, added vcard.Card) bool {
+				addressAdded := s.importAddresses(db, &mc, contactID, vaultID, accountID, prior.Addresses, &result)
+				s.importContactFields(db, &mc, contactID, vaultID, accountID, fieldTypeByUUID, prior.ContactInformations, added, &result)
+				return addressAdded
+			}
+			if imported {
+				importFields(tx, models.Contact{}, nil)
+				return publication.queueChangedDates(tx, contactID, davCardDates{})
+			}
+
+			// A partial import can leave some fields missing. Match each
+			// stored occurrence at most once under the same owner lock.
+			return CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
+				// A retry without a birthday has no outer publication lock.
+				if publication.push == nil {
+					if err := publication.LockBooks(inner, s.davPushService, vaultID); err != nil {
+						return err
+					}
+				}
+				if err := lockContactsBelongToVault(inner, []string{contactID}, vaultID); err != nil {
+					return err
+				}
+				var prior models.Contact
+				if err := inner.Preload("Addresses").Preload("ContactInformations").
+					First(&prior, "id = ? AND vault_id = ?", contactID, vaultID).Error; err != nil {
+					return err
+				}
+				// The first partial card may already be confirmed. A sync can
+				// only recover additions recorded with the local write.
+				added := vcard.Card{}
+				addressAdded := importFields(inner, prior, added)
+				if !addressAdded && len(added) == 0 {
+					return nil
+				}
+				properties := contactInformationProperties(added)
+				if addressAdded {
+					properties |= davAddress
+				}
+				return publication.queueLocalDetail(inner, contactID, vaultID, properties)
+			})
+		}
+		if s.davPushService != nil && mc.Properties.Birthdate != nil {
+			err = CalendarWriteTransaction(s.DB, func(tx *gorm.DB) error {
+				if err := publication.LockBooks(tx, s.davPushService, vaultID); err != nil {
+					return err
+				}
+				return importCard(tx)
+			})
+		} else {
+			err = importCard(s.DB)
+		}
 		if err != nil {
 			resp.Errors = append(resp.Errors, fmt.Sprintf("contact %s: could not import contact", mc.UUID))
 			resp.SkippedCount++
 			continue
 		}
 
+		*resp = result
 		if contactID == "" {
 			continue
 		}
 		contactUUIDMap[mc.UUID] = contactID
+		requests = append(requests, publication.requests...)
 		if imported {
 			resp.ImportedContacts++
+			s.searchService.RefreshContacts(contactID)
 		}
 	}
 
@@ -135,7 +209,7 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 		s.importContactReferences(s.DB, &mc, contactID, vaultID, contactUUIDMap, resp)
 		s.importContactSubResources(
 			s.DB, &mc, contactID, vaultID, accountID, userID,
-			fieldTypeByUUID, legacyActivityTypeByUUID, legacyActivityCategoryByUUID, resp,
+			legacyActivityTypeByUUID, legacyActivityCategoryByUUID, resp,
 		)
 	}
 	s.importActivities(s.DB, export.Account.Data, contactRaws, contactUUIDMap, vaultID, activityTypeByUUID, resp)
@@ -217,7 +291,18 @@ func (s *MonicaImportService) Import(vaultID, userID string, data []byte) (*dto.
 		}
 	}
 
+	s.davPushService.publishRequestedAsync(vaultID, requests)
 	return resp, nil
+}
+
+// Optional references can fall back to another key or a default. A SQL
+// error during a lookup must not invalidate the enclosing birthday import.
+func lookupMonicaReference(tx *gorm.DB, target any, condition string, args ...any) error {
+	lookup := func(db *gorm.DB) error { return db.Where(condition, args...).First(target).Error }
+	if _, inTransaction := tx.Statement.ConnPool.(gorm.TxCommitter); inTransaction && tx.Dialector.Name() == "postgres" {
+		return tx.Transaction(lookup)
+	}
+	return lookup(tx)
 }
 
 func (s *MonicaImportService) importContact(
@@ -246,10 +331,10 @@ func (s *MonicaImportService) importContact(
 			// Try exact name match first (works when Monica and Bonds use
 			// the same locale), then fall back to the translation key which
 			// is locale-independent (M/F/O → seed.genders.*).
-			if tx.Where("account_id = ? AND name = ?", accountID, ref.Properties.Name).First(&gender).Error == nil {
+			if lookupMonicaReference(tx, &gender, "account_id = ? AND name = ?", accountID, ref.Properties.Name) == nil {
 				genderID = &gender.ID
 			} else if key, ok := monicaTypeToKey[ref.Properties.Type]; ok {
-				if tx.Where("account_id = ? AND name_translation_key = ?", accountID, key).First(&gender).Error == nil {
+				if lookupMonicaReference(tx, &gender, "account_id = ? AND name_translation_key = ?", accountID, key) == nil {
 					genderID = &gender.ID
 				}
 			}
@@ -271,9 +356,13 @@ func (s *MonicaImportService) importContact(
 		lastTalkedTo = &t
 	}
 	var firstMetAt *time.Time
-	if mc.Properties.FirstMetDate != nil {
-		if t, ok := mc.Properties.FirstMetDate.ParsedDate(); ok {
-			firstMetAt = &t
+	var firstMetIsInstant *bool
+	if date := mc.Properties.FirstMetDate; date != nil && date.Date != "" {
+		if t, ok := date.ParsedDate(); ok && ValidCalendarYear(t.Year()) {
+			// Match profile edits for date-only midnights before storing timestamptz.
+			firstMetAt, firstMetIsInstant = contactFirstMetInput(t)
+		} else {
+			resp.Errors = append(resp.Errors, fmt.Sprintf("contact %s: invalid first_met_date", mc.UUID))
 		}
 	}
 	var stayInTouchFrequencyDays *int
@@ -298,6 +387,7 @@ func (s *MonicaImportService) importContact(
 		FoodPreferences:          strPtrOrNil(mc.Properties.FoodPreferences),
 		LastTalkedTo:             lastTalkedTo,
 		FirstMetAt:               firstMetAt,
+		FirstMetIsInstant:        firstMetIsInstant,
 		StayInTouchFrequencyDays: stayInTouchFrequencyDays,
 		StayInTouchTriggerDate:   stayInTouchTriggerDate,
 		GenderID:                 genderID,
@@ -368,7 +458,14 @@ func (s *MonicaImportService) importContact(
 		if tagName == "" {
 			continue
 		}
-		label, err := s.findOrCreateLabel(tx, vaultID, tagName)
+		// A failed optional tag must roll back to its own savepoint.
+		// Otherwise PostgreSQL rejects the later birthday and commit.
+		var label *models.Label
+		err := tx.Transaction(func(inner *gorm.DB) error {
+			var err error
+			label, err = s.findOrCreateLabel(inner, vaultID, tagName)
+			return err
+		})
 		if err != nil {
 			resp.Errors = append(resp.Errors, fmt.Sprintf("tag %q: could not import tag", tagName))
 			continue
@@ -387,10 +484,6 @@ func (s *MonicaImportService) importContact(
 		s.importSpecialDate(tx, contact.ID, vaultID, mc.Properties.DeceasedDate, "deceased_date", "Deceased date", resp)
 	}
 
-	if s.searchEngine != nil {
-		s.searchEngine.IndexContact(contact.ID, vaultID, ptrToStr(contact.FirstName), ptrToStr(contact.LastName), ptrToStr(contact.Nickname), ptrToStr(contact.JobPosition))
-	}
-
 	return contact.ID, true, nil
 }
 
@@ -405,11 +498,12 @@ func (s *MonicaImportService) importContactReferences(
 		resp.Errors = append(resp.Errors, fmt.Sprintf("first_met_through: unresolved contact %s", mc.Properties.FirstMetThrough))
 		return
 	}
-	if err := tx.Transaction(func(inner *gorm.DB) error {
+	if err := CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
 		if err := lockContactsBelongToVault(inner, []string{contactID, throughContactID}, vaultID); err != nil {
 			return err
 		}
-		return inner.Model(&models.Contact{}).Where("id = ?", contactID).Update("first_met_through_contact_id", throughContactID).Error
+		// Reimport can link an existing owner. Equal references are not edits.
+		return updateIntroducers(inner, inner.Where("id = ? AND (first_met_through_contact_id IS NULL OR first_met_through_contact_id <> ?)", contactID, throughContactID), &throughContactID)
 	}); err != nil {
 		resp.Errors = append(resp.Errors, fmt.Sprintf("first_met_through %s: could not link contact", mc.Properties.FirstMetThrough))
 	}
@@ -417,8 +511,8 @@ func (s *MonicaImportService) importContactReferences(
 
 func (s *MonicaImportService) findOrCreateCompany(db *gorm.DB, vaultID, name string) (*models.Company, error) {
 	var company models.Company
-	// Import passes an ordinary DB, not an enclosing transaction. Own this
-	// boundary so the transaction-scoped lock protects lookup AND creation;
+	// Import may pass an ordinary DB or the birthday transaction. Own
+	// this boundary so the lock protects both lookup and creation;
 	// otherwise it is released after the lock statement and concurrent vCard
 	// import can create a second identity. Keep company failure isolated from
 	// Monica's existing partial contact import and case-insensitive matching.
@@ -449,6 +543,9 @@ func (s *MonicaImportService) findOrCreateLabel(tx *gorm.DB, vaultID, name strin
 	if err == nil {
 		return &label, nil
 	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
 	// Race-safe insert: another concurrent import could create the same
 	// (vault_id, slug) between our SELECT above and CREATE below. The
 	// uniqueIndex on Label (vault_id, slug) makes the conflict deterministic;
@@ -476,7 +573,7 @@ func (s *MonicaImportService) importSpecialDate(
 	resp *dto.MonicaImportResponse,
 ) {
 	var dateType models.ContactImportantDateType
-	if err := tx.Where("vault_id = ? AND internal_type = ?", vaultID, internalType).First(&dateType).Error; err != nil {
+	if err := lookupMonicaReference(tx, &dateType, "vault_id = ? AND internal_type = ?", vaultID, internalType); err != nil {
 		return
 	}
 
@@ -504,6 +601,12 @@ func (s *MonicaImportService) importSpecialDate(
 		IsAgeBased:                 sd.IsAgeBased,
 		IsYearUnknown:              sd.IsYearUnknown,
 	}
+	// Monica may use year zero for a month/day. Only the explicit
+	// unknown-year flag permits dropping that year before validation.
+	if sd.Date != "" && (day == nil || !validCalendarParts(year, month, day)) {
+		resp.Errors = append(resp.Errors, fmt.Sprintf("importantdate %s: invalid date", internalType))
+		return
+	}
 	if err := createMonicaContactRecord(tx, &cid, contactID, vaultID, "important date", resp); err != nil {
 		resp.Errors = append(resp.Errors, fmt.Sprintf("importantdate %s: could not import important date", internalType))
 	}
@@ -513,7 +616,6 @@ func (s *MonicaImportService) importContactSubResources(
 	tx *gorm.DB,
 	mc *MonicaContact,
 	contactID, vaultID, accountID, userID string,
-	fieldTypeByUUID map[string]MonicaContactFieldTypeRef,
 	legacyActivityTypeByUUID map[string]MonicaLegacyActivityTypeRef,
 	legacyActivityCategoryByUUID map[string]MonicaLegacyActivityCategoryRef,
 	resp *dto.MonicaImportResponse,
@@ -522,13 +624,20 @@ func (s *MonicaImportService) importContactSubResources(
 	s.importCalls(tx, mc, contactID, vaultID, userID, resp)
 	s.importTasks(tx, mc, contactID, vaultID, userID, resp)
 	s.importReminders(tx, mc, contactID, vaultID, userID, resp)
-	s.importAddresses(tx, mc, contactID, vaultID, accountID, resp)
-	s.importContactFields(tx, mc, contactID, vaultID, accountID, fieldTypeByUUID, resp)
 	s.importPets(tx, mc, contactID, vaultID, accountID, resp)
 	s.importGifts(tx, mc, contactID, vaultID, accountID, resp)
 	s.recordSkippedDebts(mc, resp)
 	s.importLegacyActivities(tx, mc, contactID, vaultID, legacyActivityTypeByUUID, legacyActivityCategoryByUUID, resp)
 	s.importConversationsAsNotes(tx, mc, contactID, vaultID, userID, resp)
+}
+
+// Phase two also creates notes from conversations and reminder descriptions.
+// Publish only after the owning transaction (including scheduling) commits.
+func (s *MonicaImportService) recordImportedNote(note *models.Note, resp *dto.MonicaImportResponse) {
+	resp.ImportedNotes++
+	if s.searchService != nil {
+		s.searchService.IndexNote(note)
+	}
 }
 
 func (s *MonicaImportService) importNotes(
@@ -554,7 +663,7 @@ func (s *MonicaImportService) importNotes(
 			note.UpdatedAt = t
 		}
 		if err := createMonicaContactRecord(tx, &note, contactID, vaultID, "note", resp); err == nil {
-			resp.ImportedNotes++
+			s.recordImportedNote(&note, resp)
 		}
 	}
 }
@@ -664,11 +773,11 @@ func (s *MonicaImportService) importTasks(
 				task.CompletedAt = &t
 			}
 		}
-		if err := tx.Transaction(func(itx *gorm.DB) error {
+		if err := CalendarWriteTransaction(tx, func(itx *gorm.DB) error {
 			if err := lockContactsBelongToVault(itx, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := itx.Create(&task).Error; err != nil {
+			if err := models.CreateCalendarRecord(itx, vaultID, &task); err != nil {
 				return err
 			}
 			return itx.Create(&models.TaskContact{ContactTaskID: task.ID, ContactID: contactID}).Error
@@ -717,6 +826,12 @@ func (s *MonicaImportService) importReminders(
 					break
 				}
 			}
+			// Preserve undated imports such as "unknown". A parsed year
+			// zero, however, would store an uneditable calendar date.
+			if reminder.Year != nil && !ValidCalendarYear(*reminder.Year) {
+				resp.Errors = append(resp.Errors, fmt.Sprintf("reminder %s: invalid initial_date", mr.UUID))
+				continue
+			}
 		}
 		if t, ok := parseMonicaTimestamp(mr.CreatedAt); ok {
 			reminder.CreatedAt = t
@@ -728,20 +843,18 @@ func (s *MonicaImportService) importReminders(
 		// Keep a reminder, its description and its first schedules inside the
 		// owner lock. A merge between insert and scheduling would leave a
 		// successfully imported reminder that never sends a notification.
-		if err := tx.Transaction(func(itx *gorm.DB) error {
+		var note models.Note
+		if err := CalendarWriteTransaction(tx, func(itx *gorm.DB) error {
 			if err := lockContactsBelongToVault(itx, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := itx.Create(&reminder).Error; err != nil {
-				return err
-			}
-			if err := scheduleReminderForVaultUsers(itx, &reminder); err != nil {
+			if err := createScheduledReminder(itx, vaultID, &reminder, nil); err != nil {
 				return err
 			}
 			if mr.Properties.Description != "" {
 				sourceType := "monica_reminder_description"
 				sourceUUID := mr.UUID
-				note := models.Note{
+				note = models.Note{
 					ContactID:  contactID,
 					VaultID:    vaultID,
 					AuthorID:   &userID,
@@ -768,23 +881,24 @@ func (s *MonicaImportService) importReminders(
 		}
 		resp.ImportedReminders++
 		if mr.Properties.Description != "" {
-			resp.ImportedNotes++
+			s.recordImportedNote(&note, resp)
 		}
 	}
 }
 
 func (s *MonicaImportService) importAddresses(
 	tx *gorm.DB, mc *MonicaContact, contactID, vaultID, accountID string,
-	resp *dto.MonicaImportResponse,
-) {
+	prior []models.Address, resp *dto.MonicaImportResponse,
+) bool {
+	added := false
 	for _, raw := range getCollectionByType(mc.Data, "addresses") {
 		var ma MonicaAddress
 		if err := json.Unmarshal(raw, &ma); err != nil {
 			continue
 		}
 		var addrType models.AddressType
-		if err := tx.Where("account_id = ? AND LOWER(name) = LOWER(?)", accountID, ma.Properties.Name).First(&addrType).Error; err != nil {
-			tx.Where("account_id = ?", accountID).First(&addrType)
+		if err := lookupMonicaReference(tx, &addrType, "account_id = ? AND LOWER(name) = LOWER(?)", accountID, ma.Properties.Name); err != nil {
+			lookupMonicaReference(tx, &addrType, "account_id = ?", accountID)
 		}
 		addr := models.Address{
 			VaultID:       vaultID,
@@ -801,6 +915,16 @@ func (s *MonicaImportService) importAddresses(
 		if ma.Properties.Longitude != 0 {
 			addr.Longitude = &ma.Properties.Longitude
 		}
+		if i := slices.IndexFunc(prior, func(old models.Address) bool {
+			return sameProfileValue(old.AddressTypeID, addr.AddressTypeID) &&
+				sameProfileValue(old.Line1, addr.Line1) && sameProfileValue(old.City, addr.City) &&
+				sameProfileValue(old.Province, addr.Province) && sameProfileValue(old.Country, addr.Country) &&
+				sameProfileValue(old.PostalCode, addr.PostalCode) && sameProfileValue(old.Latitude, addr.Latitude) &&
+				sameProfileValue(old.Longitude, addr.Longitude)
+		}); i >= 0 {
+			prior = slices.Delete(prior, i, i+1)
+			continue
+		}
 		if err := tx.Transaction(func(inner *gorm.DB) error {
 			if err := lockContactsBelongToVault(inner, []string{contactID}, vaultID); err != nil {
 				return err
@@ -813,14 +937,16 @@ func (s *MonicaImportService) importAddresses(
 			resp.Errors = append(resp.Errors, "address: could not import contact record")
 		} else {
 			resp.ImportedAddresses++
+			added = true
 		}
 	}
+	return added
 }
 
 func (s *MonicaImportService) importContactFields(
 	tx *gorm.DB, mc *MonicaContact, contactID, vaultID, accountID string,
 	fieldTypeByUUID map[string]MonicaContactFieldTypeRef,
-	resp *dto.MonicaImportResponse,
+	prior []models.ContactInformation, added vcard.Card, resp *dto.MonicaImportResponse,
 ) {
 	for _, raw := range getCollectionByType(mc.Data, "contact_fields") {
 		var mcf MonicaContactField
@@ -835,12 +961,12 @@ func (s *MonicaImportService) importContactFields(
 		var ciType models.ContactInformationType
 		found := false
 		if fieldTypeRef.Properties.Protocol != "" {
-			if err := tx.Where("account_id = ? AND protocol = ?", accountID, fieldTypeRef.Properties.Protocol).First(&ciType).Error; err == nil {
+			if err := lookupMonicaReference(tx, &ciType, "account_id = ? AND protocol = ?", accountID, fieldTypeRef.Properties.Protocol); err == nil {
 				found = true
 			}
 		}
 		if !found && fieldTypeRef.Properties.Type != "" {
-			if err := tx.Where("account_id = ? AND type = ?", accountID, fieldTypeRef.Properties.Type).First(&ciType).Error; err == nil {
+			if err := lookupMonicaReference(tx, &ciType, "account_id = ? AND type = ?", accountID, fieldTypeRef.Properties.Type); err == nil {
 				found = true
 			}
 		}
@@ -848,12 +974,21 @@ func (s *MonicaImportService) importContactFields(
 			resp.Errors = append(resp.Errors, fmt.Sprintf("unmatched contact_field type: %s", fieldTypeRef.Properties.Name))
 			continue
 		}
+		if i := slices.IndexFunc(prior, func(old models.ContactInformation) bool {
+			return old.TypeID == ciType.ID && old.Data == mcf.Properties.Data
+		}); i >= 0 {
+			prior = slices.Delete(prior, i, i+1)
+			continue
+		}
 		ci := models.ContactInformation{
 			ContactID: contactID,
 			TypeID:    ciType.ID,
 			Data:      mcf.Properties.Data,
 		}
-		createMonicaContactRecord(tx, &ci, contactID, vaultID, "contact information", resp)
+		if err := createMonicaContactRecord(tx, &ci, contactID, vaultID, "contact information", resp); err == nil && added != nil {
+			ci.ContactInformationType = ciType
+			addContactInformation(added, &ci)
+		}
 	}
 }
 
@@ -1007,11 +1142,11 @@ func (s *MonicaImportService) importLegacyActivities(
 		if t, ok := parseMonicaTimestamp(ml.UpdatedAt); ok {
 			le.UpdatedAt = t
 		}
-		if err := tx.Transaction(func(inner *gorm.DB) error {
+		if err := CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
 			if err := lockContactsBelongToVault(inner, []string{contactID}, vaultID); err != nil {
 				return err
 			}
-			if err := inner.Create(&le).Error; err != nil {
+			if err := models.CreateCalendarRecord(inner, vaultID, &le); err != nil {
 				return err
 			}
 			return inner.Create(&models.ActivityParticipant{ActivityID: le.ID, ContactID: contactID}).Error
@@ -1187,11 +1322,11 @@ func (s *MonicaImportService) importActivities(tx *gorm.DB, accountData []Monica
 		if parsed, ok := parseMonicaTimestamp(activity.UpdatedAt); ok {
 			event.UpdatedAt = parsed
 		}
-		if err := tx.Transaction(func(inner *gorm.DB) error {
+		if err := CalendarWriteTransaction(tx, func(inner *gorm.DB) error {
 			if err := lockContactsBelongToVault(inner, participants[activity.UUID], vaultID); err != nil {
 				return err
 			}
-			if err := inner.Create(&event).Error; err != nil {
+			if err := models.CreateCalendarRecord(inner, vaultID, &event); err != nil {
 				return err
 			}
 			return replaceActivityParticipants(inner, event.ID, participants[activity.UUID])
@@ -1271,7 +1406,7 @@ func (s *MonicaImportService) importConversationsAsNotes(
 			note.UpdatedAt = t
 		}
 		if err := createMonicaContactRecord(tx, &note, contactID, vaultID, "note", resp); err == nil {
-			resp.ImportedNotes++
+			s.recordImportedNote(&note, resp)
 		}
 	}
 }
@@ -1731,7 +1866,7 @@ func (sd *MonicaSpecialDate) UnmarshalJSON(data []byte) error {
 }
 
 func (sd *MonicaSpecialDate) ParsedDate() (time.Time, bool) {
-	if sd == nil {
+	if sd == nil || !dto.ValidFirstMeetingOffset(sd.Date) {
 		return time.Time{}, false
 	}
 	return parseMonicaTimestamp(sd.Date)

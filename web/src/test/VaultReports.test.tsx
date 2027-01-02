@@ -138,6 +138,109 @@ beforeEach(() => {
 });
 
 describe("VaultReports", () => {
+  it("keeps invalid legacy dates out of neighboring months and years", async () => {
+    mocks.preferences.mockResolvedValue({ data: { date_format: "DD/MM/YYYY" } });
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { label: "Overflow", year: 2025, month: 13, date_precision: "month" },
+        { label: "Underflow", year: 2025, month: 0 },
+        { label: "Ancient", year: 0 },
+        { label: "Distant", year: 10000, date_precision: "year" },
+        { label: "Valid", year: 2025, month: 12 },
+      ],
+    });
+    renderPage(<VaultReports />);
+    for (const label of ["Overflow", "Underflow", "Ancient", "Distant", "Valid"]) {
+      const row = await screen.findByRole("row", { name: new RegExp(label) });
+      expect(within(row).getByText(label === "Valid" ? "12/2025" : "—")).toBeVisible();
+    }
+  });
+
+  it("hides malformed lunar labels but preserves a valid Gregorian date", async () => {
+    mocks.preferences.mockResolvedValue({
+      data: { date_format: "DD/MM/YYYY" },
+    });
+    const lunar = {
+      calendar_type: "lunar",
+      original_month: 13,
+      original_day: 15,
+    };
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { ...lunar, label: "Malformed" },
+        {
+          ...lunar,
+          label: "Projected",
+          original_year: 2025,
+          year: 2025,
+          month: 2,
+          day: 12,
+        },
+      ],
+    });
+    renderPage(<VaultReports />);
+
+    const missing = await screen.findByRole("row", { name: /Malformed/ });
+    expect(within(missing).getByText("—")).toBeVisible();
+    const projected = await screen.findByRole("row", { name: /Projected/ });
+    expect(within(projected).getByText("12/02/2025")).toBeVisible();
+  });
+
+  it("shows only the known month on partial Gregorian dates", async () => {
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { label: "June only", month: 6 },
+        { label: "Zero month", month: 0 },
+        { label: "Out of range", month: 13 },
+      ],
+    });
+    renderPage(<VaultReports />);
+    for (const [label, date] of [
+      ["June only", "06"],
+      ["Zero month", "—"],
+      ["Out of range", "—"],
+    ]) {
+      const row = await screen.findByRole("row", { name: new RegExp(label) });
+      expect(within(row).getByText(date)).toBeVisible();
+    }
+  });
+
+  it("shows the original lunar dates and the preferred Gregorian format in the overview", async () => {
+    mocks.preferences.mockResolvedValue({
+      data: { date_format: "DD/MM/YYYY", timezone: "America/New_York" },
+    });
+    const lunar = { calendar_type: "lunar", original_day: 15 };
+    mocks.importantDates.mockResolvedValue({
+      data: [
+        { ...lunar, label: "Festival", original_month: 8, month: 9, day: 12 },
+        { ...lunar, label: "Leap", original_month: -6, month: 7, day: 16 },
+        {
+          ...lunar,
+          label: "Birth",
+          original_month: 1,
+          original_year: 2025,
+          month: 2,
+          day: 12,
+          year: 2025,
+        },
+        { label: "Moved", year: 2025, month: 3 },
+        { label: "Undated" },
+      ],
+    });
+    renderPage(<VaultReports />);
+
+    for (const [label, date] of [
+      ["Festival", "Lunar month 8, day 15"],
+      ["Leap", "Leap month 6, day 15"],
+      ["Birth", "Lunar month 1, day 15 (12/02/2025)"],
+      ["Moved", "03/2025"],
+      ["Undated", "—"],
+    ]) {
+      const row = await screen.findByRole("row", { name: new RegExp(label) });
+      expect(within(row).getByText(date)).toBeVisible();
+    }
+  });
+
   it("keeps the sections the reports page has always had", async () => {
     renderPage(<VaultReports />);
     // These titles are also what the end-to-end test locates the page by.

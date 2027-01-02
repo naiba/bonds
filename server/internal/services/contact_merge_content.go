@@ -5,7 +5,6 @@ import (
 
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type contactMergeContentPlan struct {
@@ -52,7 +51,7 @@ func discoverContactMergeNotes(tx *gorm.DB, vaultID string, sourceIDs []string) 
 	return notes, nil
 }
 
-func lockContactMergeContent(tx *gorm.DB, vaultID string, sourceIDs []string) (contactMergeContentPlan, []models.Activity, error) {
+func loadContactMergeContent(tx *gorm.DB, vaultID string, sourceIDs []string, forUpdate bool) (contactMergeContentPlan, []models.Activity, error) {
 	plan := contactMergeContentPlan{}
 	notes, err := discoverContactMergeNotes(tx, vaultID, sourceIDs)
 	if err != nil {
@@ -63,7 +62,7 @@ func lockContactMergeContent(tx *gorm.DB, vaultID string, sourceIDs []string) (c
 	// A description may mention a source even when participant_ids is explicitly empty.
 	participants := tx.Model(&models.ActivityParticipant{}).Select("activity_id").Where("contact_id IN ?", sourceIDs)
 	var activities []models.Activity
-	if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+	if err := mergeReferenceRows(tx, forUpdate).
 		Where("paid_by_contact_id IN ? OR id IN (?) OR vault_id = ?", sourceIDs, participants, vaultID).
 		Order("id ASC").Find(&activities).Error; err != nil {
 		return plan, nil, err

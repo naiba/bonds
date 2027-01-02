@@ -5,7 +5,6 @@ import (
 
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type contactMergePostPlan struct {
@@ -54,7 +53,7 @@ func discoverContactMergePostIDs(tx *gorm.DB, vaultID string, sourceIDs []string
 // Post edits and deletion lock journals before posts. Hold the same parents
 // before reading sections: an editor can remove mentions without locking the
 // old contact. Rediscover after waiting so deleted/replaced bodies are not used.
-func lockContactMergePosts(tx *gorm.DB, vaultID string, sourceIDs []string) (contactMergePostPlan, error) {
+func loadContactMergePosts(tx *gorm.DB, vaultID string, sourceIDs []string, forUpdate bool) (contactMergePostPlan, error) {
 	plan := contactMergePostPlan{}
 	postIDs, err := discoverContactMergePostIDs(tx, vaultID, sourceIDs)
 	if err != nil {
@@ -72,7 +71,7 @@ func lockContactMergePosts(tx *gorm.DB, vaultID string, sourceIDs []string) (con
 		journalIDs = append(journalIDs, post.JournalID)
 	}
 	var journals []models.Journal
-	if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id IN ?", journalIDs).Order("id ASC").Find(&journals).Error; err != nil {
+	if err := mergeReferenceRows(tx, forUpdate).Where("id IN ?", journalIDs).Order("id ASC").Find(&journals).Error; err != nil {
 		return plan, err
 	}
 	lockedJournals := make(map[uint]bool, len(journals))
@@ -97,7 +96,7 @@ func lockContactMergePosts(tx *gorm.DB, vaultID string, sourceIDs []string) (con
 			return plan, ErrContactMergeReviewChanged
 		}
 	}
-	if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id IN ?", postIDs).Order("id ASC").Find(&posts).Error; err != nil {
+	if err := mergeReferenceRows(tx, forUpdate).Where("id IN ?", postIDs).Order("id ASC").Find(&posts).Error; err != nil {
 		return plan, err
 	}
 	for _, post := range posts {

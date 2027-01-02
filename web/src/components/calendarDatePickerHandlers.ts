@@ -1,4 +1,4 @@
-import { getCalendarSystem } from "@/utils/calendar";
+import { getCalendarSystem, tryConvertCalendarDate } from "@/utils/calendar";
 import type { CalendarType } from "@/utils/calendar";
 import { emitCalendarDatePickerValue } from "./calendarDatePickerEmit";
 import {
@@ -14,6 +14,7 @@ type CalendarDatePickerHandlersArgs = {
   readonly calendarType: CalendarType;
   readonly datePrecision: ImportantDatePrecision;
   readonly displayYear: number | null;
+  readonly displayMonth?: number | null;
   readonly selectedYear: number;
   readonly selectedMonth: number;
   readonly selectedDay: number;
@@ -25,6 +26,7 @@ export function createCalendarDatePickerHandlers({
   calendarType,
   datePrecision,
   displayYear,
+  displayMonth,
   selectedYear,
   selectedMonth,
   selectedDay,
@@ -44,11 +46,19 @@ export function createCalendarDatePickerHandlers({
       nextMonth,
       nextDay,
       precision,
-      selectedYear,
       selectedMonth,
       selectedDay,
       onChange,
     });
+  }
+
+  // Only an explicit year selection can replace a missing leap month.
+  function monthInYear(year: number): number {
+    if (selectedMonth >= 0) return selectedMonth;
+    const months = getCalendarSystem(calendarType).getMonths(year);
+    return months.some((option) => option.value === selectedMonth)
+      ? selectedMonth
+      : -selectedMonth;
   }
 
   return {
@@ -57,14 +67,12 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      const nextSystem = getCalendarSystem(valueToApply);
-      const converted = nextSystem.fromGregorian(
-        getCalendarSystem(calendarType).toGregorian({
-          day: selectedDay,
-          month: selectedMonth,
-          year: selectedYear,
-        }),
-      );
+      const converted = tryConvertCalendarDate(calendarType, valueToApply, {
+        day: selectedDay,
+        month: selectedMonth,
+        year: selectedYear,
+      });
+      if (!converted) return;
       emit(valueToApply, converted.year, converted.month, converted.day);
     },
 
@@ -81,12 +89,29 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
+      if (valueToApply === "month_day") {
+        // Removing a year must preserve the lunar anchor, just like "Not set".
+        emit(calendarType, null, selectedMonth, selectedDay, valueToApply);
+        return;
+      }
+
       if (valueToApply !== "full" && calendarType !== "gregorian") {
-        const gregorianDate = getCalendarSystem(calendarType).toGregorian({
-          day: selectedDay,
-          month: selectedMonth,
-          year: selectedYear,
-        });
+        // Without a source year no Gregorian month or year is known.
+        // Leave both target fields open for explicit selection in either order.
+        if (displayYear == null) {
+          emit("gregorian", null, null, null, valueToApply);
+          return;
+        }
+        const gregorianDate = tryConvertCalendarDate(
+          calendarType,
+          "gregorian",
+          {
+            day: selectedDay,
+            month: selectedMonth,
+            year: displayYear,
+          },
+        );
+        if (!gregorianDate) return;
         emit(
           "gregorian",
           gregorianDate.year,
@@ -97,7 +122,13 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      emit(calendarType, displayYear, selectedMonth, selectedDay, valueToApply);
+      // Keep missing fields open. Defaulting the year can silently clamp
+      // a known month beyond the date limit to the current month.
+      const month =
+        valueToApply === "month" && displayYear == null && displayMonth === null
+          ? null
+          : selectedMonth;
+      emit(calendarType, displayYear, month, selectedDay, valueToApply);
     },
 
     handleYearChange(nextYear: number) {
@@ -106,13 +137,15 @@ export function createCalendarDatePickerHandlers({
         return;
       }
 
-      const validMonths = getCalendarSystem(calendarType).getMonths(nextYear);
-      const validMonth = validMonths.some(
-        (monthOption) => monthOption.value === selectedMonth,
-      )
-        ? selectedMonth
-        : (validMonths[0]?.value ?? 1);
-      emit(calendarType, nextYear, validMonth, selectedDay);
+      emit(
+        calendarType,
+        nextYear,
+        datePrecision === "month" && displayMonth === null
+          ? null
+          : monthInYear(nextYear),
+        selectedDay,
+        datePrecision === "month_day" ? "full" : datePrecision,
+      );
     },
 
     handleMonthChange(nextMonth: number) {

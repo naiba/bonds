@@ -26,6 +26,26 @@ describe("ContactAvatar object URL ownership", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps complete initials while loading and in the image alternative", async () => {
+    const avatar = createDeferred<AvatarResponse>();
+    const probe = installObjectUrlProbe(["blob:portrait"]);
+    vi.mocked(httpClient.instance.get).mockReturnValueOnce(avatar.promise);
+    render(
+      <ContactAvatar
+        vaultId="garden"
+        contactId="pilot"
+        firstName="👩🏽‍🚀 Pilot"
+        lastName="𠮷田"
+      />,
+    );
+    expectFallback("👩🏽‍🚀𠮷", probe);
+    await act(async () => avatar.resolve({ data: new Blob(["portrait"]) }));
+    expect(screen.getByRole("img", { name: "👩🏽‍🚀𠮷" })).toHaveAttribute(
+      "src",
+      "blob:portrait",
+    );
+  });
+
   it("retires the old URL before a deferred avatar version switch resolves", async () => {
     // Given
     const pendingReplacement = createDeferred<AvatarResponse>();

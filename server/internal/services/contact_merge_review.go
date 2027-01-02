@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/naiba/bonds/internal/dto"
@@ -40,7 +42,9 @@ func (s *ContactService) PreviewContactMerge(vaultID, userID string, req dto.Mer
 		seen[id] = true
 	}
 	var result *dto.ContactMergePreview
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	// The contact, its references and its birthday must all precede or
+	// follow a move. READ COMMITTED can mix snapshots within one preview.
+	err := ReadCalendarSnapshot(s.db, func(tx *gorm.DB) error {
 		if err := NewVaultService(tx).CheckUserVaultAccess(userID, vaultID, models.PermissionEditor); err != nil {
 			return err
 		}
@@ -51,7 +55,7 @@ func (s *ContactService) PreviewContactMerge(vaultID, userID string, req dto.Mer
 		if len(contacts) != len(ids) {
 			return ErrContactNotFound
 		}
-		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts)
+		review, err := buildContactMergePreview(tx, vaultID, userID, req, contacts, false)
 		if err != nil {
 			return err
 		}
@@ -61,11 +65,20 @@ func (s *ContactService) PreviewContactMerge(vaultID, userID string, req dto.Mer
 	return result, err
 }
 
-func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.MergeContactsRequest, contacts []models.Contact) (*contactMergeReview, error) {
+// Preview reads a repeatable, read-only snapshot. Only the merge itself
+// locks references after locking their owners and before checking the token.
+func mergeReferenceRows(tx *gorm.DB, forUpdate bool) *gorm.DB {
+	if forUpdate {
+		return tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate})
+	}
+	return tx
+}
+
+func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.MergeContactsRequest, contacts []models.Contact, forUpdate bool) (*contactMergeReview, error) {
 	ids := append([]string{req.TargetContactID}, req.SourceContactIDs...)
 	byID := map[string]models.Contact{}
 	review := &contactMergeReview{ContactMergePreview: &dto.ContactMergePreview{Contacts: []dto.ContactMergeCandidate{}, Fields: []dto.ContactMergeField{}, Effects: map[string]int64{"removed_contacts": int64(len(req.SourceContactIDs))}, Blockers: []string{}}}
-	posts, err := lockContactMergePosts(tx, vaultID, req.SourceContactIDs)
+	posts, err := loadContactMergePosts(tx, vaultID, req.SourceContactIDs, forUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -73,8 +86,13 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	if len(posts.PostIDs) > 0 {
 		review.Effects["posts"] = int64(len(posts.PostIDs))
 	}
-	for _, contact := range contacts {
-		byID[contact.ID] = contact
+	// Token and option identities include the whole contact. Project
+	// response copies only, leaving the locked merge inputs untouched.
+	contacts = slices.Clone(contacts)
+	for i := range contacts {
+		contact := &contacts[i]
+		contact.FirstMetAt = ContactFirstMetResponse(contact.FirstMetAt, contact.FirstMetIsInstant)
+		byID[contact.ID] = *contact
 	}
 	formatter, err := newContactNameFormatter(tx, userID)
 	if err != nil {
@@ -82,8 +100,12 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	}
 	fields := map[string]int{}
 	identities := map[string]bool{}
+	// NameLists is private to storage. Bind its roles to both the selected
+	// component and the review token, even when the displayed names agree.
+	nameLists := make(map[string]map[int]string)
 	for _, id := range ids {
 		contact := byID[id]
+		nameLists[id] = contact.NameLists
 		if id != req.TargetContactID && !contact.CanBeDeleted {
 			review.Blockers = append(review.Blockers, "protected")
 		}
@@ -127,7 +149,10 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 			// nonempty source, and remains the documented fill order.
 			selectedProfile := models.Contact{}
 			value.apply(&selectedProfile)
-			identityJSON, _ := json.Marshal(selectedProfile)
+			identityJSON, err := json.Marshal([]any{selectedProfile, selectedProfile.NameLists})
+			if err != nil {
+				return nil, err
+			}
 			identity := value.key + string(identityJSON)
 			duplicate := identities[identity]
 			identities[identity] = true
@@ -154,7 +179,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 		review.Blockers = append(review.Blockers, "dav_push")
 	}
 	var relationships []models.Relationship
-	if err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("contact_id IN ? OR related_contact_id IN ?", ids, ids).Order("id ASC").Find(&relationships).Error; err != nil {
+	if err := mergeReferenceRows(tx, forUpdate).Where("contact_id IN ? OR related_contact_id IN ?", ids, ids).Order("id ASC").Find(&relationships).Error; err != nil {
 		return nil, err
 	}
 	// Lock existing rows and carry this exact plan into the write phase. A
@@ -182,11 +207,14 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 		return nil, err
 	}
 
+	for i := range owners {
+		owners[i].FirstMetAt = ContactFirstMetResponse(owners[i].FirstMetAt, owners[i].FirstMetIsInstant)
+	}
 	review.referenceOwners = owners
 
 	// A moved contact can still pay for an activity in its former vault.
 	// Authorize and lock only source references, then execute this exact plan.
-	content, payers, err := lockContactMergeContent(tx, vaultID, req.SourceContactIDs)
+	content, payers, err := loadContactMergeContent(tx, vaultID, req.SourceContactIDs, forUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +316,7 @@ func buildContactMergePreview(tx *gorm.DB, vaultID, userID string, req dto.Merge
 	}
 	// Hashes are only concurrency guards, never persisted snapshots. Include all
 	// contact versions and affected reference contents, even if counts are equal.
-	payload, err := json.Marshal([]any{review, contacts, owners, groups, relationships, review.payerChanges, review.posts, review.content})
+	payload, err := json.Marshal([]any{review, contacts, nameLists, owners, groups, relationships, review.payerChanges, review.posts, review.content})
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +357,10 @@ func applyContactMergeChoices(target *models.Contact, contacts map[string]models
 		}
 		// The allowlist below is shared with the preview. Internal metadata can
 		// never be selected, serialized into a note, or mass-assigned by the client.
-		values, _ := contactMergeProfileFields(nil, contacts[selected])
+		values, err := contactMergeProfileFields(nil, contacts[selected])
+		if err != nil {
+			return err
+		}
 		for _, value := range values {
 			if value.key == field.Key {
 				value.apply(target)
@@ -345,13 +376,28 @@ func contactMergeProfileFields(tx *gorm.DB, c models.Contact) ([]contactMergePro
 	add := func(key, value string, apply func(*models.Contact)) {
 		fields = append(fields, contactMergeProfileField{key, strings.TrimSpace(value), apply})
 	}
-	add("first_name", ptrToStr(c.FirstName), func(t *models.Contact) { t.FirstName = c.FirstName })
-	add("middle_name", ptrToStr(c.MiddleName), func(t *models.Contact) { t.MiddleName = c.MiddleName })
-	add("last_name", ptrToStr(c.LastName), func(t *models.Contact) { t.LastName = c.LastName })
+	// The selected name component and its comma roles form one value.
+	copyNameList := func(t *models.Contact, i int) {
+		if t.NameLists[i] == c.NameLists[i] {
+			return
+		}
+		t.NameLists = maps.Clone(t.NameLists)
+		if roles := c.NameLists[i]; roles != "" {
+			if t.NameLists == nil {
+				t.NameLists = make(map[int]string)
+			}
+			t.NameLists[i] = roles
+		} else {
+			delete(t.NameLists, i)
+		}
+	}
+	add("first_name", ptrToStr(c.FirstName), func(t *models.Contact) { t.FirstName = c.FirstName; copyNameList(t, 1) })
+	add("middle_name", ptrToStr(c.MiddleName), func(t *models.Contact) { t.MiddleName = c.MiddleName; copyNameList(t, 2) })
+	add("last_name", ptrToStr(c.LastName), func(t *models.Contact) { t.LastName = c.LastName; copyNameList(t, 0) })
 	add("nickname", ptrToStr(c.Nickname), func(t *models.Contact) { t.Nickname = c.Nickname })
 	add("maiden_name", ptrToStr(c.MaidenName), func(t *models.Contact) { t.MaidenName = c.MaidenName })
-	add("prefix", ptrToStr(c.Prefix), func(t *models.Contact) { t.Prefix = c.Prefix })
-	add("suffix", ptrToStr(c.Suffix), func(t *models.Contact) { t.Suffix = c.Suffix })
+	add("prefix", ptrToStr(c.Prefix), func(t *models.Contact) { t.Prefix = c.Prefix; copyNameList(t, 3) })
+	add("suffix", ptrToStr(c.Suffix), func(t *models.Contact) { t.Suffix = c.Suffix; copyNameList(t, 4) })
 	add("description", ptrToStr(c.Description), func(t *models.Contact) { t.Description = c.Description })
 	add("food_preferences", ptrToStr(c.FoodPreferences), func(t *models.Contact) { t.FoodPreferences = c.FoodPreferences })
 	if c.GenderID != nil {
@@ -414,10 +460,14 @@ func contactMergeProfileFields(tx *gorm.DB, c models.Contact) ([]contactMergePro
 		})
 	}
 	if c.FirstMetAt != nil || c.FirstMetYear != nil || c.FirstMetMonth != nil || c.FirstMetDay != nil {
-		parts := []any{c.FirstMetYear, c.FirstMetMonth, c.FirstMetDay, c.FirstMetAt, c.FirstMetDatePrecision}
-		value, _ := json.Marshal(parts)
+		parts := []any{c.FirstMetYear, c.FirstMetMonth, c.FirstMetDay, ContactFirstMetResponse(c.FirstMetAt, c.FirstMetIsInstant), c.FirstMetDatePrecision, c.FirstMetIsInstant}
+		value, err := json.Marshal(parts)
+		if err != nil {
+			return nil, err
+		}
 		add("first_met", string(value), func(t *models.Contact) {
 			t.FirstMetAt = c.FirstMetAt
+			t.FirstMetIsInstant = c.FirstMetIsInstant
 			t.FirstMetYear = c.FirstMetYear
 			t.FirstMetMonth = c.FirstMetMonth
 			t.FirstMetDay = c.FirstMetDay

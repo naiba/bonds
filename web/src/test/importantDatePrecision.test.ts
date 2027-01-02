@@ -174,3 +174,39 @@ describe("important date precision helpers", () => {
     expect(inferImportantDatePrecision({ day: 15, month: 8, year: undefined } as ImportantDate)).toBe("month_day");
   });
 });
+
+it("only clamps a valid lunar thirtieth in a short leap month", () => {
+  const lunar = {
+    calendarType: "lunar" as const,
+    year: 2025,
+    month: -6,
+    day: 30,
+  };
+  expect(buildImportantDateRequest(buildValues(lunar), "")).toMatchObject({
+    year: 2025,
+    month: 8,
+    day: 22,
+    original_month: -6,
+    original_day: 30,
+  });
+  expect(() =>
+    buildImportantDateRequest(buildValues({ ...lunar, day: 31 }), ""),
+  ).toThrow();
+});
+
+it.each([
+  [0, 1],
+  [-13, 1],
+  [13, 1],
+  [11, 0],
+  [11, 31],
+])("rejects yearless lunar month %i day %i before saving", (month, day) => {
+  const values = buildValues({
+    calendarType: "lunar",
+    year: null,
+    datePrecision: "month_day",
+    month,
+    day,
+  });
+  expect(() => buildImportantDateRequest(values, "")).toThrow(RangeError);
+});

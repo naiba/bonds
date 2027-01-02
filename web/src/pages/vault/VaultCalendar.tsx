@@ -5,6 +5,7 @@ import {
   Typography,
   Button,
   Calendar,
+  type CalendarProps,
   Badge,
   theme,
   Modal,
@@ -26,8 +27,10 @@ import type {
   GithubComNaibaBondsInternalDtoCalendarReminderItem as CalendarReminderItem,
 } from "@/api/generated/data-contracts";
 import type { Dayjs } from "dayjs";
-import dayjs from "dayjs";
+import dayjsConfig from "@rc-component/picker/generate/dayjs";
+import { useDateFormat, viewerToday } from "@/utils/dateFormat";
 import { useTranslation } from "react-i18next";
+import { calendarDateFromParts } from "@/utils/dateOnlyInput";
 import { queryKeyPrefixes } from "@/utils/queryInvalidation";
 
 const { Title } = Typography;
@@ -41,6 +44,21 @@ interface CalendarItem {
   calendarType?: string;
 }
 
+// Ant Design reads "today" from its adapter independently of the selected
+// date. Give each zone its own grid without changing other date pickers.
+function ViewerCalendar({
+  tz,
+  ...props
+}: CalendarProps<Dayjs> & { tz?: string }) {
+  const [Grid] = useState(() =>
+    Calendar.generateCalendar({
+      ...dayjsConfig,
+      getNow: () => viewerToday({ tz }),
+    }),
+  );
+  return <Grid {...props} />;
+}
+
 export default function VaultCalendar() {
   const { id } = useParams<{ id: string }>();
   const vaultId = id!;
@@ -48,14 +66,17 @@ export default function VaultCalendar() {
   const { t } = useTranslation();
   const { token } = theme.useToken();
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [panelDate, setPanelDate] = useState<Dayjs>(dayjs());
+  const { tz, isPending } = useDateFormat();
+  const [navigatedDate, setPanelDate] = useState<Dayjs>();
+  // UTC-backed calendar fields keep skipped local days (Apia, 2011-12-30).
+  const panelDate = navigatedDate ?? viewerToday({ tz }).startOf("day");
   const [calendarMode, setCalendarMode] = useState<"month" | "year">("month");
   const panelChangingRef = useRef(0);
 
   const panelYear = panelDate.year();
   const panelMonth = panelDate.month() + 1;
 
-  type MonthPayload =
+  type CalendarPayload =
     | {
         important_dates?: CalendarDateItem[];
         reminders?: CalendarReminderItem[];
@@ -75,26 +96,20 @@ export default function VaultCalendar() {
         panelYear,
         panelMonth,
       );
-      return res.data as MonthPayload;
+      return res.data as CalendarPayload;
     },
-    enabled: !!vaultId && calendarMode === "month",
+    enabled: !isPending && !!vaultId && calendarMode === "month",
   });
 
   const { data: yearData } = useQuery({
     queryKey: [...queryKeyPrefixes.calendar.vault(vaultId), "year", panelYear],
     queryFn: async () => {
-      const results = await Promise.all(
-        Array.from({ length: 12 }, (_, i) =>
-          api.calendar.calendarYearsMonthsDetail(
-            String(vaultId),
-            panelYear,
-            i + 1,
-          ),
-        ),
-      );
-      return results.map((r) => r.data as MonthPayload);
+      // Read all occurrences from one snapshot. A cross-month edit can
+      // otherwise appear twice or disappear between monthly requests.
+      const res = await api.calendar.calendarList(vaultId, { year: panelYear });
+      return res.data as CalendarPayload;
     },
-    enabled: !!vaultId && calendarMode === "year",
+    enabled: !isPending && !!vaultId && calendarMode === "year",
   });
 
   const { data: dayDetail } = useQuery({
@@ -111,12 +126,7 @@ export default function VaultCalendar() {
         m,
         d,
       );
-      return res.data as
-        | {
-            important_dates?: CalendarDateItem[];
-            reminders?: CalendarReminderItem[];
-          }
-        | undefined;
+      return res.data as CalendarPayload;
     },
     enabled: selectedDate !== null,
   });
@@ -130,51 +140,45 @@ export default function VaultCalendar() {
       day: number | null,
     ): string | null {
       if (!month || !day) return null;
-      const y = year ?? panelYear;
-      return `${y}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      return (
+        calendarDateFromParts(year ?? panelYear, month, day)?.format(
+          "YYYY-MM-DD",
+        ) ?? null
+      );
     }
 
-    const sources: MonthPayload[] =
-      calendarMode === "year" && yearData
-        ? yearData
-        : monthData
-          ? [monthData]
-          : [];
-
-    for (const src of sources) {
-      const dates = src?.important_dates ?? [];
-      const reminders = src?.reminders ?? [];
-
-      for (const d of dates) {
-        const key = dateKey(null, d.month ?? null, d.day ?? null);
-        if (!key) continue;
-        if (!map.has(key)) map.set(key, []);
-        map.get(key)!.push({
-          type: "date",
-          label: d.label ?? "",
-          contactName: d.contact_name ?? "",
-          contactId: d.contact_id ?? "",
-          dateStr: key,
-          calendarType: d.calendar_type,
-        });
-      }
-      for (const r of reminders) {
-        const key = dateKey(
-          r.type === "recurring_year" ? null : (r.year ?? null),
-          r.month ?? null,
-          r.day ?? null,
-        );
-        if (!key) continue;
-        if (!map.has(key)) map.set(key, []);
-        map.get(key)!.push({
-          type: "reminder",
-          label: r.label ?? "",
-          contactName: r.contact_name ?? "",
-          contactId: r.contact_id ?? "",
-          dateStr: key,
-          calendarType: r.calendar_type,
-        });
-      }
+    const src = calendarMode === "year" ? yearData : monthData;
+    const dates = src?.important_dates ?? [];
+    const reminders = src?.reminders ?? [];
+    for (const d of dates) {
+      const key = dateKey(null, d.month ?? null, d.day ?? null);
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push({
+        type: "date",
+        label: d.label ?? "",
+        contactName: d.contact_name ?? "",
+        contactId: d.contact_id ?? "",
+        dateStr: key,
+        calendarType: d.calendar_type,
+      });
+    }
+    for (const r of reminders) {
+      const key = dateKey(
+        r.type === "recurring_year" ? null : (r.year ?? null),
+        r.month ?? null,
+        r.day ?? null,
+      );
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push({
+        type: "reminder",
+        label: r.label ?? "",
+        contactName: r.contact_name ?? "",
+        contactId: r.contact_id ?? "",
+        dateStr: key,
+        calendarType: r.calendar_type,
+      });
     }
     return map;
   }, [calendarMode, monthData, yearData, panelYear]);
@@ -265,13 +269,16 @@ export default function VaultCalendar() {
       </div>
 
       <Card
+        loading={isPending}
         style={{
           boxShadow: token.boxShadowTertiary,
           borderRadius: token.borderRadiusLG,
           padding: 8,
         }}
       >
-        <Calendar
+        <ViewerCalendar
+          key={tz}
+          tz={tz}
           value={panelDate}
           mode={calendarMode}
           headerRender={({ value, type, onChange, onTypeChange }) => {

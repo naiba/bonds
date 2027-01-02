@@ -60,24 +60,29 @@ func (e *contactDeletionRecordingSearchEngine) deleteIDs() []string {
 }
 
 type contactDeletionSideEffectState struct {
-	source         string
-	contactDeleted bool
-	stateAbsent    bool
-	err            error
+	source            string
+	contactDeleted    bool
+	withdrawalPending bool
+	err               error
 }
 
-func observeContactDeletionSideEffect(db *gorm.DB, contactID string, stateID uint, source string) contactDeletionSideEffectState {
+func observeContactDeletionSideEffect(db *gorm.DB, contactID string, before models.ContactSubscriptionState, source string) contactDeletionSideEffectState {
 	session := db.Session(&gorm.Session{NewDB: true})
 	var deletedContact models.Contact
 	contactErr := session.Unscoped().First(&deletedContact, "id = ?", contactID).Error
 	var state models.ContactSubscriptionState
-	stateErr := session.First(&state, "id = ?", stateID).Error
-	return contactDeletionSideEffectState{source: source, contactDeleted: contactErr == nil && deletedContact.DeletedAt.Valid, stateAbsent: errors.Is(stateErr, gorm.ErrRecordNotFound), err: contactErr}
+	stateErr := session.First(&state, "id = ?", before.ID).Error
+	// Both callbacks must see a committed deletion and the exact pending
+	// withdrawal. Only the DELETE receipt may remove the latter.
+	pending := ptrToStr(state.RetiringUID) == contactID && state.ContactID == contactID &&
+		state.AddressBookSubscriptionID == before.AddressBookSubscriptionID &&
+		state.DistantURI == before.DistantURI && state.DistantEtag == before.DistantEtag
+	return contactDeletionSideEffectState{source: source, contactDeleted: deletedContact.DeletedAt.Valid, withdrawalPending: pending, err: errors.Join(contactErr, stateErr)}
 }
 
 func assertContactDeletionSideEffectState(t *testing.T, state contactDeletionSideEffectState, source string) {
 	t.Helper()
-	if state.source != source || state.err != nil || !state.contactDeleted || !state.stateAbsent {
-		t.Fatalf("%s side effect state = %+v, want committed deleted contact and absent subscription state", source, state)
+	if state.source != source || state.err != nil || !state.contactDeleted || !state.withdrawalPending {
+		t.Fatalf("%s side effect state = %+v, want committed deleted contact and pending withdrawal of its original revision", source, state)
 	}
 }

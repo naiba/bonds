@@ -2,7 +2,12 @@ import { DatePicker, Segmented, Typography } from "antd";
 import { useTranslation } from "react-i18next";
 import dayjs from "dayjs";
 import type { Dayjs } from "dayjs";
-import { getCalendarSystem, supportedCalendarTypes } from "@/utils/calendar";
+import type { CalendarDate, CalendarType } from "@/utils/calendar";
+import {
+  getCalendarSystem,
+  supportedCalendarTypes,
+  tryConvertCalendarDate,
+} from "@/utils/calendar";
 import CalendarDatePickerControls from "./CalendarDatePickerControls";
 import { createCalendarDatePickerHandlers } from "./calendarDatePickerHandlers";
 import { formatCalendarDatePickerPreview } from "./calendarDatePickerPreview";
@@ -29,6 +34,8 @@ interface CalendarDatePickerProps {
   allowedDatePrecisions?: readonly ImportantDatePrecision[];
   allowClear?: boolean;
   showToday?: boolean;
+  /** Reference calendar day for precision controls, including the Today action. */
+  today?: Dayjs;
   maxDate?: Dayjs;
 }
 
@@ -65,21 +72,31 @@ function optionsThroughValue(
   return maximumIndex < 0 ? options : options.slice(0, maximumIndex + 1);
 }
 
-function clampValueToMaximum(
+function calendarMaximum(maxDate: Dayjs | undefined, type: CalendarType) {
+  if (!maxDate) return null;
+  const date = {
+    year: maxDate.year(),
+    month: maxDate.month() + 1,
+    day: maxDate.date(),
+  };
+  return type === "gregorian"
+    ? date
+    : (tryConvertCalendarDate("gregorian", type, date) ?? null);
+}
+
+function exceedsMaximum(
   value: CalendarDatePickerValue | null,
-  maximum: CalendarDatePickerValue | null,
-): CalendarDatePickerValue | null {
+  maximum: CalendarDate | null,
+): boolean {
   if (
     value == null ||
     maximum == null ||
     value.year == null ||
     value.datePrecision === "month_day"
   ) {
-    return value;
+    return false;
   }
-  const maximumYear = maximum.year!;
-  const maximumMonth = maximum.month!;
-  const maximumDay = maximum.day!;
+  const { year: maximumYear, month: maximumMonth, day: maximumDay } = maximum;
   let afterMaximum = value.year > maximumYear;
   if (!afterMaximum && value.year === maximumYear && value.month != null) {
     const months = getCalendarSystem(value.calendarType).getMonths(value.year);
@@ -98,9 +115,15 @@ function clampValueToMaximum(
       afterMaximum = value.day > maximumDay;
     }
   }
-  if (!afterMaximum) {
-    return value;
-  }
+  return afterMaximum;
+}
+
+function clampValueToMaximum(
+  value: CalendarDatePickerValue | null,
+  maximum: CalendarDate | null,
+): CalendarDatePickerValue | null {
+  if (!value || !maximum || !exceedsMaximum(value, maximum)) return value;
+  const { year: maximumYear, month: maximumMonth, day: maximumDay } = maximum;
   if (value.datePrecision === "year") {
     return { ...value, year: maximumYear, month: null, day: null };
   }
@@ -125,10 +148,10 @@ export default function CalendarDatePicker({
   allowedDatePrecisions = ["full", "month", "year", "month_day"],
   allowClear,
   showToday = false,
+  today: now = dayjs(),
   maxDate,
 }: CalendarDatePickerProps) {
   const { t } = useTranslation();
-  const now = dayjs();
   const effectiveDefaultDate = maxDate?.isBefore(now, "day") ? maxDate : now;
 
   const calendarType = value?.calendarType ?? "gregorian";
@@ -140,7 +163,9 @@ export default function CalendarDatePicker({
   const selectedYear = value?.year ?? effectiveDefaultDate.year();
   const selectedMonth = value?.month ?? effectiveDefaultDate.month() + 1;
   const selectedDay = value?.day ?? effectiveDefaultDate.date();
-  const displayYear = datePrecision === "month_day" ? null : selectedYear;
+  const awaitingYear = datePrecision !== "month_day" && value?.year === null;
+  const displayYear =
+    datePrecision === "month_day" || awaitingYear ? null : selectedYear;
   const controlYear =
     value == null
       ? undefined
@@ -153,23 +178,32 @@ export default function CalendarDatePicker({
     value?.day != null && value.month != null && value.year != null;
 
   const calendarSystem = getCalendarSystem(calendarType);
-  const maximumCalendarDate = maxDate
-    ? calendarSystem.fromGregorian({
-        year: maxDate.year(),
-        month: maxDate.month() + 1,
-        day: maxDate.date(),
-      })
-    : null;
-  const allSelectableMonths = calendarSystem.getMonths(selectedYear);
+  const maximumCalendarDate = calendarMaximum(maxDate, calendarType);
+  // Unknown years must not inherit this year's leap months or day limits.
+  const allSelectableMonths =
+    calendarType === "gregorian"
+      ? buildGregorianMonthOptions()
+      : calendarSystem.getMonths(displayYear);
+  // A saved leap month may have been projected to a regular month. Keep
+  // its name visible without offering other leap months absent this year.
+  if (
+    selectedMonth < 0 &&
+    !allSelectableMonths.some((m) => m.value === selectedMonth)
+  ) {
+    const saved = calendarSystem
+      .getMonths(null)
+      .find((m) => m.value === selectedMonth);
+    if (saved) allSelectableMonths.push(saved);
+  }
   const selectableMonths =
-    maximumCalendarDate?.year === selectedYear
+    maximumCalendarDate?.year === displayYear
       ? optionsThroughValue(allSelectableMonths, maximumCalendarDate.month)
       : allSelectableMonths;
   const allSelectableDays = buildDayOptions(
-    calendarSystem.getDaysInMonth(selectedYear, selectedMonth),
+    calendarSystem.getDaysInMonth(displayYear, selectedMonth),
   );
   const selectableDays =
-    maximumCalendarDate?.year === selectedYear &&
+    maximumCalendarDate?.year === displayYear &&
     maximumCalendarDate.month === selectedMonth
       ? optionsThroughValue(allSelectableDays, maximumCalendarDate.day)
       : allSelectableDays;
@@ -187,38 +221,43 @@ export default function CalendarDatePicker({
     return options;
   })();
 
-  const allGregorianMonthOptions = buildGregorianMonthOptions();
-  const gregorianMonthOptions =
-    maximumCalendarDate?.year === selectedYear
-      ? optionsThroughValue(allGregorianMonthOptions, maximumCalendarDate.month)
-      : allGregorianMonthOptions;
-  const gregorianDayOptions = (() => {
-    const referenceYear = datePrecision === "month_day" ? 2000 : selectedYear;
-    const options = buildDayOptions(
-      dayjs(
-        `${referenceYear}-${String(selectedMonth).padStart(2, "0")}-01`,
-      ).daysInMonth(),
-    );
-    return maximumCalendarDate?.year === selectedYear &&
-      maximumCalendarDate.month === selectedMonth
-      ? optionsThroughValue(options, maximumCalendarDate.day)
-      : options;
-  })();
-
-  const constrainedOnChange = (nextValue: CalendarDatePickerValue | null) =>
-    onChange?.(
-      clampValueToMaximum(
-        nextValue,
-        maximumCalendarDate
-          ? { calendarType, ...maximumCalendarDate, datePrecision: "full" }
-          : null,
-      ),
-    );
+  const constrainedOnChange = (nextValue: CalendarDatePickerValue | null) => {
+    // An annual lunar occurrence is not a source date. Even a regular
+    // month can cross into another Gregorian year when converted.
+    if (
+      calendarType === "gregorian" &&
+      datePrecision === "month_day" &&
+      nextValue?.datePrecision === "full" &&
+      nextValue.year == null
+    ) {
+      const candidate = { ...nextValue, year: selectedYear };
+      const hasMonth = calendarSystem
+        .getMonths(selectedYear)
+        .some(({ value }) => value === selectedMonth);
+      if (
+        hasMonth &&
+        selectedDay <=
+          calendarSystem.getDaysInMonth(selectedYear, selectedMonth) &&
+        !exceedsMaximum(candidate, maximumCalendarDate)
+      ) {
+        onChange?.(candidate);
+        return;
+      }
+    }
+    // Type and precision changes can emit a different calendar before the
+    // controlled value re-renders. Compare both dates in the emitted calendar.
+    const maximum =
+      nextValue && nextValue.calendarType !== calendarType
+        ? calendarMaximum(maxDate, nextValue.calendarType)
+        : maximumCalendarDate;
+    onChange?.(clampValueToMaximum(nextValue, maximum));
+  };
 
   const handlers = createCalendarDatePickerHandlers({
     calendarType,
     datePrecision,
     displayYear,
+    displayMonth: value?.month,
     selectedYear,
     selectedMonth,
     selectedDay,
@@ -226,17 +265,18 @@ export default function CalendarDatePicker({
     onChange: constrainedOnChange,
   });
 
-  const previewText = hasCompleteSelection
-    ? formatCalendarDatePickerPreview({
-        calendarType,
-        datePrecision,
-        selectedDay,
-        selectedMonth,
-        selectedYear,
-        gregorianLabel: t("calendar.gregorian"),
-        lunarLabel: t("calendar.lunar"),
-      })
-    : "";
+  const previewText =
+    enableAlternativeCalendar && hasCompleteSelection
+      ? formatCalendarDatePickerPreview({
+          calendarType,
+          datePrecision,
+          selectedDay,
+          selectedMonth,
+          selectedYear,
+          gregorianLabel: t("calendar.gregorian"),
+          lunarLabel: t("calendar.lunar"),
+        })
+      : "";
 
   const calendarTypeOptions = supportedCalendarTypes.map((type) => ({
     value: type,
@@ -253,12 +293,8 @@ export default function CalendarDatePicker({
       selectedMonth={controlMonth}
       selectedDay={controlDay}
       yearOptions={yearOptions}
-      monthOptions={
-        calendarType === "gregorian" ? gregorianMonthOptions : selectableMonths
-      }
-      dayOptions={
-        calendarType === "gregorian" ? gregorianDayOptions : selectableDays
-      }
+      monthOptions={selectableMonths}
+      dayOptions={selectableDays}
       noYearValue={NO_YEAR_VALUE}
       yearPlaceholder={t("calendar.year")}
       monthPlaceholder={t("calendar.month")}
@@ -328,7 +364,11 @@ export default function CalendarDatePicker({
         value={calendarType}
         onChange={handlers.handleTypeChange}
         style={{ marginBottom: 8 }}
-        disabled={usesPrecisionLayout && datePrecision !== "full"}
+        disabled={
+          awaitingYear ||
+          (usesPrecisionLayout && datePrecision !== "full") ||
+          (hasCompleteSelection && !previewText)
+        }
         block
       />
 

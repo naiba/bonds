@@ -44,7 +44,7 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 	if err := upsertContactSubscriptionState(syncer.db, contact.ID, sub.ID, path, "initial-remote"); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients.UpdateSyncStatus(sub.ID, nil); err != nil {
+	if err := clients.UpdateSyncStatus(&models.AddressBookSubscription{ID: sub.ID}, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := cards.ExportContactToVCard(contact.ID, vault)
@@ -64,7 +64,7 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 	token := ""
 	if mode == "incremental" {
 		token = "initial-token"
-		if err := clients.UpdateSyncStatus(sub.ID, &token); err != nil {
+		if err := clients.UpdateSyncStatus(&models.AddressBookSubscription{ID: sub.ID}, &token, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		// Set the checkpoint before the deletion, as it would be in an existing subscription.
@@ -164,7 +164,11 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 			t.Fatal(err)
 		}
 		expected := initialState
+		// A replay must keep the local deletion time seen at rejection,
+		// even as unrelated collection checkpoints advance.
+		expected.RejectedLocalAt = before.LastUpdatedAt
 		expected.RejectedEtag = remoteETag
+		expected.RejectedDigest = davCardDigest(stale)
 		if !reflect.DeepEqual(expected, state) {
 			t.Fatalf("conflict changed accepted mapping: %+v", state)
 		}
@@ -227,7 +231,8 @@ func testRepeatedSubscriptionPullPreservesDeletedJob(t *testing.T, mode string) 
 		if err := syncer.db.Where("contact_id = ?", contact.ID).First(&state).Error; err != nil {
 			t.Fatal(err)
 		}
-		if state.RejectedEtag != "" || state.DistantEtag != remoteETag || state.DistantURI != path {
+		if state.RejectedDigest != "" || state.RejectedEtag != "" || state.RejectedLocalAt != nil || state.RejectedBirthdayDigest != "" ||
+			state.DistantEtag != remoteETag || state.DistantURI != path {
 			t.Fatal("accepted version did not finish conflict lifecycle")
 		}
 	}
@@ -245,18 +250,27 @@ func TestSubscriptionRejectedRevisionMigration(t *testing.T) {
 	}
 	// Explicit projection avoids reusing a PostgreSQL SELECT * plan across the
 	// simulated column drop/re-add, which changes the physical column order.
-	const mappingColumns = "id, contact_id, address_book_subscription_id, distant_uri, distant_etag, rejected_etag, created_at, updated_at"
+	const mappingColumns = "id, contact_id, address_book_subscription_id, distant_uri, distant_etag, rejected_etag, rejected_digest, pending_create, card_digest, push_lease_until, push_requested, retiring_uid, created_at, updated_at"
 	var before models.ContactSubscriptionState
 	if err := syncer.db.Select(mappingColumns).Where("contact_id = ?", contact.ID).First(&before).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := syncer.db.Migrator().DropColumn(&models.ContactSubscriptionState{}, "rejected_etag"); err != nil {
+	const retirementIndex = "idx_dav_retirements"
+	if err := syncer.db.Migrator().DropIndex(&models.ContactSubscriptionState{}, retirementIndex); err != nil {
 		t.Fatal(err)
+	}
+	for _, column := range []string{"rejected_etag", "rejected_digest", "pending_create", "card_digest", "push_lease_until", "push_requested", "retiring_uid"} {
+		if err := syncer.db.Migrator().DropColumn(&models.ContactSubscriptionState{}, column); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for range 2 {
 		if err := database.AutoMigrate(syncer.db); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if !syncer.db.Migrator().HasIndex(&models.ContactSubscriptionState{}, retirementIndex) {
+		t.Fatal("missing withdrawal lookup index after migration")
 	}
 	var after models.ContactSubscriptionState
 	if err := syncer.db.Select(mappingColumns).Where("contact_id = ?", contact.ID).First(&after).Error; err != nil {
@@ -267,8 +281,8 @@ func TestSubscriptionRejectedRevisionMigration(t *testing.T) {
 	}
 }
 
-// A push can finish after pull has read its mapping but before the rejected
-// version is recorded. The acknowledgement must update only its own column.
+// A concurrent push now waits for the pull's ownership lock. The rejected
+// revision and the new pushed revision must both survive the interleaving.
 func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 	f := setupJobSubscription(t)
 	if f.push.db.Dialector.Name() != "postgres" {
@@ -284,7 +298,7 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 	if err := f.push.db.Model(&models.AddressBookSubscription{}).Where("id = ?", f.subscriptionID).Update("sync_way", SyncWayBoth).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := f.push.clientService.UpdateSyncStatus(f.subscriptionID, nil); err != nil {
+	if err := f.push.clientService.UpdateSyncStatus(&models.AddressBookSubscription{ID: f.subscriptionID}, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := f.push.vcardService.ExportContactToVCard(id, f.vaultID)
@@ -306,11 +320,8 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 			return
 		}
 		pushed = true
-		f.push.PushContactChange(id, f.vaultID)
-		f.expect(t, map[string][2]string{id: {"", ""}})
-		if err := f.push.db.Where("contact_id = ?", id).First(&newer).Error; err != nil {
-			t.Fatal(err)
-		}
+		go f.push.PushContactChange(id, f.vaultID)
+		waitForContactDAVLockReferences(t, &f.push.operationLocks, id, 1)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -326,6 +337,12 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 		if err != nil || result.Errors != 0 || result.Skipped != 1 || result.Updated != 0 {
 			t.Fatalf("conflict pull: %+v %v", result, err)
 		}
+		if round == 0 {
+			f.expect(t, map[string][2]string{id: {"", ""}})
+			if err := f.push.db.Where("contact_id = ?", id).First(&newer).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
 		var actual models.ContactSubscriptionState
 		if err := f.push.db.Where("contact_id = ?", id).First(&actual).Error; err != nil {
 			t.Fatal(err)
@@ -335,6 +352,7 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 		}
 		expected := newer
 		expected.RejectedEtag = "rejected-before-push"
+		expected.RejectedDigest = davCardDigest(stale)
 		if !reflect.DeepEqual(expected, actual) {
 			t.Fatalf("rejected pull overwrote concurrent push: want=%+v got=%+v", expected, actual)
 		}
@@ -350,5 +368,72 @@ func TestRejectedSubscriptionRevisionPreservesConcurrentPush(t *testing.T) {
 	result, err := syncer.SyncSubscription(context.Background(), f.subscriptionID, f.vaultID)
 	if err != nil || result.Errors != 0 || result.Skipped != 1 || result.Updated != 0 {
 		t.Fatalf("push erased rejected revision: %+v %v", result, err)
+	}
+}
+
+func TestDavRejectedBirthdayRename(t *testing.T) {
+	for _, mode := range []string{"strong", "tagless", "legacy_tag"} {
+		t.Run(mode, func(t *testing.T) {
+			pull, books, _, vault, user, _ := setupDavSyncTest(t)
+			db := pull.db
+			id := createPublishedBirthday(t, db, vault, user)
+			book := createPushSubscription(t, books, vault, user, SyncWayPull)
+			_, err := books.Update(book.ID, vault, dto.UpdateDavSubscriptionRequest{AddressBookPath: "/people/"})
+			checkDavPublication(t, err)
+			remote := carddav.AddressObject{Path: "/people/original.vcf", ETag: "independent", Card: makeVCard("River", "", id)}
+			remote.Card.SetValue("BDAY", "19920409")
+			if mode == "tagless" {
+				remote.ETag = ""
+			}
+			checkDavPublication(t, upsertContactSubscriptionState(db, id, book.ID, remote.Path, "accepted"))
+			checkDavPublication(t, books.UpdateSyncStatus(&models.AddressBookSubscription{ID: book.ID}, nil, time.Now().UTC().Add(-time.Hour)))
+			var birthday models.ContactImportantDate
+			checkDavPublication(t, db.First(&birthday, "contact_id = ?", id).Error)
+			checkDavPublication(t, NewImportantDateService(db).Delete(birthday.ID, id, vault))
+			pull.SetClientFactory(&mockCardDAVClientFactory{client: &mockCardDAVClient{
+				queryFn: func(context.Context, string, *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
+					return []carddav.AddressObject{remote}, nil
+				},
+			}})
+			syncCard := func(wantDay int) {
+				t.Helper()
+				result, err := pull.SyncSubscription(context.Background(), book.ID, vault)
+				checkDavPublication(t, err)
+				var dates []models.ContactImportantDate
+				checkDavPublication(t, db.Where("contact_id = ?", id).Find(&dates).Error)
+				var mapping models.ContactSubscriptionState
+				checkDavPublication(t, db.First(&mapping, "contact_id = ?", id).Error)
+				t.Logf("path=%s skipped=%d updated=%d birthdays=%d rejection digest=%t", remote.Path, result.Skipped, result.Updated, len(dates), mapping.RejectedDigest != "")
+				if result.Errors+result.Created+result.Deleted != 0 || mapping.DistantURI != remote.Path {
+					t.Fatalf("unexpected sync or mapping: %+v %s", result, mapping.DistantURI)
+				}
+				if wantDay == 0 {
+					if result.Skipped != 1 || result.Updated != 0 || len(dates) != 0 {
+						t.Fatal("rejected remote card restored a deleted birthday")
+					}
+					var reminders int64
+					checkDavPublication(t, db.Model(&models.ContactReminder{}).Where("contact_id = ?", id).Count(&reminders).Error)
+					if reminders != 0 || mapping.CardDigest != "" {
+						t.Fatal("replay recreated a reminder or acknowledged a publication")
+					}
+				} else if result.Updated != 1 || len(dates) != 1 || dates[0].Day == nil || *dates[0].Day != wantDay ||
+					mapping.RejectedDigest != "" || mapping.RejectedEtag != "" || mapping.DistantEtag != remote.ETag {
+					t.Fatal("new birthday revision not accepted exactly once")
+				}
+			}
+			syncCard(0)
+			if mode == "legacy_tag" {
+				// Old versions stored only the rejected ETag. A matching
+				// read at the original href still identifies that revision.
+				checkDavPublication(t, db.Model(&models.ContactSubscriptionState{}).Where("contact_id = ?", id).UpdateColumn("rejected_digest", "").Error)
+				syncCard(0)
+			}
+			remote.Path, remote.ETag = "/people/renamed.vcf", "renamed"
+			syncCard(0)
+			syncCard(0)
+			remote.ETag = "new-birthday"
+			remote.Card.SetValue("BDAY", "19920411")
+			syncCard(11)
+		})
 	}
 }

@@ -103,6 +103,22 @@ describe("formatContactName", () => {
 });
 
 describe("formatContactInitials", () => {
+  it("keeps the first grapheme of a nickname absent from the name template", () => {
+    for (const initial of ["𠮷", "👩🏽‍🚀", "E\u0301"]) {
+      expect(formatContactInitials("%last_name%, %first_name%", {
+        nickname: `  ${initial}garden`,
+      })).toBe(initial);
+    }
+  });
+
+  it("keeps graphemes in template order and takes only two populated fields", () => {
+    expect(formatContactInitials("%last_name% {nickname? %nickname%} %first_name%", {
+      last_name: "𠮷田", nickname: "👩🏽‍🚀 pilot", first_name: "Alice",
+    })).toBe("𠮷👩🏽‍🚀");
+    expect(formatContactInitials("%nickname%", { first_name: "e\u0301lan", last_name: "brook" })).toBe("E\u0301B");
+    expect(formatContactInitials("%nickname%", { nickname: "  " })).toBe("?");
+  });
+
   it("extracts initials from first_name last_name", () => {
     expect(formatContactInitials("%first_name% %last_name%", fullContact)).toBe("JB");
   });
@@ -138,5 +154,33 @@ describe("formatContactInitials", () => {
   it("handles initials with conditional blocks when falsy", () => {
     const noNickname = { ...fullContact, nickname: "" };
     expect(formatContactInitials("%first_name% {nickname? (%nickname%)} %last_name%", noNickname)).toBe("JB");
+  });
+});
+
+it("uses the sole middle name for the display and initials", () => {
+  const name = { middle_name: "Rose", prefix: "Dr", suffix: "II" };
+  for (const order of ["%first_name% %last_name%", "%first_name% %middle_name%"]) {
+    expect(formatContactName(order, name)).toBe("Dr Rose II");
+    expect(formatContactInitials(order, name)).toBe("R");
+  }
+});
+
+describe("templates without a populated name field", () => {
+  const order = "%last_name%, %first_name% {nickname? (%nickname%)}";
+
+  it("uses real components instead of leftover delimiters", () => {
+    expect(formatContactName(order, { middle_name: "Rose" })).toBe("Rose");
+    expect(formatContactName(order, { prefix: "Dr", middle_name: "Rose", suffix: "II" })).toBe("Dr Rose II");
+    expect(formatContactName(order, { prefix: "Dr" })).toBe("Dr");
+    expect(formatContactName(order, {})).toBe("Unknown");
+    expect(formatContactName("%nickname%", minimalContact)).toBe("Alice Smith");
+    expect(formatContactInitials("%nickname%", minimalContact)).toBe("AS");
+    expect(formatContactName("%first_name%", { nickname: "Leaf" })).toBe("Leaf");
+    expect(formatContactName("%first_name%", { maiden_name: "Grove" })).toBe("Grove");
+  });
+
+  it("keeps the user's populated template and literal separators", () => {
+    expect(formatContactName(order, fullContact)).toBe("Dr. Bond, James (007) III");
+    expect(formatContactName("[%middle_name%]", fullContact)).toBe("Dr. [Herbert] III");
   });
 });

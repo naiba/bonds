@@ -115,8 +115,13 @@ beforeAll(() => {
 
 vi.mock("@/api", () => ({
   api: {
+    contacts: {
+      contactsProfileSubmissionsCreate: vi
+        .fn()
+        .mockResolvedValue({ data: { submission_id: "calendar-save" } }),
+    },
     importantDates: {
-      contactsDatesList: vi.fn(),
+      contactsDatesList: vi.fn(async () => mockDatesReturn),
       contactsDatesCreate: hoistedMocks.apiMock.contactsDatesCreate,
       contactsDatesUpdate: hoistedMocks.apiMock.contactsDatesUpdate,
       contactsDatesDelete: hoistedMocks.apiMock.contactsDatesDelete,
@@ -166,6 +171,10 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
       };
     },
     useQueryClient: () => ({
+      cancelQueries: vi.fn().mockResolvedValue(undefined),
+      getQueryState: vi.fn(),
+      setQueryData: vi.fn(),
+
       invalidateQueries: hoistedMocks.invalidateQueriesMock,
     }),
   };

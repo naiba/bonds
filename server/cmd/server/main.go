@@ -124,19 +124,6 @@ func main() {
 		log.Printf("WARNING: Failed to register reminder cron job: %v", err)
 	}
 
-	vcardService := services.NewVCardService(db)
-	davClientService := services.NewDavClientService(db, cfg.JWT.Secret)
-	davSyncService := services.NewDavSyncService(db, davClientService, vcardService)
-	if err := scheduler.RegisterJob("0 */5 * * * *", "sync_address_books", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		defer cancel()
-		if err := davSyncService.SyncAllDue(ctx); err != nil {
-			log.Printf("[cron] sync_address_books error: %v", err)
-		}
-	}); err != nil {
-		log.Printf("WARNING: Failed to register DAV sync cron job: %v", err)
-	}
-
 	backupService := services.NewBackupService(db, cfg)
 	backupService.SetSystemSettings(systemSettingService)
 	// reloadBackup keeps the backup cron job in sync with the backup.cron
@@ -165,9 +152,19 @@ func main() {
 	e.Use(echoMiddleware.Recover())
 	e.Use(appMiddleware.Locale())
 
-	handlers.RegisterRoutes(e, db, cfg, Version, reloadBackup)
+	registered := handlers.RegisterRoutes(e, db, cfg, Version, reloadBackup)
 
-	dav.SetupDAVRoutes(e, db, cfg.Storage.UploadDir, dav.WithPasswordAuthPolicy(func() bool {
+	if err := scheduler.RegisterJob("0 */5 * * * *", "sync_address_books", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		if err := registered.DavSync.SyncAllDue(ctx); err != nil {
+			log.Printf("[cron] sync_address_books error: %v", err)
+		}
+	}); err != nil {
+		log.Printf("WARNING: Failed to register DAV sync cron job: %v", err)
+	}
+
+	dav.SetupDAVRoutesWithServices(e, db, cfg.Storage.UploadDir, registered.DavPush, registered.Search, dav.WithPasswordAuthPolicy(func() bool {
 		return systemSettingService.GetBool("auth.password.enabled", true)
 	}))
 

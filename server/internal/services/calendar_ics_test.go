@@ -445,7 +445,7 @@ func TestExportVaultICSLunarReminderIgnoresStored2000Projection(t *testing.T) {
 		t.Fatal("expected lunar converter")
 	}
 	origDay, origMonth := 1, 1
-	stored, err := calendarOccurrenceInYear(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, calendarProjectionReferenceYear)
+	stored, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, calendarProjectionReferenceYear)
 	if err != nil {
 		t.Fatalf("project storage reference date: %v", err)
 	}
@@ -471,7 +471,7 @@ func TestExportVaultICSLunarReminderIgnoresStored2000Projection(t *testing.T) {
 	}
 	block := icsEventBlockForSummary(t, string(data), "Lunar Reminder")
 	currentYear := time.Now().UTC().Year()
-	expectedStart, err := calendarOccurrenceInYear(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, currentYear)
+	expectedStart, err := firstCalendarOccurrence(converter, calendarPkg.DateInfo{Day: origDay, Month: origMonth}, currentYear)
 	if err != nil {
 		t.Fatalf("project current occurrence: %v", err)
 	}
@@ -507,4 +507,37 @@ func icsEventBlockForSummary(t *testing.T, output, summary string) string {
 		t.Fatalf("invalid event block for summary %q\n---\n%s", summary, output)
 	}
 	return output[start : markerIndex+endOffset+len("END:VEVENT")]
+}
+
+func TestExportVaultICSRequiresCalendarDay(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	export := func() string {
+		t.Helper()
+		data, err := NewCalendarICSService(ctx.db).ExportVault(ctx.vaultID, ctx.userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	for _, req := range []dto.CreateImportantDateRequest{
+		{Label: "Year only", Year: new(2001)},
+		{Label: "Month only", Year: new(2001), Month: new(4)},
+		{Label: "Known day", Year: new(2001), Month: new(4), Day: new(5)},
+		{Label: "Annual day", Month: new(9), Day: new(8)},
+	} {
+		if _, err := ctx.svc.Create(ctx.contactID, ctx.vaultID, req); err != nil {
+			t.Fatal(err)
+		}
+		if req.Day == nil {
+			if feed := export(); !strings.Contains(feed, "END:VCALENDAR") || strings.Contains(feed, "VEVENT") {
+				t.Errorf("partial dates created events: %s", feed)
+			}
+		}
+	}
+	feed := export()
+	if strings.Count(feed, "BEGIN:VEVENT") != 2 || strings.Count(feed, "RRULE:FREQ=YEARLY") != 2 ||
+		!strings.Contains(feed, "DTSTART;VALUE=DATE:20010405") || !strings.Contains(feed, "Annual day") ||
+		strings.Contains(feed, "Year only") || strings.Contains(feed, "Month only") {
+		t.Fatalf("expected only full and yearless anniversaries: %s", feed)
+	}
 }

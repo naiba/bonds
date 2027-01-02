@@ -6,6 +6,7 @@ import (
 
 	"github.com/labstack/echo/v5"
 	"github.com/naiba/bonds/internal/dto"
+	"github.com/naiba/bonds/internal/middleware"
 	"github.com/naiba/bonds/internal/services"
 	"github.com/naiba/bonds/pkg/response"
 )
@@ -16,6 +17,14 @@ type ImportantDateHandler struct {
 
 func NewImportantDateHandler(importantDateService *services.ImportantDateService) *ImportantDateHandler {
 	return &ImportantDateHandler{importantDateService: importantDateService}
+}
+
+// The failed transaction leaves the reservation usable for a correction.
+// Keep the legacy conflict code while distinguishing this from stale edits.
+func importantDateSingletonConflict(c *echo.Context) error {
+	return response.ConflictWithDetails(c, "err.important_date_singleton_conflict", map[string]string{
+		"reason": "IMPORTANT_DATE_SINGLETON",
+	})
 }
 
 // List godoc
@@ -76,7 +85,11 @@ func (h *ImportantDateHandler) Create(c *echo.Context) error {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
 	}
 
+	req.SubmissionUserID = middleware.GetUserID(c)
 	date, err := h.importantDateService.Create(contactID, vaultID, req)
+	if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+		return profileSubmissionError(c, err)
+	}
 	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
@@ -91,7 +104,7 @@ func (h *ImportantDateHandler) Create(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
 		return response.InternalError(c, "err.failed_to_create_important_date")
 	}
@@ -134,7 +147,11 @@ func (h *ImportantDateHandler) Update(c *echo.Context) error {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
 	}
 
+	req.SubmissionUserID = middleware.GetUserID(c)
 	date, err := h.importantDateService.Update(uint(id), contactID, vaultID, req)
+	if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+		return profileSubmissionError(c, err)
+	}
 	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
@@ -152,7 +169,7 @@ func (h *ImportantDateHandler) Update(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
 		return response.InternalError(c, "err.failed_to_update_important_date")
 	}
@@ -169,10 +186,12 @@ func (h *ImportantDateHandler) Update(c *echo.Context) error {
 //	@Param			vault_id	path	string	true	"Vault ID"
 //	@Param			contact_id	path	string	true	"Contact ID"
 //	@Param			id			path	integer	true	"Important date ID"
+//	@Param			Idempotency-Key	header	string	false	"Reserved deletion submission ID"
 //	@Success		204			"No Content"
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse
+//	@Failure		409			{object}	response.APIResponse
 //	@Failure		500			{object}	response.APIResponse
 //	@Router			/vaults/{vault_id}/contacts/{contact_id}/dates/{id} [delete]
 func (h *ImportantDateHandler) Delete(c *echo.Context) error {
@@ -183,7 +202,11 @@ func (h *ImportantDateHandler) Delete(c *echo.Context) error {
 		return response.BadRequest(c, "err.invalid_important_date_id", nil)
 	}
 
-	if err := h.importantDateService.Delete(uint(id), contactID, vaultID); err != nil {
+	err = h.importantDateService.DeleteWithSubmission(uint(id), contactID, vaultID, middleware.GetUserID(c), c.Request().Header.Get("Idempotency-Key"))
+	if errors.Is(err, services.ErrProfileSubmissionConflict) || errors.Is(err, services.ErrVaultForbidden) || errors.Is(err, services.ErrInsufficientPerm) {
+		return profileSubmissionError(c, err)
+	}
+	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")
 		}

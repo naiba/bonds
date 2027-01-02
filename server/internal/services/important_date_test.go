@@ -2,6 +2,7 @@ package services
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -22,27 +23,15 @@ type importantDateTestCtx struct {
 func setupImportantDateTest(t *testing.T) importantDateTestCtx {
 	t.Helper()
 	db := testutil.SetupTestDB(t)
-	cfg := testutil.TestJWTConfig()
-	authSvc := NewAuthService(db, cfg)
+	owner := createCalendarTestOwner(t, db, "important-date-test@example.com")
 	vaultSvc := NewVaultService(db)
-
-	resp, err := authSvc.Register(dto.RegisterRequest{
-		FirstName: "Test",
-		LastName:  "User",
-		Email:     "important-date-test@example.com",
-		Password:  "password123",
-	}, "en")
-	if err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-
-	vault, err := vaultSvc.CreateVault(resp.User.AccountID, resp.User.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
+	vault, err := vaultSvc.CreateVault(owner.AccountID, owner.ID, dto.CreateVaultRequest{Name: "Test Vault"}, "en")
 	if err != nil {
 		t.Fatalf("CreateVault failed: %v", err)
 	}
 
 	contactSvc := NewContactService(db)
-	contact, err := contactSvc.CreateContact(vault.ID, resp.User.ID, dto.CreateContactRequest{FirstName: "John"})
+	contact, err := contactSvc.CreateContact(vault.ID, owner.ID, dto.CreateContactRequest{FirstName: "John"})
 	if err != nil {
 		t.Fatalf("CreateContact failed: %v", err)
 	}
@@ -51,7 +40,7 @@ func setupImportantDateTest(t *testing.T) importantDateTestCtx {
 		svc:       NewImportantDateService(db),
 		contactID: contact.ID,
 		vaultID:   vault.ID,
-		userID:    resp.User.ID,
+		userID:    owner.ID,
 		db:        db,
 	}
 }
@@ -837,3 +826,49 @@ func TestBackfillImportantDateReminderSchedules(t *testing.T) {
 }
 
 func strPtrLocal(s string) *string { return &s }
+
+func TestImportantDateListMatchesEditSnapshotOnTiedCreation(t *testing.T) {
+	ctx := setupImportantDateTest(t)
+	contacts := NewContactService(ctx.db)
+	other, err := contacts.CreateContact(ctx.vaultID, ctx.userID, dto.CreateContactRequest{FirstName: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	insert := func(contact, label string, offset time.Duration) models.ContactImportantDate {
+		t.Helper()
+		d := models.ContactImportantDate{ContactID: contact, Label: label, Year: new(2024), Month: new(2), Day: new(29), CreatedAt: stamp.Add(offset)}
+		if err := ctx.db.Create(&d).Error; err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	first := insert(ctx.contactID, "First", 0)
+	newest := insert(ctx.contactID, "Newest", time.Second)
+	second := insert(ctx.contactID, "Second", 0)
+	earliest := insert(ctx.contactID, "Earliest", -time.Second)
+	removed := insert(ctx.contactID, "Removed", 0)
+	if err := ctx.db.Delete(&removed).Error; err != nil {
+		t.Fatal(err)
+	}
+	insert(other.ID, "Other", 0)
+	list, err := ctx.svc.List(ctx.contactID, ctx.vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := contacts.EditSnapshot(ctx.contactID, ctx.userID, ctx.vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(rows []dto.ImportantDateResponse) []uint {
+		var result []uint
+		for _, row := range rows {
+			result = append(result, row.ID)
+		}
+		return result
+	}
+	want := []uint{newest.ID, second.ID, first.ID, earliest.ID}
+	if !reflect.DeepEqual(ids(list), want) || !reflect.DeepEqual(list, snapshot.ImportantDates) {
+		t.Fatalf("list IDs %v, editor IDs %v, want identical dates ordered %v", ids(list), ids(snapshot.ImportantDates), want)
+	}
+}

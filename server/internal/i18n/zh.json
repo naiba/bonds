@@ -88,6 +88,7 @@
   "err.invalid_important_date_id": "无效的重要日期ID",
   "err.important_date_not_found": "重要日期未找到",
   "err.invalid_important_date": "无效的重要日期",
+  "err.profile_submission_conflict": "这次保存已失效，请重新打开联系人核对最新内容。",
   "err.important_date_singleton_conflict": "该联系人已有此资料日期",
   "err.failed_to_update_important_date": "更新重要日期失败",
   "err.failed_to_delete_important_date": "删除重要日期失败",
@@ -218,6 +219,7 @@
   "err.company_not_found": "公司未找到",
   "err.failed_to_get_company": "获取公司失败",
 
+  "err.invalid_calendar_year": "日历年份必须在 1 至 9999 之间",
   "err.failed_to_get_calendar_data": "获取日历数据失败",
 
   "err.failed_to_get_address_report": "获取地址报表失败",
@@ -536,6 +538,7 @@
   "err.failed_to_delete_geocoding_provider": "重置地理编码服务商失败",
   "err.contact_merge_selection": "请选择一个保留的联系人和 1 到 49 个不同的待合并联系人。",
   "err.failed_to_merge_contacts": "合并联系人失败。",
+  "err.calendar_resource_conflict": "目标日历已包含相同 UID 或文件名的项目。",
   "err.contact_merge_blocked": "请先解决合并预览中列出的限制。",
   "err.contact_merge_review_changed": "合并预览已变化或尚未选择冲突值，请重新审核后合并。",
   "err.address_history_ambiguous": "请选择具体的居住历史，再编辑或删除此共享地址。",

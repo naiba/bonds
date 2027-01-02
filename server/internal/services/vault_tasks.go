@@ -87,11 +87,11 @@ func (s *VaultTaskService) Create(vaultID, authorID string, req dto.CreateVaultT
 	// DueAt and persist the original day/month/year so the reminder
 	// scheduler can re-resolve future recurrences in the same calendar.
 	applyTaskCalendarFields(&task, req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		if err := lockContactsBelongToVault(tx, req.ContactIDs, vaultID); err != nil {
 			return err
 		}
-		if err := tx.Create(&task).Error; err != nil {
+		if err := models.CreateCalendarRecord(tx, vaultID, &task); err != nil {
 			return err
 		}
 		if err := replaceTaskAssigneesLocked(tx, task.ID, req.ContactIDs); err != nil {

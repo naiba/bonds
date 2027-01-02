@@ -118,11 +118,16 @@ func TestDAVVersionNegotiationLifecycle(t *testing.T) {
 	}
 	// A rejected version must not change storage or poison a legitimate retry.
 	invalid := strings.Replace(seed, "VERSION:3.0", "VERSION:2.1", 1)
-	if rec := request("PUT", href, invalid, etag); rec.Code != 409 {
-		t.Fatalf("unsupported PUT: %d", rec.Code)
-	}
-	if rec := request("GET", href, "", ""); rec.Header().Get("ETag") != etag {
-		t.Fatal("rejected PUT changed resource")
+	for _, body := range []string{
+		invalid,
+		strings.Replace(invalid, "NOTE:Synthetic note", "NOTE;ENCODING=QUOTED-PRINTABLE:Contact=\r\nBDAY:19920411Tomorrow=\r\n=21", 1),
+	} {
+		if rec := request("PUT", href, body, etag); rec.Code != 409 {
+			t.Fatalf("unsupported PUT: %d", rec.Code)
+		}
+		if rec := request("GET", href, "", ""); rec.Code != 200 || rec.Header().Get("ETag") != etag {
+			t.Fatal("rejected PUT changed resource")
+		}
 	}
 	updated := strings.ReplaceAll(strings.Replace(seed, "VERSION:3.0", "VERSION:4.0", 1), "Róisín", "Updated")
 	updated = strings.Replace(updated, "BDAY;X-APPLE-OMIT-YEAR=1604:1604-02-29", "BDAY:--0229", 1)

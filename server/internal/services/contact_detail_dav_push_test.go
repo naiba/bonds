@@ -55,19 +55,26 @@ func (f *contactDetailPushFixture) expectPush(t *testing.T, operation string) vc
 	t.Helper()
 	select {
 	case got := <-f.received:
-		release := f.push.operationLocks.lock(f.contactID)
-		release()
-		var state models.ContactSubscriptionState
-		if err := f.push.db.Where("contact_id = ? AND address_book_subscription_id = ?", f.contactID, f.subscriptionID).First(&state).Error; err != nil {
-			t.Fatal(err)
-		}
-		if state.DistantEtag != got.etag || state.DistantURI != got.path {
-			t.Fatalf("%s: subscription state %+v does not match pushed revision %s %s", operation, state, got.path, got.etag)
-		}
+		f.assertStoredPush(t, operation, f.contactID, got)
 		return got.card
 	case <-time.After(5 * time.Second):
 		t.Fatalf("%s did not push the contact to the DAV subscription", operation)
 		return nil
+	}
+}
+
+// The client reports a PUT before the asynchronous worker commits its
+// receipt. Wait for each contact before assertions or database teardown.
+func (f *contactDetailPushFixture) assertStoredPush(t *testing.T, operation, contactID string, got contactDetailPush) {
+	t.Helper()
+	release := f.push.operationLocks.lock(contactID)
+	defer release()
+	var state models.ContactSubscriptionState
+	if err := f.push.db.Where("contact_id = ? AND address_book_subscription_id = ?", contactID, f.subscriptionID).First(&state).Error; err != nil {
+		t.Fatal(err)
+	}
+	if state.DistantEtag != got.etag || state.DistantURI != got.path || state.PushLeaseUntil != nil || state.PendingCreate || state.PushRequested {
+		t.Fatalf("%s: subscription state %+v does not match pushed revision %s %s", operation, state, got.path, got.etag)
 	}
 }
 
@@ -253,7 +260,9 @@ func TestSharedAddressUpdatePushesEveryLinkedContact(t *testing.T) {
 	for range 2 {
 		select {
 		case got := <-f.received:
-			pushed[got.card.Value(vcard.FieldUID)] = strings.Join(cardFieldValues(got.card, vcard.FieldAddress), "|")
+			id := got.card.Value(vcard.FieldUID)
+			f.assertStoredPush(t, "update shared address", id, got)
+			pushed[id] = strings.Join(cardFieldValues(got.card, vcard.FieldAddress), "|")
 		case <-time.After(5 * time.Second):
 			t.Fatalf("shared address update pushed only %v", pushed)
 		}
@@ -317,4 +326,37 @@ func TestAvatarFileDeletionPushesToDavSubscription(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expectNoPush(t, "delete non-avatar photo")
+}
+
+func TestMonicaReimportSocialPublication(t *testing.T) {
+	f := setupContactDetailPush(t)
+	db := f.push.db
+	if err := db.Model(&models.Contact{}).Where("id=?", f.contactID).Update("distant_uuid", "garden").Error; err != nil {
+		t.Fatal(err)
+	}
+	f.push.PushContactChange(f.contactID, f.vaultID)
+	f.expectPush(t, "initial contact")
+	importer := NewMonicaImportService(db, "")
+	importer.SetDavPushService(f.push)
+	// A social profile can change the exported card without changing TEL
+	// or EMAIL. Whitespace-only profiles are stored but never exported.
+	load := func(data string, count int64) {
+		t.Helper()
+		input := fmt.Sprintf(`{"version":"1.0-preview.1","account":{"instance":{"contact_field_types":[{"uuid":"profile","properties":{"type":"social"}}]},"data":[{"type":"contacts","values":[{"uuid":"garden","data":[{"type":"contact_fields","values":[{"properties":{"type":"profile","data":%q}}]}]}]}]}}`, data)
+		if r, err := importer.Import(f.vaultID, f.userID, []byte(input)); err != nil || len(r.Errors) != 0 || r.SkippedCount != 1 || r.ImportedContacts != 0 {
+			t.Fatalf("reimport %+v %v", r, err)
+		}
+		var n int64
+		if err := db.Model(&models.ContactInformation{}).Where("contact_id=?", f.contactID).Count(&n).Error; err != nil || n != count {
+			t.Fatalf("contact information rows=%d err=%v", n, err)
+		}
+	}
+	load(" ", 1)
+	f.expectNoPush(t, "empty profile")
+	load("elm", 2)
+	if got := cardFieldValues(f.expectPush(t, "restored profile"), vcardFieldSocialProfile); len(got) != 1 || got[0] != "elm" {
+		t.Fatalf("profiles %v", got)
+	}
+	load("elm", 2)
+	f.expectNoPush(t, "replayed profile")
 }

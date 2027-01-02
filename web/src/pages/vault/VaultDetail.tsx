@@ -8,6 +8,7 @@ import {
 } from "react-router-dom";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
 import { useDateFormat, formatShortDate } from "@/utils/dateFormat";
+import { formatUpcomingReminderDate } from "@/utils/importantDateDisplay";
 import { formatShortDateOnly } from "@/utils/dateOnlyInput";
 import {
   Typography,
@@ -52,7 +53,7 @@ import type {
   LifeMetricMonthData,
   MoodTrackingParameterResponse,
   CatchUpPrompt,
-  Reminder,
+  VaultReminderItem,
   UserPreferences,
 } from "@/api";
 import { useTranslation } from "react-i18next";
@@ -67,12 +68,6 @@ dayjs.extend(relativeTime);
 const { Title, Text } = Typography;
 
 type DashboardTab = "feed" | "activities" | "life_metrics";
-
-type VaultReminderItem = Reminder & {
-  contact_first_name?: string | null;
-  contact_last_name?: string | null;
-  contact_name?: string | null;
-};
 
 function getVaultReminderContactName(reminder: VaultReminderItem): string {
   const formattedName = reminder.contact_name?.trim();
@@ -1582,9 +1577,12 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
       return res.data ?? [];
     },
     enabled: !!vaultId,
+    // Delivery advances next_occurrence on the server's minute schedule.
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: true,
   });
 
-  const upcoming = reminders.slice(0, 5);
+  const upcoming = reminders.filter((r) => r.next_occurrence).slice(0, 5);
 
   return (
     <div
@@ -1640,13 +1638,7 @@ function UpcomingRemindersWidget({ vaultId }: { vaultId: string }) {
                   type="secondary"
                   style={{ fontSize: 12, flexShrink: 0, marginLeft: 8 }}
                 >
-                  {/* 使用用户日期格式偏好，而非硬编码 M/D 格式（fix #65） */}
-                  {r.month && r.day
-                    ? formatShortDateOnly(
-                        `2000-${String(r.month).padStart(2, "0")}-${String(r.day).padStart(2, "0")}`,
-                        dateFormats,
-                      )
-                    : ""}
+                  {formatUpcomingReminderDate(r, dateFormats)}
                 </Text>
               </div>
             );

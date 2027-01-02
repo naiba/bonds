@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/emersion/go-vcard"
@@ -731,5 +732,243 @@ func TestCardDAVPhoneMetadataSurvivesCreationAndEmailEdit(t *testing.T) {
 				t.Fatalf("email not saved: %d, %v", count, err)
 			}
 		})
+	}
+}
+
+func TestVCardBirthdaySyncReplacesLinkedLunarSchedule(t *testing.T) {
+	for _, entry := range []string{"CardDAV", "subscription"} {
+		t.Run(entry, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCardDAVTest(t)
+			c := createTestContact(t, db, vault, user, "Alex", "Bell")
+			var birthdate models.ContactImportantDateType
+			if err := db.First(&birthdate, "vault_id = ? AND internal_type = ?", vault, "birthdate").Error; err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				advance := func(month time.Month, day int) {
+					time.Sleep(time.Date(2026, month, day, 10, 0, 0, 0, time.UTC).Sub(time.Now()))
+				}
+				advance(time.January, 1)
+				d, err := services.NewImportantDateService(db).Create(c.ID, vault, dto.CreateImportantDateRequest{
+					ContactImportantDateTypeID: &birthdate.ID, Month: new(3), Day: new(2), RemindMe: new(true),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var r models.ContactReminder
+				if err := db.First(&r, "important_date_id = ?", d.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				const label = "Send a card"
+				var originalYear *int
+				if entry == "subscription" {
+					originalYear = new(1990)
+				}
+				_, err = services.NewReminderService(db).Update(r.ID, c.ID, vault, dto.UpdateReminderRequest{
+					Label: label, Type: r.Type, CalendarType: "lunar", OriginalDay: new(15), OriginalMonth: new(8), OriginalYear: originalYear,
+					Audience: new(models.ReminderAudienceSelectedUsers), SelectedUserIDs: &[]string{user},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkPending := func(want string) {
+					t.Helper()
+					var rows []models.ContactReminderScheduled
+					if err := db.Where("contact_reminder_id = ? AND triggered_at IS NULL", r.ID).Find(&rows).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) != 1 || rows[0].ScheduledAt.UTC().Format(time.DateOnly) != want {
+						t.Errorf("want a single pending %s, got %v", want, rows)
+					}
+				}
+				checkPending("2026-09-25")
+				path := "/dav/addressbooks/" + user + "/" + vault + "/" + c.ID + ".vcf"
+				card, err := b.GetAddressObject(ctx, path, &carddav.AddressDataRequest{AllProp: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bday := card.Card.Get(vcard.FieldBirthday)
+				if bday == nil || bday.Value != "1604-03-02" || bday.Params.Get("X-APPLE-OMIT-YEAR") != "1604" {
+					t.Fatalf("birthday: %v", bday)
+				}
+				bday.Value = "1604-04-05"
+				if entry == "CardDAV" {
+					_, err = b.PutAddressObject(ctx, path, card.Card, nil)
+				} else {
+					err = db.Transaction(func(tx *gorm.DB) error {
+						_, _, err := services.NewVCardService(tx).UpsertContactFromVCard(tx, card.Card, vault, user, AccountIDFromContext(ctx), c.ID, "/contacts/alex.vcf", "birthday-edit", nil)
+						return err
+					})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var saved models.ContactReminder
+				if err := db.Preload("SelectedUsers").First(&saved, r.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if saved.ImportantDateID == nil || *saved.ImportantDateID != d.ID || saved.Label != label || saved.Type != r.Type ||
+					saved.Audience != models.ReminderAudienceSelectedUsers || len(saved.SelectedUsers) != 1 || saved.SelectedUsers[0].UserID != user {
+					t.Fatalf("sync replaced linked reminder settings: %+v", saved)
+				}
+				if saved.CalendarType != "gregorian" || saved.OriginalYear != nil || saved.OriginalMonth != nil || saved.OriginalDay != nil ||
+					saved.Year != nil || saved.Month == nil || *saved.Month != 4 || saved.Day == nil || *saved.Day != 5 {
+					t.Errorf("wrong source calendar: %+v", saved)
+				}
+				checkPending("2026-04-05")
+				scheduler := services.NewReminderSchedulerService(db, &services.NoopMailer{}, nil)
+				for _, scan := range []struct {
+					month time.Month
+					day   int
+				}{{time.April, 5}, {time.September, 25}} {
+					advance(scan.month, scan.day)
+					scheduler.ProcessDueReminders()
+					var sent []models.UserNotificationSent
+					if err := db.Find(&sent).Error; err != nil {
+						t.Fatal(err)
+					}
+					if len(sent) != 1 || sent[0].Error != nil || sent[0].SentAt.UTC().Format(time.DateOnly) != "2026-04-05" {
+						t.Errorf("deliveries through %s: %v", scan.month, sent)
+					}
+					checkPending("2027-04-05")
+				}
+			})
+		})
+	}
+}
+
+// A gateway can still be holding a browser request when the birthday is
+// rescheduled via a device or a pull. Both paths edit the same reminder.
+func TestCardDAVBirthdayBeforeDelayedEditor(t *testing.T) {
+	for _, entry := range []string{"device", "subscription"} {
+		t.Run(entry, func(t *testing.T) {
+			b, db, ctx, vault, user := setupCardDAVTest(t)
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := createTestContact(t, db, vault, user, "Cedar", "Tree")
+			var birth models.ContactImportantDateType
+			check(db.First(&birth, "vault_id = ? AND internal_type = ?", vault, "birthdate").Error)
+			dates := services.NewImportantDateService(db)
+			d, err := dates.Create(c.ID, vault, dto.CreateImportantDateRequest{ContactImportantDateTypeID: &birth.ID, Month: new(1), Day: new(1), RemindMe: new(true)})
+			check(err)
+			old, err := services.NewContactService(db).PrepareContactEdit(c.ID, vault, user, dto.PrepareProfileSubmissionRequest{Kind: "date", TargetID: d.ID})
+			check(err)
+			path := "/dav/addressbooks/" + user + "/" + vault + "/" + c.ID + ".vcf"
+			obj, err := b.GetAddressObject(ctx, path, &carddav.AddressDataRequest{AllProp: true})
+			check(err)
+			obj.Card.Get(vcard.FieldBirthday).Value = "1604-01-03"
+			if entry == "device" {
+				_, err = b.PutAddressObject(ctx, path, obj.Card, nil)
+			} else {
+				err = db.Transaction(func(tx *gorm.DB) error {
+					_, _, err := services.NewVCardService(tx).UpsertContactFromVCard(tx, obj.Card, vault, user, AccountIDFromContext(ctx), c.ID, "/contacts/cedar.vcf", "rescheduled", nil)
+					return err
+				})
+			}
+			check(err)
+			_, err = dates.Update(d.ID, c.ID, vault, dto.UpdateImportantDateRequest{SubmissionID: old.SubmissionID, SubmissionUserID: user, ContactImportantDateTypeID: &birth.ID, Month: new(1), Day: new(2), RemindMe: new(true)})
+			if err != services.ErrProfileSubmissionConflict {
+				t.Errorf("delayed editor: %v", err)
+			}
+			var pending []models.ContactReminderScheduled
+			check(db.Where("triggered_at IS NULL").Find(&pending).Error)
+			if len(pending) != 1 {
+				t.Fatalf("expected a single schedule, got %d", len(pending))
+			}
+			if at := pending[0].ScheduledAt.UTC(); at.Month() != time.January || at.Day() != 3 {
+				t.Fatalf("expected January 3, got %v", at)
+			}
+		})
+	}
+}
+
+func TestCardDAVPeerAnniversaryProtection(t *testing.T) {
+	backend, db, ctx, vault, user := setupCardDAVTest(t)
+	peer := context.WithValue(ctx, cardDAVPublicationSource{}, "peer")
+	person := createTestContact(t, db, vault, user, "Oak", "Branch")
+	path := "/dav/addressbooks/" + user + "/" + vault + "/" + person.ID + ".vcf"
+	dates := services.NewImportantDateService(db)
+	date, err := dates.Create(person.ID, vault, dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(5), Day: new(14), Year: new(2001), DatePrecision: "full", RemindMe: new(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := backend.GetAddressObject(ctx, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := obj.Card
+	if card.Value("X-ANNIVERSARY") != "2001-05-14" {
+		t.Fatalf("expected v3 date, got %q", card.Value("X-ANNIVERSARY"))
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-02-30")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("accepted invalid date")
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-06-11")
+	card.AddValue("ANNIVERSARY", "2011-03-02")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("accepted conflicting dates")
+	}
+	delete(card, "ANNIVERSARY")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err != nil {
+		t.Fatal(err)
+	}
+	var r models.ContactReminder
+	if err := db.First(&r, "important_date_id=?", date.ID).Error; err != nil || r.Month == nil || *r.Month != 6 || r.Day == nil || *r.Day != 11 {
+		t.Fatalf("linked reminder not updated: %v", err)
+	}
+	other, err := dates.Create(person.ID, vault, dto.CreateImportantDateRequest{Label: "Anniversary", Month: new(8), Day: new(17), Year: new(2003), DatePrecision: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(card, "X-ANNIVERSARY")
+	for range 2 {
+		if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+			t.Error("accepted ambiguous anniversary deletion")
+		}
+		var count int64
+		if err := db.Model(&models.ContactImportantDate{}).Where("id IN ?", []uint{date.ID, other.ID}).Count(&count).Error; err != nil || count != 2 {
+			t.Fatalf("ambiguous deletion left %d dates: %v", count, err)
+		}
+	}
+	if err := dates.Delete(other.ID, person.ID, vault); err != nil {
+		t.Fatal(err)
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-06-11")
+	if err := db.Model(&models.ContactImportantDate{}).Where("id=?", date.ID).Update("distant_uri", "calendar/event.ics").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err != nil {
+		t.Fatal("protected echo", err)
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-07-11")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("overwrote protected date")
+	}
+	delete(card, "X-ANNIVERSARY")
+	if _, err := backend.PutAddressObject(ctx, path, card, nil); err != nil {
+		t.Fatal("ordinary device omission", err)
+	}
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("removed protected date")
+	}
+	if _, err := services.NewCardDAVMemberSyncService(db).Update(vault, user, dto.UpdateCardDAVMemberSyncRequest{Match: "all", SyncFields: []string{"phone"}}); err != nil {
+		t.Fatal(err)
+	}
+	card.SetValue("X-ANNIVERSARY", "2002-08-11")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err == nil {
+		t.Error("acknowledged excluded date")
+	}
+	delete(card, "X-ANNIVERSARY")
+	if _, err := backend.PutAddressObject(peer, path, card, nil); err != nil {
+		t.Fatal("excluded omission", err)
+	}
+	var kept models.ContactImportantDate
+	if err := db.First(&kept, date.ID).Error; err != nil || kept.Month == nil || *kept.Month != 6 || kept.DistantURI == nil {
+		t.Fatal("lost external anniversary", err)
 	}
 }

@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"errors"
+	"net/url"
+	"slices"
 	"strconv"
 
 	"github.com/labstack/echo/v5"
@@ -170,6 +172,9 @@ func (h *ContactHandler) Create(c *echo.Context) error {
 
 	var req dto.CreateContactRequest
 	if err := c.Bind(&req); err != nil {
+		if errors.Is(err, dto.ErrFirstMeetingOffset) {
+			return response.ValidationError(c, map[string]string{"validation": services.ErrContactInvalidFirstMetPrecision.Error()})
+		}
 		return response.BadRequest(c, "err.invalid_request_body", nil)
 	}
 	if err := validateRequest(req); err != nil {
@@ -194,7 +199,7 @@ func (h *ContactHandler) Create(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
 		return response.InternalError(c, "err.failed_to_create_contact")
 	}
@@ -230,6 +235,84 @@ func (h *ContactHandler) Get(c *echo.Context) error {
 	return response.OK(c, contact)
 }
 
+// EditSnapshot godoc
+// @Summary Read current contact and dates without recording a visit
+// @Tags contacts
+// @Produce json
+// @Security BearerAuth
+// @Param vault_id path string true "Vault ID"
+// @Param id path string true "Contact ID"
+// @Success 200 {object} response.APIResponse{data=dto.ContactResponse}
+// @Router /vaults/{vault_id}/contacts/{id}/edit-snapshot [get]
+func (h *ContactHandler) EditSnapshot(c *echo.Context) error {
+	detail, err := h.contactService.EditSnapshot(c.Param("id"), middleware.GetUserID(c), c.Param("vault_id"))
+	if err != nil {
+		return profileSubmissionError(c, err)
+	}
+	return response.OK(c, detail)
+}
+
+// PrepareProfileSubmission godoc
+//
+// @Summary Reserve a profile save for seven days and resolve any previous save
+// @Description A pending previous save is cancelled. A committed one returns its ordered created date IDs. Use the new submission_id for one immutable contact update.
+// @Tags contacts
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param vault_id path string true "Vault ID"
+// @Param id path string true "Contact ID"
+// @Param request body dto.PrepareProfileSubmissionRequest true "Previous save, if any"
+// @Success 200 {object} response.APIResponse{data=dto.ProfileSubmissionResponse}
+// @Failure 403 {object} response.APIResponse
+// @Failure 404 {object} response.APIResponse
+// @Failure 409 {object} response.APIResponse
+// @Router /vaults/{vault_id}/contacts/{id}/profile-submissions [post]
+func (h *ContactHandler) PrepareProfileSubmission(c *echo.Context) error {
+	var req dto.PrepareProfileSubmissionRequest
+	if err := c.Bind(&req); err != nil {
+		return response.BadRequest(c, "err.invalid_request_body", nil)
+	}
+	if err := validateRequest(req); err != nil {
+		return response.ValidationError(c, map[string]string{"validation": err.Error()})
+	}
+	result, err := h.contactService.PrepareContactEdit(c.Param("id"), c.Param("vault_id"), middleware.GetUserID(c), req)
+	if err != nil {
+		return profileSubmissionError(c, err)
+	}
+	return response.OK(c, result)
+}
+
+func profileSubmissionError(c *echo.Context, err error) error {
+	switch {
+	case errors.Is(err, services.ErrContactNotFound):
+		return response.NotFound(c, "err.contact_not_found")
+	case errors.Is(err, services.ErrProfileSubmissionConflict):
+		return response.Conflict(c, "err.profile_submission_conflict")
+	case errors.Is(err, services.ErrVaultForbidden), errors.Is(err, services.ErrInsufficientPerm):
+		return response.Forbidden(c, "err.vault_forbidden")
+	default:
+		return response.InternalError(c, "err.failed_to_update_contact")
+	}
+}
+
+// An imported name may be longer than the limit for a manual edit.
+// Validate only selected name components on a copy. The original request
+// still identifies the submission, and its mask and ID are always checked.
+func validateContactUpdate(req dto.UpdateContactRequest) error {
+	if req.ChangedFields != nil {
+		for field, value := range map[string]*string{
+			"first_name": &req.FirstName, "middle_name": &req.MiddleName, "last_name": &req.LastName,
+			"nickname": &req.Nickname, "maiden_name": &req.MaidenName, "prefix": &req.Prefix, "suffix": &req.Suffix,
+		} {
+			if !slices.Contains(*req.ChangedFields, field) {
+				*value = ""
+			}
+		}
+	}
+	return validateRequest(req)
+}
+
 // Update godoc
 //
 //	@Summary		Update a contact
@@ -241,7 +324,7 @@ func (h *ContactHandler) Get(c *echo.Context) error {
 //	@Param			vault_id	path		string						true	"Vault ID"
 //	@Param			id			path		string						true	"Contact ID"
 //	@Param			request		body		dto.UpdateContactRequest		true	"Contact details"
-//	@Success		200			{object}	response.APIResponse{data=dto.ContactResponse}
+//	@Success		200			{object}	response.APIResponse{data=dto.UpdateContactResponse}
 //	@Failure		400			{object}	response.APIResponse
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse
@@ -256,17 +339,27 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 
 	var req dto.UpdateContactRequest
 	if err := c.Bind(&req); err != nil {
+		if errors.Is(err, dto.ErrFirstMeetingOffset) {
+			return response.ValidationError(c, map[string]string{"validation": services.ErrContactInvalidFirstMetPrecision.Error()})
+		}
 		return response.BadRequest(c, "err.invalid_request_body", nil)
 	}
-	if err := validateRequest(req); err != nil {
+	if err := validateContactUpdate(req); err != nil {
 		return response.ValidationError(c, map[string]string{"validation": err.Error()})
+	}
+
+	// The request validator does not descend into a nested date DTO.
+	// Check its mask just as for a standalone date PUT, before any writes.
+	if changes := req.ImportantDateChanges; changes != nil {
+		for _, update := range changes.Update {
+			if err := validateRequest(update.ImportantDate); err != nil {
+				return response.ValidationError(c, map[string]string{"validation": err.Error()})
+			}
+		}
 	}
 
 	contact, err := h.contactService.UpdateContact(contactID, vaultID, userID, req)
 	if err != nil {
-		if errors.Is(err, services.ErrContactNotFound) {
-			return response.NotFound(c, "err.contact_not_found")
-		}
 		if errors.Is(err, services.ErrContactLayoutNotFound) {
 			return response.NotFound(c, "err.contact_layout_not_found")
 		}
@@ -283,9 +376,9 @@ func (h *ContactHandler) Update(c *echo.Context) error {
 			return response.BadRequest(c, "err.invalid_important_date", nil)
 		}
 		if errors.Is(err, services.ErrImportantDateSingletonConflict) {
-			return response.Conflict(c, "err.important_date_singleton_conflict")
+			return importantDateSingletonConflict(c)
 		}
-		return response.InternalError(c, "err.failed_to_update_contact")
+		return profileSubmissionError(c, err)
 	}
 	return response.OK(c, contact)
 }
@@ -433,15 +526,43 @@ func (h *ContactHandler) ToggleArchive(c *echo.Context) error {
 	return response.OK(c, contact)
 }
 
+// GetFavorite godoc
+// @Summary Read the current user's favorite status without recording a visit
+// @Tags contacts
+// @Produce json
+// @Security BearerAuth
+// @Param vault_id path string true "Vault ID"
+// @Param id path string true "Contact ID"
+// @Success 200 {object} response.APIResponse{data=boolean}
+// @Failure 401 {object} response.APIResponse
+// @Failure 403 {object} response.APIResponse
+// @Failure 404 {object} response.APIResponse
+// @Failure 500 {object} response.APIResponse
+// @Router /vaults/{vault_id}/contacts/{id}/favorite [get]
+func (h *ContactHandler) GetFavorite(c *echo.Context) error {
+	favorite, err := h.contactService.GetFavorite(c.Param("id"), middleware.GetUserID(c), c.Param("vault_id"))
+	switch {
+	case errors.Is(err, services.ErrContactNotFound):
+		return response.NotFound(c, "err.contact_not_found")
+	case errors.Is(err, services.ErrVaultForbidden), errors.Is(err, services.ErrInsufficientPerm):
+		return response.Forbidden(c, "err.vault_forbidden")
+	case err != nil:
+		return response.InternalError(c, "err.failed_to_get_contact")
+	}
+	return response.OK(c, favorite)
+}
+
 // ToggleFavorite godoc
 //
 //	@Summary		Toggle contact favorite status
-//	@Description	Mark or unmark a contact as favorite
+//	@Description	Set the requested favorite status. Omit favorite to toggle.
 //	@Tags			contacts
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			vault_id	path		string	true	"Vault ID"
 //	@Param			id			path		string	true	"Contact ID"
+//	@Param			favorite	query		bool	false "Desired favorite status"
+//	@Failure		400			{object}	response.APIResponse
 //	@Success		200			{object}	response.APIResponse{data=dto.ContactResponse}
 //	@Failure		401			{object}	response.APIResponse
 //	@Failure		404			{object}	response.APIResponse
@@ -452,7 +573,18 @@ func (h *ContactHandler) ToggleFavorite(c *echo.Context) error {
 	vaultID := c.Param("vault_id")
 	userID := middleware.GetUserID(c)
 
-	contact, err := h.contactService.ToggleFavorite(contactID, userID, vaultID)
+	// A malformed target must never fall back to the legacy toggle.
+	params, err := url.ParseQuery(c.Request().URL.RawQuery)
+	values, explicit := params["favorite"]
+	if err != nil || explicit && (len(values) != 1 || values[0] != "true" && values[0] != "false") {
+		return response.BadRequest(c, "err.invalid_request_body", nil)
+	}
+	var contact *dto.ContactResponse
+	if explicit {
+		contact, err = h.contactService.SetFavorite(contactID, userID, vaultID, values[0] == "true")
+	} else {
+		contact, err = h.contactService.ToggleFavorite(contactID, userID, vaultID)
+	}
 	if err != nil {
 		if errors.Is(err, services.ErrContactNotFound) {
 			return response.NotFound(c, "err.contact_not_found")

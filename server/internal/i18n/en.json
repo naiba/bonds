@@ -88,6 +88,7 @@
   "err.invalid_important_date_id": "Invalid important date ID",
   "err.important_date_not_found": "Important date not found",
   "err.invalid_important_date": "Invalid important date",
+  "err.profile_submission_conflict": "This save is no longer valid. Reopen the contact to check the latest changes.",
   "err.important_date_singleton_conflict": "This contact already has that profile date",
   "err.failed_to_update_important_date": "Failed to update important date",
   "err.failed_to_delete_important_date": "Failed to delete important date",
@@ -218,6 +219,7 @@
   "err.company_not_found": "Company not found",
   "err.failed_to_get_company": "Failed to get company",
 
+  "err.invalid_calendar_year": "Calendar year must be between 1 and 9999",
   "err.failed_to_get_calendar_data": "Failed to get calendar data",
 
   "err.failed_to_get_address_report": "Failed to get address report",
@@ -536,6 +538,7 @@
   "err.failed_to_delete_geocoding_provider": "Failed to reset the geocoding provider",
   "err.contact_merge_selection": "Select a contact to keep and 1 to 49 distinct contacts to merge into it.",
   "err.failed_to_merge_contacts": "Could not merge contacts.",
+  "err.calendar_resource_conflict": "The destination calendar already has an item with the same UID or filename.",
   "err.contact_merge_blocked": "Resolve the restrictions shown in the merge review before merging.",
   "err.contact_merge_review_changed": "The merge review has changed or a conflict choice is missing. Review again before merging.",
   "err.address_history_ambiguous": "Select a residence history to edit or delete this shared address.",

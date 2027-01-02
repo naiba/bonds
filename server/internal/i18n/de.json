@@ -72,6 +72,7 @@
   "err.invalid_important_date_id": "Ungültige ID für wichtigen Termin",
   "err.important_date_not_found": "Wichtiger Termin nicht gefunden",
   "err.invalid_important_date": "Ungültiges wichtiges Datum",
+  "err.profile_submission_conflict": "Dieser Speichervorgang ist ungültig. Öffne den Kontakt erneut, um die Änderungen zu prüfen.",
   "err.important_date_singleton_conflict": "Für diesen Kontakt ist dieses Profildatum bereits vorhanden",
   "err.failed_to_update_important_date": "Wichtiger Termin konnte nicht aktualisiert werden",
   "err.failed_to_delete_important_date": "Wichtiger Termin konnte nicht gelöscht werden",
@@ -202,6 +203,7 @@
   "err.company_not_found": "Unternehmen nicht gefunden",
   "err.failed_to_get_company": "Unternehmen konnte nicht abgerufen werden",
 
+  "err.invalid_calendar_year": "Das Kalenderjahr muss zwischen 1 und 9999 liegen",
   "err.failed_to_get_calendar_data": "Kalenderdaten konnten nicht abgerufen werden",
 
   "err.failed_to_get_address_report": "Adressbericht konnte nicht abgerufen werden",
@@ -519,6 +521,7 @@
   "err.failed_to_delete_geocoding_provider": "Geocoding-Anbieter konnte nicht zurückgesetzt werden",
   "err.contact_merge_selection": "Wählen Sie einen Kontakt zum Behalten und 1 bis 49 unterschiedliche Kontakte zum Zusammenführen aus.",
   "err.failed_to_merge_contacts": "Kontakte konnten nicht zusammengeführt werden.",
+  "err.calendar_resource_conflict": "Der Zielkalender enthält bereits einen Eintrag mit derselben UID oder demselben Dateinamen.",
   "err.contact_merge_blocked": "Resolve the restrictions shown in the merge review before merging.",
   "err.contact_merge_review_changed": "The merge review has changed or a conflict choice is missing. Review again before merging.",
   "err.address_history_ambiguous": "Wählen Sie einen Wohnzeitraum, um diese gemeinsame Adresse zu bearbeiten oder zu löschen.",

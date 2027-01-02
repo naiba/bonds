@@ -421,10 +421,12 @@ func TestReminderSchedulerPayloadUsesVaultNameOrder(t *testing.T) {
 	if err := ctx.db.Create(&channel).Error; err != nil {
 		t.Fatalf("Create channel failed: %v", err)
 	}
+	due := now.Add(-time.Minute).UTC()
 	if err := ctx.db.Create(&models.ContactReminderScheduled{
 		UserNotificationChannelID: channel.ID,
 		ContactReminderID:         reminder.ID,
-		ScheduledAt:               time.Now().Add(-time.Minute),
+		ScheduledAt:               due,
+		StartDate:                 new(due.Format(time.DateOnly)),
 	}).Error; err != nil {
 		t.Fatalf("Create scheduled reminder failed: %v", err)
 	}

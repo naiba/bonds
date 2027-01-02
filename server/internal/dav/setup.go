@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"context"
 	"mime"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/emersion/go-webdav/caldav"
 	"github.com/emersion/go-webdav/carddav"
 	"github.com/labstack/echo/v5"
+	"github.com/naiba/bonds/internal/services"
 	"gorm.io/gorm"
 )
 
@@ -17,11 +19,23 @@ const utf8Charset = "utf-8"
 
 // SetupDAVRoutes registers CardDAV and CalDAV routes on the Echo instance.
 func SetupDAVRoutes(e *echo.Echo, db *gorm.DB, uploadDir string, authOptions ...AuthOption) {
+	SetupDAVRoutesWithPush(e, db, uploadDir, nil, authOptions...)
+}
+
+// SetupDAVRoutesWithPush shares the application's contact operation locks
+// between REST mutations and changes committed by device clients.
+func SetupDAVRoutesWithPush(e *echo.Echo, db *gorm.DB, uploadDir string, push *services.DavPushService, authOptions ...AuthOption) {
+	SetupDAVRoutesWithServices(e, db, uploadDir, push, nil, authOptions...)
+}
+
+func SetupDAVRoutesWithServices(e *echo.Echo, db *gorm.DB, uploadDir string, push *services.DavPushService, index *services.SearchService, authOptions ...AuthOption) {
 	cardBackend := NewCardDAVBackend(db, uploadDir)
+	cardBackend.search = index
 	calBackend := NewCalDAVBackend(db)
+	cardBackend.push, calBackend.push = push, push
 
 	cardHandler := newCardDAVHandler(cardBackend)
-	calHandler := &caldav.Handler{Backend: calBackend, Prefix: "/dav"}
+	calHandler := newCalDAVHandler(calBackend)
 
 	authMw := BasicAuthMiddleware(db, authOptions...)
 
@@ -54,6 +68,36 @@ func SetupDAVRoutes(e *echo.Echo, db *gorm.DB, uploadDir string, authOptions ...
 	})
 	e.Any("/.well-known/caldav", func(c *echo.Context) error {
 		return c.Redirect(http.StatusMovedPermanently, "/dav/")
+	})
+}
+
+func davHeaderCondition(r *http.Request, key string) webdav.ConditionalMatch {
+	lines := r.Header.Values(key)
+	if len(lines) == 0 {
+		return ""
+	}
+	value := strings.Trim(strings.Join(lines, ","), " \t")
+	if value == "" {
+		return " " // Present but empty must not become unconditional.
+	}
+	return webdav.ConditionalMatch(value)
+}
+
+type calendarWriteConditions struct{}
+
+func newCalDAVHandler(backend *CalDAVBackend) http.Handler {
+	handler := &caldav.Handler{Backend: backend, Prefix: "/dav"}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// go-webdav reads only the first header line for PUT and passes
+		// no conditions for DELETE. Preserve all field lines until the write.
+		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			conditions := &caldav.PutCalendarObjectOptions{
+				IfMatch:     davHeaderCondition(r, "If-Match"),
+				IfNoneMatch: davHeaderCondition(r, "If-None-Match"),
+			}
+			r = r.WithContext(context.WithValue(r.Context(), calendarWriteConditions{}, conditions))
+		}
+		handler.ServeHTTP(w, r)
 	})
 }
 

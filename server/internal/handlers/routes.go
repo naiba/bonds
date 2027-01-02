@@ -25,7 +25,14 @@ import (
 // failing loudly instead of serving an empty Swagger UI.
 var _ = docs.SwaggerInfo
 
-func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version string, backupReloader func(), mailerOverride ...services.Mailer) {
+// The scheduler and device routes share the API's search index and DAV services.
+type RegisteredServices struct {
+	DavPush *services.DavPushService
+	DavSync *services.DavSyncService
+	Search  *services.SearchService
+}
+
+func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version string, backupReloader func(), mailerOverride ...services.Mailer) RegisteredServices {
 	e.Use(middleware.SecurityHeaders())
 	e.Use(middleware.Audit(db))
 	authMiddleware := middleware.NewAuthMiddleware(cfg.JWT.Secret, db)
@@ -205,10 +212,13 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	contactMoveService.SetFileService(vaultFileService)
 	noteService.SetSearchService(searchService)
 	monicaImportService.SetFeedRecorder(feedRecorder)
-	monicaImportService.SetSearchEngine(searchEngine)
+	monicaImportService.SetSearchService(searchService)
 	csvImportService.SetFeedRecorder(feedRecorder)
 	csvImportService.SetSearchService(searchService)
 	csvImportService.SetDavPushService(davPushService)
+	vcardService.SetDavPushService(davPushService)
+	vcardService.SetSearchService(searchService)
+	monicaImportService.SetDavPushService(davPushService)
 
 	postPhotoHandler := NewPostPhotoHandler(vaultFileService, storageInfoService, systemSettingService)
 	contactPhotoHandler := NewContactPhotoHandler(vaultFileService)
@@ -447,8 +457,11 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	contacts.DELETE("", contactHandler.DeleteMany, requireEditor)
 	contacts.GET("/:id", contactHandler.Get)
 	contacts.PUT("/:id", contactHandler.Update, requireEditor)
+	contacts.GET("/:id/edit-snapshot", contactHandler.EditSnapshot, requireEditor)
+	contacts.POST("/:id/profile-submissions", contactHandler.PrepareProfileSubmission, requireEditor)
 	contacts.DELETE("/:id", contactHandler.Delete, requireEditor)
 	contacts.PUT("/:id/archive", contactHandler.ToggleArchive, requireEditor)
+	contacts.GET("/:id/favorite", contactHandler.GetFavorite)
 	contacts.PUT("/:id/favorite", contactHandler.ToggleFavorite)
 	contacts.GET("/export", vcardHandler.ExportVault)
 	contacts.POST("/import", vcardHandler.ImportVCard, requireEditor)
@@ -946,4 +959,5 @@ func RegisterRoutes(e *echo.Echo, db *gorm.DB, cfg *config.Config, version strin
 	e.POST("/mcp", mcpHandler.Handle, mcpMiddleware...)
 	e.GET("/mcp", mcpHandler.MethodNotAllowed, mcpMiddleware...)
 	e.DELETE("/mcp", mcpHandler.MethodNotAllowed, mcpMiddleware...)
+	return RegisteredServices{DavPush: davPushService, DavSync: davSyncService, Search: searchService}
 }

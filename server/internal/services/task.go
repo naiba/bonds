@@ -85,11 +85,11 @@ func (s *TaskService) Create(contactID, vaultID, authorID string, req dto.Create
 		DueAt:        req.DueAt,
 	}
 	applyTaskCalendarFields(&task, req.CalendarType, req.OriginalDay, req.OriginalMonth, req.OriginalYear)
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		if err := lockContactsBelongToVault(tx, extras, vaultID); err != nil {
 			return err
 		}
-		if err := tx.Create(&task).Error; err != nil {
+		if err := models.CreateCalendarRecord(tx, vaultID, &task); err != nil {
 			return err
 		}
 		if err := replaceTaskAssigneesLocked(tx, task.ID, extras); err != nil {

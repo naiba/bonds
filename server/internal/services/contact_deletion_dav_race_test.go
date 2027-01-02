@@ -3,7 +3,6 @@ package services
 import (
 	"context"
 	"errors"
-	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,7 +88,7 @@ func TestContactDeletionRemovesStateCreatedByInFlightDavPush(t *testing.T) {
 	if err := db.Unscoped().First(&deleted, "id = ?", contact.ID).Error; err != nil || !deleted.DeletedAt.Valid {
 		t.Fatalf("soft-deleted contact = (%v, deleted=%t), want deleted contact", err, deleted.DeletedAt.Valid)
 	}
-	assertContactDeletionCount(t, db, &models.ContactSubscriptionState{}, "contact_id = ?", contact.ID, 0)
+	assertContactDeletionCount(t, db, &models.ContactSubscriptionState{}, "contact_id = ? AND retiring_uid IS NULL", contact.ID, 0)
 	assertContactDeletionCount(t, db, &models.ContactFeedItem{}, "contact_id = ? AND action = ?", contact.ID, ActionContactDeleted, 1)
 	select {
 	case removedPath := <-remoteDeletes:
@@ -104,6 +103,7 @@ func TestContactDeletionRemovesStateCreatedByInFlightDavPush(t *testing.T) {
 		t.Fatalf("remote PUT calls = %d, want 1 after deletion", putCalls.Load())
 	}
 	waitForContactDAVLockRemoval(t, &pushService.operationLocks, contact.ID)
+	assertContactDeletionCount(t, db, &models.ContactSubscriptionState{}, "contact_id = ?", contact.ID, 0)
 }
 
 func TestContactDeletionRollsBackWhenSoftDeleteAffectsZeroRows(t *testing.T) {
@@ -177,10 +177,14 @@ func TestContactDeletionWithoutRemoteTargetsReleasesDAVLock(t *testing.T) {
 	}
 }
 
+// Block between checks in both waits. A runnable Gosched loop on one
+// processor can starve the network poller while the publisher awaits SQL.
 func waitForContactDAVLockReferences(t *testing.T, registry *contactDAVOperationLockRegistry, contactID string, want int) {
 	t.Helper()
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
 	for {
 		registry.mu.Lock()
 		operationLock := registry.locks[contactID]
@@ -195,8 +199,7 @@ func waitForContactDAVLockReferences(t *testing.T, registry *contactDAVOperation
 		select {
 		case <-timer.C:
 			t.Fatalf("DAV lock references for %s = %d, want %d", contactID, references, want)
-		default:
-			runtime.Gosched()
+		case <-poll.C:
 		}
 	}
 }
@@ -205,6 +208,8 @@ func waitForContactDAVLockRemoval(t *testing.T, registry *contactDAVOperationLoc
 	t.Helper()
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
 	for {
 		registry.mu.Lock()
 		_, exists := registry.locks[contactID]
@@ -215,8 +220,7 @@ func waitForContactDAVLockRemoval(t *testing.T, registry *contactDAVOperationLoc
 		select {
 		case <-timer.C:
 			t.Fatalf("DAV lock for %s was not removed", contactID)
-		default:
-			runtime.Gosched()
+		case <-poll.C:
 		}
 	}
 }

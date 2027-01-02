@@ -132,14 +132,12 @@ func (s *UserManagementService) Delete(id, accountID, currentUserID string) erro
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		vaultIDs := tx.Model(&models.Vault{}).Select("id").Where("account_id = ?", accountID)
-		var memberships []models.UserVault
-		if err := tx.Where("user_id = ? AND vault_id IN (?) AND permission = ?", id, vaultIDs, models.PermissionManager).Find(&memberships).Error; err != nil {
+		memberships := tx.Where("user_id = ? AND vault_id IN (?)", id, vaultIDs)
+		if err := ensureUserIsNotSoleVaultManager(tx, memberships); err != nil {
 			return err
 		}
-		for _, membership := range memberships {
-			if err := ensureAnotherVaultManager(tx, membership.VaultID, membership.ID); err != nil {
-				return err
-			}
+		if err := lockReminderUsers(tx.Where("id = ?", id)); err != nil {
+			return err
 		}
 		if err := tx.Where("user_id = ? AND vault_id IN (?)", id, vaultIDs).Delete(&models.UserVault{}).Error; err != nil {
 			return err
@@ -156,7 +154,7 @@ func (s *UserManagementService) Delete(id, accountID, currentUserID string) erro
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if err := tx.Where("user_id = ?", id).Delete(&models.UserNotificationChannel{}).Error; err != nil {
+		if err := deleteReminderRecipientData(tx, id); err != nil {
 			return err
 		}
 		var externalVaults int64

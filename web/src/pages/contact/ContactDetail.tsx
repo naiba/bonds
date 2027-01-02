@@ -16,7 +16,8 @@ import {
   formatDateOnly,
   timestampToDateInput,
 } from "@/utils/dateOnlyInput";
-import CalendarDatePicker from "@/components/CalendarDatePicker";
+import ReloadDatePreferences from "./ReloadDatePreferences";
+import ContactFirstMetPicker from "./ContactFirstMetPicker";
 import { sectionNavCards } from "@/pages/contact/sectionNavCards";
 import type { CalendarDatePickerValue } from "@/components/CalendarDatePicker";
 import {
@@ -27,6 +28,7 @@ import {
 import { Link, useParams, useNavigate, useLocation } from "react-router-dom";
 import {
   Card,
+  ConfigProvider,
   Typography,
   Spin,
   Button,
@@ -36,6 +38,7 @@ import {
   Tag,
   Modal,
   Form,
+  type FormInstance,
   Input,
   InputNumber,
   Select,
@@ -63,7 +66,12 @@ import {
   SettingOutlined,
   LinkOutlined,
 } from "@ant-design/icons";
-import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
+import {
+  replaceEqualDeep,
+  useMutation,
+  useQueryClient,
+  useQuery,
+} from "@tanstack/react-query";
 import { api, httpClient } from "@/api";
 import type {
   APIError,
@@ -98,6 +106,15 @@ import { refreshMostConsultedProjections } from "@/utils/mostConsultedProjection
 import { sortLabelsByName } from "@/utils/labelSort";
 import ContactLayoutManager from "@/components/contact-layout/ContactLayoutManager";
 
+import {
+  contactCalendarWriter,
+  isCorrectableCalendarError,
+  mayHaveCommitted,
+  cancelCalendarReads,
+  useContactEditSession,
+} from "./useContactEditSession";
+import { contactImportantDatesQuery } from "./contactImportantDatesQuery";
+import { prepareCalendarSnapshot } from "./modules/useCalendarSubmission";
 import NotesModule from "./modules/NotesModule";
 import RemindersModule from "./modules/RemindersModule";
 import ImportantDatesModule from "./modules/ImportantDatesModule";
@@ -121,11 +138,19 @@ import JobsModule from "./modules/JobsModule";
 import GroupsModule from "./modules/GroupsModule";
 import ContactSummaryModule from "./modules/ContactSummaryModule";
 import RelationshipNetworkModule from "./modules/RelationshipNetworkModule";
-import { buildContactLabelSyncPlan } from "./modules/contactLabelSync";
+import {
+  acceptLabelSelection,
+  buildContactLabelSyncPlan,
+  changedContactLabels,
+  type ContactLabelSelection,
+} from "./modules/contactLabelSync";
 import ContactImportantDatesEditor from "./ContactImportantDatesEditor";
 import {
   areImportantDateDraftsValid,
   buildImportantDateChanges,
+  committedImportantDateDrafts,
+  restoreImportantDateIDs,
+  submittedImportantDateDrafts,
   importantDatesToDrafts,
 } from "./contactImportantDates";
 import type { ContactImportantDateDraft } from "./contactImportantDates";
@@ -169,6 +194,8 @@ type ContactEditFormValues = Omit<
   | "first_met_year"
   | "first_met_month"
   | "first_met_day"
+  | "submission_id"
+  | "changed_fields"
   | "important_date_changes"
 > & {
   last_talked_to?: string;
@@ -176,6 +203,13 @@ type ContactEditFormValues = Omit<
   label_ids?: number[];
   important_dates?: ContactImportantDateDraft[];
 };
+
+const structuredNameFields = [
+  "middle_name",
+  "last_name",
+  "prefix",
+  "suffix",
+] as const;
 
 type MoveContactMutationOperation = {
   readonly source: ContactQueryScope;
@@ -188,8 +222,37 @@ type ContactMutationOperation = {
 
 type UpdateContactMutationOperation = ContactMutationOperation & {
   readonly request: UpdateContactRequest;
+};
+
+type ProfileBaseline = {
+  readonly labels: ContactLabelSelection;
+  // Keep the zone that projected legacy instants for this draft, even if
+  // preferences refresh while a save or a label retry is in flight.
+  readonly timeZone?: string;
+  readonly initialValues?: ContactEditFormValues;
+  readonly profile: UpdateContactRequest;
+  readonly dates: readonly ContactImportantDateDraft[];
+  readonly savedRevision?: number;
+};
+
+type SaveProfileOperation = ContactMutationOperation & {
+  readonly request?: UpdateContactRequest;
+  readonly dates: readonly ContactImportantDateDraft[];
+  readonly revision: number;
+  readonly profileRevision: number;
+  readonly labels: ContactLabelSelection;
   readonly labelIds?: readonly number[];
 };
+
+type PendingProfileSave = SaveProfileOperation & {
+  resolving?: boolean;
+  correctable?: boolean;
+  readonly request: UpdateContactRequest & { submission_id: string };
+};
+
+function isLabelConflict(error: unknown) {
+  return (error as APIError | undefined)?.code === "CONFLICT";
+}
 
 type DeleteContactMutationOperation = ContactMutationOperation & {
   readonly contactListUrl: string;
@@ -211,7 +274,7 @@ function createContactQueryScope(
 
 function buildUpdateContactRequest(
   values: ContactEditFormValues,
-  originalImportantDates: Contact["important_dates"],
+  originalImportantDates: readonly ContactImportantDateDraft[],
 ): UpdateContactRequest {
   const contactValues = { ...values };
   const importantDateDrafts = contactValues.important_dates;
@@ -240,8 +303,56 @@ function buildUpdateContactRequest(
   return request;
 }
 
-function contactLabelAssignmentsQueryKey(vaultId: string, contactId: string) {
-  return ["vaults", vaultId, "contacts", contactId, "labels"] as const;
+// A profile PUT also contains fields the user never edited. Do not send
+// those back as writes when another window has already changed them.
+function changedProfileFields(
+  before: UpdateContactRequest,
+  after: UpdateContactRequest,
+) {
+  const fields = [
+    "prefix",
+    "first_name",
+    "middle_name",
+    "last_name",
+    "suffix",
+    "nickname",
+    "maiden_name",
+    "gender_id",
+    "pronoun_id",
+    "first_met_through_contact_id",
+    "last_talked_to",
+    "stay_in_touch_frequency_days",
+    "needs_verification",
+  ] as const;
+  const changed: string[] = fields.filter(
+    (field) => (before[field] ?? "") !== (after[field] ?? ""),
+  );
+  const meeting = [
+    "first_met_at",
+    "first_met_date_precision",
+    "first_met_year",
+    "first_met_month",
+    "first_met_day",
+  ] as const;
+  if (meeting.some((field) => before[field] !== after[field]))
+    changed.push("first_met_at");
+  return changed;
+}
+
+function contactLabelAssignmentsQuery({
+  vaultId,
+  contactId,
+}: ContactQueryScope) {
+  return {
+    queryKey: ["vaults", vaultId, "contacts", contactId, "labels"] as const,
+    queryFn: async () => {
+      const response = await api.contactLabels.contactsLabelsList(
+        vaultId,
+        contactId,
+      );
+      return response.data ?? [];
+    },
+  };
 }
 
 // How far a jumped-to anchor must stay below the viewport top: past the app
@@ -503,12 +614,11 @@ function ContactSectionLayout({
             visibleSections.delete(entry.target);
           }
         }
-        const visible = Array.from(visibleSections.values())
-          .sort(
-            (left, right) =>
-              Math.abs(left.boundingClientRect.top - 132) -
-              Math.abs(right.boundingClientRect.top - 132),
-          );
+        const visible = Array.from(visibleSections.values()).sort(
+          (left, right) =>
+            Math.abs(left.boundingClientRect.top - 132) -
+            Math.abs(right.boundingClientRect.top - 132),
+        );
         const key = (visible[0]?.target as HTMLElement | undefined)?.dataset
           .contactSectionKey;
         if (key) setActiveSectionKey(key);
@@ -756,12 +866,30 @@ export default function ContactDetail() {
   const detailScreens = Grid.useBreakpoint();
   const nameOrder = useNameOrder();
   const dateFormats = useDateFormat();
-  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const contactScope = createContactQueryScope(vaultId, cId);
+  const editor = useContactEditSession<ProfileBaseline>(contactScope);
+  const editSession = editor.session;
+  // Imported contacts can have an N with no given name. Only those
+  // profiles may keep a structured name without a first name or nickname.
+  // The form defaults are only available at open. Once a PUT is accepted,
+  // label retries and further edits must validate against that saved name.
+  const original = editSession?.value.profile;
+  const retainsStructuredName = (get: (key: string) => string | undefined) =>
+    !original?.first_name?.trim() &&
+    !original?.nickname?.trim() &&
+    structuredNameFields.some((key) => original?.[key]?.trim()) &&
+    structuredNameFields.some((key) => get(key)?.trim());
+  const editRevision = useRef(0);
+  const profileRevision = useRef(0);
+  const pendingSaves = useRef(
+    new WeakMap<ContactQueryScope, PendingProfileSave>(),
+  );
+  const saving = useRef<ContactQueryScope | undefined>(undefined);
   const [isMoveModalOpen, setIsMoveModalOpen] = useState(false);
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
   const [isLayoutDrawerOpen, setIsLayoutDrawerOpen] = useState(false);
   const [avatarKey, setAvatarKey] = useState(0);
-  const [editForm] = Form.useForm();
+  const editForm = useRef<FormInstance<ContactEditFormValues>>(null);
   const [moveForm] = Form.useForm();
   const [templateForm] = Form.useForm();
   const contactListUrl = buildContactListUrl(vaultId, location.search);
@@ -769,7 +897,6 @@ export default function ContactDetail() {
   const { data: contact, isLoading } = useQuery({
     queryKey: ["vaults", vaultId, "contacts", cId],
     queryFn: async () => {
-      const contactScope = createContactQueryScope(vaultId, cId);
       const res = await api.contacts.contactsDetail(
         contactScope.vaultId,
         contactScope.contactId,
@@ -794,7 +921,12 @@ export default function ContactDetail() {
   const { data: contactActionLinks = [] } = useQuery<ContactActionLink[]>({
     queryKey: ["vaults", vaultId, "contacts", cId, "actions"],
     queryFn: async () =>
-      (await api.contactActions.contactsActionsList(String(vaultId), String(cId))).data ?? [],
+      (
+        await api.contactActions.contactsActionsList(
+          String(vaultId),
+          String(cId),
+        )
+      ).data ?? [],
     enabled: !!vaultId && !!cId,
   });
 
@@ -817,17 +949,18 @@ export default function ContactDetail() {
     enabled: isTemplateModalOpen,
   });
 
-  const { data: tabsData } = useQuery<ContactTabsResponse>({
-    queryKey: ["vaults", vaultId, "contacts", cId, "tabs"],
-    queryFn: async () => {
-      const res = await api.contacts.contactsTabsList(
-        String(vaultId),
-        String(cId),
-      );
-      return res.data!;
-    },
-    enabled: !!vaultId && !!cId && !!contact,
-  });
+  const { data: tabsData, isPending: layoutPending } =
+    useQuery<ContactTabsResponse>({
+      queryKey: ["vaults", vaultId, "contacts", cId, "tabs"],
+      queryFn: async () => {
+        const res = await api.contacts.contactsTabsList(
+          String(vaultId),
+          String(cId),
+        );
+        return res.data!;
+      },
+      enabled: !!vaultId && !!cId && !!contact,
+    });
 
   const {
     data: metThroughContacts = [],
@@ -841,118 +974,366 @@ export default function ContactDetail() {
       });
       return res.data ?? [];
     },
-    enabled: isEditModalOpen,
+    enabled: editSession !== undefined,
   });
 
-  const updateContactMutation = useMutation({
-    mutationFn: async (operation: UpdateContactMutationOperation) => {
-      const response = await api.contacts.contactsUpdate(
-        operation.contact.vaultId,
-        operation.contact.contactId,
-        operation.request,
-      );
-      if (operation.labelIds === undefined) return response;
+  async function refreshProfile(source: ContactQueryScope) {
+    const { vaultId } = source;
+    cancelCalendarReads(queryClient, source);
+    await Promise.all([
+      // The vault contacts prefix already refreshes the profile and its
+      // modules. A second invalidation restarts their in-flight requests.
+      invalidateContactQueries(queryClient, [vaultId]),
+      invalidateFeedQueries(queryClient, {
+        vaultIds: [vaultId],
+        contacts: [],
+      }),
+      invalidateCalendarQueries(queryClient, {
+        vaultIds: [vaultId],
+        contacts: [],
+      }),
+      invalidateReminderQueries(queryClient, {
+        vaultIds: [vaultId],
+        contacts: [],
+      }),
+      refreshMostConsultedProjections(queryClient, [{ vaultId }]),
+    ]);
+  }
 
-      const currentAssignments =
-        queryClient.getQueryData<ContactLabel[]>(
-          contactLabelAssignmentsQueryKey(
-            operation.contact.vaultId,
-            operation.contact.contactId,
-          ),
-        ) ?? [];
-      const syncPlan = buildContactLabelSyncPlan(
-        currentAssignments,
-        operation.labelIds,
+  function acceptProfileSave(save: PendingProfileSave, ids: readonly number[]) {
+    // Read order is independent of insertion order. Never guess which of
+    // two equal dates was removed while this save was in flight.
+    if (
+      ids.length !== save.dates.filter((date) => date.id === undefined).length
+    )
+      throw new Error(t("common.error"));
+    const dates = committedImportantDateDrafts(save.dates, ids);
+    if (editor.isCurrent(save.contact)) {
+      editor.open(
+        {
+          dates,
+          profile: save.request,
+          labels: save.labels,
+          savedRevision: save.profileRevision,
+          timeZone: editSession?.value.timeZone,
+        },
+        save.contact,
       );
-      try {
-        await Promise.all([
-          ...syncPlan.addLabelIds.map((labelId) =>
-            api.contactLabels.contactsLabelsCreate(
-              operation.contact.vaultId,
-              operation.contact.contactId,
+      if (ids.length && editForm.current) {
+        editForm.current.setFieldValue(
+          "important_dates",
+          restoreImportantDateIDs(
+            dates,
+            editForm.current.getFieldValue("important_dates") ?? [],
+          ),
+        );
+      }
+    }
+    return dates;
+  }
+
+  const writer = contactCalendarWriter(contactScope);
+  function requireCurrentWriter() {
+    if (!writer.current()) throw new Error(t("common.error"));
+  }
+
+  async function saveProfile(operation: SaveProfileOperation) {
+    // Retrying a label alone must not emit another profile update or DAV push.
+    if (!operation.request) return;
+    const { contact, profileRevision } = operation;
+    const { vaultId, contactId } = contact;
+    let save = pendingSaves.current.get(contact);
+    if (save?.correctable) {
+      // A new sequence would let this old draft overwrite a concurrent
+      // profile change made while the user was correcting the draft.
+      save = {
+        ...operation,
+        request: {
+          ...operation.request,
+          submission_id: save.request.submission_id,
+        },
+      };
+      pendingSaves.current.set(contact, save);
+    } else if (
+      !save ||
+      save.resolving ||
+      save.profileRevision !== profileRevision
+    ) {
+      if (save) save.resolving = true;
+      // A changed draft cannot blindly replay the old request. Resolve it
+      // under the contact lock before deciding which rows still need inserts.
+      const { data } = await api.contacts.contactsProfileSubmissionsCreate(
+        vaultId,
+        contactId,
+        { previous_submission_id: save?.request.submission_id },
+      );
+      requireCurrentWriter();
+      if (!data?.submission_id) throw new Error(t("common.error"));
+      const request = {
+        ...operation.request,
+        submission_id: data.submission_id,
+      };
+      let dates = operation.dates;
+      if (save && data.previous_committed) {
+        request.changed_fields = changedProfileFields(save.request, request);
+        const baseline = acceptProfileSave(
+          save,
+          data.created_important_date_ids ?? [],
+        );
+        dates = submittedImportantDateDrafts(
+          baseline,
+          restoreImportantDateIDs(baseline, dates),
+        );
+        request.important_date_changes = buildImportantDateChanges(
+          baseline,
+          dates,
+        );
+      }
+      save = { ...operation, dates, request };
+      pendingSaves.current.set(contact, save);
+    }
+    const response = await api.contacts.contactsUpdate(
+      vaultId,
+      contactId,
+      save.request,
+    );
+    requireCurrentWriter();
+    acceptProfileSave(save, response.data?.created_important_date_ids ?? []);
+    pendingSaves.current.delete(contact);
+  }
+
+  async function saveLabels(operation: SaveProfileOperation) {
+    if (operation.labelIds === undefined) return;
+    const { labels, contact } = operation;
+    const { vaultId, contactId } = contact;
+    const reserve = async (labelId: number, previous?: string) => {
+      requireCurrentWriter();
+      const { data } = await api.contacts.contactsProfileSubmissionsCreate(
+        vaultId,
+        contactId,
+        { kind: "label", target_id: labelId, previous_submission_id: previous },
+      );
+      requireCurrentWriter();
+      if (!data?.submission_id) throw new Error(t("common.error"));
+      return { key: data.submission_id, committed: data.previous_committed };
+    };
+
+    // A GET can still precede a timed-out POST or DELETE. Under the
+    // contact lock, either confirm that write or cancel it before we
+    // compare assignments. Only advance the baseline on confirmation.
+    const reserved = new Map<number, string>();
+    for (const [id, pending] of labels.uncertain) {
+      const { key, committed } = await reserve(id, pending.key);
+      if (committed && pending.last) {
+        acceptLabelSelection(labels, id, pending.selected);
+      }
+      // Keep the original key while the change still needs a write. If
+      // another reservation or the assignment read fails, resolving it
+      // again preserves the original order instead of starting a new edit.
+      if (
+        committed ||
+        labels.accepted.has(id) === operation.labelIds.includes(id)
+      ) {
+        labels.uncertain.delete(id);
+      }
+      reserved.set(id, key);
+    }
+
+    const changes = changedContactLabels(labels, operation.labelIds);
+    if (!changes.length) return;
+    // Bypass a stale or in-flight module query. Retry only unresolved
+    // changes against current assignment IDs, even after cache eviction.
+    const assignments = await contactLabelAssignmentsQuery(contact).queryFn();
+    requireCurrentWriter();
+    const plan = buildContactLabelSyncPlan(assignments, changes);
+    const results = await Promise.allSettled(
+      plan.map(async ({ labelId, selected, add, removeAssignmentIds }) => {
+        // Legacy duplicates need one receipt per conditional deletion.
+        const write = async (last: boolean, removeId?: number) => {
+          const key = reserved.get(labelId) ?? (await reserve(labelId)).key;
+          reserved.delete(labelId);
+          const params = { headers: { "Idempotency-Key": key } };
+          labels.uncertain.set(labelId, { key, selected, last });
+          if (removeId === undefined) {
+            await api.contactLabels.contactsLabelsCreate(
+              vaultId,
+              contactId,
               { label_id: labelId },
-            ),
-          ),
-          ...syncPlan.removeAssignmentIds.map((assignmentId) =>
-            api.contactLabels.contactsLabelsDelete(
-              operation.contact.vaultId,
-              operation.contact.contactId,
-              assignmentId,
-            ),
-          ),
-        ]);
+              params,
+            );
+          } else {
+            await api.contactLabels.contactsLabelsDelete(
+              vaultId,
+              contactId,
+              removeId,
+              { expected_label_id: labelId },
+              params,
+            );
+          }
+          labels.uncertain.delete(labelId);
+        };
+        if (add) await write(true);
+        for (const [index, id] of removeAssignmentIds.entries()) {
+          await write(index === removeAssignmentIds.length - 1, id);
+        }
+        // A fresh read may already match the requested selection.
+        labels.uncertain.delete(labelId);
+        acceptLabelSelection(labels, labelId, selected);
+      }),
+    );
+    // An earlier timeout must not mask a definitive rejection on another label.
+    for (const result of results) {
+      if (result.status === "rejected" && isLabelConflict(result.reason)) {
+        throw result.reason;
+      }
+    }
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
+  }
+
+  async function recoverContact(
+    source: ContactQueryScope,
+    kind: "profile" | "favorite",
+  ) {
+    const { vaultId, contactId } = source;
+    const queryKey = ["vaults", vaultId, "contacts", contactId];
+    if (kind === "favorite") {
+      // A catch-up may already be refreshing the dates. Let it publish first,
+      // even if its read predates the favorite write. Starting another detail
+      // request here would count an extra visit.
+      const detail = queryClient.getQueryCache().find({ queryKey, exact: true });
+      if (detail?.state.fetchStatus === "fetching") {
+        await detail.promise?.catch(() => undefined);
+        if (!writer.current()) return;
+      }
+    } else {
+      // The edit snapshot replaces the full profile, including older reads.
+      void queryClient.cancelQueries({ queryKey, exact: true });
+    }
+    void queryClient.invalidateQueries({
+      queryKey,
+      exact: true,
+      refetchType: "none",
+    });
+    const pending = queryClient.getQueryState<Contact>(queryKey);
+    if (!pending?.data) return;
+    try {
+      // Viewers can change their own favorites but cannot read edit snapshots.
+      const { data } =
+        kind === "favorite"
+          ? await api.contacts.contactsFavoriteList(vaultId, contactId)
+          : await api.contacts.contactsEditSnapshotList(vaultId, contactId);
+      if (!writer.current() || pending !== queryClient.getQueryState(queryKey))
+        return;
+      if (typeof data === "boolean") {
+        queryClient.setQueryData<Contact>(queryKey, {
+          ...pending.data,
+          is_favorite: data,
+        });
+        // A favorite read has not refreshed the rest of the profile.
+        void queryClient.invalidateQueries({
+          queryKey,
+          exact: true,
+          refetchType: "none",
+        });
+      } else if (data) {
+        queryClient.setQueryData<Contact>(queryKey, data);
+      }
+    } catch {
+      // Keep the original error and leave the detail stale for a later read.
+      return;
+    }
+  }
+
+  const updateContactMutation = useMutation({
+    ...writer.options,
+    mutationFn: async (operation: SaveProfileOperation) => {
+      requireCurrentWriter();
+      try {
+        await saveProfile(operation);
       } catch (error) {
-        await invalidateContactQueries(queryClient, [
-          operation.contact.vaultId,
-        ]);
+        requireCurrentWriter();
+        const failure = error as APIError | undefined;
+        // A missing date or layout also rolls back the whole profile.
+        // Keep unrelated edits and let the user undo the stale field.
+        const correctable =
+          isCorrectableCalendarError(failure) || failure?.code === "NOT_FOUND";
+        if (correctable) {
+          const pending = pendingSaves.current.get(operation.contact);
+          if (pending && !pending.resolving) pending.correctable = true;
+        } else if (failure?.code === "CONFLICT") {
+          editor.closeSaved(operation.contact);
+          void refreshProfile(operation.contact);
+        }
+        if (correctable || mayHaveCommitted(error)) {
+          // The user may cancel instead of retrying. Refresh the submitted
+          // contact without closing the draft or consuming its reservation.
+          const source = operation.contact;
+          const scopes = { vaultIds: [source.vaultId], contacts: [source] };
+          cancelCalendarReads(queryClient, source);
+          await Promise.all([
+            recoverContact(source, "profile"),
+            invalidateCalendarQueries(queryClient, scopes),
+            invalidateReminderQueries(queryClient, scopes),
+          ]);
+        }
         throw error;
       }
-      return response;
+      requireCurrentWriter();
+      try {
+        await saveLabels(operation);
+      } catch (error) {
+        if (writer.current() && isLabelConflict(error)) {
+          editor.closeSaved(operation.contact);
+        }
+        throw error;
+      } finally {
+        if (writer.current()) await refreshProfile(operation.contact);
+      }
     },
-    onSuccess: async (_, operation) => {
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: [
-            "vaults",
-            operation.contact.vaultId,
-            "contacts",
-            operation.contact.contactId,
-          ],
-        }),
-        invalidateContactQueries(queryClient, [operation.contact.vaultId]),
-        invalidateFeedQueries(queryClient, {
-          vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
-        }),
-        invalidateCalendarQueries(queryClient, {
-          vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
-        }),
-        invalidateReminderQueries(queryClient, {
-          vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
-        }),
-        refreshMostConsultedProjections(queryClient, [
-          { vaultId: operation.contact.vaultId },
-        ]),
-      ]);
+    onSuccess: (_, operation) => {
+      if (!writer.current()) return;
       message.success(t("contact.detail.edit_success"));
-      setIsEditModalOpen(false);
+      if (editRevision.current === operation.revision) {
+        editor.closeSaved(operation.contact);
+      }
+    },
+    onSettled: (_, __, operation) => {
+      if (saving.current === operation.contact) saving.current = undefined;
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("common.error"));
     },
   });
 
   const promoteRelationshipContactMutation = useMutation({
-    mutationFn: (operation: UpdateContactMutationOperation) =>
-      api.contacts.contactsUpdate(
+    ...writer.options,
+    mutationFn: (operation: UpdateContactMutationOperation) => {
+      requireCurrentWriter();
+      return api.contacts.contactsUpdate(
         operation.contact.vaultId,
         operation.contact.contactId,
         operation.request,
-      ),
+      );
+    },
     onSuccess: async (_, operation) => {
+      if (!writer.current()) return;
       await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: [
-            "vaults",
-            operation.contact.vaultId,
-            "contacts",
-            operation.contact.contactId,
-          ],
-        }),
         invalidateContactQueries(queryClient, [operation.contact.vaultId]),
         invalidateFeedQueries(queryClient, {
           vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
+          contacts: [],
         }),
         refreshMostConsultedProjections(queryClient, [
           { vaultId: operation.contact.vaultId },
         ]),
       ]);
+      if (!writer.current()) return;
       message.success(t("contact.needs_verification.promoted"));
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("common.error"));
     },
   });
@@ -961,9 +1342,6 @@ export default function ContactDetail() {
     mutationFn: () =>
       api.contacts.contactsCatchUpCreate(String(vaultId), String(cId)),
     onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["vaults", vaultId, "contacts", cId],
-      });
       queryClient.invalidateQueries({
         queryKey: ["vaults", vaultId, "contacts"],
       });
@@ -995,12 +1373,16 @@ export default function ContactDetail() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (operation: DeleteContactMutationOperation) =>
-      api.contacts.contactsDelete(
+    ...writer.options,
+    mutationFn: (operation: DeleteContactMutationOperation) => {
+      requireCurrentWriter();
+      return api.contacts.contactsDelete(
         operation.contact.vaultId,
         operation.contact.contactId,
-      ),
+      );
+    },
     onSuccess: async (_, operation) => {
+      if (!writer.current()) return;
       const invalidationFilters = { refetchType: "none" } as const;
 
       removeContactFromVaultListCaches(queryClient, operation.contact);
@@ -1026,23 +1408,40 @@ export default function ContactDetail() {
           invalidationFilters,
         ),
       ]);
+      if (!writer.current()) return;
       message.success(t("contact.detail.deleted_success"));
       navigate(operation.contactListUrl);
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("contact.detail.delete_failed"));
     },
   });
 
   const toggleFavoriteMutation = useMutation({
-    mutationFn: () =>
-      api.contacts.contactsFavoriteUpdate(String(vaultId), String(cId)),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["vaults", vaultId, "contacts", cId],
-      });
+    mutationFn: (source: ContactQueryScope & { favorite: boolean }) =>
+      api.contacts.contactsFavoriteUpdate(source.vaultId, source.contactId, {
+        favorite: source.favorite,
+      }),
+    onMutate: () => writer.current,
+    onSuccess: ({ data }, source, isCurrent) => {
+      if (!isCurrent()) return;
+      const queryKey = ["vaults", source.vaultId, "contacts", source.contactId];
+      // An edit snapshot may supersede the refetch below. Keep the viewer's
+      // confirmed favorite without replacing newer profile or calendar data.
+      const favorite = data?.is_favorite;
+      if (favorite !== undefined) {
+        queryClient.setQueryData<Contact>(
+          queryKey,
+          (detail) => detail && { ...detail, is_favorite: favorite },
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey, exact: true });
     },
-    onError: (err: APIError) => {
+    onError: async (err: APIError, source, isCurrent) => {
+      if (!isCurrent?.()) return;
+      if (mayHaveCommitted(err)) await recoverContact(source, "favorite");
+      if (!isCurrent()) return;
       message.error(err.message || t("contact.detail.delete_failed"));
     },
   });
@@ -1062,14 +1461,6 @@ export default function ContactDetail() {
         : { vaultId: operation.contact.vaultId };
 
       await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: [
-            "vaults",
-            operation.contact.vaultId,
-            "contacts",
-            operation.contact.contactId,
-          ],
-        }),
         invalidateContactQueries(queryClient, [operation.contact.vaultId]),
         refreshMostConsultedProjections(queryClient, [projectionChange]),
       ]);
@@ -1098,7 +1489,7 @@ export default function ContactDetail() {
         }),
         invalidateFeedQueries(queryClient, {
           vaultIds: [operation.contact.vaultId],
-          contacts: [operation.contact],
+          contacts: [],
         }),
         refreshMostConsultedProjections(queryClient, [
           { vaultId: operation.contact.vaultId },
@@ -1136,15 +1527,19 @@ export default function ContactDetail() {
   });
 
   const moveContactMutation = useMutation({
-    mutationFn: (operation: MoveContactMutationOperation) =>
-      api.contacts.contactsMoveCreate(
+    ...writer.options,
+    mutationFn: (operation: MoveContactMutationOperation) => {
+      requireCurrentWriter();
+      return api.contacts.contactsMoveCreate(
         operation.source.vaultId,
         operation.source.contactId,
         {
           target_vault_id: operation.target.vaultId,
         },
-      ),
+      );
+    },
     onSuccess: async (_, operation) => {
+      if (!writer.current()) return;
       const affectedScopes = {
         vaultIds: [operation.source.vaultId, operation.target.vaultId],
         contacts: [operation.source, operation.target],
@@ -1193,6 +1588,7 @@ export default function ContactDetail() {
           moveInvalidationFilters,
         ),
       ]);
+      if (!writer.current()) return;
       message.success(t("contact.detail.move_success"));
       setIsMoveModalOpen(false);
       navigate(
@@ -1200,6 +1596,7 @@ export default function ContactDetail() {
       );
     },
     onError: (err: APIError) => {
+      if (!writer.current()) return;
       message.error(err.message || t("common.error"));
     },
   });
@@ -1232,19 +1629,70 @@ export default function ContactDetail() {
   if (!contact) return null;
 
   async function openEditContactModal(): Promise<void> {
+    const source = editor.begin();
     let assignedLabels: ContactLabel[];
+    let snapshot: Contact;
     try {
-      assignedLabels = await queryClient.fetchQuery({
-        queryKey: contactLabelAssignmentsQueryKey(vaultId, cId),
-        queryFn: async () => {
-          const response = await api.contactLabels.contactsLabelsList(
-            vaultId,
-            cId,
+      // A query already in flight can predate a committed save whose
+      // response was lost. Each opening gets its own non-viewing read.
+      const publish = prepareCalendarSnapshot(
+        queryClient,
+        contactImportantDatesQuery(source).queryKey,
+        source,
+        editor.isCurrent,
+      );
+      const detailKey = [
+        "vaults",
+        source.vaultId,
+        "contacts",
+        source.contactId,
+      ];
+      const previous = queryClient.getQueryState<Contact>(detailKey);
+      const [labels, detail] = await Promise.all([
+        queryClient.fetchQuery(contactLabelAssignmentsQuery(source)),
+        api.contacts.contactsEditSnapshotList(source.vaultId, source.contactId),
+      ]);
+      if (!detail.data) throw new Error(t("common.error"));
+      assignedLabels = labels;
+      snapshot = detail.data;
+      const latest = queryClient.getQueryState<Contact>(detailKey);
+      // Snapshots include the viewer's favorite. A pre-existing cache can
+      // predate another window's commit. If a refresh or a local receipt
+      // raced the snapshot, response order alone cannot decide which won.
+      if (previous !== latest) {
+        if (
+          latest?.status !== "success" ||
+          latest.isInvalidated ||
+          replaceEqualDeep(latest.data, {
+            ...snapshot,
+            is_favorite: latest.data?.is_favorite,
+          }) !== latest.data
+        )
+          throw new Error();
+        if (latest.data?.is_favorite !== snapshot.is_favorite) {
+          if (!editor.isCurrent(source)) return;
+          const confirmed = await api.contacts.contactsEditSnapshotList(
+            source.vaultId,
+            source.contactId,
           );
-          return response.data ?? [];
-        },
-      });
+          if (
+            !confirmed.data ||
+            latest !== queryClient.getQueryState(detailKey)
+          )
+            throw new Error();
+          snapshot = confirmed.data;
+        }
+      }
+      publish(snapshot.important_dates ?? []);
+      if (latest?.data) {
+        // Only a request already in flight before opening can safely be
+        // superseded. A later refresh can carry another window's new choice.
+        if (previous === latest && latest.fetchStatus !== "idle")
+          void queryClient.cancelQueries({ queryKey: detailKey, exact: true });
+        queryClient.setQueryData<Contact>(detailKey, snapshot);
+      }
     } catch (error) {
+      if (!editor.isCurrent(source)) return;
       message.error(
         error instanceof Error && error.message
           ? error.message
@@ -1253,27 +1701,38 @@ export default function ContactDetail() {
       return;
     }
 
-    editForm.setFieldsValue({
-      prefix: contact.prefix,
-      first_name: contact.first_name,
-      middle_name: contact.middle_name,
-      last_name: contact.last_name,
-      suffix: contact.suffix,
-      nickname: contact.nickname,
-      maiden_name: contact.maiden_name,
-      gender_id: contact.gender_id,
-      pronoun_id: contact.pronoun_id,
-      first_met: contactFirstMetToCalendarDate(contact),
-      first_met_through_contact_id: contact.first_met_through_contact_id,
-      last_talked_to: timestampToDateInput(contact.last_talked_to),
-      stay_in_touch_frequency_days: contact.stay_in_touch_frequency_days,
-      needs_verification: contact.needs_verification,
-      important_dates: importantDatesToDrafts(contact.important_dates),
+    if (!editor.isCurrent(source)) return;
+    const drafts = importantDatesToDrafts(snapshot.important_dates ?? []);
+    const values: ContactEditFormValues = {
+      prefix: snapshot.prefix,
+      first_name: snapshot.first_name,
+      middle_name: snapshot.middle_name,
+      last_name: snapshot.last_name,
+      suffix: snapshot.suffix,
+      nickname: snapshot.nickname,
+      maiden_name: snapshot.maiden_name,
+      gender_id: snapshot.gender_id,
+      pronoun_id: snapshot.pronoun_id,
+      first_met: contactFirstMetToCalendarDate(snapshot, dateFormats.tz),
+      first_met_through_contact_id: snapshot.first_met_through_contact_id,
+      last_talked_to: timestampToDateInput(snapshot.last_talked_to),
+      stay_in_touch_frequency_days: snapshot.stay_in_touch_frequency_days,
+      needs_verification: snapshot.needs_verification,
+      important_dates: drafts,
       label_ids: assignedLabels.flatMap((label) =>
         label.label_id === undefined ? [] : [label.label_id],
       ),
-    });
-    setIsEditModalOpen(true);
+    };
+    editor.open(
+      {
+        timeZone: dateFormats.tz,
+        initialValues: values,
+        labels: { accepted: new Set(values.label_ids), uncertain: new Map() },
+        dates: drafts,
+        profile: buildUpdateContactRequest(values, drafts),
+      },
+      source,
+    );
   }
 
   const initials = formatContactInitials(nameOrder, contact);
@@ -1564,14 +2023,27 @@ export default function ContactDetail() {
 
       const Component = MODULE_COMPONENT_MAP[moduleType];
       if (Component) {
-        children.push(
+        const content = (
           <Component
             key={`mod-${mod.id}`}
             {...moduleProps}
             target={
               sourceTarget?.module === moduleType ? sourceTarget : undefined
             }
-          />,
+          />
+        );
+        // The initial layout can replace both section and module IDs.
+        // Keep the lists readable, but don't start a draft on a card
+        // about to unmount. A failed load leaves the fallback usable.
+        children.push(
+          layoutPending &&
+            (moduleType === "important_dates" || moduleType === "reminders") ? (
+            <ConfigProvider key={content.key} componentDisabled>
+              {content}
+            </ConfigProvider>
+          ) : (
+            content
+          ),
         );
       }
     }
@@ -1721,28 +2193,9 @@ export default function ContactDetail() {
                         Object.freeze({
                           contact: createContactQueryScope(vaultId, cId),
                           request: Object.freeze({
-                            first_name: contact.first_name ?? "",
-                            last_name: contact.last_name,
-                            middle_name: contact.middle_name,
-                            nickname: contact.nickname,
-                            maiden_name: contact.maiden_name,
-                            prefix: contact.prefix,
-                            suffix: contact.suffix,
-                            gender_id: contact.gender_id,
-                            pronoun_id: contact.pronoun_id,
-                            template_id: contact.template_id,
                             listed: true,
                             needs_verification: false,
-                            first_met_through_contact_id:
-                              contact.first_met_through_contact_id,
-                            ...buildContactFirstMetRequest(
-                              contactFirstMetToCalendarDate(contact),
-                            ),
-                            last_talked_to: dateInputToTimestamp(
-                              timestampToDateInput(contact.last_talked_to),
-                            ),
-                            stay_in_touch_frequency_days:
-                              contact.stay_in_touch_frequency_days,
+                            changed_fields: ["listed", "needs_verification"],
                           } satisfies UpdateContactRequest),
                         } satisfies UpdateContactMutationOperation),
                       )
@@ -1795,15 +2248,23 @@ export default function ContactDetail() {
             icon={<EditOutlined />}
             type="text"
             size="small"
+            disabled={dateFormats.isPending || dateFormats.isLoadingError}
             onClick={() => void openEditContactModal()}
           >
             {t("common.edit")}
           </Button>
+          {dateFormats.isLoadingError && <ReloadDatePreferences />}
           <Button
             icon={contact.is_favorite ? <StarFilled /> : <StarOutlined />}
             type="text"
             size="small"
-            onClick={() => toggleFavoriteMutation.mutate()}
+            loading={toggleFavoriteMutation.isPending}
+            onClick={() =>
+              toggleFavoriteMutation.mutate({
+                ...contactScope,
+                favorite: !contact.is_favorite,
+              })
+            }
           >
             {contact.is_favorite
               ? t("contact.detail.unfavorite")
@@ -1912,26 +2373,61 @@ export default function ContactDetail() {
       />
 
       <Modal
+        key={editor.modalKey}
         title={t("contact.detail.edit_title")}
-        open={isEditModalOpen}
-        onCancel={() => setIsEditModalOpen(false)}
+        open={editSession !== undefined}
+        onCancel={editor.close}
         footer={null}
         destroyOnClose
       >
-        <Form
-          form={editForm}
+        <Form<ContactEditFormValues>
+          key={editSession?.key}
+          ref={editForm}
+          initialValues={editSession?.value.initialValues}
           layout="vertical"
-          onFinish={(values: ContactEditFormValues) =>
+          onValuesChange={(changed) => {
+            editRevision.current += 1;
+            if (Object.keys(changed).some((field) => field !== "label_ids")) {
+              profileRevision.current = editRevision.current;
+            }
+          }}
+          onFinish={(values: ContactEditFormValues) => {
+            if (
+              !editSession ||
+              !editor.isCurrent(editSession.contact) ||
+              saving.current === editSession.contact
+            )
+              return;
+            const baseline = editSession.value;
+            const draft = buildUpdateContactRequest(values, baseline.dates);
+            const request =
+              baseline.savedRevision === profileRevision.current
+                ? undefined
+                : Object.freeze({
+                    ...draft,
+                    changed_fields: changedProfileFields(
+                      baseline.profile,
+                      draft,
+                    ),
+                  });
+            saving.current = editSession.contact;
             updateContactMutation.mutate(
               Object.freeze({
-                contact: createContactQueryScope(vaultId, cId),
-                request: Object.freeze(
-                  buildUpdateContactRequest(values, contact.important_dates),
+                contact: editSession.contact,
+                request,
+                profileRevision: profileRevision.current,
+                dates: structuredClone(
+                  submittedImportantDateDrafts(
+                    baseline.dates,
+                    values.important_dates ?? [],
+                  ),
                 ),
-                labelIds: values.label_ids,
-              } satisfies UpdateContactMutationOperation),
-            )
-          }
+                revision: editRevision.current,
+                labels: baseline.labels,
+                labelIds: values.label_ids?.slice(),
+              } satisfies SaveProfileOperation),
+            );
+          }}
         >
           <div style={{ display: "flex", gap: 16 }}>
             <Form.Item
@@ -1945,19 +2441,23 @@ export default function ContactDetail() {
               name="first_name"
               label={t("contact.detail.first_name")}
               style={{ flex: 2 }}
-              dependencies={["nickname"]}
+              dependencies={["nickname", ...structuredNameFields]}
               rules={[
-                {
+                ({ getFieldValue }) => ({
                   validator: (_, value) => {
-                    const nickname = editForm.getFieldValue("nickname");
-                    if (!value?.trim() && !nickname?.trim()) {
+                    const nickname = getFieldValue("nickname");
+                    if (
+                      !value?.trim() &&
+                      !nickname?.trim() &&
+                      !retainsStructuredName(getFieldValue)
+                    ) {
                       return Promise.reject(
                         new Error(t("contact.form.name_or_nickname_required")),
                       );
                     }
                     return Promise.resolve();
                   },
-                },
+                }),
               ]}
             >
               <Input />
@@ -1991,19 +2491,23 @@ export default function ContactDetail() {
               name="nickname"
               label={t("contact.detail.nickname")}
               style={{ flex: 1 }}
-              dependencies={["first_name"]}
+              dependencies={["first_name", ...structuredNameFields]}
               rules={[
-                {
+                ({ getFieldValue }) => ({
                   validator: (_, value) => {
-                    const firstName = editForm.getFieldValue("first_name");
-                    if (!value?.trim() && !firstName?.trim()) {
+                    const firstName = getFieldValue("first_name");
+                    if (
+                      !value?.trim() &&
+                      !firstName?.trim() &&
+                      !retainsStructuredName(getFieldValue)
+                    ) {
                       return Promise.reject(
                         new Error(t("contact.form.name_or_nickname_required")),
                       );
                     }
                     return Promise.resolve();
                   },
-                },
+                }),
               ]}
             >
               <Input />
@@ -2055,7 +2559,7 @@ export default function ContactDetail() {
             rules={[
               {
                 validator: (_, drafts) =>
-                  areImportantDateDraftsValid(drafts)
+                  areImportantDateDraftsValid(drafts, editSession?.value.dates)
                     ? Promise.resolve()
                     : Promise.reject(
                         new Error(
@@ -2065,7 +2569,10 @@ export default function ContactDetail() {
               },
             ]}
           >
-            <ContactImportantDatesEditor vaultId={vaultId} />
+            <ContactImportantDatesEditor
+              vaultId={vaultId}
+              timeZone={editSession?.value.timeZone}
+            />
           </Form.Item>
           <div
             style={{
@@ -2092,12 +2599,7 @@ export default function ContactDetail() {
                 extra={t("contact.meeting.first_met_at_help")}
                 style={{ flex: 1 }}
               >
-                <CalendarDatePicker
-                  enableDatePrecision
-                  allowedDatePrecisions={["full", "month", "year"]}
-                  showToday
-                  maxDate={dayjs()}
-                />
+                <ContactFirstMetPicker timeZone={editSession?.value.timeZone} />
               </Form.Item>
               <Form.Item
                 name="first_met_through_contact_id"
@@ -2160,13 +2662,15 @@ export default function ContactDetail() {
             </div>
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <Button onClick={() => setIsEditModalOpen(false)}>
-              {t("common.cancel")}
-            </Button>
+            <Button onClick={editor.close}>{t("common.cancel")}</Button>
             <Button
               type="primary"
               htmlType="submit"
-              loading={updateContactMutation.isPending}
+              loading={
+                updateContactMutation.isPending &&
+                updateContactMutation.variables?.contact ===
+                  editSession?.contact
+              }
             >
               {t("common.save")}
             </Button>
@@ -2440,7 +2944,10 @@ function GenderPronounSelect({
   const { data: items = [], isLoading } = useQuery<PersonalizeItem[]>({
     queryKey: ["vaults", vaultId, "personalize", entity],
     queryFn: async () => {
-      const res = await api.personalize.personalizeDetail2(String(vaultId), entity);
+      const res = await api.personalize.personalizeDetail2(
+        String(vaultId),
+        entity,
+      );
       return res.data ?? [];
     },
   });

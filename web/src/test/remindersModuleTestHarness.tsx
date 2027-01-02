@@ -76,8 +76,13 @@ function isDeleteOperation(
 
 const hoistedMocks = vi.hoisted(() => ({
   apiMock: {
+    contacts: {
+      contactsProfileSubmissionsCreate: vi
+        .fn()
+        .mockResolvedValue({ data: { submission_id: "calendar-save" } }),
+    },
     reminders: {
-      contactsRemindersList: vi.fn(),
+      contactsRemindersList: vi.fn(async () => reminderQueryResult),
       contactsRemindersCreate: vi.fn(),
       contactsRemindersUpdate: vi.fn(),
       contactsRemindersDelete: vi.fn(),
@@ -165,7 +170,12 @@ vi.mock("@tanstack/react-query", () => ({
       isPending: false,
     };
   },
-  useQueryClient: () => ({ invalidateQueries: mutationMock.invalidateQueries }),
+  useQueryClient: () => ({
+    cancelQueries: vi.fn().mockResolvedValue(undefined),
+    getQueryState: vi.fn(),
+    setQueryData: vi.fn(),
+    invalidateQueries: mutationMock.invalidateQueries,
+  }),
 }));
 
 export const reminderAndCalendarKeys = [
@@ -234,7 +244,6 @@ beforeEach(() => {
   mutationMock.pendingDeleteCompletion = undefined;
   reminderQueryResult = { data: [], isLoading: false };
   preferencesQueryResult = { data: undefined };
-  apiMock.reminders.contactsRemindersList.mockResolvedValue({ data: [] });
   apiMock.reminders.contactsRemindersCreate.mockResolvedValue({ data: {} });
   apiMock.reminders.contactsRemindersUpdate.mockResolvedValue({ data: {} });
   apiMock.reminders.contactsRemindersDelete.mockResolvedValue({ data: {} });

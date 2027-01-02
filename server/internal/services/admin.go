@@ -254,7 +254,7 @@ func (s *AdminService) ToggleUser(actorID, targetID string, disabled bool) error
 		return s.db.Model(&user).Update("disabled", false).Error
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := ensureUserIsNotSoleVaultManager(tx, user.ID); err != nil {
+		if err := ensureUserIsNotSoleVaultManager(tx, tx.Where("user_id = ?", user.ID)); err != nil {
 			return err
 		}
 		return tx.Model(&user).Update("disabled", true).Error
@@ -322,6 +322,16 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 	var fileUUIDs []string
 	err := companyEmploymentTransaction(s.db, func(tx *gorm.DB) error {
 		fileUUIDs = nil // A retry must only publish file removals from its committed attempt.
+		// A vault invitation can leave the only home-account user in other
+		// accounts' vaults. Lock those memberships before the cascade locks
+		// users, so audience writes cannot select a departing recipient.
+		// Only surviving vaults need another manager.
+		homeVaults := tx.Model(&models.Vault{}).Select("id").Where("account_id = ?", user.AccountID)
+		external := tx.Where("user_id = ? AND vault_id NOT IN (?)", user.ID, homeVaults)
+		if err := ensureUserIsNotSoleVaultManager(tx, external); err != nil {
+			return err
+		}
+
 		// Collect physical file paths while the rows still exist; the files
 		// themselves are removed only after the transaction commits.
 		if err := tx.Model(&models.File{}).
@@ -331,66 +341,11 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 			return fmt.Errorf("collect user files: %w", err)
 		}
 
-		var vaults []models.Vault
-		if err := tx.Where("account_id = ?", user.AccountID).Order("id ASC").Find(&vaults).Error; err != nil {
+		if err := deleteAccountVaults(tx, user.AccountID); err != nil {
 			return err
 		}
 
-		for _, v := range vaults {
-			if err := s.deleteVaultData(tx, v.ID); err != nil {
-				return fmt.Errorf("delete vault %s data: %w", v.ID, err)
-			}
-		}
-
-		groupTypeSubquery := tx.Model(&models.GroupType{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("group_type_id IN (?)", groupTypeSubquery).Delete(&models.GroupTypeRole{}).Error; err != nil {
-			return fmt.Errorf("delete group type roles: %w", err)
-		}
-
-		relGroupTypeSubquery := tx.Model(&models.RelationshipGroupType{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("relationship_group_type_id IN (?)", relGroupTypeSubquery).Delete(&models.RelationshipType{}).Error; err != nil {
-			return fmt.Errorf("delete relationship types: %w", err)
-		}
-
-		callReasonTypeSubquery := tx.Model(&models.CallReasonType{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("call_reason_type_id IN (?)", callReasonTypeSubquery).Delete(&models.CallReason{}).Error; err != nil {
-			return fmt.Errorf("delete call reasons: %w", err)
-		}
-
-		postTemplateSubquery := tx.Model(&models.PostTemplate{}).Select("id").Where("account_id = ?", user.AccountID)
-		if err := tx.Where("post_template_id IN (?)", postTemplateSubquery).Delete(&models.PostTemplateSection{}).Error; err != nil {
-			return fmt.Errorf("delete post template sections: %w", err)
-		}
-
-		accountTables := []interface{}{
-			&models.Invitation{},
-			&models.AccountMembership{},
-			&models.AccountCurrency{},
-			&models.TaskStatus{},
-			&models.ContactAction{},
-			&models.Gender{},
-			&models.Pronoun{},
-			&models.AddressType{},
-			&models.PetCategory{},
-			&models.ContactInformationType{},
-			&models.RelationshipGroupType{},
-			&models.CallReasonType{},
-			&models.Religion{},
-			&models.Emotion{},
-			&models.GiftOccasion{},
-			&models.GiftState{},
-			&models.PostTemplate{},
-			&models.GroupType{},
-			&models.SyncToken{},
-		}
-
-		for _, model := range accountTables {
-			if err := tx.Where("account_id = ?", user.AccountID).Delete(model).Error; err != nil {
-				return fmt.Errorf("delete account data for %T: %w", model, err)
-			}
-		}
-
-		if err := tx.Where("account_id = ?", user.AccountID).Delete(&models.Vault{}).Error; err != nil {
+		if err := deleteAccountSettings(tx, user.AccountID); err != nil {
 			return err
 		}
 
@@ -416,11 +371,68 @@ func (s *AdminService) deleteEntireAccount(user models.User) error {
 	return s.removeFiles(fileUUIDs)
 }
 
+// Both self-service and administrative deletion must remove account
+// settings after vaults, before the account can be deleted with foreign keys.
+func deleteAccountSettings(tx *gorm.DB, accountID string) error {
+	groupTypeSubquery := tx.Model(&models.GroupType{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("group_type_id IN (?)", groupTypeSubquery).Delete(&models.GroupTypeRole{}).Error; err != nil {
+		return fmt.Errorf("delete group type roles: %w", err)
+	}
+
+	relGroupTypeSubquery := tx.Model(&models.RelationshipGroupType{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("relationship_group_type_id IN (?)", relGroupTypeSubquery).Delete(&models.RelationshipType{}).Error; err != nil {
+		return fmt.Errorf("delete relationship types: %w", err)
+	}
+
+	callReasonTypeSubquery := tx.Model(&models.CallReasonType{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("call_reason_type_id IN (?)", callReasonTypeSubquery).Delete(&models.CallReason{}).Error; err != nil {
+		return fmt.Errorf("delete call reasons: %w", err)
+	}
+
+	postTemplateSubquery := tx.Model(&models.PostTemplate{}).Select("id").Where("account_id = ?", accountID)
+	if err := tx.Where("post_template_id IN (?)", postTemplateSubquery).Delete(&models.PostTemplateSection{}).Error; err != nil {
+		return fmt.Errorf("delete post template sections: %w", err)
+	}
+
+	accountTables := []interface{}{
+		&models.Invitation{},
+		&models.AccountMembership{},
+		&models.AccountCurrency{},
+		&models.TaskStatus{},
+		&models.ContactAction{},
+		&models.Gender{},
+		&models.Pronoun{},
+		&models.AddressType{},
+		&models.PetCategory{},
+		&models.ContactInformationType{},
+		&models.RelationshipGroupType{},
+		&models.CallReasonType{},
+		&models.Religion{},
+		&models.Emotion{},
+		&models.GiftOccasion{},
+		&models.GiftState{},
+		&models.PostTemplate{},
+		&models.GroupType{},
+		&models.SyncToken{},
+	}
+
+	for _, model := range accountTables {
+		if err := tx.Where("account_id = ?", accountID).Delete(model).Error; err != nil {
+			return fmt.Errorf("delete account data for %T: %w", model, err)
+		}
+	}
+
+	return nil
+}
+
 // deleteUserOnly removes only the user record and their personal data (notification channels,
 // WebAuthn credentials, etc.) without touching the shared account, vaults, or contacts.
 func (s *AdminService) deleteUserOnly(user models.User) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := ensureUserIsNotSoleVaultManager(tx, user.ID); err != nil {
+		if err := ensureUserIsNotSoleVaultManager(tx, tx.Where("user_id = ?", user.ID)); err != nil {
+			return err
+		}
+		if err := lockReminderUsers(tx.Where("id = ?", user.ID)); err != nil {
 			return err
 		}
 		if err := s.deleteUserDirectData(tx, user.ID); err != nil {
@@ -431,10 +443,8 @@ func (s *AdminService) deleteUserOnly(user models.User) error {
 }
 
 func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
-	// UserNotificationSent has no user_id; it links through UserNotificationChannel
-	channelSubquery := tx.Model(&models.UserNotificationChannel{}).Select("id").Where("user_id = ?", userID)
-	if err := tx.Where("user_notification_channel_id IN (?)", channelSubquery).Delete(&models.UserNotificationSent{}).Error; err != nil {
-		return fmt.Errorf("delete user notification sent: %w", err)
+	if err := deleteReminderRecipientData(tx, userID); err != nil {
+		return fmt.Errorf("delete reminder recipient data: %w", err)
 	}
 
 	userTables := []interface{}{
@@ -442,7 +452,6 @@ func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
 		&models.AuthActionToken{},
 		&models.PersonalAccessToken{},
 		&models.MoodTrackingEvent{},
-		&models.UserNotificationChannel{},
 		&models.UserToken{},
 		&models.WebAuthnCredential{},
 		&models.UserVault{},
@@ -453,12 +462,6 @@ func (s *AdminService) deleteUserDirectData(tx *gorm.DB, userID string) error {
 		}
 	}
 	return nil
-}
-
-// Use the same company/contact lock order and complete cascade as vault deletion
-// and account cancellation; a separate child list previously missed jobs.
-func (s *AdminService) deleteVaultData(tx *gorm.DB, vaultID string) error {
-	return deleteVaultCascade(tx, vaultID)
 }
 
 func (s *AdminService) deleteContactData(tx *gorm.DB, contactID string) error {
@@ -472,16 +475,8 @@ func (s *AdminService) deleteContactData(tx *gorm.DB, contactID string) error {
 			return fmt.Errorf("delete note file references: %w", err)
 		}
 	}
-	// Reminder schedules and selected recipients depend on ContactReminder.
-	if err := tx.Where("contact_reminder_id IN (?)",
-		tx.Model(&models.ContactReminder{}).Select("id").Where("contact_id = ?", contactID),
-	).Delete(&models.ContactReminderScheduled{}).Error; err != nil {
-		return fmt.Errorf("delete scheduled reminders: %w", err)
-	}
-	if err := tx.Where("contact_reminder_id IN (?)",
-		tx.Model(&models.ContactReminder{}).Select("id").Where("contact_id = ?", contactID),
-	).Delete(&models.ContactReminderSelectedUser{}).Error; err != nil {
-		return fmt.Errorf("delete selected reminder recipients: %w", err)
+	if err := deleteReminderDependents(tx, tx.Where("contact_id = ?", contactID)); err != nil {
+		return fmt.Errorf("delete reminder data: %w", err)
 	}
 	goalSubquery := tx.Model(&models.Goal{}).Select("id").Where("contact_id = ?", contactID)
 	if err := tx.Where("goal_id IN (?)", goalSubquery).Delete(&models.Streak{}).Error; err != nil {

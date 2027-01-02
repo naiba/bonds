@@ -37,13 +37,12 @@ func TestContactMoveHydrationFailureRollsBackBeforePostCommitMaintenance(t *test
 	}
 	forcedErr := errors.New("forced target contact hydration failure")
 	const callbackName = "contact_move_target_contact_hydration_failure"
-	contactQueryCount := 0
 	if err := ctx.db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
-		if tx.Statement.Table != "contacts" {
-			return
-		}
-		contactQueryCount++
-		if contactQueryCount == 2 {
+		// GORM also fires query callbacks while building the calendar ownership
+		// subquery. Fail the actual response read inside the move transaction.
+		_, hydratesContact := tx.Statement.Dest.(*models.Contact)
+		_, loadsFirstMetThrough := tx.Statement.Preloads["FirstMetThrough"]
+		if !tx.DryRun && hydratesContact && loadsFirstMetThrough {
 			tx.AddError(forcedErr)
 		}
 	}); err != nil {

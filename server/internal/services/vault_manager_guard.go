@@ -32,10 +32,9 @@ func ensureAnotherVaultManager(tx *gorm.DB, vaultID string, excludedMembershipID
 // ensureUserIsNotSoleVaultManager protects account- and instance-level user
 // deletion paths. Vault rows are locked in a stable order to avoid deadlocks
 // when two users share more than one vault.
-func ensureUserIsNotSoleVaultManager(tx *gorm.DB, userID string) error {
+func ensureUserIsNotSoleVaultManager(tx, scope *gorm.DB) error {
 	var memberships []models.UserVault
-	if err := tx.Where("user_id = ?", userID).
-		Order("vault_id ASC").Find(&memberships).Error; err != nil {
+	if err := scope.Order("vault_id ASC").Find(&memberships).Error; err != nil {
 		return err
 	}
 
@@ -57,7 +56,7 @@ func ensureUserIsNotSoleVaultManager(tx *gorm.DB, userID string) error {
 	}
 	for _, membership := range memberships {
 		var current models.UserVault
-		if err := tx.Where("id = ? AND user_id = ? AND vault_id = ?", membership.ID, userID, membership.VaultID).
+		if err := tx.Where("id = ? AND user_id = ? AND vault_id = ?", membership.ID, membership.UserID, membership.VaultID).
 			First(&current).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
 				continue

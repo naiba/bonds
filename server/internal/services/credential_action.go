@@ -210,8 +210,22 @@ func (s *CredentialActionService) ConfirmEmailChange(raw string) error {
 		if err := tx.Model(&models.User{}).Where("id = ?", action.UserID).Updates(map[string]interface{}{"email": action.TargetEmail, "email_verified_at": now, "email_ownership_unproven": false, "auth_version": gorm.Expr("auth_version + 1")}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&models.UserNotificationChannel{}).Where("user_id = ? AND type = ? AND LOWER(content) = LOWER(?)", action.UserID, "email", user.Email).Update("content", action.TargetEmail).Error; err != nil {
+		// The account address can change back while a delivery is being
+		// recorded. Advance each channel's period under the same lock as Toggle.
+		var channels []models.UserNotificationChannel
+		if err := reminderWrite(tx).Select("id", "failure_reset_at").
+			Where("user_id = ? AND type = ? AND LOWER(content) = LOWER(?)", action.UserID, "email", user.Email).
+			Order("id").Find(&channels).Error; err != nil {
 			return err
+		}
+		for i := range channels {
+			ch := &channels[i]
+			if err := tx.Model(ch).Updates(map[string]any{
+				"content": action.TargetEmail, "fails": 0, "disabled_by_failures": false,
+				"failure_reset_at": nextFailureReset(ch.FailureResetAt, now),
+			}).Error; err != nil {
+				return err
+			}
 		}
 		return tx.Where("user_id = ?", action.UserID).Delete(&models.PersonalAccessToken{}).Error
 	})

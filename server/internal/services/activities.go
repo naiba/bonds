@@ -106,7 +106,7 @@ func (s *ActivityService) CreateForUser(vaultID, userID string, req dto.Activity
 		event.SubjectUserID = &userID
 		event.SubjectUserName = &subjectName
 	}
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
+	if err := CalendarWriteTransaction(s.db, func(tx *gorm.DB) error {
 		live, err := lockContentContacts(tx, vaultID, contactIDs, req.Description, event.DescriptionFormat)
 		if err != nil {
 			return err
@@ -114,7 +114,7 @@ func (s *ActivityService) CreateForUser(vaultID, userID string, req dto.Activity
 		if err := validateContentMentions(req.Description, event.DescriptionFormat, "", "", live); err != nil {
 			return err
 		}
-		if err := tx.Create(&event).Error; err != nil {
+		if err := models.CreateCalendarRecord(tx, vaultID, &event); err != nil {
 			return err
 		}
 		if err := syncContentFileReferences(tx, vaultID, models.ContentOwnerActivity, event.ID, req.Description, event.DescriptionFormat); err != nil {
@@ -123,7 +123,7 @@ func (s *ActivityService) CreateForUser(vaultID, userID string, req dto.Activity
 		if err := replaceActivityParticipants(tx, event.ID, contactIDs); err != nil {
 			return err
 		}
-		if err := updateInteractionLastTalkedTo(tx, event.ActivityTypeID, event.StartDate, contactIDs); err != nil {
+		if err := updateInteractionLastTalkedTo(tx, vaultID, event.ActivityTypeID, event.StartDate, contactIDs); err != nil {
 			return err
 		}
 		if s.feedRecorder != nil && req.PrimaryContactID != "" {
@@ -205,6 +205,7 @@ func (s *ActivityService) UpdateForUser(vaultID, userID string, id uint, req dto
 		if err := validateContentMentions(req.Description, replacement.DescriptionFormat, ptrToStr(stored.Description), stored.DescriptionFormat, live); err != nil {
 			return err
 		}
+		replacement.UUID = stored.UUID
 		if err := tx.Save(&replacement).Error; err != nil {
 			return err
 		}
@@ -214,7 +215,7 @@ func (s *ActivityService) UpdateForUser(vaultID, userID string, id uint, req dto
 		if err := replaceActivityParticipantsLocked(tx, id, contactIDs); err != nil {
 			return err
 		}
-		return updateInteractionLastTalkedTo(tx, replacement.ActivityTypeID, replacement.StartDate, contactIDs)
+		return updateInteractionLastTalkedTo(tx, vaultID, replacement.ActivityTypeID, replacement.StartDate, contactIDs)
 	}); err != nil {
 		return nil, err
 	}
@@ -430,7 +431,7 @@ func (s *ActivityService) currentUserSubjectName(vaultID, userID string) (string
 	return name, nil
 }
 
-func updateInteractionLastTalkedTo(tx *gorm.DB, typeID *uint, happenedAt *time.Time, contactIDs []string) error {
+func updateInteractionLastTalkedTo(tx *gorm.DB, vaultID string, typeID *uint, happenedAt *time.Time, contactIDs []string) error {
 	if typeID == nil || happenedAt == nil || len(contactIDs) == 0 {
 		return nil
 	}
@@ -441,8 +442,7 @@ func updateInteractionLastTalkedTo(tx *gorm.DB, typeID *uint, happenedAt *time.T
 	if !eventType.CountsAsInteraction {
 		return nil
 	}
-	return tx.Model(&models.Contact{}).Where("id IN ? AND (last_talked_to IS NULL OR last_talked_to < ?)", contactIDs, *happenedAt).
-		Update("last_talked_to", *happenedAt).Error
+	return advanceContactsLastTalkedTo(tx, vaultID, contactIDs, *happenedAt, false)
 }
 
 func replaceActivityParticipants(tx *gorm.DB, activityID uint, contactIDs []string) error {

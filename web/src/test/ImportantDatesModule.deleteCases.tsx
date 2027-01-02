@@ -108,7 +108,9 @@ describe("ImportantDatesModule delete mutations", () => {
     rerenderModule({ vaultId: 404, contactId: 505 });
     await completePendingDelete();
 
-    expect(apiMock.contactsDatesDelete).toHaveBeenCalledWith("101", "202", 1);
+    expect(apiMock.contactsDatesDelete).toHaveBeenCalledWith("101", "202", 1, {
+      headers: { "Idempotency-Key": "calendar-save" },
+    });
     expect(mutationMock.deleteExecution).toHaveBeenCalledWith({
       kind: "delete",
       source: { vaultId: "101", contactId: "202" },

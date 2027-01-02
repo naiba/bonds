@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/naiba/bonds/internal/dto"
 	"github.com/naiba/bonds/internal/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrAddressNotFound = errors.New("address not found")
@@ -160,7 +162,7 @@ func (s *AddressService) Create(contactID, vaultID string, req dto.CreateAddress
 	isPast := req.IsPastAddress || req.DateTo != nil
 
 	var pivot models.ContactAddress
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.davPushService.writeContact(s.db, vaultID, func(tx *gorm.DB, pub *DavPublication) error {
 		if err := lockContactsBelongToVault(tx, []string{contactID}, vaultID); err != nil {
 			return err
 		}
@@ -191,12 +193,11 @@ func (s *AddressService) Create(contactID, vaultID string, req dto.CreateAddress
 				return err
 			}
 		}
-		return nil
+		return pub.queueLocalDetail(tx, contactID, vaultID, davAddress)
 	})
 	if err != nil {
 		return nil, err
 	}
-	pushContactDetailChange(s.davPushService, vaultID, contactID)
 
 	// Coordinates the caller already knows are kept as given — spending a
 	// provider request to second-guess them would make POST and PUT disagree
@@ -217,27 +218,90 @@ func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID st
 	if addressTextIsBlank(req.Line1, req.Line2, req.City, req.Province, req.PostalCode, req.Country) {
 		return nil, ErrAddressEmpty
 	}
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return nil, err
-	}
-	pivot, err := findContactAddress(s.db, id, historyID, contactID)
+	runtime := s.geocodingSnapshot()
+	var address models.Address
+	var pivot *models.ContactAddress
+	var needsGeocoding bool
+	err := s.davPushService.writeContact(s.db, vaultID, func(tx *gorm.DB, pub *DavPublication) error {
+		// Take all parent locks in merge order before locking the history
+		// and shared address. A split can remove an owner while we wait.
+		owners := tx.Model(&models.ContactAddress{}).Select("contact_id").Where("address_id = ?", id)
+		var locked []string
+		if err := tx.Model(&models.Contact{}).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where("vault_id = ? AND (id = ? OR id IN (?))", vaultID, contactID, owners).Order("id").Pluck("id", &locked).Error; err != nil {
+			return err
+		}
+		var err error
+		pivot, err = lockAddressHistory(tx, id, historyID, contactID, vaultID, &address)
+		if err != nil {
+			return err
+		}
+		// A device can change comma roles without changing the street text.
+		// Compute the replacement from the locked row, never a stale preload.
+		var exportChanged bool
+		needsGeocoding, exportChanged = applyAddressEdit(&address, req, runtime)
+		pivot.IsPastAddress = req.IsPastAddress || req.DateTo != nil
+		pivot.DateFrom = req.DateFrom
+		pivot.DateTo = req.DateTo
+		if err := updateContactRecord(tx.Where("address_id = ?", id), pivot, contactID, vaultID, ErrAddressNotFound, "is_past_address", "date_from", "date_to"); err != nil {
+			return err
+		}
+		if err := tx.Model(&address).Select("component_lists", "line1", "line2", "city", "province", "postal_code", "country", "address_type_id", "latitude", "longitude", "updated_at").Updates(&address).Error; err != nil {
+			return err
+		}
+		if !exportChanged {
+			return nil
+		}
+		var linked []string
+		if err := tx.Model(&models.Contact{}).Where("vault_id = ? AND id IN (?)", vaultID, owners).Order("id").Pluck("id", &linked).Error; err != nil {
+			return err
+		}
+		for _, owner := range linked {
+			if _, ok := slices.BinarySearch(locked, owner); !ok {
+				return ErrAddressNotFound
+			}
+			if err := pub.queueLocalDetail(tx, owner, vaultID, davAddress); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	var address models.Address
-	if err := s.db.First(&address, id).Error; err != nil {
-		return nil, ErrAddressNotFound
+	// Re-geocode when the address actually moved — and also when it has no
+	// coordinates at all, because "arrive back at the coordinates already
+	// stored" is no reason to skip when nothing is stored: an address created
+	// while the provider was down would otherwise never get a pin without the
+	// user mangling its text and changing it back.
+	if needsGeocoding {
+		s.tryGeocode(&address, runtime)
 	}
-	runtime := s.geocodingSnapshot()
 
+	resp := toAddressResponse(&address, pivot)
+	return &resp, nil
+}
+
+// Only changes to the five exported components affect the CardDAV revision.
+func applyAddressEdit(address *models.Address, req dto.UpdateAddressRequest, runtime geocodingRuntime) (geocode, exportChanged bool) {
 	// Remember where the address was before it is overwritten, so an edit that
 	// does not move it keeps its coordinates. The address form does not send
 	// latitude or longitude, so assigning them straight from the request would
 	// erase the geocode on every save and nothing would ever recompute it.
-	previousQuery := geocodeQuery(&address, runtime.precision)
+	previousQuery := geocodeQuery(address, runtime.precision)
 	previousLatitude, previousLongitude := address.Latitude, address.Longitude
 
+	// Local text replaces only the list boundaries of changed ADR components.
+	for i, pair := range [][2]string{{ptrToStr(address.Line1), req.Line1}, {ptrToStr(address.City), req.City}, {ptrToStr(address.Province), req.Province}, {ptrToStr(address.PostalCode), req.PostalCode}, {ptrToStr(address.Country), req.Country}} {
+		if pair[0] != pair[1] {
+			exportChanged = true
+			delete(address.ComponentLists, i+2)
+		}
+	}
+	if len(address.ComponentLists) == 0 {
+		address.ComponentLists = nil
+	}
 	address.Line1 = strPtrOrNil(req.Line1)
 	address.Line2 = strPtrOrNil(req.Line2)
 	address.City = strPtrOrNil(req.City)
@@ -249,7 +313,7 @@ func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID st
 	// A cosmetic edit is not a move: trailing whitespace or a change of case
 	// would be asked of the geocoder as the same question, so it must not cost
 	// the stored coordinates (nor a provider request to recompute them).
-	movedElsewhere := !sameGeocodeQuery(geocodeQuery(&address, runtime.precision), previousQuery)
+	movedElsewhere := !sameGeocodeQuery(geocodeQuery(address, runtime.precision), previousQuery)
 
 	// Coordinates in the request only count as caller-supplied when they say
 	// something the server did not already say. PUT is full-replace, so a
@@ -278,37 +342,7 @@ func (s *AddressService) UpdateHistory(id, historyID uint, contactID, vaultID st
 		address.Longitude = previousLongitude
 	}
 
-	isPast := req.IsPastAddress || req.DateTo != nil
-	var linkedContactIDs []string
-	err = s.db.Transaction(func(tx *gorm.DB) error {
-		pivot.IsPastAddress = isPast
-		pivot.DateFrom = req.DateFrom
-		pivot.DateTo = req.DateTo
-		if err := updateContactRecord(tx, pivot, contactID, vaultID, ErrAddressNotFound, "is_past_address", "date_from", "date_to"); err != nil {
-			return err
-		}
-		if err := tx.Model(&address).Select("line1", "line2", "city", "province", "postal_code", "country", "address_type_id", "latitude", "longitude", "updated_at").Updates(&address).Error; err != nil {
-			return err
-		}
-		// The address row can be shared, so every linked contact exports the edit.
-		return tx.Model(&models.ContactAddress{}).Distinct("contact_id").Where("address_id = ?", address.ID).Pluck("contact_id", &linkedContactIDs).Error
-	})
-	if err != nil {
-		return nil, err
-	}
-	pushContactDetailChange(s.davPushService, vaultID, linkedContactIDs...)
-
-	// Re-geocode when the address actually moved — and also when it has no
-	// coordinates at all, because "arrive back at the coordinates already
-	// stored" is no reason to skip when nothing is stored: an address created
-	// while the provider was down would otherwise never get a pin without the
-	// user mangling its text and changing it back.
-	if !coordinatesGiven && (movedElsewhere || address.Latitude == nil || address.Longitude == nil) {
-		s.tryGeocode(&address, runtime)
-	}
-
-	resp := toAddressResponse(&address, pivot)
-	return &resp, nil
+	return !coordinatesGiven && (movedElsewhere || address.Latitude == nil || address.Longitude == nil), exportChanged
 }
 
 func (s *AddressService) Delete(id uint, contactID, vaultID string) error {
@@ -316,15 +350,12 @@ func (s *AddressService) Delete(id uint, contactID, vaultID string) error {
 }
 
 func (s *AddressService) DeleteHistory(id, historyID uint, contactID, vaultID string) error {
-	if err := validateContactBelongsToVault(s.db, contactID, vaultID); err != nil {
-		return err
-	}
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		pivot, err := findContactAddress(tx, id, historyID, contactID)
+	return s.davPushService.writeContact(s.db, vaultID, func(tx *gorm.DB, pub *DavPublication) error {
+		pivot, err := lockAddressHistory(tx, id, historyID, contactID, vaultID, &models.Address{})
 		if err != nil {
 			return err
 		}
-		result := tx.Where("id = ? AND contact_id = ?", pivot.ID, contactID).Delete(&models.ContactAddress{})
+		result := tx.Where("id = ? AND contact_id = ? AND address_id = ?", pivot.ID, contactID, id).Delete(&models.ContactAddress{})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -333,16 +364,22 @@ func (s *AddressService) DeleteHistory(id, historyID uint, contactID, vaultID st
 		}
 		// Detach only this residence period. Other contacts and periods still use
 		// the address; removing the shared row would silently erase their data.
-		return tx.Where("id = ? AND NOT EXISTS (?)", id, tx.Model(&models.ContactAddress{}).Select("1").Where("address_id = ?", id)).Delete(&models.Address{}).Error
+		if err := tx.Where("id = ? AND NOT EXISTS (?)", id, tx.Model(&models.ContactAddress{}).Select("1").Where("address_id = ?", id)).Delete(&models.Address{}).Error; err != nil {
+			return err
+		}
+		return pub.queueLocalDetail(tx, contactID, vaultID, davAddress)
 	})
-	if err == nil {
-		pushContactDetailChange(s.davPushService, vaultID, contactID)
-	}
-	return err
 }
 
-func findContactAddress(db *gorm.DB, addressID, historyID uint, contactID string) (*models.ContactAddress, error) {
-	query := db.Where("address_id = ? AND contact_id = ?", addressID, contactID)
+// A split keeps the history ID but changes its address. Serialize with
+// DAV and moves on the parent before checking the original pair. Different
+// owners also share the address lock until last-reference cleanup commits.
+func lockAddressHistory(db *gorm.DB, addressID, historyID uint, contactID, vaultID string, address *models.Address) (*models.ContactAddress, error) {
+	if err := LockContactForWrite(db, contactID, vaultID); err != nil {
+		return nil, err
+	}
+	lock := clause.Locking{Strength: clause.LockingStrengthUpdate}
+	query := db.Clauses(lock).Where("address_id = ? AND contact_id = ?", addressID, contactID)
 	if historyID != 0 {
 		query = query.Where("id = ?", historyID)
 	}
@@ -358,7 +395,42 @@ func findContactAddress(db *gorm.DB, addressID, historyID uint, contactID string
 	if len(rows) > 1 {
 		return nil, ErrAddressHistoryAmbiguous
 	}
+	if err := db.Clauses(lock).Where("id = ? AND vault_id = ?", addressID, vaultID).Take(address).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrAddressNotFound
+		}
+		return nil, err
+	}
 	return &rows[0], nil
+}
+
+// Contacts are already locked. Read the live links and lock shared rows in
+// a stable order before counting owners, splitting or removing any link.
+func lockLinkedAddresses(tx *gorm.DB, contactIDs []string, vaultID string) ([]models.ContactAddress, []models.Address, error) {
+	lock := clause.Locking{Strength: clause.LockingStrengthUpdate}
+	var links []models.ContactAddress
+	if err := tx.Clauses(lock).Where("contact_id IN ?", contactIDs).Order("id").Find(&links).Error; err != nil {
+		return nil, nil, err
+	}
+	if len(links) == 0 {
+		return nil, nil, nil
+	}
+	ids := make(map[uint]bool, len(links))
+	var addressIDs []uint
+	for _, link := range links {
+		if !ids[link.AddressID] {
+			addressIDs = append(addressIDs, link.AddressID)
+			ids[link.AddressID] = true
+		}
+	}
+	var addresses []models.Address
+	if err := tx.Clauses(lock).Where("id IN ? AND vault_id = ?", addressIDs, vaultID).Order("id").Find(&addresses).Error; err != nil {
+		return nil, nil, err
+	}
+	if len(addresses) != len(addressIDs) {
+		return nil, nil, ErrAddressNotFound
+	}
+	return links, addresses, nil
 }
 
 // Geocoding precision settings.

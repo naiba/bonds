@@ -1,16 +1,11 @@
+import { useSyncExternalStore } from "react";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
-import timezone from "dayjs/plugin/timezone";
 import type { Dayjs } from "dayjs";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api";
 
-// Plug timezone + utc support into the global dayjs. Without these,
-// dayjs.tz() throws and the format functions below silently return browser-
-// local times — which means a user in Asia/Tokyo viewing the app from a
-// server logging UTC sees timestamps off by 9 hours.
 dayjs.extend(utc);
-dayjs.extend(timezone);
 
 type DateInput = string | number | Date | Dayjs | null | undefined;
 
@@ -100,8 +95,11 @@ function buildVariants(fmt: string, tz?: string): DateFormatVariants {
  * Hook that returns the user's date format preference and pre-built variants.
  * Shares the same query cache as Preferences page (queryKey: ["settings", "preferences"]).
  */
-export function useDateFormat(): DateFormatVariants {
-  const { data } = useQuery({
+export function useDateFormat(): DateFormatVariants & {
+  isPending: boolean;
+  isLoadingError: boolean;
+} {
+  const { data, isPending, isLoadingError } = useQuery({
     queryKey: ["settings", "preferences"],
     queryFn: async () => {
       const res = await api.preferences.preferencesList();
@@ -111,22 +109,102 @@ export function useDateFormat(): DateFormatVariants {
     gcTime: 30 * 60 * 1000,
   });
 
-  return buildVariants(
-    data?.date_format || DEFAULT_DATE_FORMAT,
-    data?.timezone || DEFAULT_TIMEZONE,
-  );
+  // Rendering can use the defaults immediately. Wait for the first result
+  // before capturing a date in a form or requesting a calendar month.
+  return {
+    ...buildVariants(
+      data?.date_format || DEFAULT_DATE_FORMAT,
+      data?.timezone || DEFAULT_TIMEZONE,
+    ),
+    isPending,
+    isLoadingError,
+  };
 }
 
-function applyTz(d: dayjs.Dayjs, tz?: string): dayjs.Dayjs {
-  const timezone = tz || DEFAULT_TIMEZONE;
-  try {
-    return d.tz(timezone);
-  } catch {
-    // An invalid timezone string (e.g. a legacy preference we no longer
-    // support) shouldn't blow up the entire formatter. Use the same UTC
-    // fallback as the backend rather than inheriting the browser timezone.
-    return d.utc();
+// Lists usually format many instants for one viewer. Keep just that formatter.
+let viewerClock: { zone: string; format: Intl.DateTimeFormat } | undefined;
+
+export function viewerTime(instant: Dayjs, zone = DEFAULT_TIMEZONE): Dayjs {
+  if (!instant.isValid() || !zone || zone === DEFAULT_TIMEZONE)
+    return instant.utc();
+  if (viewerClock?.zone !== zone) {
+    try {
+      const format = new Intl.DateTimeFormat("en-US", {
+        timeZone: zone,
+        calendar: "gregory",
+        numberingSystem: "latn",
+        hourCycle: "h23",
+        era: "short",
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        second: "numeric",
+      });
+      viewerClock = { zone, format };
+    } catch {
+      // Legacy preferences may contain an unsupported zone.
+      return instant.utc();
+    }
   }
+
+  // A viewer's hour can fall in a gap on the browser's clock. Never parse
+  // those fields in local time. Use UTC solely to format the wall clock,
+  // with setUTCFullYear to preserve years below 100.
+  const wall = instant.toDate();
+  const fields = Object.fromEntries(
+    viewerClock.format
+      .formatToParts(wall)
+      .map(({ type, value }) => [type, value]),
+  );
+  // Intl numbers years within each era. In Date, 1 BC is year zero.
+  const year = Number(fields.year);
+  wall.setUTCFullYear(
+    fields.era === "BC" ? 1 - year : year,
+    Number(fields.month) - 1,
+    Number(fields.day),
+  );
+  wall.setUTCHours(
+    Number(fields.hour),
+    Number(fields.minute),
+    Number(fields.second),
+  );
+  return dayjs.utc(wall).locale(instant.locale());
+}
+
+// Only the reference day for age changes with the viewer's zone. The
+// birthday itself stays a calendar date, including in zones west of UTC.
+export function viewerToday(variants: Pick<DateFormatVariants, "tz">): Dayjs {
+  return viewerTime(dayjs(), variants.tz);
+}
+
+// A form may stay open past midnight. Recheck at minute boundaries (including
+// offset changes) and on focus, but only re-render when the calendar day changes.
+function subscribeToClock(check: () => void) {
+  let timer: number;
+  function schedule() {
+    timer = window.setTimeout(
+      () => {
+        check();
+        schedule();
+      },
+      60_000 - (Date.now() % 60_000),
+    );
+  }
+  schedule();
+  window.addEventListener("focus", check);
+  return () => {
+    window.clearTimeout(timer);
+    window.removeEventListener("focus", check);
+  };
+}
+
+export function useViewerToday(tz?: string): Dayjs {
+  const day = useSyncExternalStore(subscribeToClock, () =>
+    viewerToday({ tz }).startOf("day").valueOf(),
+  );
+  return dayjs.utc(day);
 }
 
 /**
@@ -135,37 +213,55 @@ function applyTz(d: dayjs.Dayjs, tz?: string): dayjs.Dayjs {
  * timezone would move everyone west of UTC to the previous day, so unlike
  * formatDate this applies the reader's format but never their timezone.
  */
-export function formatCalendarDate(date: DateInput, variants: DateFormatVariants): string {
+export function formatCalendarDate(
+  date: DateInput,
+  variants: DateFormatVariants,
+): string {
   if (!date) return "";
   return dayjs(date).utc().format(variants.full);
 }
 
 /** Format a date using the full date format (e.g. "Mar 12, 2026" or "2026-03-12"). */
-export function formatDate(date: DateInput, variants: DateFormatVariants): string {
+export function formatDate(
+  date: DateInput,
+  variants: DateFormatVariants,
+): string {
   if (!date) return "";
-  return applyTz(dayjs(date), variants.tz).format(variants.full);
+  return viewerTime(dayjs(date), variants.tz).format(variants.full);
 }
 
 /** Format a date with time (e.g. "Mar 12, 2026 14:30" or "2026-03-12 14:30"). */
-export function formatDateTime(date: DateInput, variants: DateFormatVariants): string {
+export function formatDateTime(
+  date: DateInput,
+  variants: DateFormatVariants,
+): string {
   if (!date) return "";
-  return applyTz(dayjs(date), variants.tz).format(variants.dateTime);
+  return viewerTime(dayjs(date), variants.tz).format(variants.dateTime);
 }
 
 /** Format a date with full time including seconds. */
-export function formatDateTimeFull(date: DateInput, variants: DateFormatVariants): string {
+export function formatDateTimeFull(
+  date: DateInput,
+  variants: DateFormatVariants,
+): string {
   if (!date) return "";
-  return applyTz(dayjs(date), variants.tz).format(variants.dateTimeFull);
+  return viewerTime(dayjs(date), variants.tz).format(variants.dateTimeFull);
 }
 
 /** Format month + year only (e.g. "Mar 2026" or "2026-03"). */
-export function formatMonthYear(date: DateInput, variants: DateFormatVariants): string {
+export function formatMonthYear(
+  date: DateInput,
+  variants: DateFormatVariants,
+): string {
   if (!date) return "";
-  return applyTz(dayjs(date), variants.tz).format(variants.monthYear);
+  return viewerTime(dayjs(date), variants.tz).format(variants.monthYear);
 }
 
 /** Format short date without year (e.g. "Mar 12" or "03-12"). Used for task due dates etc. */
-export function formatShortDate(date: DateInput, variants: DateFormatVariants): string {
+export function formatShortDate(
+  date: DateInput,
+  variants: DateFormatVariants,
+): string {
   if (!date) return "";
-  return applyTz(dayjs(date), variants.tz).format(variants.short);
+  return viewerTime(dayjs(date), variants.tz).format(variants.short);
 }

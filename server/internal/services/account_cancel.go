@@ -37,24 +37,13 @@ func (s *AccountCancelService) Cancel(userID, accountID, password string) error 
 		// A user may belong to several accounts. Cancel only the selected account;
 		// never delete another account's identity or vault memberships.
 		var members []models.AccountMembership
-		if err := tx.Where("account_id = ?", accountID).Find(&members).Error; err != nil {
+		if err := tx.Where("account_id = ?", accountID).Order("user_id").Find(&members).Error; err != nil {
 			return err
 		}
-		var vaults []models.Vault
-		if err := tx.Where("account_id = ?", accountID).Order("id ASC").Find(&vaults).Error; err != nil {
+		if err := deleteAccountVaults(tx, accountID); err != nil {
 			return err
 		}
-		// Reuse deleteVaultCascade (same package) to properly clean up all
-		// vault child tables — fixes the same incomplete-deletion bug as DeleteVault.
-		for _, v := range vaults {
-			if err := deleteVaultCascade(tx, v.ID); err != nil {
-				return err
-			}
-		}
-		if err := tx.Where("account_id = ?", accountID).Delete(&models.Invitation{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("account_id = ?", accountID).Delete(&models.AccountMembership{}).Error; err != nil {
+		if err := deleteAccountSettings(tx, accountID); err != nil {
 			return err
 		}
 		for _, member := range members {
@@ -83,7 +72,7 @@ func (s *AccountCancelService) Cancel(userID, accountID, password string) error 
 			if externalVaults != 0 {
 				return ErrAccountHasExternalVaultMembers
 			}
-			if err := tx.Where("user_id = ?", owned.ID).Delete(&models.UserNotificationChannel{}).Error; err != nil {
+			if err := deleteReminderRecipientData(tx, owned.ID); err != nil {
 				return err
 			}
 			if err := tx.Delete(&owned).Error; err != nil {

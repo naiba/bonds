@@ -203,6 +203,10 @@ func TestDavClientService_Update(t *testing.T) {
 	if updated.Active != false {
 		t.Error("expected active=false")
 	}
+	stored, err := svc.Get(created.ID, vaultID)
+	if err != nil || stored.CustomCAPEM != customCA || !stored.SkipTLSVerify || stored.Active {
+		t.Fatalf("subscription settings not persisted: %v", err)
+	}
 	if updated.CustomCAPEM != customCA || !updated.SkipTLSVerify {
 		t.Fatalf("unexpected TLS settings after update: custom_ca=%q skip_verify=%v", updated.CustomCAPEM, updated.SkipTLSVerify)
 	}

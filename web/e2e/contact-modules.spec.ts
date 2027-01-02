@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { pickCalendarOption, selectBirthdateType } from "./calendar-picker";
 
 let counter = 0;
 
@@ -397,22 +398,9 @@ test.describe("Contact Modules - Reminders", () => {
     const compactSelects = modal.locator(".ant-space-compact .ant-select");
     await expect(compactSelects).toHaveCount(2, { timeout: 5000 });
 
-    await compactSelects.nth(0).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, compactSelects.nth(0), /^January$/);
     await modal.locator(".ant-modal-header").click();
-
-    await compactSelects.nth(1).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, compactSelects.nth(1), /^1$/);
     await modal.locator(".ant-modal-header").click();
 
     const freqFormItem = modal
@@ -433,7 +421,12 @@ test.describe("Contact Modules - Reminders", () => {
     );
     await page.locator(".ant-modal-footer .ant-btn-primary").click();
     const resp = await responsePromise;
-    expect(resp.status()).toBeLessThan(400);
+    expect(resp.status()).toBe(201);
+    expect(resp.request().postDataJSON()).toMatchObject({
+      month: 1,
+      day: 1,
+      type: "recurring_year",
+    });
 
     await expect(remindersCard.getByText("Birthday reminder")).toBeVisible({
       timeout: 10000,
@@ -1101,20 +1094,8 @@ test.describe("Contact Modules - Important Dates", () => {
       .filter({ hasText: "Date" })
       .last();
     const dateSelects = dateFormItem.locator(".ant-select");
-    await dateSelects.nth(1).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .nth(5)
-      .click();
-    await dateSelects.nth(2).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, dateSelects.nth(1), /^June$/);
+    await pickCalendarOption(page, dateSelects.nth(2), /^1$/);
     await modal.locator(".ant-modal-header").click();
 
     const createResp = page.waitForResponse(
@@ -1122,7 +1103,9 @@ test.describe("Contact Modules - Important Dates", () => {
         resp.url().includes("/dates") && resp.request().method() === "POST",
     );
     await modal.getByRole("button", { name: /ok/i }).click();
-    await createResp;
+    const created = await createResp;
+    expect(created.status()).toBe(201);
+    expect((await created.json()).data).toMatchObject({ month: 6, day: 1 });
 
     await expect(datesCard.getByText("Graduation Day")).toBeVisible({
       timeout: 10000,
@@ -1167,17 +1150,7 @@ test.describe("Contact Modules - Important Date Auto-fill", () => {
     const modal = page.locator(".ant-modal:visible");
     await expect(modal).toBeVisible({ timeout: 5000 });
 
-    // Select "Birthdate" from the date type dropdown (must select type FIRST, it auto-fills label)
-    const dateTypeSelect = modal
-      .locator(".ant-form-item")
-      .filter({ hasText: "Date Type" })
-      .locator(".ant-select");
-    await dateTypeSelect.click();
-    await page
-      .locator(".ant-select-dropdown:visible .ant-select-item-option")
-      .filter({ hasText: "Birthdate" })
-      .click();
-
+    await selectBirthdateType(page, modal);
     // Label auto-filled with "Birthdate"
     const labelInput = modal
       .locator(".ant-form-item")
@@ -1190,20 +1163,8 @@ test.describe("Contact Modules - Important Date Auto-fill", () => {
       .filter({ hasText: "Date" })
       .last();
     const dateSelects2 = dateFormItem2.locator(".ant-select");
-    await dateSelects2.nth(1).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .nth(5)
-      .click();
-    await dateSelects2.nth(2).click();
-    await page
-      .locator(".ant-select-dropdown")
-      .last()
-      .locator(".ant-select-item-option")
-      .first()
-      .click();
+    await pickCalendarOption(page, dateSelects2.nth(1), /^June$/);
+    await pickCalendarOption(page, dateSelects2.nth(2), /^1$/);
     await modal.locator(".ant-modal-header").click();
 
     const responsePromise = page.waitForResponse(
@@ -1212,7 +1173,8 @@ test.describe("Contact Modules - Important Date Auto-fill", () => {
     );
     await modal.getByRole("button", { name: /ok/i }).click();
     const resp = await responsePromise;
-    expect(resp.status()).toBeLessThan(400);
+    expect(resp.status()).toBe(201);
+    expect((await resp.json()).data).toMatchObject({ month: 6, day: 1 });
 
     await expect(datesCard.getByText("Birthdate").first()).toBeVisible({
       timeout: 10000,

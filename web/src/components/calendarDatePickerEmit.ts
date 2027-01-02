@@ -5,15 +5,12 @@ import type {
   ImportantDatePrecision,
 } from "./calendarDatePickerValue";
 
-const MONTH_DAY_REFERENCE_YEAR = 2000;
-
 type EmitCalendarDatePickerValueArgs = {
   readonly nextCalendarType: CalendarType;
   readonly nextYear: number | null;
   readonly nextMonth: number | null;
   readonly nextDay: number | null;
   readonly precision: ImportantDatePrecision;
-  readonly selectedYear: number;
   readonly selectedMonth: number;
   readonly selectedDay: number;
   readonly onChange?: (value: CalendarDatePickerValue) => void;
@@ -25,7 +22,6 @@ export function emitCalendarDatePickerValue({
   nextMonth,
   nextDay,
   precision,
-  selectedYear,
   selectedMonth,
   selectedDay,
   onChange,
@@ -33,7 +29,7 @@ export function emitCalendarDatePickerValue({
   if (precision === "year") {
     onChange?.({
       calendarType: nextCalendarType,
-      year: nextYear ?? selectedYear,
+      year: nextYear,
       month: null,
       day: null,
       datePrecision: precision,
@@ -44,44 +40,25 @@ export function emitCalendarDatePickerValue({
   if (precision === "month") {
     onChange?.({
       calendarType: nextCalendarType,
-      year: nextYear ?? selectedYear,
-      month: nextMonth ?? selectedMonth,
+      year: nextYear,
+      month: nextMonth,
       day: null,
       datePrecision: precision,
     });
     return;
   }
 
-  if (precision === "month_day") {
-    const safeMonth = nextMonth ?? selectedMonth;
-    const referenceYear = nextCalendarType === "gregorian"
-      ? MONTH_DAY_REFERENCE_YEAR
-      : selectedYear;
-    const maxDay = getCalendarSystem(nextCalendarType).getDaysInMonth(
-      referenceYear,
-      safeMonth,
-    );
-    onChange?.({
-      calendarType: nextCalendarType,
-      year: null,
-      month: safeMonth,
-      day: Math.min(nextDay ?? selectedDay, maxDay),
-      datePrecision: precision,
-    });
-    return;
-  }
-
-  const safeYear = nextYear ?? selectedYear;
+  const year = precision === "month_day" ? null : nextYear;
   const safeMonth = nextMonth ?? selectedMonth;
   const maxDay = getCalendarSystem(nextCalendarType).getDaysInMonth(
-    safeYear,
+    year,
     safeMonth,
   );
   onChange?.({
     calendarType: nextCalendarType,
-    year: safeYear,
+    year,
     month: safeMonth,
     day: Math.min(nextDay ?? selectedDay, maxDay),
-    datePrecision: "full",
+    datePrecision: precision,
   });
 }

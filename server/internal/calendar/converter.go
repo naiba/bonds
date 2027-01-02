@@ -37,6 +37,14 @@ type GregorianDate struct {
 	Year  int
 }
 
+// ValidGregorianDay checks the projected fields before time.Date can roll
+// them into another month. Year bounds belong to the caller: an internal
+// conversion can use year zero when looking up the start of year one.
+func ValidGregorianDay(year, month, day int) bool {
+	return month >= 1 && month <= 12 && day >= 1 &&
+		day <= time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+}
+
 // Converter converts between a specific calendar system and Gregorian.
 type Converter interface {
 	// ToGregorian converts a date from this calendar to Gregorian.

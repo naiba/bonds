@@ -1,6 +1,7 @@
 import { lazy, Suspense, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { formatContactName, useNameOrder } from "@/utils/nameFormat";
+import { formatImportantDateDisplay } from "@/utils/importantDateDisplay";
 import { formatDateTime, useDateFormat } from "@/utils/dateFormat";
 import {
   Card,
@@ -572,18 +573,12 @@ export default function VaultReports() {
                   {
                     title: t("vault.reports.col_date"),
                     key: "date",
-                    render: (_, r) => {
-                      const date = [
-                        r.year != null ? String(r.year) : null,
-                        r.month != null
-                          ? String(r.month).padStart(2, "0")
-                          : null,
-                        r.day != null ? String(r.day).padStart(2, "0") : null,
-                      ]
-                        .filter((part): part is string => part != null)
-                        .join("-");
-                      return <span>{date || "—"}</span>;
-                    },
+                    // Lunar month/day can be a storage projection, not the saved date.
+                    render: (_, r) => (
+                      <span>
+                        {formatImportantDateDisplay(r, dateFormats) || "—"}
+                      </span>
+                    ),
                   },
                   {
                     title: t("vault.reports.col_calendar"),

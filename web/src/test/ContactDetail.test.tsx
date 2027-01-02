@@ -16,6 +16,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { expectSnapshotRefresh } from "./calendarSnapshotTestSupport";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { App as AntApp, ConfigProvider, Modal } from "antd";
 import ContactDetail from "@/pages/contact/ContactDetail";
@@ -318,10 +319,28 @@ const STALE_MOVE_TASK_QUERY_KEYS = [
 
 const STALE_MOVE_CONTACT_QUERY_KEYS = [
   // Built by the same function as the list page, so the fixture cannot drift from the real key shape.
-  contactListQueryKey(SOURCE_VAULT_ID, [null, null, null, 1, 20, "name", "", "active"]),
+  contactListQueryKey(SOURCE_VAULT_ID, [
+    null,
+    null,
+    null,
+    1,
+    20,
+    "name",
+    "",
+    "active",
+  ]),
   ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID],
   // Built by the same function as the list page, so the fixture cannot drift from the real key shape.
-  contactListQueryKey(TARGET_VAULT_ID, [null, null, null, 1, 20, "name", "", "active"]),
+  contactListQueryKey(TARGET_VAULT_ID, [
+    null,
+    null,
+    null,
+    1,
+    20,
+    "name",
+    "",
+    "active",
+  ]),
 ] satisfies readonly QueryKey[];
 
 const STALE_MOVE_FEED_QUERY_KEYS = [
@@ -544,6 +563,10 @@ vi.mock("@/api", () => ({
   api: {
     contacts: {
       contactsDetail: vi.fn(),
+      contactsEditSnapshotList: vi.fn(),
+      contactsProfileSubmissionsCreate: vi.fn().mockResolvedValue({
+        data: { submission_id: "calendar-profile-submission" },
+      }),
       contactsUpdate: vi.fn(),
       contactsDelete: vi.fn(),
       contactsFavoriteUpdate: vi.fn(),
@@ -572,6 +595,7 @@ vi.mock("@/api", () => ({
 }));
 
 const mockContactQuery = vi.fn();
+const mockFetchQuery = vi.fn();
 const mockMutate = vi.fn();
 const mockInvalidateQueries =
   vi.fn<(filters?: InvalidateQueryFilters) => Promise<void>>();
@@ -582,7 +606,11 @@ let mockTabsData: ContactTabsResponse | undefined;
 let mockCurrentVault: { current_user_permission?: number } | undefined;
 let mockRouteParams: TestRouteParams = { id: "1", contactId: "2" };
 let mockVaults: readonly TestVault[] = [];
-let mockContactActionLinks: readonly { id: number; label: string; url: string }[] = [];
+let mockContactActionLinks: readonly {
+  id: number;
+  label: string;
+  url: string;
+}[] = [];
 const defaultQuery = { data: undefined, isLoading: false };
 vi.mock("@tanstack/react-query", async () => {
   const react = await vi.importActual<typeof import("react")>("react");
@@ -605,7 +633,11 @@ vi.mock("@tanstack/react-query", async () => {
       if (key[0] === "vaults" && key[2] === "contacts" && key[4] === "labels") {
         return { data: [], isLoading: false };
       }
-      if (key[0] === "vaults" && key[2] === "contacts" && key[4] === "actions") {
+      if (
+        key[0] === "vaults" &&
+        key[2] === "contacts" &&
+        key[4] === "actions"
+      ) {
         return { data: mockContactActionLinks, isLoading: false };
       }
       if (key.length === 3 && key[0] === "vaults" && key[2] === "labels") {
@@ -641,8 +673,10 @@ vi.mock("@tanstack/react-query", async () => {
     },
     useQueryClient: () => ({
       invalidateQueries: mockInvalidateQueries,
-      fetchQuery: async () => [],
+      fetchQuery: mockFetchQuery,
       getQueryData: () => [],
+      getQueryState: () => undefined,
+      cancelQueries: () => Promise.resolve(),
       setQueriesData: mockSetQueriesData,
       setQueryData: mockSetQueryData,
     }),
@@ -845,6 +879,27 @@ async function submitContactUpdate(): Promise<void> {
     if (!form) throw new Error("Edit form was not rendered");
     return form;
   });
+  // The opening publishes its own snapshot before we submit. A failed
+  // submission must not publish anything else.
+  expect(mockSetQueryData.mock.calls).toEqual([
+    [
+      [
+        "vaults",
+        String(mockRouteParams.id),
+        "contacts",
+        String(mockRouteParams.contactId),
+        "important-dates",
+      ],
+      [],
+    ],
+  ]);
+  mockSetQueryData.mockClear();
+  expectSnapshotRefresh(
+    mockInvalidateQueries,
+    "reminders",
+    String(mockRouteParams.id),
+    String(mockRouteParams.contactId),
+  );
   fireEvent.submit(editForm);
 }
 
@@ -945,6 +1000,7 @@ describe("ContactDetail", () => {
     window.localStorage.clear();
     vi.clearAllMocks();
     mockContactQuery.mockReset();
+    mockFetchQuery.mockReset().mockResolvedValue([]);
     mockMutate.mockReset();
     mockInvalidateQueries.mockReset().mockResolvedValue(undefined);
     mockSetQueriesData.mockReset().mockReturnValue([]);
@@ -959,6 +1015,9 @@ describe("ContactDetail", () => {
     mockRouteParams = { id: "1", contactId: "2" };
     mockVaults = [];
     mockContactActionLinks = [];
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValue({
+      data: { ...mockContact, important_dates: [] },
+    });
     vi.mocked(api.contacts.contactsUpdate).mockResolvedValue({ data: {} });
     vi.mocked(api.contacts.contactsDelete).mockResolvedValue({
       data: undefined,
@@ -1034,16 +1093,26 @@ describe("ContactDetail", () => {
   it("renders account contact actions as links to the server-expanded URLs", () => {
     mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
     mockContactActionLinks = [
-      { id: 1, label: "Compose mail", url: "myapp://compose?to=john%40example.com" },
+      {
+        id: 1,
+        label: "Compose mail",
+        url: "myapp://compose?to=john%40example.com",
+      },
       { id: 2, label: "Search web", url: "https://example.com/?q=John%20Doe" },
     ];
     renderContactDetail();
 
     const customScheme = screen.getByRole("link", { name: /compose mail/i });
-    expect(customScheme).toHaveAttribute("href", "myapp://compose?to=john%40example.com");
+    expect(customScheme).toHaveAttribute(
+      "href",
+      "myapp://compose?to=john%40example.com",
+    );
     expect(customScheme).not.toHaveAttribute("target");
     const webLink = screen.getByRole("link", { name: /search web/i });
-    expect(webLink).toHaveAttribute("href", "https://example.com/?q=John%20Doe");
+    expect(webLink).toHaveAttribute(
+      "href",
+      "https://example.com/?q=John%20Doe",
+    );
     expect(webLink).toHaveAttribute("target", "_blank");
     expect(webLink).toHaveAttribute("rel", "noopener noreferrer");
   });
@@ -1106,10 +1175,11 @@ describe("ContactDetail", () => {
 
     expect(mockMutate).toHaveBeenCalledWith(
       expect.objectContaining({
-        request: expect.objectContaining({
+        request: {
           listed: true,
           needs_verification: false,
-        }),
+          changed_fields: ["listed", "needs_verification"],
+        },
       }),
     );
   });
@@ -1422,6 +1492,68 @@ describe("ContactDetail", () => {
     expect(mockInvalidateQueries).not.toHaveBeenCalled();
   });
 
+  it("discards a pending date load when the user visits another contact", async () => {
+    const dates = createDeferred<NonNullable<Contact["important_dates"]>>();
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockImplementationOnce(
+      async () => ({
+        data: { ...mockContact, important_dates: await dates.promise },
+      }),
+    );
+    mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
+    const view = renderContactDetail();
+    fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+    await waitFor(() =>
+      expect(api.contacts.contactsEditSnapshotList).toHaveBeenCalledWith(
+        "1",
+        "2",
+      ),
+    );
+    mockRouteParams = { id: "1", contactId: "3" };
+    view.rerender(contactDetailView("/vaults/1/contacts/3"));
+    await act(async () => {
+      dates.resolve([{ id: 1, label: "Previous birthday" }]);
+      await dates.promise;
+    });
+    expect(mockSetQueryData).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Edit Contact" })).toBeNull();
+    expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { id: "1", contactId: "3" },
+    { id: "3", contactId: "2" },
+  ])(
+    "drops the open draft on navigation to $id/$contactId even after returning",
+    async (params) => {
+      mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
+      const view = renderContactDetail();
+      fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+      const dialog = await screen.findByRole("dialog", {
+        name: "Edit Contact",
+      });
+      fireEvent.change(within(dialog).getByDisplayValue("John"), {
+        target: { value: "Unsubmitted" },
+      });
+
+      mockRouteParams = params;
+      view.rerender(contactDetailView());
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Edit Contact" }),
+        ).toBeNull(),
+      );
+      mockRouteParams = { id: "1", contactId: "2" };
+      view.rerender(contactDetailView());
+      expect(screen.queryByRole("dialog", { name: "Edit Contact" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+      const reopened = await screen.findByRole("dialog", {
+        name: "Edit Contact",
+      });
+      expect(within(reopened).getByDisplayValue("John")).toBeInTheDocument();
+      expect(mockMutate).not.toHaveBeenCalled();
+    },
+  );
+
   it("freezes update identity and awaits all contact projections", async () => {
     const updateRequest =
       createDeferred<Awaited<ReturnType<typeof api.contacts.contactsUpdate>>>();
@@ -1452,8 +1584,12 @@ describe("ContactDetail", () => {
     const submittedOperation = mockMutate.mock.calls.at(-1)?.[0];
     expect(submittedOperation).toEqual({
       contact: { vaultId: SOURCE_VAULT_ID, contactId: SOURCE_CONTACT_ID },
+      dates: [],
       labelIds: [],
+      labels: { accepted: new Set(), uncertain: new Map() },
+      profileRevision: 0,
       request: expect.objectContaining({ first_name: "John" }),
+      revision: 0,
     });
     expect(Object.isFrozen(submittedOperation)).toBe(true);
     expect(Object.isFrozen(submittedOperation.contact)).toBe(true);
@@ -1464,44 +1600,48 @@ describe("ContactDetail", () => {
         `/vaults/${SOURCE_VAULT_ID}/contacts/${SOURCE_CONTACT_ID}`,
       ),
     );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Edit Contact" })).toBeNull(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+    const currentDialog = await screen.findByRole("dialog", {
+      name: "Edit Contact",
+    });
+    expectSnapshotRefresh(mockInvalidateQueries, "reminders", "909", "808");
+    fireEvent.change(within(currentDialog).getByDisplayValue("John"), {
+      target: { value: "Unsubmitted" },
+    });
     updateRequest.resolve({ data: mockContact });
-    await waitFor(() => expect(mockInvalidateQueries).toHaveBeenCalledTimes(9));
+    await waitFor(() => expect(mockInvalidateQueries).toHaveBeenCalledTimes(5));
 
     expect(invalidatedQueryFilters()).toEqual([
-      { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts"] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "feed"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "feed",
-        ],
-      },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "calendar"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "important-dates",
-        ],
-      },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "reminders"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "reminders",
-        ],
-      },
       { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
     ]);
+    const { QueryClient: ActualQueryClient } = await vi.importActual<
+      typeof import("@tanstack/react-query")
+    >("@tanstack/react-query");
+    const client = new ActualQueryClient();
+    const detail = ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID];
+    const keys = [
+      detail,
+      ...["feed", "important-dates", "reminders"].map((key) => [
+        ...detail,
+        key,
+      ]),
+    ];
+    for (const key of keys) client.setQueryData(key, {});
+    const matches = invalidatedQueryFilters().flatMap((filter) =>
+      client.getQueryCache().findAll(filter),
+    );
+    for (const key of keys) {
+      const query = client.getQueryCache().find({ queryKey: key });
+      expect(matches.filter((match) => match === query)).toHaveLength(1);
+    }
+    client.clear();
     expect(appMessageMock.success).not.toHaveBeenCalled();
     expect(
       screen.getByRole("dialog", { name: "Edit Contact" }),
@@ -1514,6 +1654,12 @@ describe("ContactDetail", () => {
     await waitFor(() =>
       expect(appMessageMock.success).toHaveBeenCalledWith("Contact updated"),
     );
+    expect(screen.getByRole("dialog", { name: "Edit Contact" })).toBe(
+      currentDialog,
+    );
+    expect(
+      within(currentDialog).getByDisplayValue("Unsubmitted"),
+    ).toBeInTheDocument();
   });
 
   it("freezes promote identity and refreshes Contact, Contacts, Feed, and Most Consulted", async () => {
@@ -1554,18 +1700,8 @@ describe("ContactDetail", () => {
       ),
     );
     expect(invalidatedQueryFilters()).toEqual([
-      { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts"] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "feed"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "feed",
-        ],
-      },
       { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
     ]);
   });
@@ -1670,9 +1806,6 @@ describe("ContactDetail", () => {
         ),
       );
       expect(invalidatedQueryFilters()).toEqual([
-        {
-          queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID],
-        },
         { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts"] },
         { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
       ]);
@@ -1724,15 +1857,6 @@ describe("ContactDetail", () => {
     expect(invalidatedQueryFilters()).toEqual([
       { queryKey: ["vaults", SOURCE_VAULT_ID, "contacts", SOURCE_CONTACT_ID] },
       { queryKey: ["vaults", SOURCE_VAULT_ID, "feed"] },
-      {
-        queryKey: [
-          "vaults",
-          SOURCE_VAULT_ID,
-          "contacts",
-          SOURCE_CONTACT_ID,
-          "feed",
-        ],
-      },
       { queryKey: mostConsultedQueryKey(SOURCE_VAULT_ID), exact: true },
     ]);
     await waitFor(() =>
@@ -1858,6 +1982,43 @@ describe("ContactDetail", () => {
     expect(lifecycle.createObjectURL).not.toHaveBeenCalled();
     expect(lifecycle.revokeObjectURL).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["a lost save", "NETWORK_ERROR"],
+    ["a rejected edit of a deleted date", "NOT_FOUND"],
+  ])(
+    "reconciles only the source detail and its calendar projections after %s without adding a visit",
+    async (_, code) => {
+      mockRouteParams = { id: SOURCE_VAULT_ID, contactId: SOURCE_CONTACT_ID };
+      vi.mocked(api.contacts.contactsUpdate).mockRejectedValue({
+        code,
+        message: "Save failed",
+      });
+      mockContactQuery.mockReturnValue({ data: mockContact, isLoading: false });
+      renderContactDetail(
+        `/vaults/${SOURCE_VAULT_ID}/contacts/${SOURCE_CONTACT_ID}`,
+      );
+      await submitContactUpdate();
+      await waitFor(() => expect(appMessageMock.error).toHaveBeenCalled());
+      expect(mockInvalidateQueries).toHaveBeenCalledTimes(5);
+      const vault = ["vaults", SOURCE_VAULT_ID];
+      const source = [...vault, "contacts", SOURCE_CONTACT_ID];
+      for (const queryKey of [
+        [...vault, "calendar"],
+        [...vault, "reminders"],
+        [...source, "important-dates"],
+        [...source, "reminders"],
+      ])
+        expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey });
+      expect(mockInvalidateQueries).toHaveBeenCalledWith({
+        queryKey: source,
+        exact: true,
+        refetchType: "none",
+      });
+      expect(mockSetQueryData).not.toHaveBeenCalled();
+      expect(mockSetQueriesData).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     [
@@ -2442,6 +2603,9 @@ describe("ContactDetail", () => {
       isLoading: false,
     });
 
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValueOnce({
+      data: mockContactQuery().data,
+    });
     renderContactDetail();
     fireEvent.click(screen.getByRole("button", { name: /edit/i }));
 
@@ -2463,6 +2627,9 @@ describe("ContactDetail", () => {
       isLoading: false,
     });
 
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValueOnce({
+      data: mockContactQuery().data,
+    });
     renderContactDetail();
     fireEvent.click(screen.getByRole("button", { name: /edit/i }));
 
@@ -2506,6 +2673,9 @@ describe("ContactDetail", () => {
       isLoading: false,
     });
 
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValueOnce({
+      data: mockContactQuery().data,
+    });
     renderContactDetail();
     fireEvent.click(screen.getByRole("button", { name: /edit/i }));
 
@@ -2552,6 +2722,9 @@ describe("ContactDetail", () => {
       isLoading: false,
     });
 
+    vi.mocked(api.contacts.contactsEditSnapshotList).mockResolvedValueOnce({
+      data: mockContactQuery().data,
+    });
     renderContactDetail();
     fireEvent.click(screen.getByRole("button", { name: /edit/i }));
 
